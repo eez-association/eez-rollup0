@@ -4954,20 +4954,24 @@ async fn sign_post_batch_tx(
     let required = U256::from(gas_limit)
         .saturating_mul(U256::from(max_fee_per_gas))
         .saturating_add(blob_reserve);
-    if let Ok(balance) = provider.get_balance(from).await
-        && balance < required
-    {
-        event!(
-            name: "eez.composer.postbatch.poster_underfunded",
-            Level::ERROR,
-            poster = %from,
-            balance = %balance,
-            required = %required,
-            gas_limit,
-            max_fee_per_gas,
-            "poster balance below postBatch gas reserve; fund the poster or the batch will not be included",
-        );
-    }
+    let provider = provider.clone();
+    tokio::spawn(async move {
+        if let Ok(Ok(balance)) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            provider.get_balance(from).into_future(),
+        )
+        .await
+            && balance < required
+        {
+            event!(
+                name: "eez.composer.postbatch.poster_underfunded",
+                Level::ERROR,
+                poster = %from, balance = %balance, required = %required,
+                gas_limit, max_fee_per_gas,
+                "poster balance below postBatch gas reserve; fund the poster or the batch will not be included",
+            );
+        }
+    });
 
     if let Some(BlobCarrier {
         sidecar,
