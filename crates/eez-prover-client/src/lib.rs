@@ -293,14 +293,13 @@ impl RemoteProver {
         ctx: &ProvingContext,
         public_inputs_hash: Vec<u8>,
         signature: Vec<u8>,
+        hashes: &[B256],
     ) -> ProverResult<Bytes> {
         let hash = verify_attestation(&signature, &public_inputs_hash, self.inner.attester)?;
-        let hashes = eez_blob::versioned_hashes(&ctx.blobs)
-            .map_err(|error| ProverError::Backend(format!("request blobs: {error}")))?;
         let expected = eez_protocol::public_inputs::public_inputs_hashes_with_blobs_and_context(
             &ctx.batch,
             ctx.verification_key.unwrap_or_else(|| self.vkey()),
-            &hashes,
+            hashes,
             ctx.l1_context,
         )
         .map_err(|error| {
@@ -778,6 +777,11 @@ impl Prover for RemoteProver {
                     parent_number: 0,
                 }),
         };
+        // Computing KZG commitments only needs the locally supplied blobs.
+        let hashes = (!ctx.blobs.is_empty()).then(|| {
+            let blobs = ctx.blobs.clone();
+            tokio::task::spawn_blocking(move || eez_blob::versioned_hashes(&blobs))
+        });
         match self
             .stream_exchange(
                 ctx.rollup_id,
@@ -787,7 +791,16 @@ impl Prover for RemoteProver {
             )
             .await
         {
-            Ok(Some((hash, proof))) => self.verify_proof(&ctx, hash, proof),
+            Ok(Some((hash, proof))) => {
+                let hashes = match hashes {
+                    Some(task) => task
+                        .await
+                        .map_err(|e| ProverError::Backend(format!("blob hash worker: {e}")))?
+                        .map_err(|e| ProverError::Backend(format!("request blobs: {e}")))?,
+                    None => Vec::new(),
+                };
+                self.verify_proof(&ctx, hash, proof, &hashes)
+            }
             Ok(None) => Err(ProverError::Backend(
                 "ProveStream Finalize returned no proof".into(),
             )),
