@@ -2368,7 +2368,7 @@ where
                     .cursor()
                     .checked_add(1)
                     .ok_or("DA cursor overflow")?;
-                let mut blocks = self.committed_da_blocks(rollup, parent_header, from)?;
+                let mut blocks = self.committed_da_blocks(rollup, parent_header, from, |_| {})?;
                 blocks.push(eez_payload_codec::SpanBlock {
                     beneficiary: suggested_fee_recipient.into_array(),
                     extra_data: eez_driver::BUILDER_EXTRA_DATA.to_vec(),
@@ -3438,6 +3438,7 @@ where
         rollup: &RollupState<L2>,
         parent_header: &reth_primitives_traits::SealedHeader<alloy_consensus::Header>,
         from: u64,
+        mut observe: impl FnMut(eez_prover::WitnessBlock),
     ) -> Result<Vec<eez_payload_codec::SpanBlock>, String> {
         let mut blocks_rev = Vec::new();
         let mut cursor_hash = parent_header.hash();
@@ -3458,6 +3459,11 @@ where
                 .ok_or_else(|| {
                     format!("local L2 block hash {cursor_hash} (n={cursor_number}) missing")
                 })?;
+            observe(eez_prover::WitnessBlock {
+                number: cursor_number,
+                hash: cursor_hash,
+                parent_hash: block.header().parent_hash,
+            });
             let tx_bytes: Vec<Vec<u8>> = block
                 .body()
                 .transactions()
@@ -3620,7 +3626,15 @@ where
             parent_header.number(),
             self.inner.emission.max_blocks,
         )?;
-        let committed = self.committed_da_blocks(rollup, parent_header, from)?;
+        let mut ancestry = Vec::new();
+        let committed =
+            self.committed_da_blocks(rollup, parent_header, from, |block| ancestry.push(block))?;
+        ancestry.reverse();
+        ancestry.push(eez_prover::WitnessBlock {
+            number: sync_block_number,
+            hash: sync_block_hash,
+            parent_hash: terminal_header.parent_hash,
+        });
         let (blocks, actions) = build_da_payload(
             rollup_id,
             committed,
@@ -3671,38 +3685,51 @@ where
         // Prove the assembled window (proofs[] empty — not part of the
         // publicInputsHash). Mock ignores the context; a remote prover re-executes
         // `blocks`. Settlement path, off block production.
-        // The manager's attestation settings are read while the witnesses build.
-        let (sidecar, block_witnesses, round) = tokio::join!(
-            start_blob_sidecar(&ctx.l1_provider, physical_blobs),
-            self.window_witnesses(rollup_id, from, sync_block_number, sync_block),
-            self.inner
-                .quorum
-                .round(&ctx.l1_provider, ctx.eez_registry, rollup_id),
-        );
-        let (blobs, pending_sidecar) = sidecar?;
-        let block_witnesses = block_witnesses?;
-        // Unreadable or unreachable attestation settings are not a candidate's
-        // fault: requeue without charging.
-        let round = round.map_err(|error| error.to_string())?;
-        let proving_ctx = ProvingContext {
-            rollup_id,
-            from_block: from,
-            to_block: sync_block_number,
-            anchor: eez_prover::ProvingAnchor {
-                number: posted,
-                hash: pre_block_hash,
-                state_root: pre_state_root,
-            },
-            batch: batch.clone(),
-            blocks: block_witnesses,
-            l1_context,
-            blobs,
-            verification_key: None,
+        let (writers, pending): (Vec<_>, Vec<_>) = ancestry
+            .iter()
+            .copied()
+            .filter(|_| self.inner.witness_source.is_some())
+            .map(eez_prover::PendingWitness::channel)
+            .unzip();
+        let preparation =
+            self.window_witnesses(rollup_id, sync_block_number, sync_block, writers, ancestry);
+        let attesting = async {
+            let (sidecar, round) = tokio::join!(
+                start_blob_sidecar(&ctx.l1_provider, physical_blobs),
+                self.inner
+                    .quorum
+                    .round(&ctx.l1_provider, ctx.eez_registry, rollup_id),
+            );
+            let (blobs, pending_sidecar) = sidecar?;
+            let round = round.map_err(|error| error.to_string())?;
+            let proving_ctx = ProvingContext {
+                rollup_id,
+                from_block: from,
+                to_block: sync_block_number,
+                anchor: eez_prover::ProvingAnchor {
+                    number: posted,
+                    hash: pre_block_hash,
+                    state_root: pre_state_root,
+                },
+                batch: batch.clone(),
+                blocks: Vec::new(),
+                l1_context,
+                blobs,
+                verification_key: None,
+            };
+            let attestations = round
+                .attest(
+                    &proving_ctx,
+                    self.inner.emission.timing,
+                    bundle_target,
+                    &pending,
+                )
+                .await
+                .map_err(|error| attestation_error(rollup_id, error, &batch, sync_block))?;
+            Ok::<_, PreparePostBatchError>((attestations, pending_sidecar))
         };
-        let attestations = round
-            .attest(&proving_ctx, self.inner.emission.timing, bundle_target)
-            .await
-            .map_err(|error| attestation_error(rollup_id, error, &batch, sync_block))?;
+        let ((), (attestations, pending_sidecar)) =
+            tokio::try_join!(biased; preparation, attesting)?;
         apply_attestations(&mut batch, rollup_id, attestations);
 
         let calldata = postAndVerifyBatchCall {
@@ -3743,17 +3770,17 @@ where
         .map(Some)?)
     }
 
-    /// The witnesses of blocks `from..=to` the attesters re-execute.
+    /// Publish witnesses in settlement order as they become available.
     async fn window_witnesses(
         &self,
         rollup_id: u64,
-        from: u64,
         to: u64,
         sync_block: Option<&reth_primitives_traits::RecoveredBlock<eez_primitives::Block>>,
-    ) -> Result<Vec<BlockWitness>, PreparePostBatchError> {
-        // Tests may use a lightweight prover without a witness source.
+        writers: Vec<tokio::sync::watch::Sender<Option<Arc<BlockWitness>>>>,
+        ancestry: Vec<eez_prover::WitnessBlock>,
+    ) -> Result<(), PreparePostBatchError> {
         let Some(src) = self.inner.witness_source.as_ref() else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         // Remote-prover mode. Intermediate blocks `[from..to)` are committed
         // (served by the witness store); a freshly-built endpoint isn't, so
@@ -3773,41 +3800,41 @@ where
         );
         let evm_config = self.inner.evm_config.clone();
         let terminal_block = sync_block.cloned();
-        let witnesses =
-            tokio::task::spawn_blocking(move || -> Result<Vec<BlockWitness>, String> {
-                let mut ws = (from..to)
-                    .map(|n| src.block_witness(n))
-                    .collect::<Result<Vec<_>, String>>()
-                    .map_err(|e| format!("witness_source: {e}"))?;
-                match terminal_block {
-                    // Just-built: nothing can serve an uncommitted block, and
-                    // its parent state is hot, so re-execute in-memory.
-                    Some(block) => ws.push(
-                        block_witness(
+        let work = tokio::task::spawn_blocking(move || {
+            let prepare = || -> Result<(), String> {
+                for (writer, expected) in writers.iter().zip(ancestry) {
+                    let number = expected.number;
+                    if writer.is_closed() {
+                        break;
+                    }
+                    let witness = match terminal_block.as_ref().filter(|_| number == to) {
+                        Some(block) => block_witness(
                             l2_provider.as_ref(),
                             &evm_config,
-                            &block,
+                            block,
                             ExecutionWitnessMode::Legacy,
                         )
-                        .map_err(|e| {
-                            format!(
-                                "terminal-block witness (block {}): {e}",
-                                block.header().number()
-                            )
-                        })?,
-                    ),
-                    // Committed (historical chunk): from the store — an
-                    // in-memory capture needs a possibly-pruned parent state.
-                    None => ws.push(
-                        src.block_witness(to)
+                        .map_err(|e| format!("terminal-block witness (block {number}): {e}"))?,
+                        None => src
+                            .block_witness(number)
                             .map_err(|e| format!("witness_source: {e}"))?,
-                    ),
+                    };
+                    if witness.identity() != expected {
+                        return Err(format!(
+                            "witness for block {number} differs from settlement ancestry"
+                        ));
+                    }
+                    writer.send_replace(Some(Arc::new(witness)));
                 }
-                Ok(ws)
-            })
+                Ok(())
+            };
+            // Keep senders alive until the caller can report a local preparation error.
+            (prepare(), writers)
+        });
+        let (result, _writers) = work
             .await
-            .map_err(|e| format!("witness spawn_blocking join: {e}"))??;
-        Ok(witnesses)
+            .map_err(|error| format!("witness spawn_blocking join: {error}"))?;
+        Ok(result?)
     }
 }
 
