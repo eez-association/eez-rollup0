@@ -376,16 +376,27 @@ impl RemoteProver {
             .await?;
             Ok::<_, ProverError>((responses, ready))
         };
+        let ((responses, ready), sent) =
+            Self::send_before_ready(state, &requests, early, opening).await?;
+        Ok((requests, responses, ready, sent))
+    }
+
+    async fn send_before_ready<T>(
+        state: &mut StreamingState,
+        requests: &tokio::sync::mpsc::Sender<ClientFrame>,
+        early: (&[BlockWitness], Option<&StreamFinalize>),
+        opening: impl std::future::Future<Output = Result<T, ProverError>>,
+    ) -> Result<(T, usize), ProverError> {
         tokio::pin!(opening);
         let (blocks, finalize) = early;
         let total = blocks.len() + usize::from(finalize.is_some());
         let mut sent = 0;
-        let (responses, ready) = loop {
+        let ready = loop {
             tokio::select! {
                 biased;
                 result = &mut opening => break result?,
                 permit = requests.reserve(), if sent < total => {
-                    // A server can stop reading after rejecting the opener. Preserve its response.
+                    // A server can stop reading after rejecting the control. Preserve its response.
                     let Ok(permit) = permit else { break opening.await? };
                     permit.send(ClientFrame {
                         request_id: state.next_id(),
@@ -396,7 +407,7 @@ impl RemoteProver {
                 }
             }
         };
-        Ok((requests, responses, ready, sent))
+        Ok((ready, sent))
     }
 
     async fn stream_exchange(
@@ -457,7 +468,7 @@ impl RemoteProver {
             let mut expected_cursor = creating.then_some((anchor.number, anchor.hash));
             let mut early_skip = None;
             let proven = finalize.is_some().then(|| std::mem::take(&mut state.proven));
-            let (requests, mut responses, response, sent) = if let Some((requests, responses, cursor)) = state.connection.take() {
+            let (requests, mut responses, response, mut sent) = if let Some((requests, responses, cursor)) = state.connection.take() {
                 (requests, responses, cursor, 0)
             } else {
                 let checkpoint = if !self.inner.early_window {
@@ -582,15 +593,13 @@ impl RemoteProver {
                     kind: RetryableProverError::Unavailable,
                     message: "ProveStream closed while sending Rewind".into(),
                 })?;
-                let response = next_stream_response(
-                    &mut responses,
-                    request_id,
-                    Some(&session.id),
-                    None,
-                    range.0,
-                    range.1,
-                )
-                .await?;
+                let session_id = session.id.clone();
+                let ready = next_stream_response(&mut responses, request_id, Some(&session_id), None, range.0, range.1);
+                let early = if self.inner.early_window && finalize.is_some() {
+                    (remaining, finalize.as_ref())
+                } else { (&[][..], None) };
+                let (response, uploaded) = Self::send_before_ready(&mut state, &requests, early, ready).await?;
+                sent = uploaded;
                 if !creating
                     && matches!(&response.kind,
                         Some(server_frame::Kind::Rejected(rejected)) if matches!(Code::from_i32(rejected.code), Code::FailedPrecondition | Code::Unimplemented)
@@ -1162,6 +1171,7 @@ mod tests {
             tokio::spawn(async move {
                 let mut anchor_number = None;
                 let mut attached = false;
+                let mut early_work = false;
                 while let Ok(Some(frame)) = input.message().await {
                     let request_id = frame.request_id;
                     let kind = match frame.kind {
@@ -1190,7 +1200,9 @@ mod tests {
                                 })
                             }
                         }
-                        Some(client_frame::Kind::Block(block)) if attached => {
+                        Some(client_frame::Kind::Block(block))
+                            if attached && (!frame.session_id.is_empty() || early_work) =>
+                        {
                             let block = block.data.unwrap();
                             let first = this.blocks.fetch_add(1, Ordering::SeqCst) == 0;
                             let hash = B256::from_slice(&block.hash);
@@ -1209,6 +1221,7 @@ mod tests {
                         }
                         Some(client_frame::Kind::Finalize(finalize))
                             if attached
+                                && (!frame.session_id.is_empty() || early_work)
                                 && (!this.baseline_only
                                     || anchor_number.and_then(|n| n.checked_add(1))
                                         == Some(finalize.from_block)) =>
@@ -1224,8 +1237,14 @@ mod tests {
                             ..Default::default()
                         }),
                     };
+                    if matches!(kind, server_frame::Kind::Rejected(_))
+                        || !frame.session_id.is_empty()
+                    {
+                        early_work = false;
+                    }
                     if matches!(kind, server_frame::Kind::Ready(_)) {
                         attached = true;
+                        early_work = true;
                         if matches!(this.stall_first_block, Some((_, true)))
                             && this.blocks.load(Ordering::SeqCst) == 0
                         {

@@ -367,7 +367,7 @@ RollupX conformance; those settlement profiles need separate implementations.
 
 ### Sending the first window before Ready
 
-After `Begin` or a `Resume` with a target, the client may send every available
+After `Begin`, a targeted `Resume`, or a bound `Rewind`, the client may send every available
 `Block` and the optional `Finalize` before receiving `Ready`. Each frame uses
 a distinct request ID, an empty session ID and epoch zero. Each block remains a
 separate gRPC message. Stream flow control and signer queue, witness and batch
@@ -402,7 +402,8 @@ than the client saw; reconcile both cursor number and hash.
 Rewind accepts only the anchor or a fully validated ancestor in this session's
 active prefix, not a block merely cached elsewhere. It truncates the suffix,
 fences pending old-prefix work, advances the epoch and returns Ready at the
-ancestor. It cannot replace the anchor. A rejected rewind changes neither
+ancestor. Consecutive unbound work after Rewind is bound to the new epoch only
+if the rewind succeeds. It cannot replace the anchor. A rejected rewind changes neither
 epoch nor prefix. Without Rewind support, replace the stream and backfill instead.
 
 Cancel atomically retires the bound session, fences pending work, returns the
