@@ -4921,17 +4921,11 @@ async fn sign_post_batch_tx(
     use reth_ethereum_primitives::{Transaction, TransactionSigned};
 
     let from = signer.address();
-    let nonce = provider
-        .get_transaction_count(from)
-        .pending()
-        .await
-        .map_err(|e| format!("get_transaction_count({from}): {e}"))?;
-
-    // Dev-reth base fee is 0 in practice; pull it anyway so this
-    // path stays correct on non-dev chains.
-    let latest = provider
-        .get_block_by_number(BlockNumberOrTag::Latest)
-        .await
+    let nonce = provider.get_transaction_count(from).pending();
+    let latest = provider.get_block_by_number(BlockNumberOrTag::Latest);
+    let (nonce, latest) = tokio::join!(nonce, latest);
+    let nonce = nonce.map_err(|e| format!("get_transaction_count({from}): {e}"))?;
+    let latest = latest
         .map_err(|e| format!("get_block latest: {e}"))?
         .ok_or_else(|| "get_block latest: None".to_string())?;
     let base_fee = u128::from(latest.header.base_fee_per_gas.unwrap_or(0));
