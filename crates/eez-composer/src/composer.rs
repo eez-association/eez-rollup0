@@ -3668,17 +3668,18 @@ where
             return Ok(None);
         }
 
-        let (blobs, pending_sidecar) = start_blob_sidecar(&ctx.l1_provider, physical_blobs).await?;
         // Prove the assembled window (proofs[] empty — not part of the
         // publicInputsHash). Mock ignores the context; a remote prover re-executes
         // `blocks`. Settlement path, off block production.
         // The manager's attestation settings are read while the witnesses build.
-        let (block_witnesses, round) = tokio::join!(
+        let (sidecar, block_witnesses, round) = tokio::join!(
+            start_blob_sidecar(&ctx.l1_provider, physical_blobs),
             self.window_witnesses(rollup_id, from, sync_block_number, sync_block),
             self.inner
                 .quorum
                 .round(&ctx.l1_provider, ctx.eez_registry, rollup_id),
         );
+        let (blobs, pending_sidecar) = sidecar?;
         let block_witnesses = block_witnesses?;
         // Unreadable or unreachable attestation settings are not a candidate's
         // fault: requeue without charging.
