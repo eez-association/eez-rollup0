@@ -4,7 +4,7 @@
 use super::*;
 use crate::attestation_quorum::AttestationQuorum;
 use crate::composer::tests::held;
-use crate::composer::{CrossChainExecCtx, CrossChainWiring};
+use crate::composer::{CrossChainExecCtx, CrossChainWiring, L1Posting};
 use crate::held_pool::{HeldPool, HeldTx};
 use crate::in_flight::{InFlightBatches, MAX_BUNDLE_ATTEMPTS};
 use alloy_consensus::Header;
@@ -151,6 +151,15 @@ impl Fixture {
             )]),
             quorum,
             evm_config,
+            L1Posting {
+                l1_provider: l1_provider.clone(),
+                submitter,
+                l1_poster_signer: signer,
+                l1_chain_id: 1,
+                l1_post_batch_priority_fee: 0,
+                eez_registry: Address::ZERO,
+                blob_posting: None,
+            },
             CrossChainWiring {
                 entry_rollup_id: eez_protocol::RollupId(1),
                 rollups: HashMap::new(),
@@ -158,12 +167,7 @@ impl Fixture {
                     eezl2_address: Address::ZERO,
                     l2_chain_id: 1,
                     l1_provider,
-                    submitter,
-                    l1_poster_signer: signer,
-                    l1_chain_id: 1,
-                    l1_post_batch_priority_fee: 0,
                     eez_registry: Address::ZERO,
-                    blob_posting: None,
                 }),
                 local: crate::local::LocalComposeClients {
                     l1_entry: client.clone(),

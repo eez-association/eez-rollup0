@@ -702,9 +702,10 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
                      overwrite the L1 entry"
             ));
         }
-        // CrossChainExecCtx: signer + L2 addresses needed to wrap
+        // CrossChainExecCtx: the L2 addresses needed to wrap
         // EvmComposer's `(load_table, execute)` calldata pairs
-        // into unsigned native L2 system txs at Sync-slot time.
+        // into unsigned native L2 system txs at Sync-slot time;
+        // L1Posting: the signer and submission path of postBatch.
         // Constructed only when EvmComposer is constructed —
         // both are tied to embedded L1 mode.
         // Submission RPC for postBatch and inbound source-chain reads.
@@ -748,17 +749,21 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
         // `eth_sendBundle` on relays that support it (rbuilder),
         // the postBatch alone through the mempool on plain execution RPCs
         // (dev reth, anvil) detected via JSON-RPC -32601.
-        let exec_ctx = Arc::new(eez_composer::CrossChainExecCtx {
-            eezl2_address,
-            l2_chain_id: chain_spec.chain().id(),
-            l1_provider,
+        let posting = eez_composer::L1Posting {
+            l1_provider: l1_provider.clone(),
             submitter: submitter.clone(),
             l1_poster_signer,
             l1_chain_id: l1_submission_chain_id,
             l1_post_batch_priority_fee,
+            eez_registry,
             blob_posting: blob_da
                 .then(|| blob_posting_from_env(posting_chain_spec))
                 .transpose()?,
+        };
+        let exec_ctx = Arc::new(eez_composer::CrossChainExecCtx {
+            eezl2_address,
+            l2_chain_id: chain_spec.chain().id(),
+            l1_provider,
             eez_registry,
         });
         event!(
@@ -839,6 +844,7 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
             rollups,
             quorum,
             evm_config,
+            posting,
             cross_chain,
             block_committer.clone(),
             witness_source,

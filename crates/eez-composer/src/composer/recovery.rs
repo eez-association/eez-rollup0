@@ -539,7 +539,7 @@ where
         };
         nonces.extend(
             inbound_source_nonces_for_drain(
-                &self.inner.cross_chain.exec_ctx,
+                &self.inner.posting.l1_provider,
                 rollup_id,
                 txs,
                 alloy_eips::BlockId::hash(l1_block),

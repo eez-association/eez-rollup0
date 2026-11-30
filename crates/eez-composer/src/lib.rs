@@ -54,7 +54,7 @@ pub use attestation_quorum::{
     AttestationQuorum, DEFAULT_ATTESTATION_GRACE, Prevalidation, QuorumConfigError, QuorumMember,
 };
 #[doc(inline)]
-pub use composer::{Batcher, BlobPostingConfig, ComposerConfigError, CrossChainExecCtx};
+pub use composer::{Batcher, BlobPostingConfig, ComposerConfigError, CrossChainExecCtx, L1Posting};
 #[doc(inline)]
 pub use disposition::BatchTx;
 #[doc(inline)]

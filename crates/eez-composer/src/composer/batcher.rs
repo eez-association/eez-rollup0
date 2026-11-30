@@ -23,7 +23,7 @@ use super::post_batch::{
     encode_da, postbatch_gas_with_floor,
 };
 use super::recovery::{observe_bundle_outcome, whole_batch};
-use super::{Batcher, ComposerConfigError, CrossChainExecCtx};
+use super::{Batcher, ComposerConfigError, L1Posting};
 use crate::attestation_quorum::assign_proof_systems;
 use crate::disposition::{BatchTx, TxDisposition};
 use crate::in_flight::dispose;
@@ -195,7 +195,7 @@ where
     /// unconditional; L1 catches up via the next emitted batch.
     pub(super) async fn dispatch_minimal_postbatch(
         &self,
-        ctx: &CrossChainExecCtx,
+        ctx: &L1Posting,
         rollup_id: u64,
         rollup: &RollupState<L2>,
         slot: SlotTarget<'_>,
@@ -344,7 +344,7 @@ where
     /// `cursor` must be the emission decision's read, not a fresh one.
     pub(super) async fn emit_historical_chunk(
         &self,
-        ctx: &CrossChainExecCtx,
+        ctx: &L1Posting,
         rollup_id: u64,
         rollup: &RollupState<L2>,
         cursor: u64,
@@ -556,7 +556,7 @@ where
     /// once its Sync block commits.
     pub(super) fn spawn_bundle_observer(
         &self,
-        ctx: &CrossChainExecCtx,
+        ctx: &L1Posting,
         rollup_id: u64,
         sync_height: u64,
         bundle: Vec<Bytes>,
@@ -707,7 +707,7 @@ where
     /// or RPC data required to build the submission.
     pub(super) async fn prepare_post_batch_raw(
         &self,
-        ctx: &CrossChainExecCtx,
+        ctx: &L1Posting,
         rollup_id: u64,
         compositions: &[&eez_protocol::Composition],
         parent_header: &reth_primitives_traits::SealedHeader<alloy_consensus::Header>,

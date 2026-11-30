@@ -52,9 +52,9 @@ pub use blob::BlobPostingConfig;
 use blob::blob_fee;
 use recovery::RecoveryOutcome;
 
-/// Shared contract identities, public L2 parameters, and L1 submission resources
-/// for cross-chain composition on Sync slots. Owned by `eez-node` at startup
-/// and carried inside [`CrossChainWiring`].
+/// Shared contract identities and public L2 parameters for cross-chain
+/// composition on Sync slots. Owned by `eez-node` at startup and carried
+/// inside [`CrossChainWiring`].
 #[derive(Clone)]
 pub struct CrossChainExecCtx {
     /// `EEZL2` address, where SYSTEM_ADDRESS calls both
@@ -62,9 +62,30 @@ pub struct CrossChainExecCtx {
     pub eezl2_address: Address,
     /// L2 chain id for native transaction replay protection.
     pub l2_chain_id: u64,
-    /// Alloy provider for the embedded L1 RPC. Used to sign the
-    /// `postAndVerifyBatch` transaction (nonce + fee reads). Submission goes
-    /// through `submitter`.
+    /// Alloy provider for the L1 RPC: inbound senders' nonces and the
+    /// rollup's escrow.
+    pub l1_provider: alloy_provider::RootProvider,
+    /// The EEZ registry, where the rollup's escrow is read.
+    pub eez_registry: Address,
+}
+
+impl std::fmt::Debug for CrossChainExecCtx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CrossChainExecCtx")
+            .field("system_address", &eez_primitives::SYSTEM_ADDRESS)
+            .field("eezl2_address", &self.eezl2_address)
+            .field("l2_chain_id", &self.l2_chain_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The L1 submission resources the batcher signs and sends postBatch with.
+/// Owned by `eez-node` at startup.
+#[derive(Clone)]
+pub struct L1Posting {
+    /// Alloy provider for the L1 RPC. Used to sign the `postAndVerifyBatch`
+    /// transaction (nonce + fee reads) and to read the attesters' settings.
+    /// Submission goes through `submitter`.
     pub l1_provider: alloy_provider::RootProvider,
     /// Shared `Submitter` handle — the single L1 submission path.
     /// `Submitter` is internally `Arc<Inner>`, so `Clone` is cheap.
@@ -95,12 +116,13 @@ pub struct CrossChainExecCtx {
     pub blob_posting: Option<BlobPostingConfig>,
 }
 
-impl std::fmt::Debug for CrossChainExecCtx {
+impl std::fmt::Debug for L1Posting {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CrossChainExecCtx")
-            .field("system_address", &eez_primitives::SYSTEM_ADDRESS)
-            .field("eezl2_address", &self.eezl2_address)
-            .field("l2_chain_id", &self.l2_chain_id)
+        f.debug_struct("L1Posting")
+            .field("poster", &self.l1_poster_signer.address())
+            .field("l1_chain_id", &self.l1_chain_id)
+            .field("eez_registry", &self.eez_registry)
+            .field("blob_posting", &self.blob_posting.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -165,6 +187,8 @@ struct Inner<L2: BlockReader> {
     /// Shared across rollups: one attester set, one submitter.
     quorum: AttestationQuorum,
     submitter: Submitter,
+    /// What postBatch is signed and sent with.
+    posting: L1Posting,
     /// EVM config — used by [`build_sync_block`](crate::local::build_sync_block) to construct the
     /// per-Sync-slot block via reth-evm `BlockBuilder`.
     evm_config: EezEvmConfig,
@@ -212,15 +236,16 @@ where
         rollups: HashMap<u64, RollupState<L2>>,
         quorum: AttestationQuorum,
         evm_config: EezEvmConfig,
+        posting: L1Posting,
         cross_chain: CrossChainWiring,
         committer: BlockCommitterHandle<EezEngineTypes>,
         witness_source: Option<Arc<dyn eez_prover::ProvingWitnessSource>>,
         timing: RollupTiming,
         clock: SharedClock,
     ) -> Result<Self, ComposerConfigError> {
-        let submitter = cross_chain.exec_ctx.submitter.clone();
+        let submitter = posting.submitter.clone();
         let submitter_poster = submitter.poster_address();
-        let post_batch_signer = cross_chain.exec_ctx.l1_poster_signer.address();
+        let post_batch_signer = posting.l1_poster_signer.address();
         ensure_submission_identity(submitter_poster, post_batch_signer)?;
 
         let emission = EmissionLimits::from_env(timing, quorum.len() as u64);
@@ -229,6 +254,7 @@ where
                 rollups,
                 quorum,
                 submitter,
+                posting,
                 evm_config,
                 cross_chain,
                 committer,
@@ -323,7 +349,7 @@ where
             );
             None
         })?;
-        let cc = &self.inner.cross_chain;
+        let ctx = &self.inner.posting;
         // Use the Sequencer-supplied parent header directly (it reflects
         // the just-committed block via `last_header`'s mirror); a
         // best-block re-lookup can race reth's provider-index and build
@@ -373,8 +399,8 @@ where
         }
         // Over the fee cap no blob post can land, so nothing is composed until
         // the fee falls; held transactions wait uncharged.
-        if let Some(config) = &cc.exec_ctx.blob_posting
-            && let Err(error) = blob_fee(&cc.exec_ctx.l1_provider, config).await
+        if let Some(config) = &ctx.blob_posting
+            && let Err(error) = blob_fee(&ctx.l1_provider, config).await
         {
             event!(
                 name: "eez.composer.sync_slot.blob_fee_unavailable",
@@ -392,7 +418,7 @@ where
         if sync_height.saturating_sub(cursor) > self.inner.emission.max_blocks {
             if let Err(err) = self
                 .emit_historical_chunk(
-                    &cc.exec_ctx,
+                    ctx,
                     rollup_id,
                     rollup,
                     cursor,
@@ -433,7 +459,7 @@ where
                 bundle_target, // catch-up → NextBlock (unpinned)
             };
             return self
-                .dispatch_minimal_postbatch(&cc.exec_ctx, rollup_id, rollup, slot)
+                .dispatch_minimal_postbatch(ctx, rollup_id, rollup, slot)
                 .await
                 .unwrap_or_else(|err| {
                     event!(

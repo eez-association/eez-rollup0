@@ -7,7 +7,6 @@ use alloy_provider::Provider as _;
 use reth_storage_api::StateProvider;
 use tracing::{Level, event};
 
-use super::CrossChainExecCtx;
 use crate::disposition::BatchTx;
 use crate::held_pool::HeldTx;
 use crate::ingress::Direction;
@@ -50,7 +49,7 @@ impl SenderNonce for BatchTx {
 
 /// Read L1 nonces for inbound senders at `at`.
 pub(super) async fn inbound_source_nonces_for_drain(
-    ctx: &CrossChainExecCtx,
+    l1_provider: &alloy_provider::RootProvider,
     rollup_id: u64,
     drained: &[impl SenderNonce],
     at: alloy_eips::BlockId,
@@ -61,8 +60,7 @@ pub(super) async fn inbound_source_nonces_for_drain(
         if tx.direction() != Direction::Inbound || source_nonces.contains_key(&key) {
             continue;
         }
-        match ctx
-            .l1_provider
+        match l1_provider
             .get_transaction_count(tx.sender())
             .block_id(at)
             .await

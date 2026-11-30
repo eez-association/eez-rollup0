@@ -604,7 +604,7 @@ where
         // to minimal.
         if drained.is_empty() {
             return self
-                .dispatch_minimal_postbatch(ctx, rollup_id, rollup, slot)
+                .dispatch_minimal_postbatch(&self.inner.posting, rollup_id, rollup, slot)
                 .await;
         }
 
@@ -614,11 +614,12 @@ where
         // Sized here, before classification, so an error requeues the drain
         // untouched. Uses the fork allowance the post resolves, and reserves the
         // committed range and terminal metadata before admitting held txs.
-        let blob = match &ctx.blob_posting {
+        let posting = &self.inner.posting;
+        let blob = match &posting.blob_posting {
             None => None,
             Some(config) => {
                 let max_blobs = target_blob_limit(
-                    &ctx.l1_provider,
+                    &posting.l1_provider,
                     config,
                     self.inner.emission.timing.l1_block_time(),
                     bundle_target,
@@ -720,12 +721,12 @@ where
                 );
                 pool.push_front_batch(drained);
                 return self
-                    .dispatch_minimal_postbatch(ctx, rollup_id, rollup, slot)
+                    .dispatch_minimal_postbatch(&self.inner.posting, rollup_id, rollup, slot)
                     .await;
             }
         };
         let mut source_nonces = inbound_source_nonces_for_drain(
-            ctx,
+            &ctx.l1_provider,
             rollup_id,
             &drained,
             alloy_eips::BlockId::latest(),
@@ -835,7 +836,7 @@ where
             fee_recipient: suggested_fee_recipient,
             bundle_target,
         } = slot;
-        let ctx = cc.exec_ctx.as_ref();
+        let ctx = &self.inner.posting;
         let pool = rollup.held_pool.as_ref();
         drain.handle_budget_cut();
         let CrossChainDrain {
