@@ -52,6 +52,102 @@ pub(super) fn bundle_targets_for_slot(
     (bundle_target, historical_target)
 }
 
+/// What the Sync-slot decision reads, gathered once recovery has run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SlotInputs {
+    /// How the Sequencer produces the slot.
+    pub(super) mode: SyncSlotMode,
+    /// The ledger holds a postBatch above the cursor that is not yet resolved.
+    pub(super) batch_in_flight: bool,
+    /// Why no blob post can land now. `None` when one can, when posting
+    /// calldata, or when a batch in flight decides the slot first.
+    pub(super) blob_fee_error: Option<String>,
+    /// The L1-confirmed cursor.
+    pub(super) cursor: u64,
+    /// The height of the slot's Sync block.
+    pub(super) sync_height: u64,
+    /// Cap on a batch's block span.
+    pub(super) max_blocks: u64,
+}
+
+/// What a Sync slot emits, decided before any block is built.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SlotEmission {
+    /// An empty Sync block that posts nothing.
+    EmptyBlock(NoPostReason),
+    /// A historical chunk that settles a bounded prefix of the backlog, then an
+    /// empty Sync block that posts nothing.
+    HistoricalChunk,
+    /// A minimal postBatch on an empty Sync block.
+    MinimalBatch,
+    /// A ticket for the composer. Its answer decides between a rich Sync block
+    /// and a minimal postBatch on an empty one.
+    Ticket,
+}
+
+/// Why a Sync slot's empty block posts nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum NoPostReason {
+    /// The previous postBatch is not yet resolved.
+    BatchInFlight,
+    /// No blob post can land; holds why.
+    BlobFeeUnavailable(String),
+    /// The trigger was too late for its L1 slot ([`SyncSlotMode::Empty`]).
+    DeferredLate,
+}
+
+/// What a Sync slot emits. The checks run in order; the first that holds decides.
+pub(super) fn slot_emission(inputs: SlotInputs) -> SlotEmission {
+    let SlotInputs {
+        mode,
+        batch_in_flight,
+        blob_fee_error,
+        cursor,
+        sync_height,
+        max_blocks,
+    } = inputs;
+
+    // ── One-in-flight gate ───────────────────────────────────────
+    // Emit a postBatch only once the previous resolves — FAILED
+    // (observer verdict) or CURSOR-CONFIRMED (Deriver advanced
+    // `l1_head.cursor()` past its Sync height). Two overlapping
+    // bundles share the same `from` cursor; the second hits
+    // `StateRootMismatch` and burns its user_txs' nonces. Gating on
+    // the DERIVER's cursor (not the observer's faster verdict) also
+    // keeps the next bundle's `posted` read fresh.
+    //
+    // While blocked the slot still gets its (empty) Sync block — L2
+    // cadence is unconditional; the next postBatch covers it.
+    if batch_in_flight {
+        return SlotEmission::EmptyBlock(NoPostReason::BatchInFlight);
+    }
+    // Over the fee cap no blob post can land, so nothing is composed until
+    // the fee falls; held transactions wait uncharged.
+    if let Some(error) = blob_fee_error {
+        return SlotEmission::EmptyBlock(NoPostReason::BlobFeeUnavailable(error));
+    }
+
+    // ── Bounded emission ─────────────────────────────────────────
+    // A stall holds `cursor` still while the head keeps cadence, growing the
+    // range by K a slot until the signer's window wedges it.
+    if sync_height.saturating_sub(cursor) > max_blocks {
+        return SlotEmission::HistoricalChunk;
+    }
+
+    match mode {
+        // Deferred-late: the bundle missed its L1 slot, so suppress PINNED
+        // emission only. Ordered after bounded emission on purpose — this path
+        // supplies NextBlock, so its historical chunk carries no pin and
+        // remains valid; checking first would starve a chronically late node
+        // (slow prover, relay latency) of settlement entirely.
+        SyncSlotMode::Empty => SlotEmission::EmptyBlock(NoPostReason::DeferredLate),
+        // Catchup: structural-only — skip the drain, emit a minimal postBatch
+        // (cross-chain stays pooled for the next Steady slot).
+        SyncSlotMode::Catchup => SlotEmission::MinimalBatch,
+        SyncSlotMode::Steady => SlotEmission::Ticket,
+    }
+}
+
 /// Emission bounds, resolved once at construction. `timing` is here for its
 /// `k()` — the grid the historical chunk boundary snaps to.
 #[derive(Debug, Clone, Copy)]
@@ -2176,6 +2272,53 @@ mod tests {
             }
         );
         assert_eq!(historical, BundleTarget::ExactBlock { block: 102 });
+    }
+
+    /// Every row of the Sync-slot decision; the first check that holds decides.
+    #[test]
+    fn slot_emission_follows_the_decision_table() {
+        use NoPostReason::{BatchInFlight, BlobFeeUnavailable, DeferredLate};
+        use SlotEmission::{EmptyBlock, HistoricalChunk, MinimalBatch, Ticket};
+        use SyncSlotMode::{Catchup, Empty, Steady};
+        const CURSOR: u64 = 1_000;
+        const MAX_BLOCKS: u64 = 300;
+        let fee = || Some("blob base fee over the cap".to_owned());
+        let no_fee = || BlobFeeUnavailable("blob base fee over the cap".to_owned());
+        let past_cap = CURSOR + MAX_BLOCKS + 1;
+        let at_cap = CURSOR + MAX_BLOCKS;
+        // (mode, batch in flight, blob fee error, Sync height, emission)
+        let rows = [
+            // A batch in flight decides first, whatever else holds.
+            (Steady, true, fee(), past_cap, EmptyBlock(BatchInFlight)),
+            (Catchup, true, None, past_cap, EmptyBlock(BatchInFlight)),
+            (Empty, true, None, CURSOR + 1, EmptyBlock(BatchInFlight)),
+            // Then a blob fee that cannot land, ahead of the cap and the mode.
+            (Steady, false, fee(), past_cap, EmptyBlock(no_fee())),
+            (Catchup, false, fee(), CURSOR + 1, EmptyBlock(no_fee())),
+            (Empty, false, fee(), CURSOR + 1, EmptyBlock(no_fee())),
+            // Past the cap a historical chunk, in every mode.
+            (Steady, false, None, past_cap, HistoricalChunk),
+            (Catchup, false, None, past_cap, HistoricalChunk),
+            (Empty, false, None, past_cap, HistoricalChunk),
+            // At or under the cap the mode decides.
+            (Empty, false, None, at_cap, EmptyBlock(DeferredLate)),
+            (Catchup, false, None, at_cap, MinimalBatch),
+            (Steady, false, None, at_cap, Ticket),
+            (Steady, false, None, CURSOR + 1, Ticket),
+            // A cursor above the Sync height leaves no backlog.
+            (Steady, false, None, CURSOR - 1, Ticket),
+        ];
+        for (mode, batch_in_flight, blob_fee_error, sync_height, emission) in rows {
+            let inputs = SlotInputs {
+                mode,
+                batch_in_flight,
+                blob_fee_error,
+                cursor: CURSOR,
+                sync_height,
+                max_blocks: MAX_BLOCKS,
+            };
+            assert_eq!(slot_emission(inputs.clone()), emission, "{inputs:?}");
+        }
     }
 
     #[test]

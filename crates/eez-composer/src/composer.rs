@@ -54,7 +54,10 @@ pub(crate) mod nonces;
 mod post_batch;
 mod recovery;
 pub use crate::in_flight::MAX_BUNDLE_ATTEMPTS;
-use batcher::{EmissionLimits, bundle_targets_for_slot, ensure_submission_identity};
+use batcher::{
+    EmissionLimits, NoPostReason, SlotEmission, SlotInputs, bundle_targets_for_slot,
+    ensure_submission_identity, slot_emission,
+};
 pub use blob::BlobPostingConfig;
 use blob::blob_fee;
 pub use budget::{BatchBudget, BlobBytes};
@@ -496,17 +499,8 @@ where
         let parent_number = parent_header.number();
         let suggested_fee_recipient = rollup.config.fee_recipient;
 
-        // ── One-in-flight gate ───────────────────────────────────────
-        // Emit a postBatch only once the previous resolves — FAILED
-        // (observer verdict) or CURSOR-CONFIRMED (Deriver advanced
-        // `l1_head.cursor()` past its Sync height). Two overlapping
-        // bundles share the same `from` cursor; the second hits
-        // `StateRootMismatch` and burns its user_txs' nonces. Gating on
-        // the DERIVER's cursor (not the observer's faster verdict) also
-        // keeps the next bundle's `posted` read fresh.
-        //
-        // While blocked the slot still gets its (empty) Sync block — L2
-        // cadence is unconditional; the next postBatch covers it.
+        // Recovery runs before the decision: it changes the ledger the gate
+        // reads, and it can move the head itself.
         let cursor = rollup.l1_head.cursor();
         if let Some(outcome) = self.reconcile_slot_batches(rollup_id, rollup, cursor).await {
             // A moved head makes this slot's parent stale — the Sequencer's bail
@@ -521,82 +515,80 @@ where
             };
         }
 
-        let blocked = rollup.optimistic.blocking_height(cursor).is_some();
+        // ── What the decision reads ──────────────────────────────────
+        let batch_in_flight = rollup.optimistic.blocking_height(cursor).is_some();
         let sync_height = parent_number + 1;
-        self.log_settlement_backlog(rollup_id, cursor, sync_height, blocked);
-        if blocked {
-            event!(
-                name: "eez.composer.sync_slot.bundle_in_flight",
-                Level::INFO,
-                rollup_id,
-                cursor,
-                parent_number,
-                "previous postBatch unresolved; committing Sync block without emission this slot",
-            );
-            return self.build_empty_slot_block(rollup, &parent_header, timestamp);
-        }
-        // Over the fee cap no blob post can land, so nothing is composed until
-        // the fee falls; held transactions wait uncharged.
-        if let Some(config) = &ctx.blob_posting
-            && let Err(error) = blob_fee(&ctx.l1_provider, config).await
-        {
-            event!(
-                name: "eez.composer.sync_slot.blob_fee_unavailable",
-                Level::WARN,
-                rollup_id,
-                error = %error,
-                "no landable blob fee; committing Sync block without emission this slot",
-            );
-            return self.build_empty_slot_block(rollup, &parent_header, timestamp);
-        }
+        self.log_settlement_backlog(rollup_id, cursor, sync_height, batch_in_flight);
+        // An L1 read, so it is made only when the decision uses it: a batch in
+        // flight decides the slot before the blob fee does.
+        let blob_fee_error = match &ctx.blob_posting {
+            Some(config) if !batch_in_flight => blob_fee(&ctx.l1_provider, config).await.err(),
+            _ => None,
+        };
+        let emission = slot_emission(SlotInputs {
+            mode,
+            batch_in_flight,
+            blob_fee_error,
+            cursor,
+            sync_height,
+            max_blocks: self.inner.emission.max_blocks,
+        });
 
-        // ── Bounded emission ─────────────────────────────────────────
-        // A stall holds `cursor` still while the head keeps cadence, growing the
-        // range by K a slot until the signer's window wedges it.
-        if sync_height.saturating_sub(cursor) > self.inner.emission.max_blocks {
-            if let Err(err) = self
-                .emit_historical_chunk(
-                    ctx,
-                    rollup_id,
-                    rollup,
-                    cursor,
-                    sync_height,
-                    historical_target,
-                )
-                .await
-            {
-                event!(
-                    name: "eez.composer.emission.historical_failed",
-                    Level::ERROR,
-                    rollup_id,
-                    cursor,
-                    sync_height,
-                    error = %err,
-                    "historical chunk emission failed; committing Sync block without emission — same bounded range retries next slot",
-                );
+        // ── Carry it out ─────────────────────────────────────────────
+        let slot = SlotTarget {
+            parent_header: &parent_header,
+            timestamp,
+            fee_recipient: suggested_fee_recipient,
+            bundle_target,
+        };
+        match emission {
+            SlotEmission::EmptyBlock(reason) => {
+                match reason {
+                    NoPostReason::BatchInFlight => event!(
+                        name: "eez.composer.sync_slot.bundle_in_flight",
+                        Level::INFO,
+                        rollup_id,
+                        cursor,
+                        parent_number,
+                        "previous postBatch unresolved; committing Sync block without emission this slot",
+                    ),
+                    NoPostReason::BlobFeeUnavailable(error) => event!(
+                        name: "eez.composer.sync_slot.blob_fee_unavailable",
+                        Level::WARN,
+                        rollup_id,
+                        error = %error,
+                        "no landable blob fee; committing Sync block without emission this slot",
+                    ),
+                    NoPostReason::DeferredLate => {}
+                }
+                self.build_empty_slot_block(rollup, &parent_header, timestamp)
             }
-            return self.build_empty_slot_block(rollup, &parent_header, timestamp);
-        }
-
-        // Deferred-late: the bundle missed its L1 slot, so suppress PINNED
-        // emission only. Ordered after bounded emission on purpose — this path
-        // supplies NextBlock, so its historical chunk carries no pin and
-        // remains valid; checking first would starve a chronically late node
-        // (slow prover, relay latency) of settlement entirely.
-        if matches!(mode, SyncSlotMode::Empty) {
-            return self.build_empty_slot_block(rollup, &parent_header, timestamp);
-        }
-
-        // Catchup: structural-only — skip the drain, emit a minimal postBatch
-        // (cross-chain stays pooled for the next Steady slot).
-        if matches!(mode, SyncSlotMode::Catchup) {
-            let slot = SlotTarget {
-                parent_header: &parent_header,
-                timestamp,
-                fee_recipient: suggested_fee_recipient,
-                bundle_target, // catch-up → NextBlock (unpinned)
-            };
-            return self
+            SlotEmission::HistoricalChunk => {
+                if let Err(err) = self
+                    .emit_historical_chunk(
+                        ctx,
+                        rollup_id,
+                        rollup,
+                        cursor,
+                        sync_height,
+                        historical_target,
+                    )
+                    .await
+                {
+                    event!(
+                        name: "eez.composer.emission.historical_failed",
+                        Level::ERROR,
+                        rollup_id,
+                        cursor,
+                        sync_height,
+                        error = %err,
+                        "historical chunk emission failed; committing Sync block without emission — same bounded range retries next slot",
+                    );
+                }
+                self.build_empty_slot_block(rollup, &parent_header, timestamp)
+            }
+            // A catch-up slot's bundle target is NextBlock (unpinned).
+            SlotEmission::MinimalBatch => self
                 .dispatch_minimal_postbatch(ctx, rollup_id, rollup, slot)
                 .await
                 .unwrap_or_else(|err| {
@@ -608,16 +600,9 @@ where
                         "catchup minimal postBatch failed; Sequencer commits empty Sync",
                     );
                     None
-                });
+                }),
+            SlotEmission::Ticket => self.steady_slot(rollup_id, rollup, slot, cursor).await,
         }
-
-        let slot = SlotTarget {
-            parent_header: &parent_header,
-            timestamp,
-            fee_recipient: suggested_fee_recipient,
-            bundle_target,
-        };
-        self.steady_slot(rollup_id, rollup, slot, cursor).await
     }
 
     /// Run recovery on every tick, not just Sync slots, so a mid-slot verdict
