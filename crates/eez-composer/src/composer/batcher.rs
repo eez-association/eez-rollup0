@@ -1138,12 +1138,7 @@ where
         let mut cursor_hash = parent;
         let mut cursor_number = parent_header.number();
         while cursor_number >= from {
-            // `BlockSource::Any` so the lookup finds the parent even
-            // while it's still "pending" in reth: at prepare_sync_slot
-            // time the Sequencer has done `newPayload(parent)` but the
-            // promoting FCU fires on the next commit, so the parent is in
-            // reth's tree but not yet canonical-head. Deeper ancestors
-            // are already canonical, so `Any` finds them too.
+            // Read by hash, wherever reth holds the block (`BlockSource::Any`).
             #[cfg(test)]
             rollup
                 .committed_da
