@@ -25,7 +25,7 @@ pub struct BatchTx {
 
 /// What becomes of one transaction of a batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TxDisposition {
+pub enum TxDisposition {
     /// Its nonce is spent: free its reservation; it never returns to the pool.
     Release,
     /// Back to the front of the pool with no attempt counted.
@@ -41,7 +41,7 @@ pub(crate) enum TxDisposition {
 
 /// Recovery's decision on the transactions of one batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BatchDisposition {
+pub struct BatchDisposition {
     /// Hash of the batch's postBatch L1 tx.
     pub batch_id: B256,
     /// Height of the Sync block the txs come back from. The composer refuses

@@ -21,22 +21,27 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use alloy_consensus::Header;
 use alloy_eips::Encodable2718;
-use alloy_primitives::Address;
+use alloy_primitives::{Address, B256, Bytes, TxHash};
 use async_trait::async_trait;
 use eez_driver::{
     BlockCommitterHandle, ParentContext, RollupTiming, SyncSlotBatcher, SyncSlotBlock, SyncSlotMode,
 };
 use eez_engine::EezEngineTypes;
 use eez_evm::EezEvmConfig;
-use eez_l1::{L1Event, Submitter};
+use eez_l1::{BundleTarget, L1Event, Submitter};
+use eez_protocol::abi::ExecutionEntrySol;
+use eez_protocol::l1_context::LiveSettlementContext;
 use eez_timing::SharedClock;
-use reth_primitives_traits::AlloyBlockHeader;
+use reth_primitives_traits::{AlloyBlockHeader, SealedHeader};
 use reth_storage_api::{BlockReader, StateProviderFactory, TransactionsProvider};
 use tokio::sync::broadcast;
 use tracing::{Level, event};
 
 use crate::attestation_quorum::AttestationQuorum;
+use crate::disposition::{BatchDisposition, BatchTx};
+use crate::local::{BuiltSyncBlock, SyncCandidates};
 use crate::rollup::RollupState;
 
 mod batcher;
@@ -50,7 +55,126 @@ pub use crate::in_flight::MAX_BUNDLE_ATTEMPTS;
 use batcher::{EmissionLimits, SlotTarget, bundle_targets_for_slot, ensure_submission_identity};
 pub use blob::BlobPostingConfig;
 use blob::blob_fee;
+pub use budget::{BatchBudget, BlobBytes};
 use recovery::RecoveryOutcome;
+
+/// The composition side as the [`Batcher`] drives it: compose a rich Sync
+/// block, hear what became of it before commit, and carry out recovery's
+/// decisions on the held pool. Every message is plain owned data.
+#[async_trait]
+pub trait Composer: Send + Sync + 'static {
+    /// Drain the ticket's rollup's held pool and compose a rich Sync block.
+    ///
+    /// # Errors
+    ///
+    /// Fails before the drain is classified, with the drain re-queued
+    /// untouched; the Sequencer then commits a plain Sync block with no post.
+    async fn compose_sync(&self, ticket: SyncTicket) -> Result<SyncDrain, String>;
+
+    /// What became of `rollup_id`'s last rich Sync block. `Some` only after a
+    /// [`CandidateOutcome::Rejected`] that names a culprit: the rest of the
+    /// candidate recomposed without it, for the batcher to prepare again.
+    ///
+    /// # Errors
+    ///
+    /// The recomposition failed before classifying its txs, which re-queue;
+    /// or no rich Sync block of `rollup_id` awaits an outcome.
+    async fn candidate_outcome(
+        &self,
+        rollup_id: u64,
+        outcome: CandidateOutcome,
+    ) -> Result<Option<RichSyncBlock>, String>;
+
+    /// Carry out recovery's decisions on `rollup_id`'s held pool in one pass.
+    fn dispose(&self, rollup_id: u64, dispositions: Vec<BatchDisposition>);
+
+    /// Keep `hashes` out of `rollup_id`'s L2 pool past `height`: the user txs
+    /// of Sync blocks a reorg drops.
+    fn refuse(&self, rollup_id: u64, hashes: Vec<TxHash>, height: u64);
+}
+
+/// What the batcher gives the composer for a rich Sync block.
+#[derive(Debug, Clone)]
+pub struct SyncTicket {
+    /// The rollup whose held pool is drained.
+    pub rollup_id: u64,
+    /// The block the Sync block extends.
+    pub parent: SealedHeader<Header>,
+    /// The Sync block's timestamp.
+    pub timestamp: u64,
+    /// The L1 block the bundle targets.
+    pub target: BundleTarget,
+    /// The limits the drain charges against.
+    pub budget: BatchBudget,
+    /// The L1-confirmed cursor the slot read; the drain logs it.
+    pub cursor: u64,
+}
+
+/// What the composer gives back for a [`SyncTicket`].
+#[derive(Debug)]
+pub struct SyncDrain {
+    /// How many held txs the drain took from the pool.
+    pub drained: usize,
+    /// `None` when nothing survived or a systemic step failed after the drain
+    /// was classified: the composer has done its pool work, and the batcher
+    /// posts a minimal batch on an empty Sync block.
+    pub block: Option<RichSyncBlock>,
+}
+
+/// A rich Sync block and everything its postBatch is built from.
+#[derive(Debug)]
+pub struct RichSyncBlock {
+    /// The block: its payload, header, and the recovered block the terminal
+    /// witness re-executes.
+    pub built: BuiltSyncBlock,
+    /// The claims: the anchor's candidate and one per effect.
+    pub candidates: SyncCandidates,
+    /// Each inbound survivor's composition with its held tx's hash, in drain
+    /// order.
+    pub compositions: Vec<(eez_protocol::Composition, TxHash)>,
+    /// Outbound settlement entries, spliced into the postBatch after the anchor.
+    pub outbound_entries: Vec<ExecutionEntrySol>,
+    /// The user halves of the block's outbound pairs, carried in DA.
+    pub outbound_user_txs: Vec<Bytes>,
+    /// Probed gas of the outbound target calls the postBatch runs inline.
+    pub outbound_target_gas: u64,
+    /// The inbound survivors' L1 txs in pool order: the bundle's tail.
+    pub inbound_l1_txs: Vec<Bytes>,
+    /// The L1 parent and timestamp the block was composed against.
+    pub l1_context: LiveSettlementContext,
+    /// The txs the block carries, in pool order, as the ledger keeps them.
+    pub txs: Vec<BatchTx>,
+    /// Held txs the drain evicted as poison.
+    pub evicted_poison: usize,
+    /// Held txs the drain evicted with a stale nonce.
+    pub evicted_stale: usize,
+}
+
+/// What became of a rich Sync block before commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CandidateOutcome {
+    /// Its postBatch is signed and staged; `batch_id` is the postBatch hash.
+    Staged {
+        /// Hash of the batch's postBatch L1 tx.
+        batch_id: B256,
+    },
+    /// No postBatch was built for it: its txs re-queue uncharged.
+    NotPosted,
+    /// The prover failed it; `charge_attempt` counts an attempt for each tx.
+    ProverFailed {
+        /// Whether each tx is charged an attempt.
+        charge_attempt: bool,
+    },
+    /// The prover rejected it. A `culprit` is a held tx the batcher matched to a
+    /// validated rejection: the composer evicts its nonce suffix and recomposes
+    /// the rest against `budget`. Without one, every tx is charged an attempt.
+    Rejected {
+        /// The held tx the rejection names.
+        culprit: Option<TxHash>,
+        /// The limits the rest recomposes against, sized afresh.
+        budget: BatchBudget,
+    },
+}
 
 /// Shared contract identities and public L2 parameters for cross-chain
 /// composition on Sync slots. Owned by `eez-node` at startup and carried
@@ -516,7 +640,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::held_pool::HeldTx;
     use crate::ingress::Direction;
-    use alloy_primitives::{B256, Bytes, TxHash, U256};
+    use alloy_primitives::U256;
 
     pub(crate) fn held(sender: Address, direction: Direction, nonce: u64, hash_byte: u8) -> HeldTx {
         HeldTx {

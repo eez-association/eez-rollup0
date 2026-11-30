@@ -54,9 +54,12 @@ pub use attestation_quorum::{
     AttestationQuorum, DEFAULT_ATTESTATION_GRACE, Prevalidation, QuorumConfigError, QuorumMember,
 };
 #[doc(inline)]
-pub use composer::{Batcher, BlobPostingConfig, ComposerConfigError, CrossChainExecCtx, L1Posting};
+pub use composer::{
+    BatchBudget, Batcher, BlobBytes, BlobPostingConfig, CandidateOutcome, Composer,
+    ComposerConfigError, CrossChainExecCtx, L1Posting, RichSyncBlock, SyncDrain, SyncTicket,
+};
 #[doc(inline)]
-pub use disposition::BatchTx;
+pub use disposition::{BatchDisposition, BatchTx, TxDisposition};
 #[doc(inline)]
 pub use held_pool::{AdmissionError, HeldPool, HeldTx};
 #[doc(inline)]
