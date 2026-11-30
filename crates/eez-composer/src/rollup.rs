@@ -8,10 +8,10 @@
 //! Single-rollup-in-`HashMap<RollupId, _>` from day one (S4.2 has one
 //! entry; stage-N grows to N entries without restructuring).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use alloy_eips::BlockNumberOrTag;
-use alloy_primitives::Address;
+use alloy_primitives::{Address, B256};
 use alloy_provider::{Provider, RootProvider};
 use alloy_rpc_types_eth::TransactionRequest;
 use alloy_sol_types::SolCall;
@@ -173,6 +173,23 @@ pub struct RollupState<L2> {
     /// is in flight or settled-but-unfinalized. Always present (empty
     /// map costs nothing); only the cross-chain compose path writes it.
     pub optimistic: Arc<OptimisticallyIncluded>,
+    /// The committed range the batcher read last, so a slot's blob budget and
+    /// its post read it once.
+    pub committed_da: CommittedDa,
+}
+
+/// The committed blocks the batcher read last for one rollup.
+#[derive(Debug, Default)]
+pub struct CommittedDa {
+    pub(crate) last: Mutex<Option<CommittedRange>>,
+}
+
+/// Committed blocks `from` up to the block hashed `parent`.
+#[derive(Debug)]
+pub(crate) struct CommittedRange {
+    pub(crate) parent: B256,
+    pub(crate) from: u64,
+    pub(crate) blocks: Arc<[eez_payload_codec::SpanBlock]>,
 }
 
 /// The registry's record of `rollup_id` at the latest L1 block.

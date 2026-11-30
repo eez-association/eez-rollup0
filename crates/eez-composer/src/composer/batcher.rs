@@ -16,8 +16,11 @@ use reth_primitives_traits::{AlloyBlockHeader, Block, BlockBody};
 use reth_storage_api::{BlockReader, BlockSource, StateProviderFactory, TransactionsProvider};
 use tracing::{Level, event};
 
-use super::blob::{BlobCarrier, finish_blob_carrier, start_blob_sidecar};
-use super::budget::{DEFAULT_MAX_POSTBATCH_GAS, calldata_floor_gas, min_viable_postbatch_gas};
+use super::blob::{BlobCarrier, finish_blob_carrier, start_blob_sidecar, target_blob_limit};
+use super::budget::{
+    BatchBudget, BlobBytes, DEFAULT_MAX_POSTBATCH_GAS, blob_stream_len, calldata_floor_gas,
+    min_viable_postbatch_gas,
+};
 use super::post_batch::{
     apply_attestations, attestation_error, batch_range, build_da_payload, build_settlement_batch,
     encode_da, postbatch_gas_with_floor,
@@ -29,7 +32,7 @@ use crate::disposition::{BatchTx, TxDisposition};
 use crate::in_flight::dispose;
 use crate::local::{SyncCandidates, build_sync_block};
 use crate::optimistic::OptimisticallyIncluded;
-use crate::rollup::RollupState;
+use crate::rollup::{CommittedRange, RollupState};
 
 pub(super) fn bundle_targets_for_slot(
     target_l1_block: Option<u64>,
@@ -589,16 +592,117 @@ where
         ));
     }
 
+    /// The limits a Sync block's drain charges against: the emission caps, and
+    /// the blob bytes left after the committed range the post must carry.
+    pub(super) async fn batch_budget(
+        &self,
+        rollup_id: u64,
+        rollup: &RollupState<L2>,
+        slot: SlotTarget<'_>,
+    ) -> BatchBudget {
+        BatchBudget {
+            max_user_txs: self.inner.emission.max_user_txs,
+            max_gas: self.inner.emission.max_gas,
+            attesters: self.inner.emission.attesters,
+            blob: self.blob_budget(rollup_id, rollup, slot).await,
+        }
+    }
+
+    /// Blob bytes for the drain, sized with the fork allowance the post
+    /// resolves, after reserving the committed range and terminal metadata.
+    async fn blob_budget(
+        &self,
+        rollup_id: u64,
+        rollup: &RollupState<L2>,
+        slot: SlotTarget<'_>,
+    ) -> Result<Option<BlobBytes>, String> {
+        let SlotTarget {
+            parent_header,
+            fee_recipient: suggested_fee_recipient,
+            bundle_target,
+            ..
+        } = slot;
+        let ctx = &self.inner.posting;
+        Ok(match &ctx.blob_posting {
+            None => None,
+            Some(config) => {
+                let max_blobs = target_blob_limit(
+                    &ctx.l1_provider,
+                    config,
+                    self.inner.emission.timing.l1_block_time(),
+                    bundle_target,
+                )
+                .await?
+                .max_blobs;
+                let from = rollup
+                    .l1_head
+                    .cursor()
+                    .checked_add(1)
+                    .ok_or("DA cursor overflow")?;
+                let mut blocks = self.committed_da_blocks(rollup, parent_header, from)?;
+                blocks.push(eez_payload_codec::SpanBlock {
+                    beneficiary: suggested_fee_recipient.into_array(),
+                    extra_data: eez_driver::BUILDER_EXTRA_DATA.to_vec(),
+                    transactions: Vec::new(),
+                });
+                let used = blob_stream_len(rollup_id, &blocks, &[])?;
+                // Catch-up ranges may span several intervals. Only the trailing
+                // K blocks define the empty-interval eviction floor; preserve their
+                // beneficiary/extra-data runs, but discard committed transactions.
+                let k = usize::try_from(self.inner.emission.timing.k())
+                    .map_err(|error| format!("DA interval overflow: {error}"))?;
+                let empty_interval: Vec<_> = blocks[blocks.len().saturating_sub(k)..]
+                    .iter()
+                    .map(|block| eez_payload_codec::SpanBlock {
+                        transactions: Vec::new(),
+                        ..block.clone()
+                    })
+                    .collect();
+                Some(BlobBytes {
+                    limit: max_blobs.saturating_mul(eez_payload_codec::LOGICAL_BYTES_PER_BLOB),
+                    used,
+                    floor: blob_stream_len(rollup_id, &empty_interval, &[])?,
+                })
+            }
+        })
+    }
+
     /// Read committed DA from the parent's ancestry, including pending blocks.
     /// Drain sizing and final encoding must share the same system-tx guard.
+    /// A hash fixes its block's ancestry, so a read from the same parent as the
+    /// last one, starting no lower, is a suffix of it: a slot's budget and its
+    /// post walk the range once. The stored range is served only while the
+    /// parent is still the canonical block at its height; once a reorg unwinds
+    /// it, the range is walked afresh.
     pub(super) fn committed_da_blocks(
         &self,
         rollup: &RollupState<L2>,
         parent_header: &reth_primitives_traits::SealedHeader<alloy_consensus::Header>,
         from: u64,
     ) -> Result<Vec<eez_payload_codec::SpanBlock>, String> {
+        let parent = parent_header.hash();
+        let last = rollup
+            .committed_da
+            .last
+            .lock()
+            .expect("committed DA mutex poisoned")
+            .as_ref()
+            .filter(|last| last.parent == parent)
+            .map(|last| (last.from, Arc::clone(&last.blocks)));
+        if let Some((last_from, blocks)) = last
+            && let Some(skip) = from
+                .checked_sub(last_from)
+                .and_then(|skip| usize::try_from(skip).ok())
+            && let Some(blocks) = blocks.get(skip..)
+            && matches!(
+                rollup.l2_provider.block_hash(parent_header.number()),
+                Ok(Some(canonical)) if canonical == parent
+            )
+        {
+            return Ok(blocks.to_vec());
+        }
         let mut blocks_rev = Vec::new();
-        let mut cursor_hash = parent_header.hash();
+        let mut cursor_hash = parent;
         let mut cursor_number = parent_header.number();
         while cursor_number >= from {
             // `BlockSource::Any` so the lookup finds the parent even
@@ -669,6 +773,15 @@ where
             cursor_number -= 1;
         }
         blocks_rev.reverse();
+        *rollup
+            .committed_da
+            .last
+            .lock()
+            .expect("committed DA mutex poisoned") = Some(CommittedRange {
+            parent,
+            from,
+            blocks: blocks_rev.as_slice().into(),
+        });
         Ok(blocks_rev)
     }
 

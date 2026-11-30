@@ -147,6 +147,7 @@ impl Fixture {
                     held_pool: Arc::new(HeldPool::new()),
                     in_flight: Arc::new(InFlightBatches::new()),
                     optimistic: Arc::new(OptimisticallyIncluded::new()),
+                    committed_da: Default::default(),
                 },
             )]),
             quorum,

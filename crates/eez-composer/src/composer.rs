@@ -473,6 +473,18 @@ where
                 });
         }
 
+        let budget = self
+            .batch_budget(
+                rollup_id,
+                rollup,
+                SlotTarget {
+                    parent_header: &parent_header,
+                    timestamp,
+                    fee_recipient: suggested_fee_recipient,
+                    bundle_target,
+                },
+            )
+            .await;
         self.compose_steady_slot(
             rollup_id,
             rollup,
@@ -480,6 +492,7 @@ where
             timestamp,
             bundle_target,
             cursor,
+            budget,
         )
         .await
     }

@@ -279,6 +279,33 @@ pub(super) fn blob_stream_len(
         .map_err(|e| format!("encode blob DA: {e}"))
 }
 
+/// The L1 post limits a Sync block's drain charges against.
+#[derive(Debug, Clone)]
+pub(super) struct BatchBudget {
+    /// Cap on held transactions attempted in one bundle.
+    pub(super) max_user_txs: usize,
+    /// Gas limit every postBatch is signed with.
+    pub(super) max_gas: u64,
+    /// Configured attesters: a batch may carry a proof from each.
+    pub(super) attesters: u64,
+    /// Blob bytes the post can carry; `Ok(None)` when it carries its DA in
+    /// calldata, `Err` when they could not be sized.
+    pub(super) blob: Result<Option<BlobBytes>, String>,
+}
+
+/// Seeds the drain's running budget. A blob budget that could not be sized
+/// fails the drain before it classifies anything.
+impl TryFrom<BatchBudget> for PostBatchGasBudget {
+    type Error = String;
+
+    fn try_from(budget: BatchBudget) -> Result<Self, String> {
+        Ok(Self {
+            blob: budget.blob?,
+            ..Self::new(budget.max_gas, budget.attesters)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

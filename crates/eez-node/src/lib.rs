@@ -643,6 +643,7 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
             held_pool: Arc::clone(&held_pool),
             in_flight: Arc::new(eez_composer::InFlightBatches::new()),
             optimistic: Arc::new(eez_composer::OptimisticallyIncluded::new()),
+            committed_da: Default::default(),
         };
         let mut rollups = HashMap::with_capacity(1);
         rollups.insert(rollup_id, rollup_state);

@@ -13,9 +13,8 @@ use reth_storage_api::{BlockReader, StateProviderFactory, TransactionsProvider};
 use tracing::{Level, event};
 
 use super::batcher::{Dispatched, PreparePostBatchError, SignedPostBatch, SlotTarget, Staged};
-use super::blob::target_blob_limit;
 use super::budget::{
-    BlobBytes, BlockGasFit, PostBatchGasBudget, blob_stream_len, block_gas_fit, declared_gas_limit,
+    BatchBudget, BlockGasFit, PostBatchGasBudget, block_gas_fit, declared_gas_limit,
     gas_limit_violation,
 };
 use super::nonces::{
@@ -459,6 +458,7 @@ where
         timestamp: u64,
         bundle_target: BundleTarget,
         cursor: u64,
+        budget: BatchBudget,
     ) -> Option<SyncSlotBlock> {
         let pool = rollup.held_pool.as_ref();
         let parent_number = parent_header.number();
@@ -466,7 +466,7 @@ where
         // Caps how many held transactions one bundle attempts and therefore how
         // many an atomic-relay drop re-queues. L1 block gas remains the hard
         // protocol constraint, so deployments may need a lower cap.
-        let drained = pool.pop_n(self.inner.emission.max_user_txs);
+        let drained = pool.pop_n(budget.max_user_txs);
         // When the pool is empty, do not return early. This slot attempts a
         // minimal postBatch whose leading immediate entry advances L1's stored
         // root to the empty Sync block's final state root. Without it, L1's view
@@ -508,6 +508,7 @@ where
                 fee_recipient: rollup.config.fee_recipient,
                 bundle_target,
             },
+            budget,
         ))
         .await
         {
@@ -560,6 +561,7 @@ where
         rollup_id: u64,
         drained: Vec<HeldTx>,
         slot: SlotTarget<'_>,
+        budget: BatchBudget,
     ) -> Result<Option<SyncSlotBlock>, String> {
         let SlotTarget {
             parent_header,
@@ -611,52 +613,9 @@ where
         let outbound_source_nonces =
             outbound_source_nonces_for_drain(state.as_ref(), rollup_id, &drained);
         drop(state);
-        // Sized here, before classification, so an error requeues the drain
-        // untouched. Uses the fork allowance the post resolves, and reserves the
-        // committed range and terminal metadata before admitting held txs.
-        let posting = &self.inner.posting;
-        let blob = match &posting.blob_posting {
-            None => None,
-            Some(config) => {
-                let max_blobs = target_blob_limit(
-                    &posting.l1_provider,
-                    config,
-                    self.inner.emission.timing.l1_block_time(),
-                    bundle_target,
-                )
-                .await?
-                .max_blobs;
-                let from = rollup
-                    .l1_head
-                    .cursor()
-                    .checked_add(1)
-                    .ok_or("DA cursor overflow")?;
-                let mut blocks = self.committed_da_blocks(rollup, parent_header, from)?;
-                blocks.push(eez_payload_codec::SpanBlock {
-                    beneficiary: suggested_fee_recipient.into_array(),
-                    extra_data: eez_driver::BUILDER_EXTRA_DATA.to_vec(),
-                    transactions: Vec::new(),
-                });
-                let used = blob_stream_len(rollup_id, &blocks, &[])?;
-                // Catch-up ranges may span several intervals. Only the trailing
-                // K blocks define the empty-interval eviction floor; preserve their
-                // beneficiary/extra-data runs, but discard committed transactions.
-                let k = usize::try_from(self.inner.emission.timing.k())
-                    .map_err(|error| format!("DA interval overflow: {error}"))?;
-                let empty_interval: Vec<_> = blocks[blocks.len().saturating_sub(k)..]
-                    .iter()
-                    .map(|block| eez_payload_codec::SpanBlock {
-                        transactions: Vec::new(),
-                        ..block.clone()
-                    })
-                    .collect();
-                Some(BlobBytes {
-                    limit: max_blobs.saturating_mul(eez_payload_codec::LOGICAL_BYTES_PER_BLOB),
-                    used,
-                    floor: blob_stream_len(rollup_id, &empty_interval, &[])?,
-                })
-            }
-        };
+        // Applied here, before classification, so a blob budget that could not
+        // be sized requeues the drain untouched.
+        let budget = PostBatchGasBudget::try_from(budget)?;
         // ── Slot execution contexts (design §2) ──────────────────────
         // One L1 state pinned at the anchor and one live Sync-block prefix,
         // both advanced only by accepted transactions. Failing to open either
@@ -778,13 +737,7 @@ where
             poison_gaps: Vec::new(),
             funding_deferred: Vec::new(),
             funding_gaps: Vec::new(),
-            budget: PostBatchGasBudget {
-                blob,
-                ..PostBatchGasBudget::new(
-                    self.inner.emission.max_gas,
-                    self.inner.emission.attesters,
-                )
-            },
+            budget,
             end: DrainEnd::Complete,
         };
 
@@ -1184,8 +1137,10 @@ where
                 // The recursive call owns `retry`; retain this level's exact
                 // set so a pre-classification error can requeue it locally.
                 let retry_after_error = retry.clone();
+                let budget = self.batch_budget(rollup_id, rollup, slot).await;
                 let recomposed =
-                    Box::pin(self.compose_cross_chain_batch(cc, rollup_id, retry, slot)).await;
+                    Box::pin(self.compose_cross_chain_batch(cc, rollup_id, retry, slot, budget))
+                        .await;
                 return match recomposed {
                     Ok(result) => Ok(result),
                     Err(error) => {
