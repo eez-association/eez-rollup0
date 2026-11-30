@@ -13,7 +13,7 @@ use crate::ingress::Direction;
 
 /// A tx's place in its sender's nonce chain: all the nonce reads and the stale
 /// split look at. The drain has bodies, recovery only the ledger's records.
-pub(super) trait SenderNonce {
+pub(crate) trait SenderNonce {
     fn sender(&self) -> Address;
     fn direction(&self) -> Direction;
     fn nonce(&self) -> u64;

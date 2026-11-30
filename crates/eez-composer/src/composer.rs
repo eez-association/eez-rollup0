@@ -1,19 +1,21 @@
-//! [`Batcher`]: the umbrella that owns each rollup's cross-chain
-//! produce → prove → submit path.
+//! Each rollup's cross-chain produce → prove → submit path, cut in two sides
+//! that talk only through the [`Composer`] trait, in plain owned messages.
 //!
-//! Two entry points:
-//!
-//! - `prepare_sync_slot` — called by the Sequencer on each Sync slot.
-//!   Processes a bounded batch from the rollup's [`HeldPool`](crate::HeldPool),
-//!   simulates eligible transactions, and returns a Sync block for optimistic
-//!   L2 commit. Inbound survivors accompany `postBatch` in the L1 bundle;
-//!   outbound survivors execute in the L2 Sync block and are carried in DA. A
-//!   background observer records the settlement verdict for later slot-context
-//!   recovery (see [`crate::optimistic`]).
-//! - [`Batcher::run`] — follows the shared `L1Watcher` event stream,
-//!   logging confirmed vs external `BatchPosted` for this rollup. The
-//!   L1-confirmed cursor + batch index are advanced by the Deriver (sole
-//!   writer of [`L1CanonicalHead`](eez_l1::L1CanonicalHead)).
+//! - [`LocalComposer`] — the composition side. Drains the rollup's
+//!   [`HeldPool`](crate::HeldPool), simulates eligible transactions over the
+//!   slot's chained states, and builds the rich Sync block. Inbound survivors
+//!   accompany `postBatch` in the L1 bundle; outbound survivors execute in the
+//!   L2 Sync block and are carried in DA.
+//! - [`Batcher`] — the sequencer side. `prepare_sync_slot`, called by the
+//!   Sequencer on each Sync slot, decides what the slot emits, builds every
+//!   empty Sync block itself, and hands the composer a [`SyncTicket`] for a
+//!   rich one. It prepares, proves and signs the postBatch, tells the composer
+//!   what became of the candidate, and stages the bundle; a background
+//!   observer records the settlement verdict for later slot-context recovery
+//!   (see [`crate::optimistic`]). [`Batcher::run`] follows the shared
+//!   `L1Watcher` event stream, logging confirmed vs external `BatchPosted` for
+//!   this rollup. The L1-confirmed cursor + batch index are advanced by the
+//!   Deriver (sole writer of [`L1CanonicalHead`](eez_l1::L1CanonicalHead)).
 //!
 //! Each batch is attested by the shared [`AttestationQuorum`] and sent via the shared
 //! [`Submitter`] bundle relay.
@@ -48,15 +50,26 @@ mod batcher;
 mod blob;
 mod budget;
 mod compose;
-mod nonces;
+pub(crate) mod nonces;
 mod post_batch;
 mod recovery;
 pub use crate::in_flight::MAX_BUNDLE_ATTEMPTS;
-use batcher::{EmissionLimits, SlotTarget, bundle_targets_for_slot, ensure_submission_identity};
+use batcher::{EmissionLimits, bundle_targets_for_slot, ensure_submission_identity};
 pub use blob::BlobPostingConfig;
 use blob::blob_fee;
 pub use budget::{BatchBudget, BlobBytes};
+pub use compose::LocalComposer;
 use recovery::RecoveryOutcome;
+
+/// The Sync slot a block is built for: the block it extends, its timestamp and
+/// fee recipient, and the L1 block its bundle targets.
+#[derive(Debug, Clone, Copy)]
+struct SlotTarget<'a> {
+    parent_header: &'a SealedHeader<Header>,
+    timestamp: u64,
+    fee_recipient: Address,
+    bundle_target: BundleTarget,
+}
 
 /// The composition side as the [`Batcher`] drives it: compose a rich Sync
 /// block, hear what became of it before commit, and carry out recovery's
@@ -283,7 +296,8 @@ impl std::fmt::Debug for CrossChainWiring {
     }
 }
 
-/// Batcher umbrella. Cheaply [`Clone`]able (`Arc<Inner>`).
+/// The sequencer side of the cut: the Sync-slot prelude, the batcher,
+/// recovery and the optimistic ledger. Cheaply [`Clone`]able (`Arc<Inner>`).
 #[derive(Clone)]
 pub struct Batcher<L2: BlockReader> {
     inner: Arc<Inner<L2>>,
@@ -313,12 +327,11 @@ struct Inner<L2: BlockReader> {
     submitter: Submitter,
     /// What postBatch is signed and sent with.
     posting: L1Posting,
-    /// EVM config — used by [`build_sync_block`](crate::local::build_sync_block) to construct the
-    /// per-Sync-slot block via reth-evm `BlockBuilder`.
+    /// EVM config — used by [`build_sync_block`](crate::local::build_sync_block) to construct
+    /// every empty Sync block via reth-evm `BlockBuilder`.
     evm_config: EezEvmConfig,
-    /// Cross-chain clients and execution context, guaranteed by the
-    /// `eez-composer` entrypoint.
-    cross_chain: CrossChainWiring,
+    /// The composition side: rich Sync blocks and the held pool.
+    composer: Arc<dyn Composer>,
     /// Handle to the binary-owned `BlockCommitter` actor (the sole engine-API
     /// owner), shared with the Sequencer and Deriver. Slot-context recovery
     /// uses it to reorg an optimistically committed Sync block after L1 failure.
@@ -361,7 +374,7 @@ where
         quorum: AttestationQuorum,
         evm_config: EezEvmConfig,
         posting: L1Posting,
-        cross_chain: CrossChainWiring,
+        composer: Arc<dyn Composer>,
         committer: BlockCommitterHandle<EezEngineTypes>,
         witness_source: Option<Arc<dyn eez_prover::ProvingWitnessSource>>,
         timing: RollupTiming,
@@ -380,7 +393,7 @@ where
                 submitter,
                 posting,
                 evm_config,
-                cross_chain,
+                composer,
                 committer,
                 witness_source,
                 emission,
@@ -432,10 +445,11 @@ where
         + 'static,
     <L2 as TransactionsProvider>::Transaction: Encodable2718,
 {
-    /// Drain `rollup_id`'s cross-chain `HeldPool`, compose its transactions,
-    /// and hand the resulting Sync block back for the Sequencer to commit.
-    /// Returns `None` (→ vanilla pool-driven Sync commit) when cross-chain
-    /// composition is unavailable or cannot produce a block this slot.
+    /// Decide what `rollup_id`'s Sync slot emits, have the composer drain its
+    /// cross-chain `HeldPool` into a rich Sync block when it may, and hand the
+    /// resulting Sync block back for the Sequencer to commit. Returns `None`
+    /// (→ vanilla pool-driven Sync commit) when cross-chain composition is
+    /// unavailable or cannot produce a block this slot.
     ///
     /// Each eligible transaction runs through cross-chain simulation. Inbound
     /// survivors execute through the L1 bundle; outbound survivors execute in
@@ -597,28 +611,13 @@ where
                 });
         }
 
-        let budget = self
-            .batch_budget(
-                rollup_id,
-                rollup,
-                SlotTarget {
-                    parent_header: &parent_header,
-                    timestamp,
-                    fee_recipient: suggested_fee_recipient,
-                    bundle_target,
-                },
-            )
-            .await;
-        self.compose_steady_slot(
-            rollup_id,
-            rollup,
-            &parent_header,
+        let slot = SlotTarget {
+            parent_header: &parent_header,
             timestamp,
+            fee_recipient: suggested_fee_recipient,
             bundle_target,
-            cursor,
-            budget,
-        )
-        .await
+        };
+        self.steady_slot(rollup_id, rollup, slot, cursor).await
     }
 
     /// Run recovery on every tick, not just Sync slots, so a mid-slot verdict

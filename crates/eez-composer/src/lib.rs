@@ -56,7 +56,8 @@ pub use attestation_quorum::{
 #[doc(inline)]
 pub use composer::{
     BatchBudget, Batcher, BlobBytes, BlobPostingConfig, CandidateOutcome, Composer,
-    ComposerConfigError, CrossChainExecCtx, L1Posting, RichSyncBlock, SyncDrain, SyncTicket,
+    ComposerConfigError, CrossChainExecCtx, L1Posting, LocalComposer, RichSyncBlock, SyncDrain,
+    SyncTicket,
 };
 #[doc(inline)]
 pub use disposition::{BatchDisposition, BatchTx, TxDisposition};
@@ -80,4 +81,4 @@ pub use overlay::{
     OverlayChannel, OverlayChannelHandle, OverlayError, apply_overlay_writes, new_overlay_channel,
 };
 #[doc(inline)]
-pub use rollup::{RollupConfig, RollupState};
+pub use rollup::{RollupConfig, RollupPool, RollupState};

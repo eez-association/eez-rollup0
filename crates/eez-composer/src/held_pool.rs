@@ -182,8 +182,8 @@ impl PoolState {
 
 /// Per-rollup pool of held cross-chain transactions.
 ///
-/// Every [`RollupState`](crate::RollupState) owned by a composer has one;
-/// follower and development binaries do not construct `RollupState`.
+/// Every [`RollupPool`](crate::RollupPool) owned by a composer has one;
+/// follower and development binaries do not construct `RollupPool`.
 #[derive(Debug, Default)]
 pub struct HeldPool {
     state: Mutex<PoolState>,

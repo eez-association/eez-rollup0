@@ -113,9 +113,9 @@ pub enum SyncSlotMode {
 /// postBatch. `None` is no block, and the Sequencer does a pool-driven Sync
 /// commit.
 ///
-/// The production impl is `eez_composer::Batcher`. It drains its `HeldPool`,
-/// resolves each held tx into system txs, builds the Sync block in-process,
-/// and proves and stages the postBatch. `mode` gates the drain (see
+/// The production impl is `eez_composer::Batcher`. It decides what the slot
+/// emits, asks its composer for a rich Sync block or builds an empty one
+/// itself, and proves and stages the postBatch. `mode` gates the drain (see
 /// [`SyncSlotMode`]). The trait lives here, not in `eez-composer`, to avoid a
 /// dependency cycle.
 #[async_trait]

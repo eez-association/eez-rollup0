@@ -4,9 +4,10 @@
 use super::*;
 use crate::attestation_quorum::AttestationQuorum;
 use crate::composer::tests::held;
-use crate::composer::{CrossChainExecCtx, CrossChainWiring, L1Posting};
+use crate::composer::{CrossChainExecCtx, CrossChainWiring, L1Posting, LocalComposer};
 use crate::held_pool::{HeldPool, HeldTx};
 use crate::in_flight::{InFlightBatches, MAX_BUNDLE_ATTEMPTS};
+use crate::rollup::RollupPool;
 use alloy_consensus::Header;
 use alloy_primitives::U256;
 use alloy_provider::{ProviderBuilder, RootProvider, mock::Asserter};
@@ -61,6 +62,9 @@ fn record(l1: u64, l2: u64, tx_hash: B256) -> BatchRecord {
 
 struct Fixture {
     batcher: Batcher<MockEthProvider>,
+    /// The composer side's pool and in-flight bodies.
+    pool: Arc<HeldPool>,
+    in_flight: Arc<InFlightBatches>,
     engine: tokio::task::JoinHandle<()>,
 }
 
@@ -133,41 +137,31 @@ impl Fixture {
             Duration::ZERO,
         )
         .unwrap();
-        let batcher = Batcher::new(
+        let config = crate::RollupConfig {
+            rollup_id: 1,
+            expect_external_batches: true,
+            fee_recipient: Address::ZERO,
+        };
+        let pool = Arc::new(HeldPool::new());
+        let in_flight = Arc::new(InFlightBatches::new());
+        let composer = LocalComposer::new(
             HashMap::from([(
                 1,
-                RollupState {
-                    config: crate::RollupConfig {
-                        rollup_id: 1,
-                        expect_external_batches: true,
-                        fee_recipient: Address::ZERO,
-                    },
-                    l2_provider: l2,
-                    l1_head: Arc::new(L1CanonicalHead::default()),
-                    held_pool: Arc::new(HeldPool::new()),
-                    in_flight: Arc::new(InFlightBatches::new()),
-                    optimistic: Arc::new(OptimisticallyIncluded::new()),
-                    committed_da: Default::default(),
+                RollupPool {
+                    config: config.clone(),
+                    l2_provider: Arc::clone(&l2),
+                    held_pool: Arc::clone(&pool),
+                    in_flight: Arc::clone(&in_flight),
                 },
             )]),
-            quorum,
-            evm_config,
-            L1Posting {
-                l1_provider: l1_provider.clone(),
-                submitter,
-                l1_poster_signer: signer,
-                l1_chain_id: 1,
-                l1_post_batch_priority_fee: 0,
-                eez_registry: Address::ZERO,
-                blob_posting: None,
-            },
+            evm_config.clone(),
             CrossChainWiring {
                 entry_rollup_id: eez_protocol::RollupId(1),
                 rollups: HashMap::new(),
                 exec_ctx: Arc::new(CrossChainExecCtx {
                     eezl2_address: Address::ZERO,
                     l2_chain_id: 1,
-                    l1_provider,
+                    l1_provider: l1_provider.clone(),
                     eez_registry: Address::ZERO,
                 }),
                 local: crate::local::LocalComposeClients {
@@ -175,13 +169,42 @@ impl Fixture {
                     l2_entry: client,
                 },
             },
+        );
+        let batcher = Batcher::new(
+            HashMap::from([(
+                1,
+                RollupState {
+                    config,
+                    l2_provider: l2,
+                    l1_head: Arc::new(L1CanonicalHead::default()),
+                    optimistic: Arc::new(OptimisticallyIncluded::new()),
+                    committed_da: Default::default(),
+                },
+            )]),
+            quorum,
+            evm_config,
+            L1Posting {
+                l1_provider,
+                submitter,
+                l1_poster_signer: signer,
+                l1_chain_id: 1,
+                l1_post_batch_priority_fee: 0,
+                eez_registry: Address::ZERO,
+                blob_posting: None,
+            },
+            Arc::new(composer),
             committer,
             None,
             RollupTiming::new(5000, 1000, 1000, 100),
             Arc::new(eez_timing::TokioClock::new()),
         )
         .unwrap();
-        Self { batcher, engine }
+        Self {
+            batcher,
+            pool,
+            in_flight,
+            engine,
+        }
     }
 
     fn rollup(&self) -> &RollupState<MockEthProvider> {
@@ -207,12 +230,12 @@ impl Fixture {
             })
             .collect();
         for tx in &txs {
-            rollup.held_pool.push_contiguous(tx.clone(), 0).unwrap();
+            self.pool.push_contiguous(tx.clone(), 0).unwrap();
         }
         // One suffix is in the batch and one remains queued outside it.
-        let drained = rollup.held_pool.pop_n(2);
+        let drained = self.pool.pop_n(2);
         let records = drained.iter().map(BatchTx::from).collect();
-        rollup.in_flight.begin(BATCH, drained);
+        self.in_flight.begin(BATCH, drained);
         let _ = rollup
             .optimistic
             .begin(10, BATCH, header(9), header(10).hash(), records);
@@ -258,7 +281,7 @@ impl Fixture {
     }
 
     fn assert_requeued(&self, expected: &[HeldTx]) {
-        let pool = &self.rollup().held_pool;
+        let pool = &self.pool;
         let queued = pool.pop_all();
         let identity = |txs: &[HeldTx]| {
             txs.iter()
@@ -474,17 +497,13 @@ async fn own_partial_batch_still_charges_the_culprit() {
             .recover_partial_batch(1, fixture.rollup(), partial)
             .await;
         assert!(
-            fixture.rollup().held_pool.is_empty(),
+            fixture.pool.is_empty(),
             "an attributable third failure still evicts the nonce suffix"
         );
         assert!(no_txs_rolled_out(&fixture));
         let mut replacement = txs[0].clone();
         replacement.hash = B256::repeat_byte(0xee);
-        fixture
-            .rollup()
-            .held_pool
-            .push_contiguous(replacement, 0)
-            .unwrap();
+        fixture.pool.push_contiguous(replacement, 0).unwrap();
     }
 }
 
@@ -498,11 +517,11 @@ async fn a_batch_replaced_at_its_height_is_forgotten() {
     let replaced = held(SENDER, Direction::Inbound, 0, 0x01);
     let kept = held(Address::repeat_byte(0x22), Direction::Inbound, 0, 0x02);
     for tx in [&replaced, &kept] {
-        rollup.held_pool.push_contiguous(tx.clone(), 0).unwrap();
+        fixture.pool.push_contiguous(tx.clone(), 0).unwrap();
     }
-    let _reserved = rollup.held_pool.pop_all();
+    let _reserved = fixture.pool.pop_all();
     for (batch_id, tx) in [(old, &replaced), (new, &kept), (new, &kept)] {
-        rollup.in_flight.begin(batch_id, vec![tx.clone()]);
+        fixture.in_flight.begin(batch_id, vec![tx.clone()]);
         let txs = vec![BatchTx::from(tx)];
         let parent = header(4);
         fixture
@@ -513,14 +532,14 @@ async fn a_batch_replaced_at_its_height_is_forgotten() {
     // Only the batch the ledger still holds has a body to re-queue.
     let requeue = [(old, &replaced), (new, &kept)]
         .map(|(batch_id, tx)| whole_batch(batch_id, &[tx.into()], TxDisposition::Requeue, false));
-    dispose(1, &rollup.held_pool, &rollup.in_flight, requeue.to_vec());
-    let queued = rollup.held_pool.pop_all();
+    fixture.batcher.inner.composer.dispose(1, requeue.to_vec());
+    let queued = fixture.pool.pop_all();
     assert_eq!(
         queued.iter().map(|tx| tx.hash).collect::<Vec<_>>(),
         vec![kept.hash]
     );
     assert!(
-        rollup.held_pool.holds(&replaced.hash),
+        fixture.pool.holds(&replaced.hash),
         "the replaced batch's reservation stays"
     );
 }
@@ -536,8 +555,8 @@ async fn txs_released_before_finality_return_on_an_l1_reorg() {
     let settled = held(Address::repeat_byte(0x22), Direction::Outbound, 0, 0x01);
     let spent = held(SENDER, Direction::Outbound, 0, 0x02);
     for (height, batch_id, tx) in [(10, BATCH, &settled), (12, partial_batch, &spent)] {
-        rollup.held_pool.push_contiguous(tx.clone(), 0).unwrap();
-        rollup.in_flight.begin(batch_id, rollup.held_pool.pop_n(1));
+        fixture.pool.push_contiguous(tx.clone(), 0).unwrap();
+        fixture.in_flight.begin(batch_id, fixture.pool.pop_n(1));
         let parent = header(height - 1);
         let block = header(height).hash();
         let _ = rollup
@@ -556,17 +575,14 @@ async fn txs_released_before_finality_return_on_an_l1_reorg() {
 
     let outcome = fixture.batcher.reconcile_slot_batches(1, rollup, 12).await;
     assert!(outcome.is_none(), "nothing failed");
-    assert!(
-        !rollup.held_pool.holds(&settled.hash),
-        "the cursor released it"
-    );
+    assert!(!fixture.pool.holds(&settled.hash), "the cursor released it");
     assert!(
         rollup.optimistic.partial_to_dispose(12).is_none(),
         "the partial sweep disposed its batch"
     );
 
     fixture.notify_composer();
-    let queued = rollup.held_pool.pop_all();
+    let queued = fixture.pool.pop_all();
     assert_eq!(
         queued.iter().map(|tx| tx.hash).collect::<Vec<_>>(),
         vec![settled.hash, spent.hash],

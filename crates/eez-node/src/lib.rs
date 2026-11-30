@@ -19,7 +19,9 @@ use alloy_primitives::{Address, B256};
 use alloy_provider::Provider as _;
 use alloy_signer_local::PrivateKeySigner;
 use eez_composer::composer::CrossChainWiring;
-use eez_composer::{Batcher, HeldPool, RollupConfig, RollupState};
+use eez_composer::{
+    Batcher, Composer, HeldPool, LocalComposer, RollupConfig, RollupPool, RollupState,
+};
 use eez_deriver::Deriver;
 use eez_driver::{
     BlockCommitterHandle, DEFAULT_MAX_SPECULATIVE_DEPTH, EthAttributesBuilder, RollupTiming,
@@ -633,20 +635,27 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
     // Build the Batcher and Sequencer around the same binary-owned
     // BlockCommitter handle. The Deriver receives another clone below, so all
     // engine traffic shares one actor, reconcile lock, and head mirror.
-    let (sequencer, batcher, system_tx_cfg) = {
+    let (sequencer, batcher, composer, system_tx_cfg) = {
         let rollup_id = rollup_config.rollup_id;
         let l1_variant = &embedded_l1;
+        let l2_provider = Arc::new(provider.clone());
         let rollup_state = RollupState {
             config: rollup_config.clone(),
-            l2_provider: Arc::new(provider.clone()),
+            l2_provider: Arc::clone(&l2_provider),
             l1_head: Arc::clone(&l1_head),
-            held_pool: Arc::clone(&held_pool),
-            in_flight: Arc::new(eez_composer::InFlightBatches::new()),
             optimistic: Arc::new(eez_composer::OptimisticallyIncluded::new()),
             committed_da: Default::default(),
         };
         let mut rollups = HashMap::with_capacity(1);
         rollups.insert(rollup_id, rollup_state);
+        let rollup_pool = RollupPool {
+            config: rollup_config.clone(),
+            l2_provider,
+            held_pool: Arc::clone(&held_pool),
+            in_flight: Arc::new(eez_composer::InFlightBatches::new()),
+        };
+        let mut pools = HashMap::with_capacity(1);
+        pools.insert(rollup_id, rollup_pool);
 
         // Build the cross-chain composer over the mandatory embedded L1.
         // Inlined because the `FullNode` AddOns type resists a typed helper
@@ -787,7 +796,7 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
         };
 
         // Project the Arc<CrossChainExecCtx> into a SystemTxContext
-        // BEFORE moving it into the Batcher. The Deriver picks
+        // BEFORE moving it into the LocalComposer. The Deriver picks
         // this up further down to STF-reconstruct the same L2
         // system txs the composer produced.
         let deriver_system_tx_cfg = {
@@ -841,12 +850,14 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
                     as Arc<dyn eez_prover::ProvingWitnessSource>)
             }
         };
+        let composer: Arc<dyn Composer> =
+            Arc::new(LocalComposer::new(pools, evm_config.clone(), cross_chain));
         let batcher = Batcher::new(
             rollups,
             quorum,
             evm_config,
             posting,
-            cross_chain,
+            Arc::clone(&composer),
             block_committer.clone(),
             witness_source,
             timing,
@@ -871,7 +882,7 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
             depth,
             Arc::clone(&l1_head),
         );
-        (sequencer, batcher, deriver_system_tx_cfg)
+        (sequencer, batcher, composer, deriver_system_tx_cfg)
     };
 
     if let Some(cap) = l2_entry_client
@@ -900,8 +911,8 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
         Some(system_tx_cfg),
         sync_mode.deriver_boot(),
         Some(Arc::new({
-            let pool = Arc::clone(&held_pool);
-            move |hashes, height| pool.refuse(hashes, height)
+            let rollup_id = rollup_config.rollup_id;
+            move |hashes, height| composer.refuse(rollup_id, hashes, height)
         })),
     );
 

@@ -6,7 +6,6 @@ use alloy_primitives::{Sealable, TxKind, bytes};
 use alloy_signer_local::PrivateKeySigner;
 use eez_protocol::system_tx::{PlannedTransaction, SystemTxContext};
 use reth_chainspec::ChainSpecBuilder;
-use reth_primitives_traits::SealedHeader;
 use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
 
 fn fixture(

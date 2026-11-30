@@ -18,7 +18,6 @@ use super::nonces::{
 };
 use super::{Batcher, Inner};
 use crate::disposition::{BatchDisposition, BatchTx, TxDisposition};
-use crate::in_flight::dispose;
 use crate::ingress::Direction;
 use crate::local::build_sync_block;
 use crate::optimistic::OptimisticallyIncluded;
@@ -199,7 +198,7 @@ where
                             whole_batch(*batch_id, txs, TxDisposition::Requeue, false)
                         })
                         .collect();
-                    dispose(*rollup_id, &rollup.held_pool, &rollup.in_flight, requeue);
+                    self.composer.dispose(*rollup_id, requeue);
                 }
             }
             Ok(L1Event::Finalized { block_number, .. }) => {
@@ -245,20 +244,14 @@ where
             }
             let rollup_id = *rollup_id;
             let submitter = self.submitter.clone();
-            let held_pool = rollup.held_pool.clone();
-            let in_flight = rollup.in_flight.clone();
+            let composer = Arc::clone(&self.composer);
             tokio::spawn(async move {
                 for (sync_height, post_batch_hash, txs) in finalized {
                     // The ledger drops the batch here, so its bodies go too.
                     let all = |fate| vec![whole_batch(post_batch_hash, &txs, fate, false)];
                     match submitter.receipt_exists(post_batch_hash).await {
                         Ok(true) => {
-                            dispose(
-                                rollup_id,
-                                &held_pool,
-                                &in_flight,
-                                all(TxDisposition::Release),
-                            );
+                            composer.dispose(rollup_id, all(TxDisposition::Release));
                             event!(
                                 name: "eez.composer.finality_audit.ok",
                                 Level::DEBUG,
@@ -281,12 +274,7 @@ where
                                 tx_count = txs.len(),
                                 "finalized batch has NO postBatch receipt on L1 — reorg rolled it out unobserved; re-queueing its user_txs (front)",
                             );
-                            dispose(
-                                rollup_id,
-                                &held_pool,
-                                &in_flight,
-                                all(TxDisposition::Requeue),
-                            );
+                            composer.dispose(rollup_id, all(TxDisposition::Requeue));
                         }
                         Err(err) => {
                             // Inconclusive: re-queueing txs that
@@ -303,12 +291,7 @@ where
                                 error = %err,
                                 "finality-audit receipt lookup failed; ledger entry dropped UNAUDITED",
                             );
-                            dispose(
-                                rollup_id,
-                                &held_pool,
-                                &in_flight,
-                                all(TxDisposition::Release),
-                            );
+                            composer.dispose(rollup_id, all(TxDisposition::Release));
                         }
                     }
                 }
@@ -344,7 +327,7 @@ where
                 .iter()
                 .map(|(batch_id, txs)| whole_batch(*batch_id, txs, TxDisposition::Release, true))
                 .collect();
-            dispose(rollup_id, &rollup.held_pool, &rollup.in_flight, release);
+            self.inner.composer.dispose(rollup_id, release);
         }
         self.recover_batches(rollup_id, rollup, cursor).await
     }
@@ -505,11 +488,11 @@ where
             .partition(|tx| culprit == Some(tx.hash));
         // The ledger keeps the spent txs until L1 finality, so their bodies stay.
         let batch_id = partial.post_batch_hash;
-        let (pool, in_flight) = (&rollup.held_pool, &rollup.in_flight);
+        let composer = &self.inner.composer;
         let rest = recovered_disposition(batch_id, sync_height, &rest, &spent, false, true);
-        dispose(rollup_id, pool, in_flight, vec![rest]);
+        composer.dispose(rollup_id, vec![rest]);
         let charged = recovered_disposition(batch_id, sync_height, &charged, &[], true, true);
-        dispose(rollup_id, pool, in_flight, vec![charged]);
+        composer.dispose(rollup_id, vec![charged]);
     }
 
     /// Read each sender's source nonce at the supplied L1 and L2 block hashes.
@@ -655,12 +638,7 @@ where
             // The ledger has dropped the batch.
             false,
         );
-        dispose(
-            rollup_id,
-            &rollup.held_pool,
-            &rollup.in_flight,
-            vec![disposition],
-        );
+        self.inner.composer.dispose(rollup_id, vec![disposition]);
         outcome
     }
 
@@ -1008,7 +986,7 @@ mod tests {
     use super::*;
     use crate::composer::tests::held;
     use crate::held_pool::{HeldPool, HeldTx};
-    use crate::in_flight::{InFlightBatches, MAX_BUNDLE_ATTEMPTS};
+    use crate::in_flight::{InFlightBatches, MAX_BUNDLE_ATTEMPTS, dispose};
 
     /// The ledger's record of a held tx.
     fn record(sender: Address, direction: Direction, nonce: u64, hash_byte: u8) -> BatchTx {
