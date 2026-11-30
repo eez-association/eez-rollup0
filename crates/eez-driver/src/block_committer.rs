@@ -6,12 +6,21 @@
 //! both the Sequencer and the Deriver hold clones, so all engine
 //! traffic stays strictly ordered.
 //!
+//! Block commands are made of three steps: build on the head (FCU with
+//! attributes, then resolve the payload), import (`newPayload`), and adopt
+//! (head FCU, head mirror, optional witness feed).
+//!
 //! Commands:
 //! - `Sequence` — parent-bound Sequencer FCU+attrs → resolve payload → newPayload.
+//! - `Build` — build on a caller-named head; imports and adopts nothing.
 //! - `RefreshForkchoice` — bare FCU to keep reth's view alive during quiet periods.
 //! - `AdvanceSafeFinalized` — Deriver pushes safe/finalized cursors forward.
 //! - `AdvanceHead` — the stateful prover selects a validated block reth already holds.
-//! - `Derive` — Deriver submits a pre-built `ExecutionPayload` via newPayload + head-FCU.
+//! - `Derive` — import and adopt a block built elsewhere.
+//!
+//! `Build` can only build on the head: reth starts payload jobs on the FCU
+//! head. A block on any other parent comes from the EVM, as
+//! `eez_composer::local::build_sync_block` does.
 //!
 //! Until the Deriver speaks, `safe` and `finalized` stay at the boot anchors
 //! (reth's persisted safe/finalized, or genesis on a fresh chain).
@@ -86,6 +95,11 @@ enum CommitCommand<T: PayloadTypes> {
     Sequence {
         attrs: EthPayloadAttributes,
         response: oneshot::Sender<DriverResult<CommitOutcome<T>>>,
+    },
+    Build {
+        parent_hash: B256,
+        attrs: EthPayloadAttributes,
+        response: oneshot::Sender<DriverResult<BuiltBlock<T>>>,
     },
     RefreshForkchoice {
         response: oneshot::Sender<DriverResult<()>>,
@@ -345,6 +359,40 @@ where
             .map_err(|_| DriverError::CommitterClosed)?
     }
 
+    /// Builds a block on the head with `attrs` and returns it without
+    /// importing or adopting it. The head, safe and finalized cursors and the
+    /// witness feed stay as they are.
+    ///
+    /// The actor compares `parent_hash` with its head right before the FCU, so
+    /// no other command can move the head in between. The block can still go
+    /// stale later; whoever adopts it checks its parent again.
+    ///
+    /// # Errors
+    ///
+    /// - [`DriverError::StaleParent`] when the head is not `parent_hash`; the
+    ///   engine sees no call.
+    /// - [`DriverError::InvalidForkchoice`] or [`DriverError::PayloadMissing`]
+    ///   when reth starts no payload job or loses it.
+    /// - Engine-API transport failures or `committer_closed`.
+    pub async fn build(
+        &self,
+        parent_hash: B256,
+        attrs: EthPayloadAttributes,
+    ) -> DriverResult<BuiltBlock<T>> {
+        let (response_tx, response_rx) = oneshot::channel();
+        self.sender
+            .send(CommitCommand::Build {
+                parent_hash,
+                attrs,
+                response: response_tx,
+            })
+            .await
+            .map_err(|_| DriverError::CommitterClosed)?;
+        response_rx
+            .await
+            .map_err(|_| DriverError::CommitterClosed)?
+    }
+
     /// Re-publishes the current forkchoice state without attaching
     /// payload attributes. Used by the Sequencer's slow refresh timer
     /// to keep reth's engine view alive during quiet periods.
@@ -583,6 +631,14 @@ where
                     let result = self.process_sequence(attrs).await;
                     let _ = response.send(result);
                 }
+                CommitCommand::Build {
+                    parent_hash,
+                    attrs,
+                    response,
+                } => {
+                    let result = self.process_build(parent_hash, attrs).await;
+                    let _ = response.send(result);
+                }
                 CommitCommand::RefreshForkchoice { response } => {
                     let result = self.process_refresh_forkchoice().await;
                     let _ = response.send(result);
@@ -800,6 +856,22 @@ where
         // A produced block always feeds the prover.
         self.adopt(header.clone(), true).await?;
         Ok(CommitOutcome { header })
+    }
+
+    /// Refuses a stale parent before the engine sees any call.
+    async fn process_build(
+        &self,
+        parent_hash: B256,
+        attrs: EthPayloadAttributes,
+    ) -> DriverResult<BuiltBlock<T>> {
+        let head = self.head_tx.borrow().hash();
+        if head != parent_hash {
+            return Err(DriverError::StaleParent {
+                expected: parent_hash,
+                actual: head,
+            });
+        }
+        self.build_on_head(attrs).await
     }
 
     /// Builds a block on the head through reth's payload service. Moves
@@ -1066,6 +1138,59 @@ mod tests {
         }
         assert_eq!(committer.last_header().hash(), genesis.hash());
         assert!(fed(&mut witness).is_empty());
+    }
+
+    #[tokio::test]
+    async fn build_returns_a_block_without_moving_the_head() {
+        let genesis = test_engine::genesis();
+        let (engine, committer, mut witness) = fed_committer(&genesis);
+
+        let built = committer
+            .build(genesis.hash(), test_engine::attrs(1_002))
+            .await
+            .unwrap();
+        assert_eq!(built.header.parent_hash, genesis.hash());
+        assert_eq!(built.payload.block_hash(), built.header.hash());
+        assert_eq!(
+            engine.calls(),
+            vec![
+                EngineCall::Fcu {
+                    head: genesis.hash(),
+                    with_attrs: true
+                },
+                EngineCall::Resolve {
+                    id: PayloadId::new(1_u64.to_be_bytes())
+                },
+            ]
+        );
+        assert_eq!(committer.last_header().hash(), genesis.hash());
+        assert!(fed(&mut witness).is_empty());
+    }
+
+    #[tokio::test]
+    async fn build_on_a_stale_parent_is_refused() {
+        let genesis = test_engine::genesis();
+        let (engine, committer, _witness) = fed_committer(&genesis);
+
+        // The actor checks the parent: a build queued behind a head move
+        // sees the new head, although the caller sent it on the old one.
+        let (block, payload) = child(&genesis);
+        let (derived, built) = tokio::join!(
+            biased;
+            committer.commit_derived(payload, block.clone(), false),
+            committer.build(genesis.hash(), test_engine::attrs(1_002)),
+        );
+        derived.unwrap();
+        assert!(
+            matches!(built, Err(DriverError::StaleParent { expected, actual })
+                if expected == genesis.hash() && actual == block.hash()),
+            "{built:?}"
+        );
+        assert_eq!(
+            engine.calls().len(),
+            2,
+            "only the derive reaches the engine"
+        );
     }
 
     #[tokio::test]
