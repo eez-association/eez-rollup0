@@ -164,7 +164,7 @@ pub struct RollupState<L2> {
     pub l2_provider: Arc<L2>,
     pub l1_head: Arc<L1CanonicalHead>,
     /// Per-rollup cross-chain held-tx pool, drained on each Sync-slot
-    /// trigger by the umbrella's `compose_sync_slot`.
+    /// trigger by the umbrella's `prepare_sync_slot`.
     pub held_pool: Arc<HeldPool>,
     /// Bodies of the held txs in each in-flight batch, until recovery
     /// disposes of them.

@@ -3,7 +3,7 @@
 //!
 //! Two entry points:
 //!
-//! - `compose_sync_slot` — called by the Sequencer on each Sync slot.
+//! - `prepare_sync_slot` — called by the Sequencer on each Sync slot.
 //!   Processes a bounded batch from the rollup's [`HeldPool`](crate::HeldPool),
 //!   simulates eligible transactions, and returns a Sync block for optimistic
 //!   L2 commit. Inbound survivors accompany `postBatch` in the L1 bundle;
@@ -25,8 +25,7 @@ use alloy_eips::Encodable2718;
 use alloy_primitives::Address;
 use async_trait::async_trait;
 use eez_driver::{
-    BlockCommitterHandle, ParentContext, RollupTiming, SyncSlotBlock, SyncSlotComposer,
-    SyncSlotMode,
+    BlockCommitterHandle, ParentContext, RollupTiming, SyncSlotBatcher, SyncSlotBlock, SyncSlotMode,
 };
 use eez_engine::EezEngineTypes;
 use eez_evm::EezEvmConfig;
@@ -69,7 +68,7 @@ pub struct CrossChainExecCtx {
     pub l1_provider: alloy_provider::RootProvider,
     /// Shared `Submitter` handle — the single L1 submission path.
     /// `Submitter` is internally `Arc<Inner>`, so `Clone` is cheap.
-    /// `compose_sync_slot` hands it `[postBatch, inbound_user_tx_1, …]` via
+    /// `prepare_sync_slot` hands it `[postBatch, inbound_user_tx_1, …]` via
     /// `Submitter::send_bundle`; outbound user transactions execute in the L2
     /// Sync block instead. The Submitter owns the transport decision (atomic
     /// `eth_sendBundle` on supporting relays, the postBatch alone through the
@@ -247,8 +246,8 @@ where
     /// the Deriver via the shared `L1CanonicalHead`).
     ///
     /// Cross-chain Sync-slot composition is driven separately through
-    /// the [`SyncSlotComposer`] trait (the Sequencer calls
-    /// `compose_sync_slot` on its schedule), so this loop takes no
+    /// the [`SyncSlotBatcher`] trait (the Sequencer calls
+    /// `prepare_sync_slot` on its schedule), so this loop takes no
     /// batch-candidate input. Exits when the L1 event stream closes —
     /// the upstream `L1Watcher` task has exited.
     pub async fn run(self, mut l1_events: broadcast::Receiver<L1Event>) {
@@ -274,7 +273,7 @@ where
 }
 
 #[async_trait]
-impl<L2> SyncSlotComposer for Batcher<L2>
+impl<L2> SyncSlotBatcher for Batcher<L2>
 where
     L2: BlockReader<Header = alloy_consensus::Header>
         + StateProviderFactory
@@ -291,7 +290,7 @@ where
     /// Each eligible transaction runs through cross-chain simulation. Inbound
     /// survivors execute through the L1 bundle; outbound survivors execute in
     /// the constructed L2 Sync block and are carried in DA.
-    async fn compose_sync_slot(
+    async fn prepare_sync_slot(
         &self,
         rollup_id: u64,
         parent: ParentContext,
@@ -312,7 +311,7 @@ where
             rollup_id,
             timestamp,
             mode = ?mode,
-            "compose_sync_slot invoked",
+            "prepare_sync_slot invoked",
         );
         let rollup = self.inner.rollups.get(&rollup_id).or_else(|| {
             event!(
@@ -320,7 +319,7 @@ where
                 Level::ERROR,
                 rollup_id,
                 known_rollups = ?self.inner.rollups.keys().collect::<Vec<_>>(),
-                "compose_sync_slot called for unknown rollup_id",
+                "prepare_sync_slot called for unknown rollup_id",
             );
             None
         })?;

@@ -270,7 +270,7 @@ pub(super) fn batch_range(
              composer is behind its own posted batches"
         ));
     }
-    // Invariant 7: `compose_sync_slot` bounds every range, so reaching this
+    // Invariant 7: `prepare_sync_slot` bounds every range, so reaching this
     // is a decision-layer bug, not an operating condition.
     let span = sync_block_number - from + 1;
     if span > max_blocks {

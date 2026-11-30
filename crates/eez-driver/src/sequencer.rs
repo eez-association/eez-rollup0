@@ -40,7 +40,7 @@ use tokio::sync::mpsc;
 
 use crate::block_committer::BlockCommitterHandle;
 use crate::error::{DriverError, DriverResult};
-use crate::slot::{SyncSlotComposerHandle, SyncSlotMode};
+use crate::slot::{SyncSlotBatcherHandle, SyncSlotMode};
 use eez_timing::deadline::misses_l1_slot;
 use eez_timing::{RollupTiming, SharedClock, SlotComposition, SlotEvent, SlotKind};
 
@@ -156,7 +156,7 @@ where
     /// Wall clock for the defer-on-lateness check.
     clock: SharedClock,
     rollup_id: u64,
-    composer: SyncSlotComposerHandle,
+    composer: SyncSlotBatcherHandle,
     max_speculative_depth: u64,
     l1_head: Arc<eez_l1::L1CanonicalHead>,
     /// Consecutive Sync blocks skipped for off-grid drift. A skip self-heals
@@ -206,7 +206,7 @@ where
         timing: RollupTiming,
         clock: SharedClock,
         rollup_id: u64,
-        composer: SyncSlotComposerHandle,
+        composer: SyncSlotBatcherHandle,
         max_speculative_depth: u64,
         l1_head: Arc<eez_l1::L1CanonicalHead>,
     ) -> Self {
@@ -356,7 +356,7 @@ where
         let rollup_id = self.rollup_id;
         let composer = Arc::clone(&self.composer);
         // Before the composition: a pending verdict would seed the whole burst
-        // on a doomed head, for compose_sync_slot to reorg away at its end.
+        // on a doomed head, for prepare_sync_slot to reorg away at its end.
         composer.recover_failed(rollup_id).await;
         let head = self.committer.last_header().number();
         // Catchup ignores the speculative cap (a steady-state bound): a
@@ -428,7 +428,7 @@ where
                     // Supply the immediate next L1 block for a cap-triggered
                     // historical chunk. The ordinary catch-up marker remains
                     // unpinned so it can survive an L1 reorg.
-                    .compose_sync_slot(
+                    .prepare_sync_slot(
                         rollup_id,
                         parent,
                         sync_ts,
@@ -531,7 +531,7 @@ where
                         header: last_header.clone(),
                     };
                     composer
-                        .compose_sync_slot(
+                        .prepare_sync_slot(
                             rollup_id,
                             parent,
                             expected_sync_ts,
@@ -546,7 +546,7 @@ where
                     composer
                         // Steady: aim the immediate next L1 block, pinned to
                         // expected_sync_ts (re-derivable; == the L1 slot ts on-grid).
-                        .compose_sync_slot(
+                        .prepare_sync_slot(
                             rollup_id,
                             parent,
                             expected_sync_ts,
@@ -705,7 +705,7 @@ mod tests {
     use reth_ethereum_engine_primitives::EthEngineTypes;
 
     use super::*;
-    use crate::slot::{BundleRelease, ParentContext, SyncSlotBlock, SyncSlotComposer};
+    use crate::slot::{BundleRelease, ParentContext, SyncSlotBatcher, SyncSlotBlock};
     use crate::test_engine::{EngineCall, MockEngine, MockStatus};
     use tokio::sync::oneshot;
 
@@ -795,8 +795,8 @@ mod tests {
     }
 
     #[async_trait]
-    impl SyncSlotComposer for RecordingComposer {
-        async fn compose_sync_slot(
+    impl SyncSlotBatcher for RecordingComposer {
+        async fn prepare_sync_slot(
             &self,
             _rollup_id: u64,
             parent: ParentContext,

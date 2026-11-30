@@ -23,7 +23,7 @@ use eez_composer::{Batcher, HeldPool, RollupConfig, RollupState};
 use eez_deriver::Deriver;
 use eez_driver::{
     BlockCommitterHandle, DEFAULT_MAX_SPECULATIVE_DEPTH, EthAttributesBuilder, RollupTiming,
-    Sequencer, SharedClock, SyncSlotComposerHandle, SystemClock, spawn_l1_anchored,
+    Sequencer, SharedClock, SyncSlotBatcherHandle, SystemClock, spawn_l1_anchored,
 };
 use eez_engine::EezEngineTypes;
 use eez_l1::{
@@ -845,7 +845,7 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
             timing,
             Arc::clone(&clock),
         )?;
-        let sync_slot_handle: SyncSlotComposerHandle = Arc::new(batcher.clone());
+        let sync_slot_handle: SyncSlotBatcherHandle = Arc::new(batcher.clone());
 
         let schedule_rx = spawn_l1_anchored(
             L1HeadStream::from_watcher(&l1_watcher),
