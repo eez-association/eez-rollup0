@@ -29,6 +29,7 @@
 pub const BUILDER_EXTRA_DATA: &[u8] = &[];
 pub const BUILDER_GAS_LIMIT: u64 = 30_000_000;
 
+pub mod block_builder;
 pub mod block_committer;
 pub mod error;
 pub mod sequencer;
@@ -39,6 +40,8 @@ mod test_engine;
 pub mod witness;
 
 #[doc(inline)]
+pub use block_builder::EthAttributesBuilder;
+#[doc(inline)]
 pub use block_committer::{BlockCommitterHandle, CommitOutcome, DeriveOutcome, ForkchoiceOutcome};
 #[doc(inline)]
 pub use eez_timing::{
@@ -48,7 +51,7 @@ pub use eez_timing::{
 #[doc(inline)]
 pub use error::{DriverError, DriverResult};
 #[doc(inline)]
-pub use sequencer::{DEFAULT_MAX_SPECULATIVE_DEPTH, EthAttributesBuilder, Sequencer};
+pub use sequencer::{DEFAULT_MAX_SPECULATIVE_DEPTH, Sequencer};
 #[doc(inline)]
 pub use slot::{
     BundleRelease, ParentContext, SyncSlotBatcher, SyncSlotBatcherHandle, SyncSlotBlock,
