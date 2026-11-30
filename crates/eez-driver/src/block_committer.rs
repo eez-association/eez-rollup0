@@ -898,7 +898,6 @@ fn classify_advance_head_response(res: &ForkchoiceUpdated) -> DriverResult<Forkc
 mod tests {
     use super::*;
     use alloy_consensus::Header;
-    use alloy_rpc_types_engine::PayloadId;
     use reth_engine_primitives::BeaconEngineMessage;
     use reth_ethereum_engine_primitives::EthEngineTypes;
     use reth_ethereum_primitives::BlockBody;
@@ -1022,33 +1021,6 @@ mod tests {
                 "{result:?}"
             );
         }
-        assert_eq!(committer.last_header().hash(), genesis.hash());
-        assert!(fed(&mut witness).is_empty());
-    }
-
-    #[tokio::test]
-    async fn build_returns_a_block_without_moving_the_head() {
-        let genesis = test_engine::genesis();
-        let (engine, committer, mut witness) = fed_committer(&genesis);
-
-        let built = committer
-            .build(genesis.hash(), test_engine::attrs(1_002))
-            .await
-            .unwrap();
-        assert_eq!(built.header.parent_hash, genesis.hash());
-        assert_eq!(built.payload.block_hash(), built.header.hash());
-        assert_eq!(
-            engine.calls(),
-            vec![
-                EngineCall::Fcu {
-                    head: genesis.hash(),
-                    with_attrs: true
-                },
-                EngineCall::Resolve {
-                    id: PayloadId::new(1_u64.to_be_bytes())
-                },
-            ]
-        );
         assert_eq!(committer.last_header().hash(), genesis.hash());
         assert!(fed(&mut witness).is_empty());
     }

@@ -4,6 +4,8 @@
 //! attributes starts a payload job on the FCU head; resolving the job
 //! returns an empty child of that head with the attributes' timestamp.
 //! Every call answers VALID unless a status was queued for it.
+//! [`MockEngine::hold_next_resolve`] keeps one build in flight until a test
+//! releases it.
 
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
@@ -48,6 +50,9 @@ struct State {
     headers: HashMap<B256, Header>,
     /// Started payload jobs: parent hash and attributes.
     jobs: HashMap<PayloadId, (B256, EthPayloadAttributes)>,
+    /// Holds the next resolved payload: fires the first sender once the
+    /// payload is awaited, and yields it when the receiver fires.
+    held_resolve: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     next_job: u64,
     fcu_statuses: VecDeque<MockStatus>,
     new_payload_statuses: VecDeque<MockStatus>,
@@ -110,6 +115,15 @@ impl MockEngine {
         self.lock().log.clone()
     }
 
+    /// Holds the next resolved payload until the returned sender fires. The
+    /// returned receiver fires once the payload is awaited.
+    pub(crate) fn hold_next_resolve(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached_tx, reached_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        self.lock().held_resolve = Some((reached_tx, release_rx));
+        (reached_rx, release_tx)
+    }
+
     /// Logs a bundle release in call order.
     pub(crate) fn note_release(&self, hash: B256) {
         self.lock().log.push(EngineCall::BundleReleased { hash });
@@ -158,8 +172,15 @@ impl MockEngine {
         while let Some(command) = rx.recv().await {
             match command {
                 PayloadServiceCommand::Resolve(id, _kind, tx) => {
+                    let held = self.lock().held_resolve.take();
                     let built = self.on_resolve(id).map(|payload| {
-                        let future: PayloadFuture = Box::pin(async move { Ok(payload) });
+                        let future: PayloadFuture = Box::pin(async move {
+                            if let Some((reached, release)) = held {
+                                let _ = reached.send(());
+                                let _ = release.await;
+                            }
+                            Ok(payload)
+                        });
                         future
                     });
                     let _ = tx.send(built);

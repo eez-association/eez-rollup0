@@ -616,6 +616,7 @@ mod tests {
     use std::sync::Mutex;
 
     use alloy_primitives::B256;
+    use alloy_rpc_types_engine::{ExecutionData, PayloadId};
     use async_trait::async_trait;
     use eez_l1::{BatchRecord, L1CanonicalHead, scan::PostId};
     use eez_timing::TokioClock;
@@ -740,6 +741,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// An empty child of `parent` that differs from any block the engine
+    /// builds on it, as the Deriver would commit.
+    fn derived_child(parent: &SealedHeader) -> (SealedHeader, ExecutionData) {
+        let header = SealedHeader::seal_slow(Header {
+            parent_hash: parent.hash(),
+            number: parent.number + 1,
+            timestamp: parent.timestamp + 2,
+            gas_limit: parent.gas_limit,
+            extra_data: vec![1].into(),
+            ..Default::default()
+        });
+        let block = reth_primitives_traits::SealedBlock::<reth_ethereum_primitives::Block>::from_sealed_parts(
+            header.clone(),
+            Default::default(),
+        );
+        let payload = <EthEngineTypes as PayloadTypes>::block_to_payload(block, None);
+        (header, payload)
     }
 
     struct Fixture {
@@ -988,5 +1008,68 @@ mod tests {
         assert!(matches!(err, DriverError::InvalidPayload(_)), "{err}");
         assert_eq!(f.composer.released().await, Ok(None));
         assert_eq!(f.head(), 5);
+    }
+
+    /// The Deriver moves the head while a Live block is being built. The
+    /// build holds no lock, so the Deriver is not held up by it, and the
+    /// built block, now on a stale parent, is neither imported nor adopted.
+    #[tokio::test(start_paused = true)]
+    async fn head_moved_after_the_build_refuses_the_block() {
+        let mut f = Fixture::new(
+            TRIGGER_MS,
+            DEFAULT_MAX_SPECULATIVE_DEPTH,
+            L1CanonicalHead::default(),
+        );
+        let committer = f.sequencer.committer.clone();
+        let genesis = committer.last_header();
+        let (derived, payload) = derived_child(&genesis);
+        let (reached, release) = f.engine.hold_next_resolve();
+
+        let deriver = async {
+            // The build waits on its payload, inside the committer actor.
+            reached.await.unwrap();
+            // The Deriver takes the lock at once. Its command queues behind
+            // the build and is served once the build ends.
+            let _guard = committer.begin_reconcile().await;
+            let (outcome, ()) = tokio::join!(
+                biased;
+                committer.commit_derived(payload, derived.clone(), false),
+                async { release.send(()).unwrap() },
+            );
+            outcome
+        };
+        let tick = Box::pin(f.sequencer.advance(SlotEvent::LiveTick {
+            sync_slot_block_height: SYNC_HEIGHT,
+        }));
+        let (ticked, derive) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(tick, deriver)
+        })
+        .await
+        .expect("the Deriver waited for the build to finish");
+        // The stale parent is a benign skip.
+        ticked.unwrap();
+        derive.unwrap();
+
+        assert_eq!(committer.last_header().hash(), derived.hash());
+        assert_eq!(
+            f.engine.calls(),
+            [
+                EngineCall::Fcu {
+                    head: genesis.hash(),
+                    with_attrs: true
+                },
+                EngineCall::Resolve {
+                    id: PayloadId::new(1_u64.to_be_bytes())
+                },
+                EngineCall::NewPayload {
+                    hash: derived.hash()
+                },
+                EngineCall::Fcu {
+                    head: derived.hash(),
+                    with_attrs: false
+                },
+            ],
+            "the built block is neither imported nor adopted"
+        );
     }
 }
