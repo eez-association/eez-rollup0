@@ -41,6 +41,10 @@ ignore = [
     # keys sign through alloy's k256 0.13, whose scalar add/sub use it. The fix
     # (>= 0.7.6) needs k256/p256 0.14, which alloy and revm don't use yet.
     "RUSTSEC-2026-0387",
+    # curve25519-dalek AVX-512 scalar-mul bug. 5.x is on the fixed 5.1.0;
+    # 4.1.3 (via libp2p-noise's snow) has no 4.x fix and only uses AVX-512
+    # when built on nightly, and we build on stable.
+    "RUSTSEC-2026-0620",
 ]
 
 [bans]
