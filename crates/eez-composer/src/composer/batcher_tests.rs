@@ -125,6 +125,15 @@ struct Fixture {
 impl Fixture {
     /// A batcher whose L1 RPC answers `signs` postBatch signings.
     fn new(rich: Option<RichAnswer>, signs: usize) -> Self {
+        Self::posting(rich, signs, None)
+    }
+
+    /// As [`Self::new`], posting blobs under `blob_posting`.
+    fn posting(
+        rich: Option<RichAnswer>,
+        signs: usize,
+        blob_posting: Option<crate::BlobPostingConfig>,
+    ) -> Self {
         let parent = SealedHeader::seal_slow(Header {
             number: 0,
             timestamp: SLOT_TIMESTAMP - 1,
@@ -142,6 +151,11 @@ impl Fixture {
         .unwrap();
         let rpc = Asserter::new();
         for _ in 0..signs {
+            if blob_posting.is_some() {
+                // The slot's fee gate, then the sidecar, read the blob base fee.
+                rpc.push_success(&U64::from(1));
+                rpc.push_success(&U64::from(1));
+            }
             rpc.push_success(&U64::from(7));
             rpc.push_success(&alloy_rpc_types_eth::Block::<
                 alloy_rpc_types_eth::Transaction,
@@ -211,7 +225,7 @@ impl Fixture {
                 l1_chain_id: 1,
                 l1_post_batch_priority_fee: 1,
                 eez_registry: Address::repeat_byte(0xee),
-                blob_posting: None,
+                blob_posting,
             },
             Arc::clone(&composer) as Arc<dyn Composer>,
             committer,
@@ -493,4 +507,69 @@ async fn a_rejection_naming_a_held_tx_prepares_the_recomposed_block() {
     assert_eq!(outcomes[1], CandidateOutcome::Staged { batch_id });
     assert_eq!(fixture.proofs(), 2, "the rejected and the recomposed block");
     assert_eq!(block.header.hash(), recomposed_hash);
+}
+
+/// With nothing composed, the blob budget and the minimal post read the
+/// committed range once between them; a parent that has left the canonical
+/// chain is read afresh.
+#[tokio::test]
+async fn an_empty_slot_reads_its_committed_range_once() {
+    let fixture = Fixture::posting(
+        None,
+        1,
+        Some(crate::BlobPostingConfig {
+            chain_spec: Arc::new(ChainSpecBuilder::mainnet().cancun_activated().build()),
+            max_fee_per_blob_gas: 1_000_000_000,
+        }),
+    );
+    let committed = SealedHeader::seal_slow(Header {
+        number: 1,
+        parent_hash: fixture.parent.hash(),
+        ..fixture.parent.header().clone()
+    });
+    fixture.l2.add_block(
+        committed.hash(),
+        reth_ethereum_primitives::Block::new(committed.header().clone(), Default::default()),
+    );
+    fixture.reply(Ok(SyncDrain {
+        drained: 0,
+        block: None,
+    }));
+    let rollup = &fixture.batcher.inner.rollups[&1];
+    let reads = || rollup.committed_da.reads.load(Ordering::SeqCst);
+
+    let block = fixture
+        .batcher
+        .prepare_sync_slot(
+            1,
+            ParentContext {
+                header: committed.clone(),
+            },
+            SLOT_TIMESTAMP,
+            Some(L1_TARGET),
+            SyncSlotMode::Steady,
+        )
+        .await
+        .unwrap();
+    assert!(block.release.is_some(), "the minimal postBatch is staged");
+    assert_eq!(reads(), 1, "the budget and the post read the block once");
+
+    // Another block becomes canonical at the parent's height.
+    let other = SealedHeader::seal_slow(Header {
+        extra_data: Bytes::from_static(b"other"),
+        ..committed.header().clone()
+    });
+    let mut headers = fixture.l2.headers.lock();
+    headers.remove(&committed.hash());
+    headers.insert(other.hash(), other.header().clone());
+    drop(headers);
+    fixture
+        .batcher
+        .committed_da_blocks(rollup, &committed, 1)
+        .unwrap();
+    assert_eq!(
+        reads(),
+        2,
+        "a parent off the canonical chain is read afresh"
+    );
 }

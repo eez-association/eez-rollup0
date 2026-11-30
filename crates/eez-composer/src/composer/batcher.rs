@@ -1144,6 +1144,11 @@ where
             // promoting FCU fires on the next commit, so the parent is in
             // reth's tree but not yet canonical-head. Deeper ancestors
             // are already canonical, so `Any` finds them too.
+            #[cfg(test)]
+            rollup
+                .committed_da
+                .reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let block = rollup
                 .l2_provider
                 .find_block_by_hash(cursor_hash, BlockSource::Any)

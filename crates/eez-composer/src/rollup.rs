@@ -178,6 +178,9 @@ pub struct RollupState<L2> {
 #[derive(Debug, Default)]
 pub struct CommittedDa {
     pub(crate) last: Mutex<Option<CommittedRange>>,
+    /// Blocks read from the L2 provider for the range.
+    #[cfg(test)]
+    pub(crate) reads: std::sync::atomic::AtomicUsize,
 }
 
 /// Committed blocks `from` up to the block hashed `parent`.

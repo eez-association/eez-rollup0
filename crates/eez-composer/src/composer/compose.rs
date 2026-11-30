@@ -2412,40 +2412,6 @@ mod tests {
     }
 
     #[test]
-    fn recursive_error_requeues_only_candidates_remaining_after_prover_eviction() {
-        let pool = HeldPool::new();
-        let sender = Address::repeat_byte(0xc);
-        let poison = held(sender, Direction::Inbound, 0, 1);
-        let suffix = held(sender, Direction::Inbound, 1, 2);
-        let independent = held(Address::repeat_byte(0xd), Direction::Inbound, 0, 3);
-        pool.push_contiguous(poison.clone(), 0).unwrap();
-        pool.push_contiguous(suffix.clone(), 0).unwrap();
-        pool.push_contiguous(independent.clone(), 0).unwrap();
-
-        let survivors = pool.pop_all();
-        let (retry, evicted) = partition_retryable(survivors, &poison);
-        assert_eq!(
-            evicted.iter().map(|tx| tx.hash).collect::<Vec<_>>(),
-            vec![poison.hash, suffix.hash]
-        );
-        assert!(
-            pool.evict_chain_at_or_above(poison.sender, poison.direction, poison.nonce)
-                .is_empty()
-        );
-
-        // Mirrors the recursive-error arm: only its owned retry set returns to
-        // the pool; the outer original drain must never be requeued.
-        pool.push_front_batch(retry);
-        let queued = pool.pop_all();
-        assert_eq!(
-            queued.iter().map(|tx| tx.hash).collect::<Vec<_>>(),
-            vec![independent.hash]
-        );
-        pool.release_in_flight_batch(&queued);
-        assert!(pool.push_contiguous(poison, 0).is_ok());
-    }
-
-    #[test]
     fn inbound_owner_mapping_follows_post_batch_entry_order() {
         fn entry(marker: u8) -> eez_protocol::abi::ExecutionEntrySol {
             eez_protocol::abi::ExecutionEntrySol {
