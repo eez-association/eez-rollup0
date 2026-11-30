@@ -303,7 +303,7 @@ impl SessionRuntime {
                     let is_rewind = matches!(message.kind, Some(client_frame::Kind::Rewind(_)));
                     let response = self.handle_frame(&mut bound_session, message).await;
                     let rewound = is_rewind && response.is_ok();
-                    allow_early_work = opens_window && response.is_ok();
+                    allow_early_work = (opens_window || is_rewind) && response.is_ok();
                     let should_close = matches!(response, Ok((_, true)));
                     let frame = match response {
                         Ok((frame, _)) => frame,
@@ -2575,9 +2575,17 @@ mod tests {
                 .await
                 .unwrap();
         }
+        requests
+            .send(ClientFrame {
+                request_id: 6,
+                kind: Some(client_frame::Kind::Block(block())),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
         drop(requests);
         let mut validated = Vec::new();
-        let mut rejected_rewind = false;
+        let mut rejections = Vec::new();
         while let Some(response) = timeout(Duration::from_secs(1), responses.message())
             .await
             .unwrap()
@@ -2586,14 +2594,18 @@ mod tests {
             match response.kind {
                 Some(server_frame::Kind::Validated(_)) => validated.push(response.request_id),
                 Some(server_frame::Kind::Rejected(rejected)) => {
-                    assert_eq!(response.request_id, 5);
-                    assert_eq!(rejected.code, i32::from(tonic::Code::FailedPrecondition));
-                    rejected_rewind = true;
+                    rejections.push((response.request_id, tonic::Code::from_i32(rejected.code)));
                 }
                 other => panic!("unexpected response: {other:?}"),
             }
         }
-        assert!(rejected_rewind);
+        assert_eq!(
+            rejections,
+            [
+                (5, tonic::Code::FailedPrecondition),
+                (6, tonic::Code::InvalidArgument)
+            ]
+        );
         assert_eq!(validated, [3, 4]);
     }
 
