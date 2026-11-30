@@ -196,6 +196,12 @@ jobs:
           cp target/ci-e2e/examples/genesis_state_root artifacts/e2e-build/eez-genesis-state-root
           cp target/ci-e2e/examples/genesis_block_hash artifacts/e2e-build/eez-genesis-block-hash
           strip artifacts/e2e-build/eez-composer artifacts/e2e-build/eez-follower artifacts/e2e-build/eez-proof-signer artifacts/e2e-build/eez-prover-stateful artifacts/e2e-build/eez-genesis-state-root artifacts/e2e-build/eez-genesis-block-hash || true
+      - name: Build the signer from before early-window support
+        run: |
+          CARGO_INCREMENTAL=0 cargo install --locked --profile ci-e2e --git https://github.com/eez-association/provers \
+            --rev a1516ec0e19c0a88cbe8d428c1bf7cd84f349ffd --bin eez-proof-signer \
+            --target-dir "$GITHUB_WORKSPACE/target" --root "$RUNNER_TEMP/previous-signer" eez-prover-stateless
+          install -s "$RUNNER_TEMP/previous-signer/bin/eez-proof-signer" artifacts/e2e-build/eez-proof-signer-previous
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: e2e-build
@@ -243,6 +249,13 @@ jobs:
           echo "$GITHUB_WORKSPACE/artifacts/e2e-build" >> "$GITHUB_PATH"
       - name: Verify generated EEZL2 genesis artifacts
         run: scripts/update-eezl2-genesis.sh --check
+      - name: Prove with the previous signer
+        env:
+          EEZ_TEST_PROOF_SIGNER_BIN: ${{ github.workspace }}/artifacts/e2e-build/eez-proof-signer-previous
+        run: |
+          chmod +x "$EEZ_TEST_PROOF_SIGNER_BIN"
+          cargo nextest run -P ci --archive-file artifacts/e2e-build/tests.tar.zst --workspace-remap "$GITHUB_WORKSPACE" \
+            -E 'binary(=e2e) & test(=streaming::composer_posts_signed_batch_with_early_window_disabled)' --no-tests=fail
       - name: Integration tests (e2e, serial)
         timeout-minutes: 60
         run: |
