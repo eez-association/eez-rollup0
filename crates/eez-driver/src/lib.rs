@@ -13,8 +13,9 @@
 //! ## Surface (Stage 4)
 //!
 //! - [`slot`] — [`spawn_l1_anchored`] and the Sync-slot batcher hook.
-//! - [`Sequencer`] consumes [`SlotEvent`]s, builds payload attributes,
-//!   drives reth's engine, tracks head.
+//! - [`Sequencer`] consumes [`SlotEvent`]s, asks a [`BlockBuilder`] for each
+//!   Live, Future and plain Sync block, and commits it through the
+//!   [`BlockCommitterHandle`].
 //! - [`RollupTiming`], [`SlotComposition`], [`SlotKind`], [`SlotEvent`] and
 //!   the injected [`Clock`] live in `eez-timing` and are re-exported here.
 //!
@@ -40,9 +41,11 @@ mod test_engine;
 pub mod witness;
 
 #[doc(inline)]
-pub use block_builder::EthAttributesBuilder;
+pub use block_builder::{BlockBuilder, EthAttributesBuilder, LocalBlockBuilder};
 #[doc(inline)]
-pub use block_committer::{BlockCommitterHandle, CommitOutcome, DeriveOutcome, ForkchoiceOutcome};
+pub use block_committer::{
+    BlockCommitterHandle, BuiltBlock, CommitOutcome, DeriveOutcome, ForkchoiceOutcome,
+};
 #[doc(inline)]
 pub use eez_timing::{
     Clock, MAX_BLOCKS_PER_BATCH, MAX_BLOCKS_PER_CATCHUP, RollupTiming, SharedClock,

@@ -1,11 +1,41 @@
 //! The blocks the Sequencer commits without composing them itself.
+//!
+//! The Sequencer asks a [`BlockBuilder`] for every Live, Future and plain Sync
+//! block, then commits the result itself: parent check under the reconcile
+//! lock, import, adopt. [`LocalBlockBuilder`] builds through the shared
+//! committer's `Build` command, on the attributes [`EthAttributesBuilder`]
+//! sets.
 
+use core::fmt;
 use std::sync::Arc;
 
+use alloy_consensus::Header;
 use alloy_primitives::{Address, B256};
+use async_trait::async_trait;
 use reth_chainspec::{EthChainSpec, EthereumHardforks};
 use reth_ethereum_engine_primitives::EthPayloadAttributes;
-use reth_primitives_traits::{AlloyBlockHeader, SealedHeader};
+use reth_payload_primitives::{BuiltPayload, PayloadTypes};
+use reth_primitives_traits::{AlloyBlockHeader, NodePrimitives, SealedHeader};
+
+use crate::block_committer::{BlockCommitterHandle, BuiltBlock};
+use crate::error::DriverResult;
+
+/// Builds the Live, Future and plain Sync blocks the Sequencer commits.
+#[async_trait]
+pub trait BlockBuilder<T: PayloadTypes>: Send + Sync + 'static {
+    /// Builds a child of `parent` at `timestamp`. Imports and adopts nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::StaleParent`](crate::DriverError::StaleParent) when
+    /// `parent` is no longer the head the builder builds on; otherwise any
+    /// build failure.
+    async fn build(
+        &self,
+        parent: SealedHeader<Header>,
+        timestamp: u64,
+    ) -> DriverResult<BuiltBlock<T>>;
+}
 
 /// Builds [`EthPayloadAttributes`] for the next block.
 ///
@@ -72,5 +102,52 @@ where
             slot_number: None,
             target_gas_limit: None,
         }
+    }
+}
+
+/// [`BlockBuilder`] on the shared committer: reth's payload service builds
+/// each block on the committer's head.
+pub struct LocalBlockBuilder<T: PayloadTypes, ChainSpec> {
+    attributes: EthAttributesBuilder<ChainSpec>,
+    committer: BlockCommitterHandle<T>,
+}
+
+impl<T: PayloadTypes, ChainSpec> LocalBlockBuilder<T, ChainSpec> {
+    /// Builds with `attributes` through `committer`.
+    #[must_use]
+    pub const fn new(
+        attributes: EthAttributesBuilder<ChainSpec>,
+        committer: BlockCommitterHandle<T>,
+    ) -> Self {
+        Self {
+            attributes,
+            committer,
+        }
+    }
+}
+
+impl<T: PayloadTypes, ChainSpec> fmt::Debug for LocalBlockBuilder<T, ChainSpec> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalBlockBuilder")
+            .field("committer", &self.committer)
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl<T, ChainSpec> BlockBuilder<T> for LocalBlockBuilder<T, ChainSpec>
+where
+    T: PayloadTypes<PayloadAttributes = EthPayloadAttributes> + Send + Sync + 'static,
+    <T::BuiltPayload as BuiltPayload>::Primitives:
+        NodePrimitives<BlockHeader = Header> + Send + Sync + 'static,
+    ChainSpec: EthChainSpec<Header = Header> + EthereumHardforks + Send + Sync + 'static,
+{
+    async fn build(
+        &self,
+        parent: SealedHeader<Header>,
+        timestamp: u64,
+    ) -> DriverResult<BuiltBlock<T>> {
+        let attrs = self.attributes.build(&parent, timestamp);
+        self.committer.build(parent.hash(), attrs).await
     }
 }
