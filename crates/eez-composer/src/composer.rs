@@ -1,4 +1,4 @@
-//! [`Composer`]: the umbrella that owns each rollup's cross-chain
+//! [`Batcher`]: the umbrella that owns each rollup's cross-chain
 //! produce → prove → submit path.
 //!
 //! Two entry points:
@@ -10,7 +10,7 @@
 //!   outbound survivors execute in the L2 Sync block and are carried in DA. A
 //!   background observer records the settlement verdict for later slot-context
 //!   recovery (see [`crate::optimistic`]).
-//! - [`Composer::run`] — follows the shared `L1Watcher` event stream,
+//! - [`Batcher::run`] — follows the shared `L1Watcher` event stream,
 //!   logging confirmed vs external `BatchPosted` for this rollup. The
 //!   L1-confirmed cursor + batch index are advanced by the Deriver (sole
 //!   writer of [`L1CanonicalHead`](eez_l1::L1CanonicalHead)).
@@ -138,9 +138,9 @@ impl std::fmt::Debug for CrossChainWiring {
     }
 }
 
-/// Composer umbrella. Cheaply [`Clone`]able (`Arc<Inner>`).
+/// Batcher umbrella. Cheaply [`Clone`]able (`Arc<Inner>`).
 #[derive(Clone)]
-pub struct Composer<L2: BlockReader> {
+pub struct Batcher<L2: BlockReader> {
     inner: Arc<Inner<L2>>,
 }
 
@@ -188,9 +188,9 @@ struct Inner<L2: BlockReader> {
     clock: SharedClock,
 }
 
-impl<L2: BlockReader> std::fmt::Debug for Composer<L2> {
+impl<L2: BlockReader> std::fmt::Debug for Batcher<L2> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Composer")
+        f.debug_struct("Batcher")
             .field("rollup_ids", &self.inner.rollups.keys().collect::<Vec<_>>())
             .field("quorum", &self.inner.quorum)
             .field("submitter", &self.inner.submitter)
@@ -198,7 +198,7 @@ impl<L2: BlockReader> std::fmt::Debug for Composer<L2> {
     }
 }
 
-impl<L2> Composer<L2>
+impl<L2> Batcher<L2>
 where
     L2: BlockReader<Header = alloy_consensus::Header> + Send + Sync + 'static,
     <L2 as TransactionsProvider>::Transaction: Encodable2718,
@@ -274,7 +274,7 @@ where
 }
 
 #[async_trait]
-impl<L2> SyncSlotComposer for Composer<L2>
+impl<L2> SyncSlotComposer for Batcher<L2>
 where
     L2: BlockReader<Header = alloy_consensus::Header>
         + StateProviderFactory

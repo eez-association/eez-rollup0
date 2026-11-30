@@ -16,7 +16,7 @@ use tracing::{Level, event};
 use super::nonces::{
     inbound_source_nonces_for_drain, outbound_source_nonces_for_drain, partition_stale,
 };
-use super::{Composer, Inner};
+use super::{Batcher, Inner};
 use crate::disposition::{BatchDisposition, BatchTx, TxDisposition};
 use crate::in_flight::dispose;
 use crate::ingress::Direction;
@@ -24,7 +24,7 @@ use crate::local::build_sync_block;
 use crate::optimistic::OptimisticallyIncluded;
 use crate::rollup::RollupState;
 
-/// Whether [`Composer::recover_failed_batch`] moved the head, so the caller knows
+/// Whether [`Batcher::recover_failed_batch`] moved the head, so the caller knows
 /// whether its slot still owes a block.
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -317,7 +317,7 @@ where
     }
 }
 
-impl<L2> Composer<L2>
+impl<L2> Batcher<L2>
 where
     L2: BlockReader<Header = alloy_consensus::Header>
         + StateProviderFactory
@@ -814,7 +814,7 @@ async fn pin_mismatch(submitter: &Submitter, block: u64, pin: u64) -> bool {
 /// Background bundle observer — verdict recording ONLY. Marks the ledger
 /// entry Settled or Failed; never mutates chain state. The destructive
 /// Recovery for failed entries runs at the next Sync slot through
-/// `Composer::recover_failed_batch`, serialized with Sequencer commits.
+/// `Batcher::recover_failed_batch`, serialized with Sequencer commits.
 ///
 /// "Settled" requires an `L2ExecutionPerformed` in the inclusion block
 /// whose `newRoot` equals `expected_final_root` (the built Sync block's

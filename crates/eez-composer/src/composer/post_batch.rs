@@ -1,4 +1,4 @@
-//! The steps of `Composer::prepare_post_batch_raw`: batch assembly,
+//! The steps of `Batcher::prepare_post_batch_raw`: batch assembly,
 //! settlement stitching, DA payload, gas projection, blob carriage and
 //! proof attachment. Free functions, so each step reads on its own.
 

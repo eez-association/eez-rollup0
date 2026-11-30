@@ -60,7 +60,7 @@ fn record(l1: u64, l2: u64, tx_hash: B256) -> BatchRecord {
 }
 
 struct Fixture {
-    composer: Composer<MockEthProvider>,
+    batcher: Batcher<MockEthProvider>,
     engine: tokio::task::JoinHandle<()>,
 }
 
@@ -133,7 +133,7 @@ impl Fixture {
             Duration::ZERO,
         )
         .unwrap();
-        let composer = Composer::new(
+        let batcher = Batcher::new(
             HashMap::from([(
                 1,
                 RollupState {
@@ -176,11 +176,11 @@ impl Fixture {
             Arc::new(eez_timing::TokioClock::new()),
         )
         .unwrap();
-        Self { composer, engine }
+        Self { batcher, engine }
     }
 
     fn rollup(&self) -> &RollupState<MockEthProvider> {
-        &self.composer.inner.rollups[&1]
+        &self.batcher.inner.rollups[&1]
     }
 
     fn prepare(
@@ -227,7 +227,7 @@ impl Fixture {
     /// Caller holds begin_reconcile, as the Deriver does; Engine replies are mocked.
     async fn retreat_deriver(&self) {
         assert_eq!(self.rollup().l1_head.retreat_on_l1_reorg(100).unwrap().0, 9);
-        self.composer
+        self.batcher
             .inner
             .committer
             .reorg_to(header(9))
@@ -236,11 +236,11 @@ impl Fixture {
         self.rollup()
             .l2_provider
             .add_account(SENDER, ExtendedAccount::new(0, U256::ZERO));
-        assert_eq!(self.composer.inner.committer.last_header().number(), 9);
+        assert_eq!(self.batcher.inner.committer.last_header().number(), 9);
     }
 
     fn notify_composer(&self) {
-        self.composer.inner.on_l1_event(
+        self.batcher.inner.on_l1_event(
             &Ok(L1Event::Reorg {
                 common_ancestor_number: 100,
                 common_ancestor_hash: record(100, 9, B256::ZERO).post.l1_block_hash,
@@ -301,13 +301,13 @@ async fn deriver_first_retreat(direction: Direction) {
     rpc.push_success(&"0x0"); // Surviving ancestor has not consumed nonce 0.
     let fixture = Fixture::new(ProviderBuilder::default().connect_mocked_client(rpc));
     let (txs, partial) = fixture.prepare(direction, BATCH);
-    let guard = fixture.composer.inner.committer.begin_reconcile().await;
+    let guard = fixture.batcher.inner.committer.begin_reconcile().await;
     fixture.retreat_deriver().await;
     // The stale selection survives the Deriver retreat. Composer has not
     // received its own Reorg notification yet. Start recovery before the
     // Deriver releases its guard, so this also checks the shared lock.
     let recovery = fixture
-        .composer
+        .batcher
         .recover_partial_batch(1, fixture.rollup(), partial);
     tokio::pin!(recovery);
     let completed_during_retreat = futures_util::poll!(&mut recovery).is_ready();
@@ -362,7 +362,7 @@ async fn same_height_replacement_invalidates_pending_nonce_reads() {
     let fixture = Fixture::new(provider);
     let (txs, partial) = fixture.prepare(Direction::Inbound, BATCH);
     let recovery = fixture
-        .composer
+        .batcher
         .recover_partial_batch(1, fixture.rollup(), partial);
     tokio::pin!(recovery);
     let request = tokio::select! {
@@ -376,13 +376,13 @@ async fn same_height_replacement_invalidates_pending_nonce_reads() {
     // Deriver is allowed to finish while the RPC is pending. Composer's own
     // Reorg notification stays delayed until after the stale read returns.
     {
-        let _guard = fixture.composer.inner.committer.begin_reconcile().await;
+        let _guard = fixture.batcher.inner.committer.begin_reconcile().await;
         fixture.retreat_deriver().await;
         // Our batch lands again in a new L1 block. Cursor and L2 head match
         // the old snapshot; only the changed L1 post invalidates the read.
         fixture.rollup().l1_head.append(record(102, 10, BATCH));
         fixture
-            .composer
+            .batcher
             .inner
             .committer
             .reorg_to(header(10))
@@ -404,7 +404,7 @@ async fn composer_first_reorg_invalidates_pending_partial_disposition() {
     let fixture = Fixture::new(provider);
     let (txs, partial) = fixture.prepare(Direction::Inbound, BATCH);
     let recovery = fixture
-        .composer
+        .batcher
         .recover_partial_batch(1, fixture.rollup(), partial);
     tokio::pin!(recovery);
     tokio::select! {
@@ -415,7 +415,7 @@ async fn composer_first_reorg_invalidates_pending_partial_disposition() {
     reply.send(0).unwrap(); // A stale unspent verdict must not charge the restored tx.
     recovery.await;
     {
-        let _guard = fixture.composer.inner.committer.begin_reconcile().await;
+        let _guard = fixture.batcher.inner.committer.begin_reconcile().await;
         fixture.retreat_deriver().await;
     }
     fixture.assert_requeued(&txs);
@@ -445,7 +445,7 @@ async fn lost_race(direction: Direction) {
         .add_account(SENDER, ExtendedAccount::new(0, U256::ZERO));
     // One wrong charge would evict tx0 and both its batched and queued suffixes.
     fixture
-        .composer
+        .batcher
         .recover_partial_batch(1, fixture.rollup(), partial)
         .await;
     fixture.assert_requeued(&txs);
@@ -465,7 +465,7 @@ async fn own_partial_batch_still_charges_the_culprit() {
             .l2_provider
             .add_account(SENDER, ExtendedAccount::new(0, U256::ZERO));
         fixture
-            .composer
+            .batcher
             .recover_partial_batch(1, fixture.rollup(), partial)
             .await;
         assert!(
@@ -501,7 +501,7 @@ async fn a_batch_replaced_at_its_height_is_forgotten() {
         let txs = vec![BatchTx::from(tx)];
         let parent = header(4);
         fixture
-            .composer
+            .batcher
             .begin_batch(1, rollup, 5, batch_id, parent, B256::ZERO, txs);
     }
 
@@ -549,7 +549,7 @@ async fn txs_released_before_finality_return_on_an_l1_reorg() {
         .l2_provider
         .add_account(SENDER, ExtendedAccount::new(1, U256::ZERO));
 
-    let outcome = fixture.composer.reconcile_slot_batches(1, rollup, 12).await;
+    let outcome = fixture.batcher.reconcile_slot_batches(1, rollup, 12).await;
     assert!(outcome.is_none(), "nothing failed");
     assert!(
         !rollup.held_pool.holds(&settled.hash),

@@ -19,7 +19,7 @@ use alloy_primitives::{Address, B256};
 use alloy_provider::Provider as _;
 use alloy_signer_local::PrivateKeySigner;
 use eez_composer::composer::CrossChainWiring;
-use eez_composer::{Composer, HeldPool, RollupConfig, RollupState};
+use eez_composer::{Batcher, HeldPool, RollupConfig, RollupState};
 use eez_deriver::Deriver;
 use eez_driver::{
     BlockCommitterHandle, DEFAULT_MAX_SPECULATIVE_DEPTH, EthAttributesBuilder, RollupTiming,
@@ -630,10 +630,10 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
     // seed and every consumer has subscribed.
     let l1_watcher = L1Watcher::new(l1_watcher_config);
 
-    // Build the Composer and Sequencer around the same binary-owned
+    // Build the Batcher and Sequencer around the same binary-owned
     // BlockCommitter handle. The Deriver receives another clone below, so all
     // engine traffic shares one actor, reconcile lock, and head mirror.
-    let (sequencer, composer, system_tx_cfg) = {
+    let (sequencer, batcher, system_tx_cfg) = {
         let rollup_id = rollup_config.rollup_id;
         let l1_variant = &embedded_l1;
         let rollup_state = RollupState {
@@ -781,7 +781,7 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
         };
 
         // Project the Arc<CrossChainExecCtx> into a SystemTxContext
-        // BEFORE moving it into the Composer. The Deriver picks
+        // BEFORE moving it into the Batcher. The Deriver picks
         // this up further down to STF-reconstruct the same L2
         // system txs the composer produced.
         let deriver_system_tx_cfg = {
@@ -795,7 +795,7 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
         // Remote-prover mode: spawn the commit-time witness capture and back the
         // composer's witness source with its store. Capturing at commit (parent
         // state still fresh) is why this works on a non-archival node. Spawned
-        // before `evm_config` is moved into `Composer::new` below.
+        // before `evm_config` is moved into `Batcher::new` below.
         let witness_source = match witness_capture {
             WitnessCapture::Remote {
                 receiver: rx,
@@ -835,7 +835,7 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
                     as Arc<dyn eez_prover::ProvingWitnessSource>)
             }
         };
-        let composer = Composer::new(
+        let batcher = Batcher::new(
             rollups,
             quorum,
             evm_config,
@@ -845,7 +845,7 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
             timing,
             Arc::clone(&clock),
         )?;
-        let sync_slot_handle: SyncSlotComposerHandle = Arc::new(composer.clone());
+        let sync_slot_handle: SyncSlotComposerHandle = Arc::new(batcher.clone());
 
         let schedule_rx = spawn_l1_anchored(
             L1HeadStream::from_watcher(&l1_watcher),
@@ -864,7 +864,7 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
             depth,
             Arc::clone(&l1_head),
         );
-        (sequencer, composer, deriver_system_tx_cfg)
+        (sequencer, batcher, deriver_system_tx_cfg)
     };
 
     if let Some(cap) = l2_entry_client
@@ -973,7 +973,7 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
     event!(name: "eez.node.composer.spawned", Level::INFO, "spawning eez composer umbrella");
     let composer_events = l1_watcher.subscribe();
     task_executor.spawn_critical_task("eez-composer", async move {
-        composer.run(composer_events).await;
+        batcher.run(composer_events).await;
     });
 
     // Start polling last: every consumer is subscribed and catch-up

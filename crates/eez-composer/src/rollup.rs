@@ -1,4 +1,4 @@
-//! Per-rollup state held by the [`Composer`](crate::Composer) umbrella.
+//! Per-rollup state held by the [`Batcher`](crate::Batcher) umbrella.
 //!
 //! [`RollupConfig`] is the immutable, env-derived knobs for one rollup
 //! (its id and mode flag). [`RollupState`] adds the
@@ -154,7 +154,7 @@ mod tests {
 
 /// Runtime state for one rollup the umbrella manages.
 ///
-/// `Composer<L2>` is generic over the L2 provider type; all entries in
+/// `Batcher<L2>` is generic over the L2 provider type; all entries in
 /// the `HashMap<u64, RollupState<L2>>` share that type today
 /// (single chainspec for all rollups). Stage-N multi-L2 with
 /// heterogeneous chainspecs is a separate refactor.

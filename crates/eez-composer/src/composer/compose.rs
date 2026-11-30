@@ -21,7 +21,7 @@ use super::budget::{
 use super::nonces::{
     inbound_source_nonces_for_drain, outbound_source_nonces_for_drain, partition_stale,
 };
-use super::{Composer, CrossChainWiring};
+use super::{Batcher, CrossChainWiring};
 use crate::disposition::BatchTx;
 use crate::held_pool::HeldTx;
 use crate::in_flight::{
@@ -439,7 +439,7 @@ fn take_l1_cache(
 
 // Helper impl block for the cross-chain compose path. Lives outside
 // the trait impl so we can use generic bounds independently.
-impl<L2> Composer<L2>
+impl<L2> Batcher<L2>
 where
     L2: BlockReader<Header = alloy_consensus::Header>
         + StateProviderFactory
@@ -1374,7 +1374,7 @@ where
 }
 
 /// Execution state and transaction disposition shared by the two drain phases
-/// of [`Composer::compose_cross_chain_batch`].
+/// of [`Batcher::compose_cross_chain_batch`].
 struct CrossChainDrain {
     /// The rollup being drained.
     rollup_id: u64,

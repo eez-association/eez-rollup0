@@ -23,7 +23,7 @@ use super::post_batch::{
     encode_da, postbatch_gas_with_floor,
 };
 use super::recovery::{observe_bundle_outcome, whole_batch};
-use super::{Composer, ComposerConfigError, CrossChainExecCtx};
+use super::{Batcher, ComposerConfigError, CrossChainExecCtx};
 use crate::attestation_quorum::assign_proof_systems;
 use crate::disposition::{BatchTx, TxDisposition};
 use crate::in_flight::dispose;
@@ -176,7 +176,7 @@ pub(super) fn ensure_submission_identity(
     Ok(())
 }
 
-impl<L2> Composer<L2>
+impl<L2> Batcher<L2>
 where
     L2: BlockReader<Header = alloy_consensus::Header>
         + StateProviderFactory
@@ -551,7 +551,7 @@ where
 
     /// Spawn the background bundle-observer task. It owns the submission inputs
     /// and records only the verdict in the optimistic ledger; it holds neither
-    /// the Composer nor the block committer, so chain recovery stays in slot
+    /// the Batcher nor the block committer, so chain recovery stays in slot
     /// context through `recover_failed_batch`. A `staged` bundle is sent only
     /// once its Sync block commits.
     pub(super) fn spawn_bundle_observer(
