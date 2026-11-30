@@ -1,17 +1,336 @@
-//! The composer side's settings: the composer-info addresses, the L1 rollup
-//! id and the cross-chain fronts' ports and upstreams.
+//! The composer side of the composer node: the held pool and the L2 pool's
+//! filter, the cross-chain fronts, the simulation clients, the
+//! [`LocalComposer`] and the [`LocalBlockBuilder`]. It gives the sequencer
+//! side only [`ComposerHandles`]; everything else it shares is the node's
+//! [`Shared`] handles.
 
-use std::{env, str::FromStr};
+use std::{
+    collections::HashMap,
+    env,
+    str::FromStr,
+    sync::{Arc, atomic::AtomicBool},
+};
 
+use alloy_consensus::Header;
+use alloy_eips::Encodable2718;
 use alloy_primitives::Address;
+use eez_composer::composer::CrossChainWiring;
+use eez_composer::{Composer, HeldPool, LocalChainClient, LocalComposer, RollupPool};
+use eez_driver::{BlockBuilder, BlockCommitterHandle, EthAttributesBuilder, LocalBlockBuilder};
+use eez_engine::EezEngineTypes;
+use eez_node_common::HeldTxs;
+use eez_protocol::rollup_id::RollupId;
+use reth_storage_api::{
+    BlockNumReader, BlockReader, HeaderProvider, StateProviderFactory, TransactionsProvider,
+};
+use tracing::{Level, event};
 
-pub(crate) fn optional_address_from_env(name: &str) -> eyre::Result<Option<Address>> {
+use crate::{Shared, composer_rpc, ingress};
+
+/// The L2 pool's filter: it refuses the cross-chain txs `held_pool` holds.
+pub(crate) fn l2_pool_filter(held_pool: &Arc<HeldPool>) -> HeldTxs {
+    let held = Arc::clone(held_pool);
+    HeldTxs(Arc::new(move |hash| held.holds(hash)))
+}
+
+/// What `eez_composerInfo` serves: this composer's contracts and networks.
+pub(crate) fn composer_info(
+    eez_registry: Address,
+    eezl2_address: Address,
+    l1_source_chain_id: u64,
+    l2_chain_id: u64,
+) -> eyre::Result<composer_rpc::ComposerInfo> {
+    Ok(composer_rpc::ComposerInfo::new(
+        composer_rpc::ComposerContracts {
+            registry: eez_registry,
+            rollup_manager: optional_address_from_env("EEZ_ROLLUP_MANAGER_ADDRESS")?,
+            l1_bridge_sender: optional_address_from_env("EEZ_L1_BRIDGE_SENDER")?,
+            l2_predeploy: eezl2_address,
+            l2_bridge_receiver: optional_address_from_env("EEZ_L2_BRIDGE_RECEIVER")?,
+        },
+        composer_rpc::SupportedNetworks {
+            eez_l1: l1_source_chain_id,
+            eez_l2: l2_chain_id,
+        },
+    ))
+}
+
+fn optional_address_from_env(name: &str) -> eyre::Result<Option<Address>> {
     match env::var(name) {
         Ok(value) => Address::from_str(value.trim())
             .map(Some)
             .map_err(|err| eyre::eyre!("{name}: {err}")),
         Err(env::VarError::NotPresent) => Ok(None),
         Err(err) => Err(eyre::eyre!("{name}: {err}")),
+    }
+}
+
+/// What the composer side gives the sequencer side.
+pub(crate) struct ComposerHandles {
+    /// Composes rich Sync blocks and carries out recovery's pool decisions.
+    pub(crate) composer: Arc<dyn Composer>,
+    /// Builds the Live, Future and plain Sync blocks.
+    pub(crate) block_builder: Arc<dyn BlockBuilder<EezEngineTypes>>,
+}
+
+/// The composer side: its simulation clients and its cross-chain fronts,
+/// bound before the sync and L1 waits; [`Self::build`] adds the composer and
+/// the block builder once the committer is up.
+pub(crate) struct ComposerSide {
+    held_pool: Arc<HeldPool>,
+    l1_rollup_id: RollupId,
+    l1_entry_client: Arc<LocalChainClient>,
+    l2_entry_client: Arc<LocalChainClient>,
+    /// Each front's upstream, with the chain id it must serve.
+    xchain_checks: Vec<(u64, alloy_provider::RootProvider)>,
+    /// Submissions are refused until [`Self::open_fronts`].
+    xchain_ready: Arc<AtomicBool>,
+}
+
+impl ComposerSide {
+    /// Opens the L2 entry client and binds the cross-chain fronts.
+    ///
+    /// Bind before the sync and L1 waits, so a restarted node answers
+    /// "starting up" instead of resetting the connection. Submissions are
+    /// refused until catch-up completes and the watcher owns subsequent
+    /// blocks. The upstream chain-id checks run after the L1 readiness gate,
+    /// in [`Self::validate_fronts`].
+    ///
+    /// # Errors
+    ///
+    /// A front's port or upstream URL is missing or malformed.
+    pub(crate) fn bind<P>(
+        shared: &Shared<P>,
+        held_pool: Arc<HeldPool>,
+        l1_rollup_id: RollupId,
+        l1_entry_client: Arc<LocalChainClient>,
+        front_composer_info: Arc<serde_json::Value>,
+    ) -> eyre::Result<Self>
+    where
+        P: StateProviderFactory
+            + HeaderProvider<Header = Header>
+            + BlockNumReader
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+    {
+        // L2 ENTRY client (follower's provider/dialect, but
+        // Role::Entry) — the follower client errors `Unavailable` for
+        // the outbound source-sim `simulate_and_resolve_recorded_for`.
+        let l2_entry_client = LocalChainClient::new_entry(
+            shared.provider.clone(),
+            shared.evm_config.clone(),
+            RollupId(shared.rollup_config.rollup_id),
+            shared.eezl2_address,
+            eez_protocol::ChainDialect::EvmL2Style,
+        );
+
+        let l2_source_chain_id = shared.chain_spec.chain().id();
+        let xchain_ready = Arc::new(AtomicBool::new(false));
+        let mut xchain_checks = Vec::new();
+        for spec in xchain_front_specs(shared.l1_source_chain_id, l2_source_chain_id) {
+            let (port, url, parsed) = read_xchain_front_config(spec.port_env, spec.url_env)?;
+            let validation_provider = alloy_provider::RootProvider::new_http(parsed);
+            xchain_checks.push((spec.expected_source_chain_id, validation_provider.clone()));
+            let pool = Arc::clone(&held_pool);
+            let ready = Arc::clone(&xchain_ready);
+            let cap_source = match spec.direction {
+                eez_composer::Direction::Inbound => Arc::clone(&l1_entry_client),
+                eez_composer::Direction::Outbound => Arc::clone(&l2_entry_client),
+            };
+            let tx_gas_limit_cap: ingress::TxGasLimitCapResolver =
+                Arc::new(move || cap_source.current_declared_tx_gas_limit_cap());
+            let front_info = Arc::clone(&front_composer_info);
+            shared
+                .task_executor
+                .spawn_critical_task(spec.task, async move {
+                    ingress::run_cross_chain_front(
+                        port,
+                        url,
+                        spec.direction,
+                        pool,
+                        validation_provider,
+                        spec.expected_source_chain_id,
+                        tx_gas_limit_cap,
+                        ready,
+                        front_info,
+                    )
+                    .await
+                    .unwrap_or_else(|e| panic!("configured cross-chain front exited: {e:#}"));
+                });
+        }
+
+        Ok(Self {
+            held_pool,
+            l1_rollup_id,
+            l1_entry_client,
+            l2_entry_client,
+            xchain_checks,
+            xchain_ready,
+        })
+    }
+
+    /// Builds the [`LocalComposer`] over the held pool and the embedded L1,
+    /// and the [`LocalBlockBuilder`] on `block_committer`.
+    ///
+    /// # Errors
+    ///
+    /// `EEZ_ROLLUP_ID` collides with `EEZ_L1_ROLLUP_ID`, or the L2 system
+    /// transaction gas limit exceeds the active transaction gas limit cap.
+    pub(crate) fn build<P>(
+        &self,
+        shared: &Shared<P>,
+        block_committer: &BlockCommitterHandle<EezEngineTypes>,
+    ) -> eyre::Result<ComposerHandles>
+    where
+        P: BlockReader<Header = Header>
+            + StateProviderFactory
+            + HeaderProvider<Header = Header>
+            + BlockNumReader
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+        <P as TransactionsProvider>::Transaction: Encodable2718,
+    {
+        let rollup_id = shared.rollup_config.rollup_id;
+        let l1_rollup_id = self.l1_rollup_id;
+        let l2_rollup_id_typed = RollupId(rollup_id);
+        let eez_registry = shared.eez_registry;
+        let eezl2_address = shared.eezl2_address;
+
+        let rollup_pool = RollupPool {
+            config: shared.rollup_config.clone(),
+            l2_provider: Arc::new(shared.provider.clone()),
+            held_pool: Arc::clone(&self.held_pool),
+            in_flight: Arc::new(eez_composer::InFlightBatches::new()),
+        };
+        let mut pools = HashMap::with_capacity(1);
+        pools.insert(rollup_id, rollup_pool);
+
+        // Build the cross-chain composer over the mandatory embedded L1.
+        use eez_protocol::{ProxyLookupConfig, TargetConfig};
+
+        let entry_client_view: Arc<dyn eez_protocol::executor::ChainClient + Send + Sync> =
+            self.l1_entry_client.clone();
+
+        // L2 follower — EvmL2Style. Its dispatch contract is the
+        // `EEZL2` predeploy, whose inherited `authorizedProxies`
+        // mapping occupies slot 0.
+        let l2_follower = LocalChainClient::new_follower(
+            shared.provider.clone(),
+            shared.evm_config.clone(),
+            l2_rollup_id_typed,
+            eezl2_address,
+            eez_protocol::ChainDialect::EvmL2Style,
+        );
+        let l2_follower_view: std::sync::Arc<
+            dyn eez_protocol::executor::ChainClient + Send + Sync,
+        > = l2_follower;
+
+        let entry_cfg = TargetConfig {
+            proxy_lookup: ProxyLookupConfig {
+                contract_address: eez_registry,
+                authorized_proxies_slot: eez_protocol::ChainDialect::EvmL1Style.proxy_lookup_slot(),
+            },
+            dialect: eez_protocol::ChainDialect::EvmL1Style,
+        };
+        let l2_follower_cfg = TargetConfig {
+            proxy_lookup: ProxyLookupConfig {
+                contract_address: eezl2_address,
+                authorized_proxies_slot: eez_protocol::ChainDialect::EvmL2Style.proxy_lookup_slot(),
+            },
+            dialect: eez_protocol::ChainDialect::EvmL2Style,
+        };
+
+        let mut wired_rollups = std::collections::HashMap::new();
+        wired_rollups.insert(l1_rollup_id, (entry_client_view, entry_cfg));
+        // A colliding id would silently overwrite the L1 entry
+        // registration (EEZ_L1_ROLLUP_ID defaults to 0).
+        if wired_rollups
+            .insert(l2_rollup_id_typed, (l2_follower_view, l2_follower_cfg))
+            .is_some()
+        {
+            return Err(eyre::eyre!(
+                "duplicate rollup id {l2_rollup_id_typed}: EEZ_ROLLUP_ID collides \
+                     with EEZ_L1_ROLLUP_ID; the L2 follower registration would \
+                     overwrite the L1 entry"
+            ));
+        }
+        // CrossChainExecCtx: the L2 addresses needed to wrap
+        // EvmComposer's `(load_table, execute)` calldata pairs
+        // into unsigned native L2 system txs at Sync-slot time,
+        // and the L1 RPC for inbound source-chain reads.
+        let exec_ctx = Arc::new(eez_composer::CrossChainExecCtx {
+            eezl2_address,
+            l2_chain_id: shared.chain_spec.chain().id(),
+            l1_provider: shared.l1_provider.clone(),
+            eez_registry,
+        });
+        event!(
+            name: "eez.node.evm_composer.ready",
+            Level::INFO,
+            l1_rollup_id = l1_rollup_id.0,
+            l2_rollup_id = rollup_id,
+            eez_registry = %eez_registry,
+            %eezl2_address,
+            "cross-chain composer constructed (L1 entry + L2 follower)",
+        );
+        let cross_chain = CrossChainWiring {
+            entry_rollup_id: l1_rollup_id,
+            rollups: wired_rollups,
+            exec_ctx,
+            local: eez_composer::LocalComposeClients {
+                l1_entry: Arc::clone(&self.l1_entry_client),
+                l2_entry: Arc::clone(&self.l2_entry_client),
+            },
+        };
+        let composer: Arc<dyn Composer> = Arc::new(LocalComposer::new(
+            pools,
+            shared.evm_config.clone(),
+            cross_chain,
+        ));
+
+        let attributes = EthAttributesBuilder::new(shared.chain_spec.clone())
+            .with_fee_recipient(shared.rollup_config.fee_recipient);
+        let block_builder: Arc<dyn BlockBuilder<EezEngineTypes>> =
+            Arc::new(LocalBlockBuilder::new(attributes, block_committer.clone()));
+
+        if let Some(cap) = self
+            .l2_entry_client
+            .current_declared_tx_gas_limit_cap()
+            .map_err(|error| eyre::eyre!("resolve active L2 declared gas cap: {error}"))?
+            && eez_primitives::SYSTEM_TX_GAS_CAP > cap
+        {
+            return Err(eyre::eyre!(
+                "L2 system transaction gas limit {} exceeds the active transaction gas limit cap {cap}",
+                eez_primitives::SYSTEM_TX_GAS_CAP,
+            ));
+        }
+
+        Ok(ComposerHandles {
+            composer,
+            block_builder,
+        })
+    }
+
+    /// Checks that each front's upstream serves the chain it fronts.
+    ///
+    /// # Errors
+    ///
+    /// An upstream is unreachable or serves another chain.
+    pub(crate) async fn validate_fronts(&self) -> eyre::Result<()> {
+        for (expected_chain_id, provider) in &self.xchain_checks {
+            ingress::validate_cross_chain_front(provider, *expected_chain_id).await?;
+        }
+        Ok(())
+    }
+
+    /// Lets the fronts accept submissions.
+    pub(crate) fn open_fronts(&self) {
+        self.xchain_ready
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -37,15 +356,15 @@ fn parse_l1_rollup_id(raw: Option<&str>) -> eyre::Result<u64> {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct XchainFrontSpec {
-    pub(crate) port_env: &'static str,
-    pub(crate) url_env: &'static str,
-    pub(crate) direction: eez_composer::Direction,
-    pub(crate) task: &'static str,
-    pub(crate) expected_source_chain_id: u64,
+struct XchainFrontSpec {
+    port_env: &'static str,
+    url_env: &'static str,
+    direction: eez_composer::Direction,
+    task: &'static str,
+    expected_source_chain_id: u64,
 }
 
-pub(crate) fn xchain_front_specs(l1_chain_id: u64, l2_chain_id: u64) -> [XchainFrontSpec; 2] {
+fn xchain_front_specs(l1_chain_id: u64, l2_chain_id: u64) -> [XchainFrontSpec; 2] {
     [
         XchainFrontSpec {
             port_env: "EEZ_L1_XCHAIN_PORT",
@@ -64,7 +383,7 @@ pub(crate) fn xchain_front_specs(l1_chain_id: u64, l2_chain_id: u64) -> [XchainF
     ]
 }
 
-pub(crate) fn read_xchain_front_config(
+fn read_xchain_front_config(
     port_env: &str,
     url_env: &str,
 ) -> eyre::Result<(u16, String, reqwest::Url)> {
@@ -99,7 +418,6 @@ fn parse_xchain_front_config(
         .map_err(|err| eyre::eyre!("{url_env}={url_raw:?} malformed: {err}"))?;
     Ok((port, url_raw.to_string(), parsed))
 }
-
 
 #[cfg(test)]
 mod tests {

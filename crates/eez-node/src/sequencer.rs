@@ -1,22 +1,42 @@
-//! The sequencer side's settings and boot steps: the attesters and witness
-//! store it proves with, blob posting, the head signer's key, and the drop of
-//! the unsettled tail at boot.
+//! The sequencer side of the composer node: it decides when a block is due,
+//! commits it, watches L1, batches, proves, posts and recovers. From the
+//! composer side it takes only an `Arc<dyn Composer>` and an
+//! `Arc<dyn BlockBuilder>`; everything else it shares is the node's
+//! [`Shared`] handles.
 
-use std::{env, str::FromStr, sync::Arc, time::Duration};
+use std::{collections::HashMap, env, str::FromStr, sync::Arc, time::Duration};
 
 use alloy_consensus::{BlockHeader as _, Header, transaction::TxHashRef as _};
+use alloy_eips::Encodable2718;
 use alloy_primitives::{Address, B256};
+use alloy_provider::Provider as _;
 use alloy_signer_local::PrivateKeySigner;
-use eez_driver::BlockCommitterHandle;
+use eez_composer::{Batcher, RollupState};
+use eez_deriver::Deriver;
+use eez_driver::{
+    BlockCommitterHandle, DEFAULT_MAX_SPECULATIVE_DEPTH, RollupTiming, Sequencer, SharedClock,
+    SyncSlotBatcherHandle, SystemClock, spawn_l1_anchored,
+};
 use eez_engine::EezEngineTypes;
-use reth_storage_api::{BlockReader, HeaderProvider};
+use eez_l1::{
+    L1CanonicalHead, L1HeadStream, L1Watcher, L1WatcherConfig, Submitter, SubmitterConfig,
+};
+use eez_node_common::SyncMode;
+use reth_network::{NetworkHandle, NetworkPrimitives};
+use reth_storage_api::{
+    BlockReader, HeaderProvider, ReceiptProvider, StateProviderFactory, TransactionsProvider,
+};
 use tokio::sync::mpsc;
 use tracing::{Level, event};
 
-use crate::witness_source;
+use crate::Shared;
+use crate::composer::ComposerHandles;
+use crate::{head_signer, witness_source};
+
+const L1_CHAIN_ID_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Witness-capture resources selected by the mandatory composer prover.
-pub(crate) enum WitnessCapture {
+enum WitnessCapture {
     Remote {
         sender: mpsc::UnboundedSender<B256>,
         receiver: mpsc::UnboundedReceiver<B256>,
@@ -24,13 +44,14 @@ pub(crate) enum WitnessCapture {
     },
 }
 
-pub(crate) struct ComposerProving {
-    pub(crate) quorum: eez_composer::AttestationQuorum,
-    pub(crate) witness_capture: WitnessCapture,
+/// The attesters and the witness capture the sequencer proves with.
+pub(crate) struct Proving {
+    quorum: eez_composer::AttestationQuorum,
+    witness_capture: WitnessCapture,
 }
 
 impl WitnessCapture {
-    pub(crate) fn sender(&self) -> mpsc::UnboundedSender<B256> {
+    fn sender(&self) -> mpsc::UnboundedSender<B256> {
         match self {
             Self::Remote { sender, .. } => sender.clone(),
         }
@@ -185,7 +206,8 @@ fn parse_address(value: &str, name: &str) -> eyre::Result<Address> {
         .map_err(|e| eyre::eyre!("{name}: `{value}` is not an address: {e}"))
 }
 
-pub(crate) fn composer_proving_from_env() -> eyre::Result<ComposerProving> {
+/// The attester set and the opened witness store, from the environment.
+pub(crate) fn proving_from_env() -> eyre::Result<Proving> {
     let quorum = attestation_quorum_from_env()?;
     let (sender, receiver) = mpsc::unbounded_channel::<B256>();
     let witness_db_path =
@@ -197,7 +219,7 @@ pub(crate) fn composer_proving_from_env() -> eyre::Result<ComposerProving> {
         path = %witness_db_path,
         "persistent witness store opened",
     );
-    Ok(ComposerProving {
+    Ok(Proving {
         quorum,
         witness_capture: WitnessCapture::Remote {
             sender,
@@ -208,7 +230,7 @@ pub(crate) fn composer_proving_from_env() -> eyre::Result<ComposerProving> {
 }
 
 /// Blob posting uses the embedded L1 fork schedule.
-pub(crate) fn blob_posting_from_env(
+fn blob_posting_from_env(
     chain_spec: Arc<reth_chainspec::ChainSpec>,
 ) -> eyre::Result<eez_composer::BlobPostingConfig> {
     let max_fee_per_blob_gas = env::var("EEZ_L1_MAX_FEE_PER_BLOB_GAS")
@@ -232,6 +254,398 @@ pub(crate) fn sequencer_key_from_env() -> eyre::Result<Option<PrivateKeySigner>>
             .map_err(|_| eyre::eyre!("EEZ_SEQUENCER_KEY is not a valid private key")),
         Err(env::VarError::NotPresent) => Ok(None),
         Err(_) => Err(eyre::eyre!("EEZ_SEQUENCER_KEY is not valid unicode")),
+    }
+}
+
+/// Reads `EEZ_P2P_*`; a gossiping node must sign the heads it gossips.
+pub(crate) fn p2p_config_from_env(
+    l2_chain_id: u64,
+    rollup_id: u64,
+    signs_heads: bool,
+) -> eyre::Result<Option<eez_p2p::P2pConfig>> {
+    let p2p_config = eez_p2p::P2pConfig::from_env(l2_chain_id, rollup_id)?;
+    if p2p_config.is_some() && !signs_heads {
+        eyre::bail!("EEZ_P2P_LISTEN requires EEZ_SEQUENCER_KEY on a composer");
+    }
+    Ok(p2p_config)
+}
+
+/// What the sequencer side reads from the environment before it is built.
+pub(crate) struct Settings {
+    pub(crate) sequencer_key: Option<PrivateKeySigner>,
+    pub(crate) proving: Proving,
+    pub(crate) blob_da: bool,
+    pub(crate) p2p_config: Option<eez_p2p::P2pConfig>,
+    pub(crate) timing: RollupTiming,
+    pub(crate) submitter_config: SubmitterConfig,
+    pub(crate) l1_watcher_config: L1WatcherConfig,
+}
+
+impl Settings {
+    /// The channel the committer feeds produced block hashes into.
+    pub(crate) fn witness_sender(&self) -> mpsc::UnboundedSender<B256> {
+        self.proving.witness_capture.sender()
+    }
+}
+
+/// The sequencer side, built and waiting to be spawned once boot is done.
+pub(crate) struct SequencerSide<P: BlockReader> {
+    sequencer: Sequencer<EezEngineTypes>,
+    batcher: Batcher<P>,
+    pub(crate) deriver: Deriver<P>,
+    pub(crate) submitter: Submitter,
+    l1_watcher: L1Watcher,
+    pub(crate) l1_head: Arc<L1CanonicalHead>,
+    pub(crate) deploy_block: u64,
+    sequencer_key: Option<PrivateKeySigner>,
+    p2p_config: Option<eez_p2p::P2pConfig>,
+}
+
+impl<P> SequencerSide<P>
+where
+    P: BlockReader<Block = eez_primitives::Block, Header = Header>
+        + HeaderProvider<Header = Header>
+        + StateProviderFactory
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+    <P as TransactionsProvider>::Transaction: Encodable2718,
+    <P as ReceiptProvider>::Receipt: alloy_consensus::TxReceipt<Log = alloy_primitives::Log>,
+{
+    /// Builds the batcher, the driver's Sequencer and the Deriver around the
+    /// shared committer, from the composer side's `handles`. Spawns the
+    /// witness capture and the slot scheduler; everything else starts in
+    /// [`Self::spawn`].
+    ///
+    /// # Errors
+    ///
+    /// A missing or malformed posting env var, an unreachable L1 RPC, or a
+    /// postBatch signer the submitter does not track.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn build(
+        shared: &Shared<P>,
+        block_committer: &BlockCommitterHandle<EezEngineTypes>,
+        handles: ComposerHandles,
+        settings: Settings,
+        l1_chain_spec: Arc<reth_chainspec::ChainSpec>,
+        sync_mode: SyncMode,
+    ) -> eyre::Result<Self> {
+        let Settings {
+            sequencer_key,
+            proving:
+                Proving {
+                    quorum,
+                    witness_capture,
+                },
+            blob_da,
+            p2p_config,
+            timing,
+            submitter_config,
+            l1_watcher_config,
+        } = settings;
+        let ComposerHandles {
+            composer,
+            block_builder,
+        } = handles;
+        let Shared {
+            rollup_config,
+            eez_registry,
+            eezl2_address,
+            l1_source_chain_id,
+            chain_spec,
+            provider,
+            evm_config,
+            l1_provider,
+            task_executor,
+        } = shared;
+        let rollup_id = rollup_config.rollup_id;
+        let l2_genesis_timestamp = chain_spec.genesis().timestamp;
+
+        // Shared L1-confirmed L2 head. The Deriver is its sole writer.
+        let l1_head = Arc::new(L1CanonicalHead::default());
+        // The one wall clock behind every slot-time read.
+        let clock: SharedClock = Arc::new(SystemClock);
+
+        let depth = env::var("EEZ_MAX_SPECULATIVE_DEPTH")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_MAX_SPECULATIVE_DEPTH);
+
+        let deploy_block = submitter_config.reader.deploy_block;
+
+        let submitter = Submitter::new(submitter_config);
+        // Handle only — polling starts after boot catch-up fixes the
+        // seed and every consumer has subscribed.
+        let l1_watcher = L1Watcher::new(l1_watcher_config);
+
+        // Build the Batcher and Sequencer around the same binary-owned
+        // BlockCommitter handle. The Deriver receives another clone below, so all
+        // engine traffic shares one actor, reconcile lock, and head mirror.
+        let rollup_state = RollupState {
+            config: rollup_config.clone(),
+            l2_provider: Arc::new(provider.clone()),
+            l1_head: Arc::clone(&l1_head),
+            optimistic: Arc::new(eez_composer::OptimisticallyIncluded::new()),
+            committed_da: Default::default(),
+        };
+        let mut rollups = HashMap::with_capacity(1);
+        rollups.insert(rollup_id, rollup_state);
+
+        // Submission RPC for postBatch. This can differ from the embedded L1
+        // used for local source simulation (the E2E harness deliberately uses
+        // Anvil here), so derive the signing chain ID from this provider
+        // rather than the embedded chain spec.
+        let l1_submission_chain_id =
+            tokio::time::timeout(L1_CHAIN_ID_READ_TIMEOUT, l1_provider.get_chain_id())
+                .await
+                .map_err(|_| eyre::eyre!("timed out reading chain id from EEZ_L1_RPC_URL"))?
+                .map_err(|e| eyre::eyre!("read chain id from EEZ_L1_RPC_URL: {e}"))?;
+        // Use the fork schedule of the chain receiving the blob transaction.
+        if blob_da {
+            eyre::ensure!(
+                *l1_source_chain_id == l1_submission_chain_id,
+                "blob profile binds L1 chain {} but EEZ_L1_RPC_URL serves chain {l1_submission_chain_id}",
+                l1_source_chain_id,
+            );
+        }
+        let l1_poster_key = env::var("EEZ_L1_POSTER_KEY")
+            .map_err(|_| eyre::eyre!("EEZ_L1_POSTER_KEY required for L1 postBatch signing"))?;
+        let l1_poster_signer =
+            PrivateKeySigner::from_bytes(&B256::from_str(l1_poster_key.trim_start_matches("0x"))?)?;
+        // 10 gwei comfortably exceeds the smoke user_tx's
+        // 2-gwei priority fee, so dev-reth's payload builder
+        // orders postBatch ahead of the user_tx within the
+        // L1 block.
+        let l1_post_batch_priority_fee: u128 = env::var("EEZ_L1_POSTBATCH_PRIORITY_FEE")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(10_000_000_000);
+        // One submission path everywhere: the composer always
+        // routes `[postBatch, user_tx_1, …]` through the shared
+        // Submitter. The Submitter owns the transport decision —
+        // `eth_sendBundle` on relays that support it (rbuilder),
+        // the postBatch alone through the mempool on plain execution RPCs
+        // (dev reth, anvil) detected via JSON-RPC -32601.
+        let posting = eez_composer::L1Posting {
+            l1_provider: l1_provider.clone(),
+            submitter: submitter.clone(),
+            l1_poster_signer,
+            l1_chain_id: l1_submission_chain_id,
+            l1_post_batch_priority_fee,
+            eez_registry: *eez_registry,
+            blob_posting: blob_da
+                .then(|| blob_posting_from_env(l1_chain_spec))
+                .transpose()?,
+        };
+
+        // The Deriver reconstructs the same L2 system txs the composer
+        // produces, from the same addresses (single-source STF).
+        let deriver_system_tx_cfg = eez_protocol::system_tx::SystemTxContext {
+            eezl2_address: *eezl2_address,
+            l2_chain_id: chain_spec.chain().id(),
+            this_rollup_id: rollup_id,
+        };
+        // Remote-prover mode: spawn the commit-time witness capture and back the
+        // batcher's witness source with its store. Capturing at commit (parent
+        // state still fresh) is why this works on a non-archival node.
+        let witness_source = match witness_capture {
+            WitnessCapture::Remote {
+                receiver: rx,
+                store,
+                ..
+            } => {
+                let cap_provider = provider.clone();
+                let cap_evm = evm_config.clone();
+                let ws_provider = provider.clone();
+                let ws_evm = evm_config.clone();
+                let cap_store = Arc::clone(&store);
+                // Purge floor = L1-FINALIZED height (a reorg could un-settle a posted batch).
+                let cap_l1_head = Arc::clone(&l1_head);
+                let cap_finalized_head = Arc::clone(&l1_head);
+                let cap_prevalidation = eez_composer::Prevalidation::new(&quorum);
+                task_executor.spawn_critical_task("eez-witness-capture", async move {
+                    witness_source::run_capture(
+                        rx,
+                        cap_store,
+                        cap_provider,
+                        cap_evm,
+                        cap_prevalidation,
+                        rollup_id,
+                        move || cap_l1_head.cursor(),
+                        move || cap_finalized_head.finalized_l2(),
+                    )
+                    .await;
+                });
+                // Hybrid: read the store, else re-exec on demand the newest block
+                // the async capture hasn't drained yet (state still retained; fast
+                // for near-empty blocks).
+                Some(Arc::new(witness_source::NodeWitnessSource::new(
+                    store,
+                    ws_provider,
+                    ws_evm,
+                ))
+                    as Arc<dyn eez_prover::ProvingWitnessSource>)
+            }
+        };
+        let batcher = Batcher::new(
+            rollups,
+            quorum,
+            evm_config.clone(),
+            posting,
+            Arc::clone(&composer),
+            block_committer.clone(),
+            witness_source,
+            timing,
+            Arc::clone(&clock),
+        )?;
+        let sync_slot_handle: SyncSlotBatcherHandle = Arc::new(batcher.clone());
+
+        let schedule_rx = spawn_l1_anchored(
+            L1HeadStream::from_watcher(&l1_watcher),
+            timing,
+            l2_genesis_timestamp,
+            Arc::clone(&clock),
+        );
+        let sequencer = Sequencer::composer(
+            block_builder,
+            block_committer.clone(),
+            schedule_rx,
+            timing,
+            clock,
+            rollup_id,
+            sync_slot_handle,
+            depth,
+            Arc::clone(&l1_head),
+        );
+
+        // Deriver: drives BlockCommitter from L1Events (follower +
+        // composer). A wired `SystemTxContext` makes it reconstruct the
+        // same L2 system txs the composer produced (single-source STF).
+        let l2_block_time_secs = timing.l2_block_time().as_secs();
+        let deriver = Deriver::new(
+            block_committer.clone(),
+            Arc::new(provider.clone()),
+            submitter.reader(),
+            Arc::clone(chain_spec),
+            l2_block_time_secs,
+            deploy_block,
+            Arc::clone(&l1_head),
+            Some(deriver_system_tx_cfg),
+            sync_mode.deriver_boot(),
+            Some(Arc::new(move |hashes, height| {
+                composer.refuse(rollup_id, hashes, height)
+            })),
+        );
+
+        Ok(Self {
+            sequencer,
+            batcher,
+            deriver,
+            submitter,
+            l1_watcher,
+            l1_head,
+            deploy_block,
+            sequencer_key,
+            p2p_config,
+        })
+    }
+
+    /// Starts the Deriver, the head signer, the Sequencer, the batcher and,
+    /// last, L1 polling from the seed boot settled on.
+    ///
+    /// # Errors
+    ///
+    /// The p2p overlay fails to start, or the system clock is before 1970.
+    pub(crate) fn spawn<N: NetworkPrimitives>(
+        self,
+        shared: &Shared<P>,
+        block_committer: &BlockCommitterHandle<EezEngineTypes>,
+        network: NetworkHandle<N>,
+        (l1_seed_number, l1_seed_hash): (u64, B256),
+    ) -> eyre::Result<()> {
+        let Self {
+            sequencer,
+            batcher,
+            deriver,
+            submitter: _,
+            l1_watcher,
+            l1_head: _,
+            deploy_block: _,
+            sequencer_key,
+            p2p_config,
+        } = self;
+        let task_executor = &shared.task_executor;
+
+        event!(
+            name: "eez.node.deriver.spawned",
+            Level::INFO,
+            mode = "composer",
+            initial_posted_through = deriver.cursor(),
+            "spawning eez deriver",
+        );
+        let deriver_run = deriver.clone();
+        let deriver_events = l1_watcher.subscribe();
+        task_executor.spawn_critical_task("eez-deriver", async move {
+            deriver_run.run(deriver_events).await;
+        });
+
+        // Signing only after boot: a syncing composer would sign stale heads under
+        // the newest version, which followers prefer.
+        if let Some(key) = sequencer_key {
+            let domain = eez_seq_sig::HeadDomain {
+                l2_chain_id: shared.chain_spec.chain().id(),
+                registry: shared.eez_registry,
+                rollup_id: shared.rollup_config.rollup_id,
+            };
+            let head_store = head_signer::SignedHeadStore::default();
+            if let Some(cfg) = p2p_config {
+                let overlay = eez_p2p::Overlay::new(
+                    cfg,
+                    eez_p2p::keypair(&network.secret_key().to_secret_bytes())?,
+                    eez_p2p::Validator::new(domain, key.address()),
+                    eez_node_common::discover(network),
+                )?;
+                task_executor.spawn_critical_task(
+                    "eez-p2p",
+                    overlay.run(Some(head_store.subscribe()), None),
+                );
+            }
+            let now_ms = u64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_millis(),
+            )?;
+            task_executor.spawn_critical_task(
+                "eez-head-signer",
+                head_signer::run_head_signer(
+                    block_committer.subscribe_head(),
+                    shared.provider.clone(),
+                    eez_seq_sig::HeadSigner::new(key, domain, now_ms),
+                    head_store,
+                ),
+            );
+        }
+
+        event!(name: "eez.node.sequencer.spawned", Level::INFO, mode = "composer", "spawning eez sequencer (L1-anchored)");
+        task_executor.spawn_critical_task("eez-sequencer", async move {
+            sequencer.run().await;
+        });
+
+        event!(name: "eez.node.composer.spawned", Level::INFO, "spawning eez composer umbrella");
+        let composer_events = l1_watcher.subscribe();
+        task_executor.spawn_critical_task("eez-composer", async move {
+            batcher.run(composer_events).await;
+        });
+
+        // Start polling last: every consumer is subscribed and catch-up
+        // covered every block up to its seed, so the watcher owns all blocks
+        // strictly after its seed — no startup scan gap.
+        task_executor.spawn_critical_task(
+            "eez-l1-watcher",
+            l1_watcher.polling(l1_seed_number, l1_seed_hash),
+        );
+        Ok(())
     }
 }
 
@@ -274,11 +688,8 @@ where
     Ok(tx_hashes.len())
 }
 
-
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use super::*;
 
     const ATTESTER: &str = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
