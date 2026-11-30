@@ -959,12 +959,22 @@ impl Prover for ProveSvc {
         request: Request<Streaming<ClientFrame>>,
     ) -> Result<Response<Self::ProveStreamStream>, Status> {
         let (sender, receiver) = mpsc::channel(8);
-        self.sessions
-            .active_streams
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
-                (active < MAX_ACTIVE_STREAMS).then_some(active + 1)
-            })
-            .map_err(|_| Status::resource_exhausted("too many active prover streams"))?;
+        let active_streams = &self.sessions.active_streams;
+        let mut active = active_streams.load(Ordering::Acquire);
+        loop {
+            if active >= MAX_ACTIVE_STREAMS {
+                return Err(Status::resource_exhausted("too many active prover streams"));
+            }
+            match active_streams.compare_exchange_weak(
+                active,
+                active + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(current) => active = current,
+            }
+        }
         let runtime = Arc::clone(&self.sessions);
         tokio::spawn(runtime.serve_stream(request.into_inner(), sender));
         Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))

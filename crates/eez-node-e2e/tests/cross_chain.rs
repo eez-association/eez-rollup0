@@ -1217,28 +1217,23 @@ async fn valid_cross_chain_tx_survives_repeated_builder_exclusions() {
     wait_for(SETTLE_TIMEOUT, || async {
         let emitted = w.node.signals_since(cursor)?;
         assert_no_evictions(&emitted);
-        // Match rich post hashes because the relay also drops minimal bundles.
         let mut rich_posts = std::collections::HashSet::new();
-        let mut drains = 0;
-        let mut drops = 0;
+        let mut charged_posts = std::collections::HashSet::new();
         for signal in &emitted {
             match signal.name.as_str() {
-                signals::COMPOSER_SYNC_SLOT_DRAIN if signal.u64("drained_count")? == 1 => {
-                    drains += 1;
-                }
                 signals::COMPOSER_BUNDLE_DISPATCHED => {
                     rich_posts.insert(signal.b256("post_batch_hash")?);
                 }
-                signals::BUNDLE_DROPPED if rich_posts.contains(&signal.b256("tx_hash")?) => {
-                    drops += 1;
+                signals::COMPOSER_EXCLUSION_CHARGED => {
+                    charged_posts.insert(signal.b256("post_batch_hash")?);
                 }
                 _ => {}
             }
         }
-        Ok((drains >= 4 && drops >= 4).then_some(()))
+        Ok((rich_posts.intersection(&charged_posts).count() >= 4).then_some(()))
     })
     .await
-    .expect("four rich bundle drops for the outbound call");
+    .expect("four distinct rich posts charged an exclusion for the outbound call");
 
     w.set_builder_mode(BuilderStubMode::Forward).await.unwrap();
     wait_for(SETTLE_TIMEOUT, || async {

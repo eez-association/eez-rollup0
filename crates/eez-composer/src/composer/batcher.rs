@@ -1760,13 +1760,29 @@ mod tests {
     /// No builder took the bundle, so its failure charges nothing.
     #[tokio::test]
     async fn without_send_bundle_only_the_post_batch_is_sent() {
+        assert_mempool_fallback(false).await;
+    }
+
+    #[tokio::test]
+    async fn mempool_rejection_keeps_the_fallback_uncharged() {
+        assert_mempool_fallback(true).await;
+    }
+
+    async fn assert_mempool_fallback(reject: bool) {
         // No eth_sendBundle; L1 is past block 9 and holds no receipts.
         let sent = Arc::new(std::sync::Mutex::new(Vec::<Bytes>::new()));
         let mut module = jsonrpsee::RpcModule::new(Arc::clone(&sent));
         module
-            .register_method("eth_sendRawTransaction", |params, sent, _| {
+            .register_method("eth_sendRawTransaction", move |params, sent, _| {
                 sent.lock().unwrap().push(params.one().unwrap());
-                Ok::<_, jsonrpsee::types::ErrorObjectOwned>(B256::ZERO)
+                if reject {
+                    return Err(jsonrpsee::types::ErrorObjectOwned::owned(
+                        -32000,
+                        "insufficient funds for gas",
+                        None::<()>,
+                    ));
+                }
+                Ok(B256::ZERO)
             })
             .unwrap();
         module
@@ -1788,6 +1804,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(*sent.lock().unwrap(), bundle[..1]);
+        assert_eq!(outcome.reply, eez_l1::RelayReply::Unsupported);
         assert_eq!(
             bundle_verdict(&outcome, B256::ZERO, false),
             BundleVerdict::Failed {

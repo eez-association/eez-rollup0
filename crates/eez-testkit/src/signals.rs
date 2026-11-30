@@ -49,6 +49,8 @@ pub const COMPOSER_NONCE_BURNED: &str = "eez.composer.recovery.nonce_burned";
 /// The deriver rebuilt only the entries L1 ran.
 pub const DERIVER_PARTIAL_CONSUMPTION: &str = "eez.deriver.reconcile.partial_consumption";
 pub const TX_POISON_EVICTED: &str = "eez.composer.recovery.poison_evicted";
+/// Rollback charged an exclusion to at least one recovered user transaction.
+pub const COMPOSER_EXCLUSION_CHARGED: &str = "eez.composer.recovery.exclusion_charged";
 pub const TX_EXCLUSION_EVICTED: &str = "eez.composer.recovery.exclusion_evicted";
 pub const COMPOSER_RECOVERY_SUBSTITUTED: &str = "eez.composer.recovery.substituted";
 

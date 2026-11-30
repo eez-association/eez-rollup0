@@ -62,7 +62,7 @@ pub enum RelayReply {
     Accepted,
     /// The relay answered with an error.
     Rejected(String),
-    /// No answer arrived, so the relay may have taken the bundle.
+    /// No usable bundle response arrived, so the relay may have taken it.
     Unanswered(String),
 }
 
@@ -428,7 +428,6 @@ impl Inner {
                     );
                 }
                 // No builder took the bundle, so it is never `Accepted`.
-                let mut reply = RelayReply::Unsupported;
                 if let Err(err) = alloy_provider::Provider::send_raw_transaction(
                     &self.build_target_provider(),
                     raw_txs[0].as_ref(),
@@ -436,25 +435,22 @@ impl Inner {
                 .await
                 {
                     // L1 still decides whether the postBatch landed.
-                    let detail = format!("mempool fallback: postBatch send: {err}");
-                    reply = if err.is_error_resp() {
-                        RelayReply::Rejected(detail)
-                    } else {
-                        RelayReply::Unanswered(detail)
-                    };
                     event!(
                         name: "eez.submitter.bundle.not_accepted",
                         Level::WARN,
                         tx_hash = %post_batch_hash,
                         target_block,
-                        relay_reply = ?reply,
+                        error = %err,
                         "mempool did not accept the postBatch; L1 decides its outcome",
                     );
                 }
                 // No bundle API, no timestamp pin: the postBatch can genuinely
                 // land in a later block, so the conservative rule is the only one.
                 let outcome = self.observe(post_batch_hash, target_block, None).await;
-                Ok(SentBundle { reply, outcome })
+                Ok(SentBundle {
+                    reply: RelayReply::Unsupported,
+                    outcome,
+                })
             }
         }
     }
@@ -687,7 +683,13 @@ async fn post_bundle(
     let reply = match reply.error_for_status() {
         Ok(reply) => reply,
         Err(e) => {
-            return PostReply::Relay(RelayReply::Rejected(format!("eth_sendBundle HTTP: {e}")));
+            let detail = format!("eth_sendBundle HTTP: {e}");
+            // A gateway or server error says nothing about the bundle itself.
+            return PostReply::Relay(if e.status().is_some_and(|s| s.is_server_error()) {
+                RelayReply::Unanswered(detail)
+            } else {
+                RelayReply::Rejected(detail)
+            });
         }
     };
     let resp: serde_json::Value = match reply.json().await {
@@ -1031,16 +1033,17 @@ mod tests {
                 relay(Some((200, unsupported))).await,
                 "Unsupported",
             ),
-            ("502", relay(Some((502, ""))).await, "Rejected"),
+            ("400", relay(Some((400, error))).await, "Rejected"),
+            ("502", relay(Some((502, ""))).await, "Unanswered"),
+            ("503", relay(Some((503, error))).await, "Unanswered"),
             ("closed unanswered", relay(None).await, "Unanswered"),
             ("refused", refused, "Unanswered"),
         ] {
             let got = match post_bundle(&http, &url, &["0xaa"], 7, None).await {
                 PostReply::Relay(RelayReply::Accepted) => "Accepted",
-                PostReply::Relay(RelayReply::Unsupported) => "Unsupported",
                 PostReply::Relay(RelayReply::Rejected(_)) => "Rejected",
                 PostReply::Relay(RelayReply::Unanswered(_)) => "Unanswered",
-                PostReply::Unsupported => "Unsupported",
+                PostReply::Relay(RelayReply::Unsupported) | PostReply::Unsupported => "Unsupported",
             };
             assert_eq!(got, want, "{case}");
         }

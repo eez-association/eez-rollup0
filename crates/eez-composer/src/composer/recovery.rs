@@ -804,6 +804,8 @@ where
                 return RecoveryOutcome::HeadUnchanged;
             }
         }
+        let exclusion_charged = failed.charge == AttemptCharge::Excluded
+            && failed.txs.iter().any(|tx| !landed.contains(&tx.hash));
         dispose_recovered_txs(
             rollup_id,
             pool,
@@ -812,6 +814,17 @@ where
             &landed,
             failed.charge,
         );
+        if exclusion_charged {
+            event!(
+                name: "eez.composer.recovery.exclusion_charged",
+                Level::INFO,
+                event_name = "eez.composer.recovery.exclusion_charged",
+                rollup_id,
+                sync_height,
+                post_batch_hash = %failed.post_batch_hash,
+                "charged an exclusion to the recovered batch",
+            );
+        }
         outcome
     }
 
@@ -914,6 +927,7 @@ pub(super) fn bundle_verdict(
     expected_final_root: B256,
     waive_charge: bool,
 ) -> BundleVerdict {
+    let waive_charge = waive_charge || sent.reply == RelayReply::Unsupported;
     match &sent.outcome {
         SendOutcome::Included { settlement, .. }
             if settlement.final_state == Some(expected_final_root) =>
@@ -926,15 +940,17 @@ pub(super) fn bundle_verdict(
             BundleVerdict::SettledPartial
         }
         SendOutcome::Included { .. } => BundleVerdict::Failed {
-            charge: AttemptCharge::Settlement,
+            charge: if waive_charge {
+                AttemptCharge::None
+            } else {
+                AttemptCharge::Settlement
+            },
         },
         SendOutcome::Dropped { reason, .. } => BundleVerdict::Failed {
             charge: if waive_charge
                 || *reason == DropReason::PinnedSlotSkipped
-                || matches!(
-                    sent.reply,
-                    RelayReply::Unanswered(_) | RelayReply::Unsupported
-                ) {
+                || matches!(sent.reply, RelayReply::Unanswered(_))
+            {
                 AttemptCharge::None
             } else {
                 AttemptCharge::Excluded
@@ -1211,31 +1227,23 @@ mod tests {
         ];
         for reply in &replies {
             for (case, outcome) in &outcomes {
-                for pin_mismatch in [false, true] {
-                    // A skipped slot always mismatches its pin, an excluded one never.
-                    let reason = match outcome {
-                        SendOutcome::Dropped { reason, .. } => Some(*reason),
-                        _ => None,
-                    };
-                    if (reason == Some(DropReason::PinnedSlotSkipped) && !pin_mismatch)
-                        || (reason == Some(DropReason::PinnedSlotExcluded) && pin_mismatch)
-                    {
-                        continue;
-                    }
+                for waive_charge in [false, true] {
                     let sent = SentBundle {
                         reply: reply.clone(),
                         outcome: outcome.clone(),
                     };
-                    let got = bundle_verdict(&sent, root, pin_mismatch);
+                    let got = bundle_verdict(&sent, root, waive_charge);
                     let want = match *case {
                         "settled" => BundleVerdict::Settled,
                         "partial" => BundleVerdict::SettledPartial,
                         "unread" => BundleVerdict::Unresolved { l1_block: 7 },
-                        "nothing applied" => BundleVerdict::Failed {
-                            charge: AttemptCharge::Settlement,
-                        },
+                        "nothing applied" if !waive_charge && *reply != RelayReply::Unsupported => {
+                            BundleVerdict::Failed {
+                                charge: AttemptCharge::Settlement,
+                            }
+                        }
                         "slot excluded" | "target passed"
-                            if !pin_mismatch
+                            if !waive_charge
                                 && matches!(
                                     reply,
                                     RelayReply::Accepted | RelayReply::Rejected(_)
@@ -1249,7 +1257,7 @@ mod tests {
                             charge: AttemptCharge::None,
                         },
                     };
-                    assert_eq!(got, want, "{reply:?} {case} pin_mismatch={pin_mismatch}");
+                    assert_eq!(got, want, "{reply:?} {case} waive_charge={waive_charge}");
                 }
             }
         }
