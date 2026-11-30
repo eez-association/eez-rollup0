@@ -270,18 +270,27 @@ pub(crate) fn attrs(timestamp: u64) -> EthPayloadAttributes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::DriverError;
+    use crate::{DriverError, DriverResult};
+
+    /// Builds a child of `parent` at `timestamp`, then imports and adopts it.
+    async fn produce(
+        committer: &BlockCommitterHandle<EthEngineTypes>,
+        parent: B256,
+        timestamp: u64,
+    ) -> DriverResult<SealedHeader> {
+        let built = committer.build(parent, attrs(timestamp)).await?;
+        committer
+            .commit_derived(built.payload, built.header.clone(), true)
+            .await?;
+        Ok(built.header)
+    }
 
     #[tokio::test]
-    async fn sequenced_commit_builds_a_child_and_logs_every_call() {
+    async fn produced_block_is_a_child_and_every_call_is_logged() {
         let genesis = genesis();
         let (engine, committer) = MockEngine::committer(&genesis);
 
-        let outcome = committer
-            .commit_sequenced(genesis.hash(), attrs(1_002))
-            .await
-            .unwrap();
-        let block = outcome.header;
+        let block = produce(&committer, genesis.hash(), 1_002).await.unwrap();
         assert_eq!(block.parent_hash, genesis.hash());
         assert_eq!((block.number, block.timestamp), (1, 1_002));
         assert_eq!(committer.last_header().hash(), block.hash());
@@ -310,16 +319,14 @@ mod tests {
         let (engine, committer) = MockEngine::committer(&genesis);
 
         engine.queue_new_payload(MockStatus::Invalid);
-        let err = committer
-            .commit_sequenced(genesis.hash(), attrs(1_002))
+        let err = produce(&committer, genesis.hash(), 1_002)
             .await
             .unwrap_err();
         assert!(matches!(err, DriverError::InvalidPayload(_)), "{err}");
         assert_eq!(committer.last_header().hash(), genesis.hash());
 
         engine.queue_fcu(MockStatus::Invalid);
-        let err = committer
-            .commit_sequenced(genesis.hash(), attrs(1_002))
+        let err = produce(&committer, genesis.hash(), 1_002)
             .await
             .unwrap_err();
         assert!(matches!(err, DriverError::InvalidForkchoice(_)), "{err}");
@@ -328,10 +335,7 @@ mod tests {
         let err = committer.refresh_forkchoice().await.unwrap_err();
         assert!(matches!(err, DriverError::EngineNotReady(_)), "{err}");
 
-        // The queue is drained: the next commit is VALID throughout.
-        committer
-            .commit_sequenced(genesis.hash(), attrs(1_002))
-            .await
-            .unwrap();
+        // The queue is drained: the next block is VALID throughout.
+        produce(&committer, genesis.hash(), 1_002).await.unwrap();
     }
 }

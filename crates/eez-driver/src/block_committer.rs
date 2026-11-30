@@ -11,7 +11,6 @@
 //! (head FCU, head mirror, optional witness feed).
 //!
 //! Commands:
-//! - `Sequence` — parent-bound Sequencer FCU+attrs → resolve payload → newPayload.
 //! - `Build` — build on a caller-named head; imports and adopts nothing.
 //! - `RefreshForkchoice` — bare FCU to keep reth's view alive during quiet periods.
 //! - `AdvanceSafeFinalized` — Deriver pushes safe/finalized cursors forward.
@@ -49,20 +48,6 @@ use crate::error::{DriverError, DriverResult};
 /// anyway.
 const COMMAND_BUFFER: usize = 16;
 
-/// Successful result of [`BlockCommitterHandle::commit_sequenced`].
-pub struct CommitOutcome<T: PayloadTypes> {
-    /// The newly canonical header.
-    pub header: SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>,
-}
-
-impl<T: PayloadTypes> fmt::Debug for CommitOutcome<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CommitOutcome")
-            .field("header", &self.header)
-            .finish()
-    }
-}
-
 /// A block the engine built on the committer's head, not yet imported or adopted.
 pub struct BuiltBlock<T: PayloadTypes> {
     /// Header of the built block.
@@ -92,10 +77,6 @@ pub enum ForkchoiceOutcome {
 }
 
 enum CommitCommand<T: PayloadTypes> {
-    Sequence {
-        attrs: EthPayloadAttributes,
-        response: oneshot::Sender<DriverResult<CommitOutcome<T>>>,
-    },
     Build {
         parent_hash: B256,
         attrs: EthPayloadAttributes,
@@ -125,7 +106,7 @@ enum CommitCommand<T: PayloadTypes> {
         payload: <T as PayloadTypes>::ExecutionData,
         header: SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>,
         /// Emit this block to the prover witness feed. TRUE only for a PRODUCED
-        /// Sync block (`commit_one_prebuilt`); FALSE for a follower / L1-reconcile
+        /// block (e.g. `commit_one_prebuilt`); FALSE for a follower / L1-reconcile
         /// re-derive, so the prover is never double-fed the same block.
         feed_witness: bool,
         response: oneshot::Sender<DriverResult<DeriveOutcome>>,
@@ -157,8 +138,8 @@ pub struct DeriveOutcome {
 pub struct BlockCommitterHandle<T: PayloadTypes> {
     sender: mpsc::Sender<CommitCommand<T>>,
     last_header: watch::Receiver<SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>>,
-    /// Held by Deriver across a whole batch reconcile; blocks
-    /// `commit_sequenced` so sequencer ticks can't interleave
+    /// Held by the Deriver across a whole batch reconcile and by the
+    /// Sequencer across each commit, so their head moves never interleave.
     reconcile_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -282,7 +263,8 @@ where
         ))
     }
 
-    /// Hold across a multi-block reconcile to suppress concurrent `commit_sequenced`
+    /// Hold across a multi-block reconcile, or across one commit's parent
+    /// check and `commit_derived`, so no other holder moves the head between.
     pub async fn begin_reconcile(&self) -> tokio::sync::OwnedMutexGuard<()> {
         Arc::clone(&self.reconcile_lock).lock_owned().await
     }
@@ -307,56 +289,6 @@ where
         // The clone inherits this handle's stale seen-version; start from now.
         rx.mark_unchanged();
         rx
-    }
-
-    /// Builds a payload with the given attributes if the actor's head
-    /// still matches `parent_hash`, commits it via `newPayload`, and
-    /// advances the head cursor. `safe` / `finalized` are unaffected —
-    /// only [`Self::advance_safe_finalized`] moves those.
-    ///
-    /// `parent_hash` is the head the caller computed `attrs.timestamp`
-    /// against; returns [`DriverError::StaleParent`] upon mismatch
-    /// prevents timestamp-drifted block.
-    ///
-    /// # Errors
-    ///
-    /// - [`DriverError::StaleParent`] on snapshot mismatch.
-    /// - [`DriverError::EngineNotReady`] when reth answers SYNCING or ACCEPTED
-    ///   to `newPayload`, or SYNCING to the head FCU; the head stays.
-    /// - Other engine-API failures or `committer_closed`.
-    pub async fn commit_sequenced(
-        &self,
-        parent_hash: B256,
-        attrs: EthPayloadAttributes,
-    ) -> DriverResult<CommitOutcome<T>> {
-        // The reconcile_lock guards ONLY the parent-hash snapshot check
-        // below — it stops the deriver advancing the head between the
-        // snapshot read and the engine dispatch. Holding it across
-        // `response_rx.await` (seconds, while the engine builds the
-        // payload) starves `begin_reconcile()` callers, and reth then
-        // evicts the issued id → "payload builder returned no payload
-        // for issued id".
-        {
-            let _guard = self.reconcile_lock.lock().await;
-            let current_head = self.last_header.borrow().hash();
-            if current_head != parent_hash {
-                return Err(DriverError::StaleParent {
-                    expected: parent_hash,
-                    actual: current_head,
-                });
-            }
-        }
-        let (response_tx, response_rx) = oneshot::channel();
-        self.sender
-            .send(CommitCommand::Sequence {
-                attrs,
-                response: response_tx,
-            })
-            .await
-            .map_err(|_| DriverError::CommitterClosed)?;
-        response_rx
-            .await
-            .map_err(|_| DriverError::CommitterClosed)?
     }
 
     /// Builds a block on the head with `attrs` and returns it without
@@ -399,7 +331,9 @@ where
     ///
     /// # Errors
     ///
-    /// Same shape as [`Self::commit_sequenced`].
+    /// - [`DriverError::EngineNotReady`] when reth answers SYNCING.
+    /// - [`DriverError::InvalidForkchoice`] when reth rejects the forkchoice.
+    /// - Engine-API transport failures or `committer_closed`.
     pub async fn refresh_forkchoice(&self) -> DriverResult<()> {
         let (response_tx, response_rx) = oneshot::channel();
         self.sender
@@ -421,9 +355,10 @@ where
     ///
     /// # Errors
     ///
-    /// Same shape as [`Self::commit_sequenced`]. If reth rejects the
-    /// updated triplet (e.g., the safe / finalized hashes aren't on its
-    /// canonical chain), returns [`DriverError::InvalidForkchoice`].
+    /// [`DriverError::EngineNotReady`] on SYNCING, engine-API transport
+    /// failures, or `committer_closed`. If reth rejects the updated triplet
+    /// (e.g., the safe / finalized hashes aren't on its canonical chain),
+    /// returns [`DriverError::InvalidForkchoice`].
     pub async fn advance_safe_finalized(
         &self,
         safe: SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>,
@@ -596,10 +531,10 @@ struct Actor<T: PayloadTypes> {
     /// canonicalizes, the actor hands its hash here so the out-of-loop witness
     /// task can re-execute it on parent state for the proof feed. `None` outside
     /// composer mode. The heavy re-exec is NOT done inline — that would stall the
-    /// actor loop; only the trigger is emitted. Fired by `process_sequence` (live
-    /// blocks) and by `process_derive` ONLY when `feed_witness` is set (a produced
-    /// Sync block via `commit_one_prebuilt`); a follower / L1-reconcile re-derive
-    /// passes `feed_witness=false` so the prover isn't double-fed the same block.
+    /// actor loop; only the trigger is emitted. Fired by `process_derive` ONLY
+    /// when `feed_witness` is set (a produced block); a follower / L1-reconcile
+    /// re-derive passes `feed_witness=false` so the prover isn't double-fed the
+    /// same block.
     witness_sender: Option<mpsc::UnboundedSender<B256>>,
 }
 
@@ -627,10 +562,6 @@ where
     async fn run(mut self) {
         while let Some(cmd) = self.receiver.recv().await {
             match cmd {
-                CommitCommand::Sequence { attrs, response } => {
-                    let result = self.process_sequence(attrs).await;
-                    let _ = response.send(result);
-                }
                 CommitCommand::Build {
                     parent_hash,
                     attrs,
@@ -847,17 +778,6 @@ where
         })
     }
 
-    async fn process_sequence(
-        &mut self,
-        attrs: EthPayloadAttributes,
-    ) -> DriverResult<CommitOutcome<T>> {
-        let BuiltBlock { header, payload } = self.build_on_head(attrs).await?;
-        self.import(payload).await?;
-        // A produced block always feeds the prover.
-        self.adopt(header.clone(), true).await?;
-        Ok(CommitOutcome { header })
-    }
-
     /// Refuses a stale parent before the engine sees any call.
     async fn process_build(
         &self,
@@ -1041,38 +961,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sequence_is_build_import_adopt() {
-        let genesis = test_engine::genesis();
-        let (engine, committer, mut witness) = fed_committer(&genesis);
-
-        let block = committer
-            .commit_sequenced(genesis.hash(), test_engine::attrs(1_002))
-            .await
-            .unwrap()
-            .header;
-        assert_eq!(block.parent_hash, genesis.hash());
-        assert_eq!(
-            engine.calls(),
-            vec![
-                EngineCall::Fcu {
-                    head: genesis.hash(),
-                    with_attrs: true
-                },
-                EngineCall::Resolve {
-                    id: PayloadId::new(1_u64.to_be_bytes())
-                },
-                EngineCall::NewPayload { hash: block.hash() },
-                EngineCall::Fcu {
-                    head: block.hash(),
-                    with_attrs: false
-                },
-            ]
-        );
-        assert_eq!(committer.last_header().hash(), block.hash());
-        assert_eq!(fed(&mut witness), vec![block.hash()]);
-    }
-
-    #[tokio::test]
     async fn derive_is_import_then_adopt() {
         let genesis = test_engine::genesis();
         let (engine, committer, mut witness) = fed_committer(&genesis);
@@ -1116,20 +1004,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sequence_syncing_is_engine_not_ready() {
+    async fn derive_syncing_is_engine_not_ready() {
         let genesis = test_engine::genesis();
         let (engine, committer, mut witness) = fed_committer(&genesis);
+        let (block, payload) = child(&genesis);
 
         engine.queue_new_payload(MockStatus::Syncing);
         let on_import = committer
-            .commit_sequenced(genesis.hash(), test_engine::attrs(1_002))
+            .commit_derived(payload.clone(), block.clone(), true)
             .await;
-        // The build FCU passes; the head FCU answers SYNCING.
-        engine.queue_fcu(MockStatus::Valid);
+        // The import passes; the head FCU answers SYNCING.
         engine.queue_fcu(MockStatus::Syncing);
-        let on_adopt = committer
-            .commit_sequenced(genesis.hash(), test_engine::attrs(1_002))
-            .await;
+        let on_adopt = committer.commit_derived(payload, block, true).await;
         for result in [on_import, on_adopt] {
             assert!(
                 matches!(result, Err(DriverError::EngineNotReady(_))),
