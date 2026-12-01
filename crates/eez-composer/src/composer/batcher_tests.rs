@@ -254,7 +254,8 @@ impl Fixture {
             &self.evm_config,
             &self.parent,
             SLOT_TIMESTAMP,
-            Address::ZERO,
+            // Blocks with different numbers of txs differ by hash.
+            Address::with_last_byte(held.len() as u8),
             &[],
         )
         .unwrap();
@@ -383,8 +384,13 @@ fn rejects_entry(ctx: &ProvingContext, entry_index: usize) -> Result<Bytes, Prov
     })
 }
 
-fn rejects_first_inbound(ctx: &ProvingContext) -> Result<Bytes, ProverError> {
-    rejects_entry(ctx, 1)
+/// Rejects the first inbound entry of a batch that carries two.
+fn rejects_first_of_two_inbound(ctx: &ProvingContext) -> Result<Bytes, ProverError> {
+    if ctx.batch.entries.len() == 3 {
+        rejects_entry(ctx, 1)
+    } else {
+        Ok(Bytes::from(vec![0; 65]))
+    }
 }
 
 fn rejects_anchor(ctx: &ProvingContext) -> Result<Bytes, ProverError> {
@@ -485,14 +491,15 @@ async fn an_unstaged_rich_block_tells_the_composer_whether_to_charge() {
 
 #[tokio::test]
 async fn a_rejection_naming_a_held_tx_prepares_the_recomposed_block() {
-    let fixture = Fixture::new(Some(rejects_first_inbound), 1);
+    let fixture = Fixture::new(Some(rejects_first_of_two_inbound), 1);
     let other = TxHash::repeat_byte(0x78);
     fixture.reply(Ok(SyncDrain {
         drained: 2,
         block: Some(fixture.rich(&[HELD, other], 1)),
     }));
-    let recomposed = fixture.rich(&[], 1);
+    let recomposed = fixture.rich(&[other], 1);
     let recomposed_hash = recomposed.built.header.hash();
+    let survivors = recomposed.txs.clone();
     *fixture.composer.recomposed.lock().unwrap() = Some(recomposed);
 
     let block = fixture.steady_slot().await.unwrap();
@@ -503,10 +510,11 @@ async fn a_rejection_naming_a_held_tx_prepares_the_recomposed_block() {
     };
     assert_eq!(*culprit, Some(HELD));
     assert_eq!(budget.blob, Ok(None));
-    let (batch_id, _) = fixture.ledger().unwrap();
+    let (batch_id, ledger) = fixture.ledger().unwrap();
     assert_eq!(outcomes[1], CandidateOutcome::Staged { batch_id });
     assert_eq!(fixture.proofs(), 2, "the rejected and the recomposed block");
     assert_eq!(block.header.hash(), recomposed_hash);
+    assert_eq!(ledger, survivors, "the ledger keeps only the surviving tx");
 }
 
 /// With nothing composed, the blob budget and the minimal post read the
