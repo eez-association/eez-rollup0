@@ -1463,7 +1463,11 @@ async fn relanded_batch_after_l1_reorg_keeps_settling() {
     wait_for_new_attested_safe_block(&seq, &chain, &states, DEFAULT_TIMEOUT)
         .await
         .expect("the node stopped settling after the re-landed batch");
-    seq.wait_for_reorg_seen(DEFAULT_TIMEOUT).await.unwrap();
+    wait_for(DEFAULT_TIMEOUT, || async {
+        Ok((seq.count_signal(signals::DERIVER_REORG_RETREATED)? > 0).then_some(()))
+    })
+    .await
+    .expect("the deriver did not retreat past the dropped batch");
     seq.assert_no_process_death();
 }
 
