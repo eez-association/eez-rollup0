@@ -2646,6 +2646,22 @@ impl<'a> Chain<'a> {
         .await
     }
 
+    /// The last L1 tx whose `L2ExecutionPerformed` stored `root`.
+    pub async fn settling_tx(&self, root: B256) -> Result<Option<B256>> {
+        let events = all_l2_execution_events(
+            self.rpc_url,
+            self.eez_address,
+            self.rollup_id,
+            self.deploy_block,
+        )
+        .await?;
+        Ok(events
+            .into_iter()
+            .rev()
+            .find(|event| event.root == root)
+            .map(|event| event.transaction_hash))
+    }
+
     pub async fn block_number(&self) -> Result<u64> {
         let provider = ProviderBuilder::new().connect_http(self.rpc_url.parse()?);
         Ok(provider.get_block_number().await?)
