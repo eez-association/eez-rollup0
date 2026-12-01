@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use alloy_eips::{Decodable2718, Encodable2718, Typed2718};
@@ -136,6 +136,9 @@ where
     /// used to compute the FCU when advancing finalized without
     /// disturbing safe (and vice versa).
     safe_l2_block: AtomicU64,
+    /// An L1 reorg lowered the cursor and L2 has not moved back to it yet.
+    /// Catch-up redoes the retreat while this is set.
+    l2_retreat_owed: AtomicBool,
     /// Cross-chain system-tx reconstruction config. `Some` enables
     /// L1-entries → L2 system-tx prepending in `reconcile_batch_blocks`;
     /// `None` falls back to pure-user-tx STF. See [`Deriver::new`] docs.
@@ -215,6 +218,7 @@ where
                 deploy_block,
                 l1_head,
                 safe_l2_block: AtomicU64::new(0),
+                l2_retreat_owed: AtomicBool::new(false),
                 system_tx_cfg,
                 boot,
                 refuse_txs,
@@ -441,12 +445,9 @@ where
     /// tip when the range was empty (nothing below it can hold our events).
     async fn catch_up_inner(&self) -> DeriverResult<u64> {
         let _guard = self.inner.committer.begin_reconcile().await;
-        let old_cursor = self.inner.l1_head.cursor();
         let anchor = self.revalidate_index_tail().await?;
         let cursor = self.inner.l1_head.cursor();
-        // Safe above the cursor: an earlier retreat lowered the index but not L2.
-        let safe = self.inner.safe_l2_block.load(Ordering::Acquire);
-        if cursor < old_cursor || safe > cursor {
+        if self.inner.l2_retreat_owed.load(Ordering::Acquire) {
             self.retreat_l2_to_cursor(cursor).await?;
         }
         match anchor {
@@ -1421,16 +1422,23 @@ where
         Ok(())
     }
 
-    /// Drop indexed batches above `common_ancestor`. Crossing the seed floor is
-    /// fatal: the floor is L1-finalized, so it never rewinds L2.
+    /// Drop indexed batches above `common_ancestor`, and owe an L2 retreat if
+    /// the cursor dropped. Crossing the seed floor is fatal: the floor is
+    /// L1-finalized, so it never rewinds L2.
     fn retreat_index(&self, common_ancestor: u64) -> DeriverResult<(u64, u64, usize)> {
-        self.inner
+        let old_cursor = self.inner.l1_head.cursor();
+        let retreat = self
+            .inner
             .l1_head
             .retreat_on_l1_reorg(common_ancestor)
             .map_err(|floor| DeriverError::BelowSeedFloor {
                 l1_block: common_ancestor,
                 floor_l1_block: floor.l1_block,
-            })
+            })?;
+        if retreat.0 < old_cursor {
+            self.inner.l2_retreat_owed.store(true, Ordering::Release);
+        }
+        Ok(retreat)
     }
 
     /// Retreat reth's safe/finalized anchors to the L1-derived cursor and drop
@@ -1458,6 +1466,7 @@ where
             self.inner.committer.reorg_to(safe_header).await?;
         }
         self.inner.safe_l2_block.store(cursor, Ordering::Release);
+        self.inner.l2_retreat_owed.store(false, Ordering::Release);
         Ok(safe_hash)
     }
 
