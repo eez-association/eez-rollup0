@@ -12,7 +12,7 @@
 //!
 //! ## Surface (Stage 4)
 //!
-//! - [`slot`] — [`spawn_l1_anchored`] and the Sync-slot composer hook.
+//! - [`slot`] — [`spawn_l1_anchored`] and the Sync-slot batcher hook.
 //! - [`Sequencer`] consumes [`SlotEvent`]s, builds payload attributes,
 //!   drives reth's engine, tracks head.
 //! - [`RollupTiming`], [`SlotComposition`], [`SlotKind`], [`SlotEvent`] and
@@ -51,6 +51,6 @@ pub use error::{DriverError, DriverResult};
 pub use sequencer::{DEFAULT_MAX_SPECULATIVE_DEPTH, EthAttributesBuilder, Sequencer};
 #[doc(inline)]
 pub use slot::{
-    BundleRelease, ParentContext, SyncSlotBlock, SyncSlotComposer, SyncSlotComposerHandle,
+    BundleRelease, ParentContext, SyncSlotBatcher, SyncSlotBatcherHandle, SyncSlotBlock,
     SyncSlotMode, spawn_l1_anchored,
 };

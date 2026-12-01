@@ -10,7 +10,6 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use alloy_primitives::{Address, B256, TxHash};
-use eez_prover::{ProverError, RetryableProverError};
 use tracing::{Level, event};
 
 use crate::disposition::{BatchDisposition, TxDisposition};
@@ -130,13 +129,15 @@ pub(crate) fn recover_settlement_failure(
     outcome
 }
 
+/// Recover the candidates of a failed proof, charging each an attempt only
+/// when `charge_attempt`.
 pub(crate) fn recover_prover_failure(
     pool: &HeldPool,
     rollup_id: u64,
     txs: Vec<HeldTx>,
-    error: &ProverError,
+    charge_attempt: bool,
 ) -> SettlementFailureOutcome {
-    if error.retryable_kind() == Some(RetryableProverError::Unavailable) {
+    if !charge_attempt {
         // An unavailable backend has not rejected these candidates. Preserve
         // earlier charged attempts so an outage cannot reset the eviction bound.
         let requeued = txs.len();
@@ -305,7 +306,9 @@ pub(crate) fn dispose(
 mod tests {
     use super::*;
     use crate::composer::tests::held;
+    use crate::prover_retry::charges_attempt;
     use TxDisposition::{Charge, Release, Requeue};
+    use eez_prover::{ProverError, RetryableProverError};
 
     const BATCH: B256 = B256::repeat_byte(0xb1);
 
@@ -424,7 +427,8 @@ mod tests {
         };
 
         for _ in 0..=MAX_BUNDLE_ATTEMPTS {
-            let recovery = recover_prover_failure(&pool, 1, pool.pop_all(), &unavailable);
+            let recovery =
+                recover_prover_failure(&pool, 1, pool.pop_all(), charges_attempt(&unavailable));
             assert_eq!(
                 recovery,
                 SettlementFailureOutcome {
@@ -455,7 +459,7 @@ mod tests {
             &pool,
             1,
             remaining,
-            &ProverError::Backend("invalid proof".to_owned()),
+            charges_attempt(&ProverError::Backend("invalid proof".to_owned())),
         );
         assert_eq!(
             recovery,
@@ -486,7 +490,8 @@ mod tests {
                 message: "attempt failed".to_owned(),
             };
 
-            let recovery = recover_prover_failure(&pool, 1, pool.pop_all(), &error);
+            let recovery =
+                recover_prover_failure(&pool, 1, pool.pop_all(), charges_attempt(&error));
             assert_eq!(
                 recovery,
                 SettlementFailureOutcome {

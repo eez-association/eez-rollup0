@@ -6,7 +6,6 @@ use alloy_primitives::{Sealable, TxKind, bytes};
 use alloy_signer_local::PrivateKeySigner;
 use eez_protocol::system_tx::{PlannedTransaction, SystemTxContext};
 use reth_chainspec::ChainSpecBuilder;
-use reth_primitives_traits::SealedHeader;
 use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
 
 fn fixture(
@@ -170,7 +169,6 @@ fn inbound_drain_rejects_full_cap_failures_but_defers_capacity_under_load() {
     use crate::composer::CrossChainExecCtx;
     use crate::composer::budget::DEFAULT_MAX_POSTBATCH_GAS;
     use alloy_provider::{ProviderBuilder, mock::Asserter};
-    use eez_l1::{L1ReaderConfig, Submitter, SubmitterConfig};
     use eez_protocol::{ChainDialect, ProxyLookupConfig, RollupId, TargetConfig};
     use evm2::{evm::DynDatabase as _, interpreter::Word};
 
@@ -262,14 +260,6 @@ fn inbound_drain_rejects_full_cap_failures_but_defers_capacity_under_load() {
             eez_primitives::EEZL2_ADDRESS,
             ChainDialect::EvmL2Style,
         );
-        let reader = L1ReaderConfig {
-            rpc_url: "http://127.0.0.1:1".parse().unwrap(),
-            trace_rpc_url: "http://127.0.0.1:1".parse().unwrap(),
-            eez: registry,
-            rollup_id: 1,
-            deploy_block: 0,
-            beacon_url: None,
-        };
         let cc = CrossChainWiring {
             entry_rollup_id: RollupId::MAINNET,
             rollups: HashMap::from([(
@@ -289,17 +279,7 @@ fn inbound_drain_rejects_full_cap_failures_but_defers_capacity_under_load() {
                 eezl2_address: eez_primitives::EEZL2_ADDRESS,
                 l2_chain_id: 1,
                 l1_provider: ProviderBuilder::default().connect_mocked_client(Asserter::new()),
-                submitter: Submitter::new(SubmitterConfig {
-                    builder_rpc_url: reader.rpc_url.clone(),
-                    reader,
-                    target_rpc_url: None,
-                    poster: bad_signer.clone(),
-                }),
-                l1_poster_signer: bad_signer.clone(),
-                l1_chain_id: 1,
-                l1_post_batch_priority_fee: 0,
                 eez_registry: registry,
-                blob_posting: None,
             }),
             local: crate::local::LocalComposeClients { l1_entry, l2_entry },
         };

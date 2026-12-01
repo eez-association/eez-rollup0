@@ -1,17 +1,19 @@
-//! Per-rollup state held by the [`Composer`](crate::Composer) umbrella.
+//! Per-rollup state on each side of the composer cut.
 //!
 //! [`RollupConfig`] is the immutable, env-derived knobs for one rollup
-//! (its id and mode flag). [`RollupState`] adds the
-//! runtime references the umbrella reads while building batches: the
-//! local L2 provider, the L1-confirmed cursor.
+//! (its id and mode flag). [`RollupState`] adds the runtime references the
+//! [`Batcher`](crate::Batcher) reads while settling batches: the local L2
+//! provider, the L1-confirmed cursor and the optimistic ledger.
+//! [`RollupPool`] is what the [`LocalComposer`](crate::LocalComposer) drains:
+//! the held pool and the bodies of the txs in flight.
 //!
 //! Single-rollup-in-`HashMap<RollupId, _>` from day one (S4.2 has one
 //! entry; stage-N grows to N entries without restructuring).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use alloy_eips::BlockNumberOrTag;
-use alloy_primitives::Address;
+use alloy_primitives::{Address, B256};
 use alloy_provider::{Provider, RootProvider};
 use alloy_rpc_types_eth::TransactionRequest;
 use alloy_sol_types::SolCall;
@@ -152,9 +154,9 @@ mod tests {
     }
 }
 
-/// Runtime state for one rollup the umbrella manages.
+/// Runtime state for one rollup the [`Batcher`](crate::Batcher) settles.
 ///
-/// `Composer<L2>` is generic over the L2 provider type; all entries in
+/// `Batcher<L2>` is generic over the L2 provider type; all entries in
 /// the `HashMap<u64, RollupState<L2>>` share that type today
 /// (single chainspec for all rollups). Stage-N multi-L2 with
 /// heterogeneous chainspecs is a separate refactor.
@@ -163,16 +165,44 @@ pub struct RollupState<L2> {
     pub config: RollupConfig,
     pub l2_provider: Arc<L2>,
     pub l1_head: Arc<L1CanonicalHead>,
-    /// Per-rollup cross-chain held-tx pool, drained on each Sync-slot
-    /// trigger by the umbrella's `compose_sync_slot`.
-    pub held_pool: Arc<HeldPool>,
-    /// Bodies of the held txs in each in-flight batch, until recovery
-    /// disposes of them.
-    pub in_flight: Arc<InFlightBatches>,
     /// Ledger of optimistically-committed Sync blocks whose L1 bundle
     /// is in flight or settled-but-unfinalized. Always present (empty
     /// map costs nothing); only the cross-chain compose path writes it.
     pub optimistic: Arc<OptimisticallyIncluded>,
+    /// The committed range the batcher read last, so a slot's blob budget and
+    /// its post read it once.
+    pub committed_da: CommittedDa,
+}
+
+/// The committed blocks the batcher read last for one rollup.
+#[derive(Debug, Default)]
+pub struct CommittedDa {
+    pub(crate) last: Mutex<Option<CommittedRange>>,
+    /// Blocks read from the L2 provider for the range.
+    #[cfg(test)]
+    pub(crate) reads: std::sync::atomic::AtomicUsize,
+}
+
+/// Committed blocks `from` up to the block hashed `parent`.
+#[derive(Debug)]
+pub(crate) struct CommittedRange {
+    pub(crate) parent: B256,
+    pub(crate) from: u64,
+    pub(crate) blocks: Arc<[eez_payload_codec::SpanBlock]>,
+}
+
+/// The held transactions of one rollup the
+/// [`LocalComposer`](crate::LocalComposer) composes.
+#[derive(Debug)]
+pub struct RollupPool<L2> {
+    pub config: RollupConfig,
+    pub l2_provider: Arc<L2>,
+    /// Per-rollup cross-chain held-tx pool, drained on each Sync-slot
+    /// trigger by [`Composer::compose_sync`](crate::Composer::compose_sync).
+    pub held_pool: Arc<HeldPool>,
+    /// Bodies of the held txs in each in-flight batch, until recovery
+    /// disposes of them.
+    pub in_flight: Arc<InFlightBatches>,
 }
 
 /// The registry's record of `rollup_id` at the latest L1 block.

@@ -120,11 +120,14 @@ pub(super) struct PostBatchGasBudget {
 
 /// Blob stream bytes: the post's capacity, the bytes reserved so far, and
 /// the bytes of an empty interval, the least any later slot reserves.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct BlobBytes {
-    pub(super) limit: usize,
-    pub(super) used: usize,
-    pub(super) floor: usize,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlobBytes {
+    /// Stream bytes the post's blobs hold.
+    pub limit: usize,
+    /// Stream bytes reserved so far.
+    pub used: usize,
+    /// Stream bytes of an empty interval.
+    pub floor: usize,
 }
 
 impl PostBatchGasBudget {
@@ -277,6 +280,33 @@ pub(super) fn blob_stream_len(
     eez_payload_codec::encode_container(rollup_id, blocks, actions)
         .map(|stream| stream.len().saturating_add(1))
         .map_err(|e| format!("encode blob DA: {e}"))
+}
+
+/// The L1 post limits a Sync block's drain charges against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchBudget {
+    /// Cap on held transactions attempted in one bundle.
+    pub max_user_txs: usize,
+    /// Gas limit every postBatch is signed with.
+    pub max_gas: u64,
+    /// Configured attesters: a batch may carry a proof from each.
+    pub attesters: u64,
+    /// Blob bytes the post can carry; `Ok(None)` when it carries its DA in
+    /// calldata, `Err` when they could not be sized.
+    pub blob: Result<Option<BlobBytes>, String>,
+}
+
+/// Seeds the drain's running budget. A blob budget that could not be sized
+/// fails the drain before it classifies anything.
+impl TryFrom<BatchBudget> for PostBatchGasBudget {
+    type Error = String;
+
+    fn try_from(budget: BatchBudget) -> Result<Self, String> {
+        Ok(Self {
+            blob: budget.blob?,
+            ..Self::new(budget.max_gas, budget.attesters)
+        })
+    }
 }
 
 #[cfg(test)]

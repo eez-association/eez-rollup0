@@ -16,20 +16,26 @@ use reth_primitives_traits::{AlloyBlockHeader, Block, BlockBody};
 use reth_storage_api::{BlockReader, BlockSource, StateProviderFactory, TransactionsProvider};
 use tracing::{Level, event};
 
-use super::blob::{BlobCarrier, finish_blob_carrier, start_blob_sidecar};
-use super::budget::{DEFAULT_MAX_POSTBATCH_GAS, calldata_floor_gas, min_viable_postbatch_gas};
+use super::blob::{BlobCarrier, finish_blob_carrier, start_blob_sidecar, target_blob_limit};
+use super::budget::{
+    BatchBudget, BlobBytes, DEFAULT_MAX_POSTBATCH_GAS, blob_stream_len, calldata_floor_gas,
+    min_viable_postbatch_gas,
+};
 use super::post_batch::{
     apply_attestations, attestation_error, batch_range, build_da_payload, build_settlement_batch,
     encode_da, postbatch_gas_with_floor,
 };
 use super::recovery::{observe_bundle_outcome, whole_batch};
-use super::{Composer, ComposerConfigError, CrossChainExecCtx};
+use super::{
+    Batcher, CandidateOutcome, ComposerConfigError, L1Posting, RichSyncBlock, SlotTarget,
+    SyncDrain, SyncTicket,
+};
 use crate::attestation_quorum::assign_proof_systems;
 use crate::disposition::{BatchTx, TxDisposition};
-use crate::in_flight::dispose;
 use crate::local::{SyncCandidates, build_sync_block};
 use crate::optimistic::OptimisticallyIncluded;
-use crate::rollup::RollupState;
+use crate::prover_retry::{actionable_held_tx, charges_attempt, partition_retryable};
+use crate::rollup::{CommittedRange, RollupState};
 
 pub(super) fn bundle_targets_for_slot(
     target_l1_block: Option<u64>,
@@ -46,14 +52,100 @@ pub(super) fn bundle_targets_for_slot(
     (bundle_target, historical_target)
 }
 
-/// The Sync slot a batch is built for: the block it extends, its timestamp and
-/// fee recipient, and the L1 block its bundle targets.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct SlotTarget<'a> {
-    pub(super) parent_header: &'a reth_primitives_traits::SealedHeader<alloy_consensus::Header>,
-    pub(super) timestamp: u64,
-    pub(super) fee_recipient: Address,
-    pub(super) bundle_target: BundleTarget,
+/// What the Sync-slot decision reads, gathered once recovery has run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SlotInputs {
+    /// How the Sequencer produces the slot.
+    pub(super) mode: SyncSlotMode,
+    /// The ledger holds a postBatch above the cursor that is not yet resolved.
+    pub(super) batch_in_flight: bool,
+    /// Why no blob post can land now. `None` when one can, when posting
+    /// calldata, or when a batch in flight decides the slot first.
+    pub(super) blob_fee_error: Option<String>,
+    /// The L1-confirmed cursor.
+    pub(super) cursor: u64,
+    /// The height of the slot's Sync block.
+    pub(super) sync_height: u64,
+    /// Cap on a batch's block span.
+    pub(super) max_blocks: u64,
+}
+
+/// What a Sync slot emits, decided before any block is built.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SlotEmission {
+    /// An empty Sync block that posts nothing.
+    EmptyBlock(NoPostReason),
+    /// A historical chunk that settles a bounded prefix of the backlog, then an
+    /// empty Sync block that posts nothing.
+    HistoricalChunk,
+    /// A minimal postBatch on an empty Sync block.
+    MinimalBatch,
+    /// A ticket for the composer. Its answer decides between a rich Sync block
+    /// and a minimal postBatch on an empty one.
+    Ticket,
+}
+
+/// Why a Sync slot's empty block posts nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum NoPostReason {
+    /// The previous postBatch is not yet resolved.
+    BatchInFlight,
+    /// No blob post can land; holds why.
+    BlobFeeUnavailable(String),
+    /// The trigger was too late for its L1 slot ([`SyncSlotMode::Empty`]).
+    DeferredLate,
+}
+
+/// What a Sync slot emits. The checks run in order; the first that holds decides.
+pub(super) fn slot_emission(inputs: SlotInputs) -> SlotEmission {
+    let SlotInputs {
+        mode,
+        batch_in_flight,
+        blob_fee_error,
+        cursor,
+        sync_height,
+        max_blocks,
+    } = inputs;
+
+    // ── One-in-flight gate ───────────────────────────────────────
+    // Emit a postBatch only once the previous resolves — FAILED
+    // (observer verdict) or CURSOR-CONFIRMED (Deriver advanced
+    // `l1_head.cursor()` past its Sync height). Two overlapping
+    // bundles share the same `from` cursor; the second hits
+    // `StateRootMismatch` and burns its user_txs' nonces. Gating on
+    // the DERIVER's cursor (not the observer's faster verdict) also
+    // keeps the next bundle's `posted` read fresh.
+    //
+    // While blocked the slot still gets its (empty) Sync block — L2
+    // cadence is unconditional; the next postBatch covers it.
+    if batch_in_flight {
+        return SlotEmission::EmptyBlock(NoPostReason::BatchInFlight);
+    }
+    // Over the fee cap no blob post can land, so nothing is composed until
+    // the fee falls; held transactions wait uncharged.
+    if let Some(error) = blob_fee_error {
+        return SlotEmission::EmptyBlock(NoPostReason::BlobFeeUnavailable(error));
+    }
+
+    // ── Bounded emission ─────────────────────────────────────────
+    // A stall holds `cursor` still while the head keeps cadence, growing the
+    // range by K a slot until the signer's window wedges it.
+    if sync_height.saturating_sub(cursor) > max_blocks {
+        return SlotEmission::HistoricalChunk;
+    }
+
+    match mode {
+        // Deferred-late: the bundle missed its L1 slot, so suppress PINNED
+        // emission only. Ordered after bounded emission on purpose — this path
+        // supplies NextBlock, so its historical chunk carries no pin and
+        // remains valid; checking first would starve a chronically late node
+        // (slow prover, relay latency) of settlement entirely.
+        SyncSlotMode::Empty => SlotEmission::EmptyBlock(NoPostReason::DeferredLate),
+        // Catchup: structural-only — skip the drain, emit a minimal postBatch
+        // (cross-chain stays pooled for the next Steady slot).
+        SyncSlotMode::Catchup => SlotEmission::MinimalBatch,
+        SyncSlotMode::Steady => SlotEmission::Ticket,
+    }
 }
 
 /// Emission bounds, resolved once at construction. `timing` is here for its
@@ -176,7 +268,7 @@ pub(super) fn ensure_submission_identity(
     Ok(())
 }
 
-impl<L2> Composer<L2>
+impl<L2> Batcher<L2>
 where
     L2: BlockReader<Header = alloy_consensus::Header>
         + StateProviderFactory
@@ -185,6 +277,355 @@ where
         + 'static,
     <L2 as TransactionsProvider>::Transaction: Encodable2718,
 {
+    /// Steady Sync slot: hand the composer a ticket, then settle what it
+    /// composes — a rich Sync block, else a minimal postBatch on an empty one.
+    pub(super) async fn steady_slot(
+        &self,
+        rollup_id: u64,
+        rollup: &RollupState<L2>,
+        slot: SlotTarget<'_>,
+        cursor: u64,
+    ) -> Option<SyncSlotBlock> {
+        let ctx = &self.inner.posting;
+        let parent_number = slot.parent_header.number();
+        let timestamp = slot.timestamp;
+        let ticket = SyncTicket {
+            rollup_id,
+            parent: slot.parent_header.clone(),
+            timestamp,
+            target: slot.bundle_target,
+            budget: self.batch_budget(rollup_id, rollup, slot).await,
+            cursor,
+        };
+        let built = match self.inner.composer.compose_sync(ticket).await {
+            Ok(SyncDrain { drained, block }) => {
+                let built = match block {
+                    // Boxed: proving keeps the block and its witnesses alive
+                    // across awaits, past the inline-size budget.
+                    Some(rich) => {
+                        Box::pin(self.stage_rich_block(ctx, rollup_id, rollup, slot, rich)).await
+                    }
+                    None => {
+                        self.dispatch_minimal_postbatch(ctx, rollup_id, rollup, slot)
+                            .await
+                    }
+                };
+                built.map(|built| (drained, built))
+            }
+            Err(err) => Err(err),
+        };
+        match built {
+            Ok((drained_count, Some(built))) => {
+                event!(
+                    name: "eez.composer.sync_slot.built",
+                    Level::INFO,
+                    rollup_id,
+                    tx_count = drained_count,
+                    parent_number,
+                    timestamp,
+                    "built Sync block carrying {{tx_count}} held tx(s)",
+                );
+                Some(built)
+            }
+            Ok((_, None)) => None,
+            Err(err) => {
+                // The composer fails before drain classification, with the
+                // drain re-queued; a minimal postBatch does not fail.
+                event!(
+                    name: "eez.composer.cc_compose.failed",
+                    Level::ERROR,
+                    rollup_id,
+                    error = %err,
+                    "cross-chain compose failed; retaining held transactions while Sequencer commits a fallback Sync block",
+                );
+                None
+            }
+        }
+    }
+
+    /// Prove and stage a rich Sync block's postBatch, telling the composer what
+    /// became of the candidate. A rejection naming a held tx comes back
+    /// recomposed without it and is prepared again; any other failure degrades
+    /// to a minimal postBatch.
+    async fn stage_rich_block(
+        &self,
+        ctx: &L1Posting,
+        rollup_id: u64,
+        rollup: &RollupState<L2>,
+        slot: SlotTarget<'_>,
+        mut rich: RichSyncBlock,
+    ) -> Result<Option<SyncSlotBlock>, String> {
+        let SlotTarget {
+            parent_header,
+            bundle_target,
+            ..
+        } = slot;
+        let composer = &self.inner.composer;
+        let postbatch_raw = loop {
+            let comp_refs: Vec<&eez_protocol::Composition> = rich
+                .compositions
+                .iter()
+                .map(|(composition, _)| composition)
+                .collect();
+            // Per-slot phase: one merge over all survivor compositions, now that
+            // the built block's state root and per-effect roots exist.
+            let outcome = match self
+                .prepare_post_batch_raw(
+                    ctx,
+                    rollup_id,
+                    &comp_refs,
+                    parent_header,
+                    &rich.built.header,
+                    Some(&rich.built.block),
+                    &rich.candidates,
+                    &rich.outbound_entries,
+                    &rich.outbound_user_txs,
+                    rich.outbound_target_gas,
+                    bundle_target,
+                    Some(rich.l1_context),
+                )
+                .await
+                .and_then(|raw| {
+                    raw.ok_or_else(|| {
+                        PreparePostBatchError::Build(
+                            "range exceeds the postBatch gas or blob budget; bounded chunks cover it"
+                                .into(),
+                        )
+                    })
+                }) {
+                Ok(r) => break r,
+                Err(PreparePostBatchError::Actionable(failure)) => {
+                    let culprit = actionable_held_tx(
+                        failure,
+                        &rich.txs,
+                        rich.outbound_entries.len(),
+                        &rich.compositions,
+                    )
+                    .copied();
+                    if let Some(poison) = culprit {
+                        let (retry, _) = partition_retryable(rich.txs.clone(), &poison);
+                        event!(
+                            name: "eez.composer.prover.poison_ejected",
+                            Level::ERROR,
+                            rollup_id,
+                            failure = %failure,
+                            tx_hash = %poison.hash,
+                            sender = %poison.sender,
+                            direction = ?poison.direction,
+                            nonce = poison.nonce,
+                            retrying = retry.len(),
+                            "prover attributed the rejection to one held transaction; evicting its nonce-chain suffix for liveness; a valid transaction here indicates a Composer/prover disagreement",
+                        );
+                    } else {
+                        event!(
+                            name: "eez.composer.prover.actionable_unresolved",
+                            Level::ERROR,
+                            rollup_id,
+                            failure = %failure,
+                            "validated proof failure has no matching HeldTx; counting one opaque settlement failure and degrading to minimal postBatch",
+                        );
+                    }
+                    CandidateOutcome::Rejected {
+                        culprit: culprit.map(|tx| tx.hash),
+                        budget: self.batch_budget(rollup_id, rollup, slot).await,
+                    }
+                }
+                Err(PreparePostBatchError::Prover(error)) => {
+                    let retryable = error.retryable_kind().is_some();
+                    if retryable {
+                        event!(
+                            name: "eez.composer.phase2.prepare_failed",
+                            Level::WARN,
+                            rollup_id,
+                            error = %error,
+                            retryable,
+                            failure_class = "expected_transient",
+                            "transient proof episode failed; recovering candidates and degrading to minimal postBatch",
+                        );
+                    } else {
+                        event!(
+                            name: "eez.composer.phase2.prepare_failed",
+                            Level::ERROR,
+                            rollup_id,
+                            error = %error,
+                            retryable,
+                            failure_class = "unexpected_disagreement",
+                            "unexpected proof rejection; possible Composer/prover disagreement; counting one settlement failure and degrading to minimal postBatch",
+                        );
+                    }
+                    CandidateOutcome::ProverFailed {
+                        charge_attempt: charges_attempt(&error),
+                    }
+                }
+                Err(PreparePostBatchError::Build(error)) => {
+                    event!(
+                        name: "eez.composer.phase2.prepare_failed",
+                        Level::WARN,
+                        rollup_id,
+                        error,
+                        "postBatch construction failed; re-queueing survivors without charging a settlement attempt and degrading to minimal postBatch",
+                    );
+                    CandidateOutcome::NotPosted
+                }
+            };
+            let recompose = matches!(
+                outcome,
+                CandidateOutcome::Rejected {
+                    culprit: Some(_),
+                    ..
+                }
+            );
+            match composer.candidate_outcome(rollup_id, outcome).await {
+                // Each recomposition carries strictly fewer held txs, bounding
+                // this loop by the original drain size.
+                Ok(Some(recomposed)) => rich = recomposed,
+                // The composer re-queued the rest of the candidate.
+                Err(_) if recompose => {
+                    let fallback = self
+                        .dispatch_minimal_postbatch(ctx, rollup_id, rollup, slot)
+                        .await
+                        .unwrap_or_else(|fallback_error| {
+                            event!(
+                                name: "eez.composer.prover.recompose_fallback_failed",
+                                Level::ERROR,
+                                rollup_id,
+                                error = %fallback_error,
+                                "minimal postBatch failed after recomposition error; Sequencer commits its fallback Sync block",
+                            );
+                            None
+                        });
+                    return Ok(fallback);
+                }
+                // The composer has done its pool work, or logged a candidate it
+                // does not hold.
+                Ok(None) | Err(_) => {
+                    return self
+                        .dispatch_minimal_postbatch(ctx, rollup_id, rollup, slot)
+                        .await;
+                }
+            }
+        };
+        let total_entries: usize = rich
+            .compositions
+            .iter()
+            .map(|(composition, _)| composition.source.batch.entries.len())
+            .sum();
+
+        // ── Dispatch the rich L1 bundle and register the optimistic block. ──
+        let sync_height = rich.built.header.number();
+        let SignedPostBatch {
+            raw: postbatch_raw,
+            hash: post_batch_hash,
+        } = postbatch_raw;
+        // The composer keeps the bodies; the ledger keeps what recovery decides
+        // on. A batch the composer did not take is neither begun nor sent.
+        if let Err(error) = composer
+            .candidate_outcome(
+                rollup_id,
+                CandidateOutcome::Staged {
+                    batch_id: post_batch_hash,
+                },
+            )
+            .await
+        {
+            event!(
+                name: "eez.composer.candidate.stage_failed",
+                Level::ERROR,
+                rollup_id,
+                sync_height,
+                batch_id = %post_batch_hash,
+                error = %error,
+                "the composer did not take the staged batch; posting a minimal batch on an empty Sync block instead",
+            );
+            return self
+                .dispatch_minimal_postbatch(ctx, rollup_id, rollup, slot)
+                .await;
+        }
+        let mut bundle: Vec<Bytes> = Vec::with_capacity(1 + rich.inbound_l1_txs.len());
+        bundle.push(postbatch_raw);
+        // Only INBOUND survivors ride the L1 bundle (L1-signed, execute on L1).
+        bundle.extend(rich.inbound_l1_txs);
+        event!(
+            name: "eez.composer.bundle.staged",
+            Level::INFO,
+            event_name = "eez.composer.bundle.staged",
+            rollup_id,
+            sync_height,
+            post_batch_hash = %post_batch_hash,
+            tx_count = bundle.len(),
+            entry_count = total_entries,
+            evicted_poison = rich.evicted_poison,
+            evicted_stale = rich.evicted_stale,
+            "rich bundle staged; sent when the Sync block commits",
+        );
+        self.begin_batch(
+            rollup_id,
+            rollup,
+            sync_height,
+            post_batch_hash,
+            parent_header.clone(),
+            rich.built.header.hash(),
+            rich.txs,
+        );
+        let (release, released) = BundleRelease::new();
+        self.spawn_bundle_observer(
+            ctx,
+            rollup_id,
+            sync_height,
+            bundle,
+            post_batch_hash,
+            rich.built.header.hash(),
+            Arc::clone(&rollup.optimistic),
+            bundle_target,
+            Some(Staged {
+                released,
+                dispatched: Dispatched::Rich {
+                    entry_count: total_entries,
+                    evicted_poison: rich.evicted_poison,
+                    evicted_stale: rich.evicted_stale,
+                },
+            }),
+        );
+        Ok(Some(SyncSlotBlock {
+            payload: rich.built.payload,
+            header: rich.built.header,
+            release: Some(release),
+        }))
+    }
+
+    /// The cadence block for every no-emission path (gate-blocked, deferred-
+    /// late, historical chunk) — one shape, the one a deriver rebuilds from L1.
+    pub(super) fn build_empty_slot_block(
+        &self,
+        rollup: &RollupState<L2>,
+        parent_header: &reth_primitives_traits::SealedHeader<alloy_consensus::Header>,
+        timestamp: u64,
+    ) -> Option<SyncSlotBlock> {
+        match build_sync_block(
+            rollup.l2_provider.as_ref(),
+            &self.inner.evm_config,
+            parent_header,
+            timestamp,
+            rollup.config.fee_recipient,
+            &[],
+        ) {
+            Ok(built) => Some(SyncSlotBlock {
+                payload: built.payload,
+                header: built.header,
+                release: None,
+            }),
+            Err(err) => {
+                event!(
+                    name: "eez.composer.sync_slot.build_failed",
+                    Level::ERROR,
+                    error = %err,
+                    "empty Sync block build failed; Sequencer's commit_one fallback takes over",
+                );
+                None
+            }
+        }
+    }
+
     /// Build an empty Sync block, sign a leading-immediate-only postBatch
     /// covering `posted+1..=sync_height`, dispatch it to the background
     /// observer, and return the block for immediate commit. The Sync block is
@@ -195,7 +636,7 @@ where
     /// unconditional; L1 catches up via the next emitted batch.
     pub(super) async fn dispatch_minimal_postbatch(
         &self,
-        ctx: &CrossChainExecCtx,
+        ctx: &L1Posting,
         rollup_id: u64,
         rollup: &RollupState<L2>,
         slot: SlotTarget<'_>,
@@ -344,7 +785,7 @@ where
     /// `cursor` must be the emission decision's read, not a fresh one.
     pub(super) async fn emit_historical_chunk(
         &self,
-        ctx: &CrossChainExecCtx,
+        ctx: &L1Posting,
         rollup_id: u64,
         rollup: &RollupState<L2>,
         cursor: u64,
@@ -541,22 +982,17 @@ where
             "a batch with txs was replaced at its height, which the one-in-flight gate should prevent; its tx bodies are dropped, and a tx of it that still holds a nonce reservation keeps it until restart, which blocks its sender",
         );
         let forget = whole_batch(replaced, &replaced_txs, TxDisposition::Forget, false);
-        dispose(
-            rollup_id,
-            &rollup.held_pool,
-            &rollup.in_flight,
-            vec![forget],
-        );
+        self.inner.composer.dispose(rollup_id, vec![forget]);
     }
 
     /// Spawn the background bundle-observer task. It owns the submission inputs
     /// and records only the verdict in the optimistic ledger; it holds neither
-    /// the Composer nor the block committer, so chain recovery stays in slot
+    /// the Batcher nor the block committer, so chain recovery stays in slot
     /// context through `recover_failed_batch`. A `staged` bundle is sent only
     /// once its Sync block commits.
     pub(super) fn spawn_bundle_observer(
         &self,
-        ctx: &CrossChainExecCtx,
+        ctx: &L1Posting,
         rollup_id: u64,
         sync_height: u64,
         bundle: Vec<Bytes>,
@@ -589,24 +1025,125 @@ where
         ));
     }
 
+    /// The limits a Sync block's drain charges against: the emission caps, and
+    /// the blob bytes left after the committed range the post must carry.
+    pub(super) async fn batch_budget(
+        &self,
+        rollup_id: u64,
+        rollup: &RollupState<L2>,
+        slot: SlotTarget<'_>,
+    ) -> BatchBudget {
+        BatchBudget {
+            max_user_txs: self.inner.emission.max_user_txs,
+            max_gas: self.inner.emission.max_gas,
+            attesters: self.inner.emission.attesters,
+            blob: self.blob_budget(rollup_id, rollup, slot).await,
+        }
+    }
+
+    /// Blob bytes for the drain, sized with the fork allowance the post
+    /// resolves, after reserving the committed range and terminal metadata.
+    async fn blob_budget(
+        &self,
+        rollup_id: u64,
+        rollup: &RollupState<L2>,
+        slot: SlotTarget<'_>,
+    ) -> Result<Option<BlobBytes>, String> {
+        let SlotTarget {
+            parent_header,
+            fee_recipient: suggested_fee_recipient,
+            bundle_target,
+            ..
+        } = slot;
+        let ctx = &self.inner.posting;
+        Ok(match &ctx.blob_posting {
+            None => None,
+            Some(config) => {
+                let max_blobs = target_blob_limit(
+                    &ctx.l1_provider,
+                    config,
+                    self.inner.emission.timing.l1_block_time(),
+                    bundle_target,
+                )
+                .await?
+                .max_blobs;
+                let from = rollup
+                    .l1_head
+                    .cursor()
+                    .checked_add(1)
+                    .ok_or("DA cursor overflow")?;
+                let mut blocks = self.committed_da_blocks(rollup, parent_header, from)?;
+                blocks.push(eez_payload_codec::SpanBlock {
+                    beneficiary: suggested_fee_recipient.into_array(),
+                    extra_data: eez_driver::BUILDER_EXTRA_DATA.to_vec(),
+                    transactions: Vec::new(),
+                });
+                let used = blob_stream_len(rollup_id, &blocks, &[])?;
+                // Catch-up ranges may span several intervals. Only the trailing
+                // K blocks define the empty-interval eviction floor; preserve their
+                // beneficiary/extra-data runs, but discard committed transactions.
+                let k = usize::try_from(self.inner.emission.timing.k())
+                    .map_err(|error| format!("DA interval overflow: {error}"))?;
+                let empty_interval: Vec<_> = blocks[blocks.len().saturating_sub(k)..]
+                    .iter()
+                    .map(|block| eez_payload_codec::SpanBlock {
+                        transactions: Vec::new(),
+                        ..block.clone()
+                    })
+                    .collect();
+                Some(BlobBytes {
+                    limit: max_blobs.saturating_mul(eez_payload_codec::LOGICAL_BYTES_PER_BLOB),
+                    used,
+                    floor: blob_stream_len(rollup_id, &empty_interval, &[])?,
+                })
+            }
+        })
+    }
+
     /// Read committed DA from the parent's ancestry, including pending blocks.
     /// Drain sizing and final encoding must share the same system-tx guard.
+    /// A hash fixes its block's ancestry, so a read from the same parent as the
+    /// last one, starting no lower, is a suffix of it: a slot's budget and its
+    /// post walk the range once. The stored range is served only while the
+    /// parent is still the canonical block at its height; once a reorg unwinds
+    /// it, the range is walked afresh.
     pub(super) fn committed_da_blocks(
         &self,
         rollup: &RollupState<L2>,
         parent_header: &reth_primitives_traits::SealedHeader<alloy_consensus::Header>,
         from: u64,
     ) -> Result<Vec<eez_payload_codec::SpanBlock>, String> {
+        let parent = parent_header.hash();
+        let last = rollup
+            .committed_da
+            .last
+            .lock()
+            .expect("committed DA mutex poisoned")
+            .as_ref()
+            .filter(|last| last.parent == parent)
+            .map(|last| (last.from, Arc::clone(&last.blocks)));
+        if let Some((last_from, blocks)) = last
+            && let Some(skip) = from
+                .checked_sub(last_from)
+                .and_then(|skip| usize::try_from(skip).ok())
+            && let Some(blocks) = blocks.get(skip..)
+            && matches!(
+                rollup.l2_provider.block_hash(parent_header.number()),
+                Ok(Some(canonical)) if canonical == parent
+            )
+        {
+            return Ok(blocks.to_vec());
+        }
         let mut blocks_rev = Vec::new();
-        let mut cursor_hash = parent_header.hash();
+        let mut cursor_hash = parent;
         let mut cursor_number = parent_header.number();
         while cursor_number >= from {
-            // `BlockSource::Any` so the lookup finds the parent even
-            // while it's still "pending" in reth: at compose_sync_slot
-            // time the Sequencer has done `newPayload(parent)` but the
-            // promoting FCU fires on the next commit, so the parent is in
-            // reth's tree but not yet canonical-head. Deeper ancestors
-            // are already canonical, so `Any` finds them too.
+            // Read by hash, wherever reth holds the block (`BlockSource::Any`).
+            #[cfg(test)]
+            rollup
+                .committed_da
+                .reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let block = rollup
                 .l2_provider
                 .find_block_by_hash(cursor_hash, BlockSource::Any)
@@ -669,6 +1206,15 @@ where
             cursor_number -= 1;
         }
         blocks_rev.reverse();
+        *rollup
+            .committed_da
+            .last
+            .lock()
+            .expect("committed DA mutex poisoned") = Some(CommittedRange {
+            parent,
+            from,
+            blocks: blocks_rev.as_slice().into(),
+        });
         Ok(blocks_rev)
     }
 
@@ -707,7 +1253,7 @@ where
     /// or RPC data required to build the submission.
     pub(super) async fn prepare_post_batch_raw(
         &self,
-        ctx: &CrossChainExecCtx,
+        ctx: &L1Posting,
         rollup_id: u64,
         compositions: &[&eez_protocol::Composition],
         parent_header: &reth_primitives_traits::SealedHeader<alloy_consensus::Header>,
@@ -1352,6 +1898,10 @@ async fn sign_post_batch_tx(
 }
 
 #[cfg(test)]
+#[path = "batcher_tests.rs"]
+mod batcher_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::attestation_quorum::MAX_ATTESTERS;
@@ -1722,6 +2272,53 @@ mod tests {
             }
         );
         assert_eq!(historical, BundleTarget::ExactBlock { block: 102 });
+    }
+
+    /// Every row of the Sync-slot decision; the first check that holds decides.
+    #[test]
+    fn slot_emission_follows_the_decision_table() {
+        use NoPostReason::{BatchInFlight, BlobFeeUnavailable, DeferredLate};
+        use SlotEmission::{EmptyBlock, HistoricalChunk, MinimalBatch, Ticket};
+        use SyncSlotMode::{Catchup, Empty, Steady};
+        const CURSOR: u64 = 1_000;
+        const MAX_BLOCKS: u64 = 300;
+        let fee = || Some("blob base fee over the cap".to_owned());
+        let no_fee = || BlobFeeUnavailable("blob base fee over the cap".to_owned());
+        let past_cap = CURSOR + MAX_BLOCKS + 1;
+        let at_cap = CURSOR + MAX_BLOCKS;
+        // (mode, batch in flight, blob fee error, Sync height, emission)
+        let rows = [
+            // A batch in flight decides first, whatever else holds.
+            (Steady, true, fee(), past_cap, EmptyBlock(BatchInFlight)),
+            (Catchup, true, None, past_cap, EmptyBlock(BatchInFlight)),
+            (Empty, true, None, CURSOR + 1, EmptyBlock(BatchInFlight)),
+            // Then a blob fee that cannot land, ahead of the cap and the mode.
+            (Steady, false, fee(), past_cap, EmptyBlock(no_fee())),
+            (Catchup, false, fee(), CURSOR + 1, EmptyBlock(no_fee())),
+            (Empty, false, fee(), CURSOR + 1, EmptyBlock(no_fee())),
+            // Past the cap a historical chunk, in every mode.
+            (Steady, false, None, past_cap, HistoricalChunk),
+            (Catchup, false, None, past_cap, HistoricalChunk),
+            (Empty, false, None, past_cap, HistoricalChunk),
+            // At or under the cap the mode decides.
+            (Empty, false, None, at_cap, EmptyBlock(DeferredLate)),
+            (Catchup, false, None, at_cap, MinimalBatch),
+            (Steady, false, None, at_cap, Ticket),
+            (Steady, false, None, CURSOR + 1, Ticket),
+            // A cursor above the Sync height leaves no backlog.
+            (Steady, false, None, CURSOR - 1, Ticket),
+        ];
+        for (mode, batch_in_flight, blob_fee_error, sync_height, emission) in rows {
+            let inputs = SlotInputs {
+                mode,
+                batch_in_flight,
+                blob_fee_error,
+                cursor: CURSOR,
+                sync_height,
+                max_blocks: MAX_BLOCKS,
+            };
+            assert_eq!(slot_emission(inputs.clone()), emission, "{inputs:?}");
+        }
     }
 
     #[test]

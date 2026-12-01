@@ -19,11 +19,13 @@ use alloy_primitives::{Address, B256};
 use alloy_provider::Provider as _;
 use alloy_signer_local::PrivateKeySigner;
 use eez_composer::composer::CrossChainWiring;
-use eez_composer::{Composer, HeldPool, RollupConfig, RollupState};
+use eez_composer::{
+    Batcher, Composer, HeldPool, LocalComposer, RollupConfig, RollupPool, RollupState,
+};
 use eez_deriver::Deriver;
 use eez_driver::{
     BlockCommitterHandle, DEFAULT_MAX_SPECULATIVE_DEPTH, EthAttributesBuilder, RollupTiming,
-    Sequencer, SharedClock, SyncSlotComposerHandle, SystemClock, spawn_l1_anchored,
+    Sequencer, SharedClock, SyncSlotBatcherHandle, SystemClock, spawn_l1_anchored,
 };
 use eez_engine::EezEngineTypes;
 use eez_l1::{
@@ -630,22 +632,30 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
     // seed and every consumer has subscribed.
     let l1_watcher = L1Watcher::new(l1_watcher_config);
 
-    // Build the Composer and Sequencer around the same binary-owned
+    // Build the Batcher and Sequencer around the same binary-owned
     // BlockCommitter handle. The Deriver receives another clone below, so all
     // engine traffic shares one actor, reconcile lock, and head mirror.
-    let (sequencer, composer, system_tx_cfg) = {
+    let (sequencer, batcher, composer, system_tx_cfg) = {
         let rollup_id = rollup_config.rollup_id;
         let l1_variant = &embedded_l1;
+        let l2_provider = Arc::new(provider.clone());
         let rollup_state = RollupState {
             config: rollup_config.clone(),
-            l2_provider: Arc::new(provider.clone()),
+            l2_provider: Arc::clone(&l2_provider),
             l1_head: Arc::clone(&l1_head),
-            held_pool: Arc::clone(&held_pool),
-            in_flight: Arc::new(eez_composer::InFlightBatches::new()),
             optimistic: Arc::new(eez_composer::OptimisticallyIncluded::new()),
+            committed_da: Default::default(),
         };
         let mut rollups = HashMap::with_capacity(1);
         rollups.insert(rollup_id, rollup_state);
+        let rollup_pool = RollupPool {
+            config: rollup_config.clone(),
+            l2_provider,
+            held_pool: Arc::clone(&held_pool),
+            in_flight: Arc::new(eez_composer::InFlightBatches::new()),
+        };
+        let mut pools = HashMap::with_capacity(1);
+        pools.insert(rollup_id, rollup_pool);
 
         // Build the cross-chain composer over the mandatory embedded L1.
         // Inlined because the `FullNode` AddOns type resists a typed helper
@@ -702,9 +712,10 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
                      overwrite the L1 entry"
             ));
         }
-        // CrossChainExecCtx: signer + L2 addresses needed to wrap
+        // CrossChainExecCtx: the L2 addresses needed to wrap
         // EvmComposer's `(load_table, execute)` calldata pairs
-        // into unsigned native L2 system txs at Sync-slot time.
+        // into unsigned native L2 system txs at Sync-slot time;
+        // L1Posting: the signer and submission path of postBatch.
         // Constructed only when EvmComposer is constructed —
         // both are tied to embedded L1 mode.
         // Submission RPC for postBatch and inbound source-chain reads.
@@ -748,17 +759,21 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
         // `eth_sendBundle` on relays that support it (rbuilder),
         // the postBatch alone through the mempool on plain execution RPCs
         // (dev reth, anvil) detected via JSON-RPC -32601.
-        let exec_ctx = Arc::new(eez_composer::CrossChainExecCtx {
-            eezl2_address,
-            l2_chain_id: chain_spec.chain().id(),
-            l1_provider,
+        let posting = eez_composer::L1Posting {
+            l1_provider: l1_provider.clone(),
             submitter: submitter.clone(),
             l1_poster_signer,
             l1_chain_id: l1_submission_chain_id,
             l1_post_batch_priority_fee,
+            eez_registry,
             blob_posting: blob_da
                 .then(|| blob_posting_from_env(posting_chain_spec))
                 .transpose()?,
+        };
+        let exec_ctx = Arc::new(eez_composer::CrossChainExecCtx {
+            eezl2_address,
+            l2_chain_id: chain_spec.chain().id(),
+            l1_provider,
             eez_registry,
         });
         event!(
@@ -781,7 +796,7 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
         };
 
         // Project the Arc<CrossChainExecCtx> into a SystemTxContext
-        // BEFORE moving it into the Composer. The Deriver picks
+        // BEFORE moving it into the LocalComposer. The Deriver picks
         // this up further down to STF-reconstruct the same L2
         // system txs the composer produced.
         let deriver_system_tx_cfg = {
@@ -795,7 +810,7 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
         // Remote-prover mode: spawn the commit-time witness capture and back the
         // composer's witness source with its store. Capturing at commit (parent
         // state still fresh) is why this works on a non-archival node. Spawned
-        // before `evm_config` is moved into `Composer::new` below.
+        // before `evm_config` is moved into `Batcher::new` below.
         let witness_source = match witness_capture {
             WitnessCapture::Remote {
                 receiver: rx,
@@ -835,17 +850,20 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
                     as Arc<dyn eez_prover::ProvingWitnessSource>)
             }
         };
-        let composer = Composer::new(
+        let composer: Arc<dyn Composer> =
+            Arc::new(LocalComposer::new(pools, evm_config.clone(), cross_chain));
+        let batcher = Batcher::new(
             rollups,
             quorum,
             evm_config,
-            cross_chain,
+            posting,
+            Arc::clone(&composer),
             block_committer.clone(),
             witness_source,
             timing,
             Arc::clone(&clock),
         )?;
-        let sync_slot_handle: SyncSlotComposerHandle = Arc::new(composer.clone());
+        let sync_slot_handle: SyncSlotBatcherHandle = Arc::new(batcher.clone());
 
         let schedule_rx = spawn_l1_anchored(
             L1HeadStream::from_watcher(&l1_watcher),
@@ -864,7 +882,7 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
             depth,
             Arc::clone(&l1_head),
         );
-        (sequencer, composer, deriver_system_tx_cfg)
+        (sequencer, batcher, composer, deriver_system_tx_cfg)
     };
 
     if let Some(cap) = l2_entry_client
@@ -893,8 +911,8 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
         Some(system_tx_cfg),
         sync_mode.deriver_boot(),
         Some(Arc::new({
-            let pool = Arc::clone(&held_pool);
-            move |hashes, height| pool.refuse(hashes, height)
+            let rollup_id = rollup_config.rollup_id;
+            move |hashes, height| composer.refuse(rollup_id, hashes, height)
         })),
     );
 
@@ -973,7 +991,7 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
     event!(name: "eez.node.composer.spawned", Level::INFO, "spawning eez composer umbrella");
     let composer_events = l1_watcher.subscribe();
     task_executor.spawn_critical_task("eez-composer", async move {
-        composer.run(composer_events).await;
+        batcher.run(composer_events).await;
     });
 
     // Start polling last: every consumer is subscribed and catch-up

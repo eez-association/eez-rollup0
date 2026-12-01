@@ -1,4 +1,4 @@
-//! The steps of `Composer::prepare_post_batch_raw`: batch assembly,
+//! The steps of `Batcher::prepare_post_batch_raw`: batch assembly,
 //! settlement stitching, DA payload, gas projection, blob carriage and
 //! proof attachment. Free functions, so each step reads on its own.
 
@@ -12,7 +12,7 @@ use eez_prover::ProverError;
 use reth_primitives_traits::AlloyBlockHeader;
 use tracing::{Level, event};
 
-use super::CrossChainExecCtx;
+use super::L1Posting;
 use super::batcher::{PreparePostBatchError, ensure_batch_registry_native};
 use super::blob::{PhysicalBlobs, target_blob_limit};
 use super::budget::{
@@ -270,7 +270,7 @@ pub(super) fn batch_range(
              composer is behind its own posted batches"
         ));
     }
-    // Invariant 7: `compose_sync_slot` bounds every range, so reaching this
+    // Invariant 7: `prepare_sync_slot` bounds every range, so reaching this
     // is a decision-layer bug, not an operating condition.
     let span = sync_block_number - from + 1;
     if span > max_blocks {
@@ -341,7 +341,7 @@ pub(super) fn build_da_payload(
 /// Encode the DA payload into the batch: blobs when blob posting is
 /// configured (returned for the budget check and the sidecar), else calldata.
 pub(super) async fn encode_da<'a>(
-    ctx: &'a CrossChainExecCtx,
+    ctx: &'a L1Posting,
     l1_block_time: std::time::Duration,
     bundle_target: eez_l1::BundleTarget,
     rollup_id: u64,
