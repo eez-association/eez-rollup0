@@ -1430,11 +1430,7 @@ async fn relanded_batch_after_l1_reorg_keeps_settling() {
     .await
     .unwrap();
     let l1 = ProviderBuilder::new().connect_http(chain.rpc_url().parse().unwrap());
-    let (eez, from, rollup) = (chain.eez_address(), chain.deploy_block(), chain.rollup_id());
-    let batches = posted_batches(chain.rpc_url(), eez, from, rollup)
-        .await
-        .unwrap();
-    let tx_hash = batches.iter().rev().find(|b| b.succeeded).unwrap().tx_hash;
+    let tx_hash = chain.settling_tx(settled).await.unwrap().unwrap();
     let receipt = l1.get_transaction_receipt(tx_hash).await.unwrap().unwrap();
     let block = receipt.block_number.unwrap();
     let raw = l1
