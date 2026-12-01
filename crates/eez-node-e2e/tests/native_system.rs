@@ -133,10 +133,13 @@ async fn two_composers_two_keyless_followers() -> Result<()> {
     );
     wait_for(SETTLE_TIMEOUT, || async {
         composer.assert_healthy();
+        if l2_balance(&l1_rpc, world.withdrawal_recipient).await? != withdrawal_before + withdrawal
+        {
+            return Ok(None);
+        }
+        // Read after the balance, so the root is no older than the withdrawal's batch.
         let root = rollup_commitment(&l1_rpc, world.cfg.eez_address, world.cfg.rollup_id).await?;
-        Ok((l2_balance(&l1_rpc, world.withdrawal_recipient).await?
-            == withdrawal_before + withdrawal
-            && safe_block_hash(&primary_rpc).await? == Some(root)
+        Ok((safe_block_hash(&primary_rpc).await? == Some(root)
             && safe_block_hash(&mirror_rpc).await? == Some(root))
         .then_some(()))
     })
