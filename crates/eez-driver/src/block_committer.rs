@@ -140,6 +140,7 @@ pub struct BlockCommitterHandle<T: PayloadTypes> {
     last_header: watch::Receiver<SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>>,
     /// Held by the Deriver across a whole batch reconcile and by the
     /// Sequencer across each commit, so their head moves never interleave.
+    /// [`Self::build`] holds it only while it sends the build.
     reconcile_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -265,6 +266,7 @@ where
 
     /// Hold across a multi-block reconcile, or across one commit's parent
     /// check and `commit_derived`, so no other holder moves the head between.
+    /// A [`Self::build`] called meanwhile waits until the guard drops.
     pub async fn begin_reconcile(&self) -> tokio::sync::OwnedMutexGuard<()> {
         Arc::clone(&self.reconcile_lock).lock_owned().await
     }
@@ -299,6 +301,11 @@ where
     /// no other command can move the head in between. The block can still go
     /// stale later; whoever adopts it checks its parent again.
     ///
+    /// It sends the build under the reconcile lock, so the build never queues
+    /// between a reconcile's commands. It releases the lock before the
+    /// payload builds. Called while holding the [`Self::begin_reconcile`]
+    /// guard, it deadlocks.
+    ///
     /// # Errors
     ///
     /// - [`DriverError::StaleParent`] when the head is not `parent_hash`; the
@@ -312,6 +319,7 @@ where
         attrs: EthPayloadAttributes,
     ) -> DriverResult<BuiltBlock<T>> {
         let (response_tx, response_rx) = oneshot::channel();
+        let guard = self.reconcile_lock.lock().await;
         self.sender
             .send(CommitCommand::Build {
                 parent_hash,
@@ -320,6 +328,7 @@ where
             })
             .await
             .map_err(|_| DriverError::CommitterClosed)?;
+        drop(guard);
         response_rx
             .await
             .map_err(|_| DriverError::CommitterClosed)?
@@ -1039,6 +1048,41 @@ mod tests {
             committer.build(genesis.hash(), test_engine::attrs(1_002)),
         );
         derived.unwrap();
+        assert!(
+            matches!(built, Err(DriverError::StaleParent { expected, actual })
+                if expected == genesis.hash() && actual == block.hash()),
+            "{built:?}"
+        );
+        assert_eq!(
+            engine.calls().len(),
+            2,
+            "only the derive reaches the engine"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn build_waits_for_a_running_reconcile() {
+        let genesis = test_engine::genesis();
+        let (engine, committer, _witness) = fed_committer(&genesis);
+
+        let guard = committer.begin_reconcile().await;
+        let build = tokio::spawn({
+            let (committer, parent) = (committer.clone(), genesis.hash());
+            async move { committer.build(parent, test_engine::attrs(1_002)).await }
+        });
+        // The paused clock moves only once every task is idle, so the build
+        // has gone as far as it can.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(engine.calls().is_empty(), "{:?}", engine.calls());
+
+        // The reconcile moves the head, so the waiting build is stale.
+        let (block, payload) = child(&genesis);
+        committer
+            .commit_derived(payload, block.clone(), false)
+            .await
+            .unwrap();
+        drop(guard);
+        let built = build.await.unwrap();
         assert!(
             matches!(built, Err(DriverError::StaleParent { expected, actual })
                 if expected == genesis.hash() && actual == block.hash()),

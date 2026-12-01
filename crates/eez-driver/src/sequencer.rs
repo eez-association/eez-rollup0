@@ -1011,8 +1011,9 @@ mod tests {
     }
 
     /// The Deriver moves the head while a Live block is being built. The
-    /// build holds no lock, so the Deriver is not held up by it, and the
-    /// built block, now on a stale parent, is neither imported nor adopted.
+    /// build does not hold the lock while its payload builds, so the Deriver
+    /// takes it at once, and the built block, now on a stale parent, is
+    /// neither imported nor adopted.
     #[tokio::test(start_paused = true)]
     async fn head_moved_after_the_build_refuses_the_block() {
         let mut f = Fixture::new(
