@@ -1430,7 +1430,11 @@ async fn relanded_batch_after_l1_reorg_keeps_settling() {
     .await
     .unwrap();
     let l1 = ProviderBuilder::new().connect_http(chain.rpc_url().parse().unwrap());
-    let tx_hash = chain.settling_tx(settled).await.unwrap().unwrap();
+    let tx_hash = chain
+        .settling_tx(settled)
+        .await
+        .expect("read L2ExecutionPerformed logs")
+        .expect("no L1 tx stored the settled root");
     let receipt = l1.get_transaction_receipt(tx_hash).await.unwrap().unwrap();
     let block = receipt.block_number.unwrap();
     let raw = l1
