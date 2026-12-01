@@ -444,7 +444,9 @@ where
         let old_cursor = self.inner.l1_head.cursor();
         let anchor = self.revalidate_index_tail().await?;
         let cursor = self.inner.l1_head.cursor();
-        if cursor < old_cursor {
+        // Safe above the cursor: an earlier retreat lowered the index but not L2.
+        let safe = self.inner.safe_l2_block.load(Ordering::Acquire);
+        if cursor < old_cursor || safe > cursor {
             self.retreat_l2_to_cursor(cursor).await?;
         }
         match anchor {
