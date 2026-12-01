@@ -110,8 +110,8 @@ pub enum SyncSlotMode {
 /// [`prepare_sync_slot`](Self::prepare_sync_slot) returns the block with its
 /// postBatch already staged behind it: the block's [`BundleRelease`] sends the
 /// postBatch once the block commits. A block without a release has no
-/// postBatch. `None` is no block, and the Sequencer does a pool-driven Sync
-/// commit.
+/// postBatch. `None` is no block, and the Sequencer builds a plain Sync block
+/// itself.
 ///
 /// The production impl is `eez_composer::Batcher`. It decides what the slot
 /// emits, asks its composer for a rich Sync block or builds an empty one
