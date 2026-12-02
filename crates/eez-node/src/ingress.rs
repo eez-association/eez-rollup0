@@ -77,7 +77,7 @@ async fn gate_and_hold(
 ) -> Admission {
     let authority = if let Some(c) = conductor {
         match c.session().await {
-            Ok(session) => Some((session, c.state().revision)),
+            Ok(session) => Some(session),
             Err(_) => {
                 return Admission::Rejected(
                     "sequencer standby or quorum unavailable; retry the active endpoint".into(),
@@ -161,14 +161,15 @@ async fn gate_and_hold(
         Err(e) => return Admission::Rejected(format!("source-chain nonce lookup failed: {e}")),
     };
     // Source-chain reads and quorum checks happen before the mutation lock.
-    // Discard a stale validation snapshot instead of admitting against it.
+    // Fence leadership changes. Unrelated Raft writes do not invalidate source
+    // reads; push_contiguous checks current nonce reservations atomically.
     let _operation = if let Some(c) = conductor {
         Some(c.operations.lock().await)
     } else {
         None
     };
-    if let (Some(c), Some((session, revision))) = (conductor, authority)
-        && (!c.is_current(session) || c.state().revision != revision)
+    if let (Some(c), Some(session)) = (conductor, authority)
+        && !c.is_current(session)
     {
         return Admission::Rejected("sequencer state changed during admission; retry".into());
     }
@@ -187,7 +188,7 @@ async fn gate_and_hold(
             ),
         });
     }
-    if let (Some(c), Some((session, _))) = (conductor, authority)
+    if let (Some(c), Some(session)) = (conductor, authority)
         && let Err(error) = c.save_checkpoint(session).await
     {
         c.pause();
@@ -736,106 +737,138 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn slow_admission_releases_operations_and_rejects_stale_validation() {
-        let dir = tempfile::tempdir().unwrap();
-        let sockets: Vec<_> = (0..3)
-            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
-            .collect();
-        let addresses: Vec<_> = sockets.iter().map(|s| s.local_addr().unwrap()).collect();
-        let peers: std::collections::BTreeMap<_, _> = addresses
-            .iter()
-            .enumerate()
-            .map(|(i, a)| ((i + 1) as u64, format!("http://{a}")))
-            .collect();
-        drop(sockets);
-        let mut members = Vec::new();
-        for (i, address) in addresses.iter().enumerate() {
-            members.push(eez_conductor::Conductor::start(serde_json::from_value(serde_json::json!({
+    async fn slow_admission_allows_unrelated_writes_but_rejects_demotion() {
+        for demote in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let sockets: Vec<_> = (0..3)
+                .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+                .collect();
+            let addresses: Vec<_> = sockets.iter().map(|s| s.local_addr().unwrap()).collect();
+            let peers: std::collections::BTreeMap<_, _> = addresses
+                .iter()
+                .enumerate()
+                .map(|(i, a)| ((i + 1) as u64, format!("http://{a}")))
+                .collect();
+            drop(sockets);
+            let mut members = Vec::new();
+            for (i, address) in addresses.iter().enumerate() {
+                members.push(eez_conductor::Conductor::start(serde_json::from_value(serde_json::json!({
                 "id": i + 1, "cluster": "admission-lock", "listen": address, "peers": peers,
                 "storage": dir.path().join(format!("{i}.db")), "token": "trusted-test-cluster-secret-token", "bootstrap": i == 0
             })).unwrap()).await.unwrap());
-        }
-        let (conductor, session) = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                for c in &members {
-                    if let Some(session) = c.candidate()
-                        && c.activate(session, 1, c.state().revision).await.is_ok()
-                    {
-                        return (c.clone(), session);
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        })
-        .await
-        .unwrap();
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let mut rpc = jsonrpsee::RpcModule::new((entered.clone(), release.clone()));
-        rpc.register_async_method("eth_getCode", |_, ctx, _| async move {
-            ctx.0.notify_one();
-            ctx.1.notified().await;
-            "0x00"
-        })
-        .unwrap();
-        rpc.register_method("eth_getBalance", |_, _, _| "0xffff")
-            .unwrap();
-        rpc.register_method("eth_getTransactionCount", |_, _, _| "0x0")
-            .unwrap();
-        let server = jsonrpsee::server::ServerBuilder::default()
-            .build("127.0.0.1:0")
+            let (conductor, session) = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    for c in &members {
+                        if let Some(session) = c.candidate()
+                            && c.activate(session, 1, c.state().revision).await.is_ok()
+                        {
+                            return (c.clone(), session);
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
             .await
             .unwrap();
-        let url = format!("http://{}", server.local_addr().unwrap());
-        let server = server.start(rpc);
-        let pool = Arc::new(HeldPool::new());
-        let slot = Arc::new(std::sync::OnceLock::new());
-        slot.set(conductor.clone()).unwrap();
-        let context = Ctx {
-            conductor: Some(slot),
-            ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            client: reqwest::Client::new(),
-            upstream_rpc_url: url.clone(),
-            direction: Direction::Inbound,
-            held_pool: pool.clone(),
-            validation_provider: RootProvider::new_http(url.parse().unwrap()),
-            expected_source_chain_id: 1,
-            tx_gas_limit_cap: Arc::new(|| Ok(None)),
-            composer_info: Arc::new(test_composer_info()),
-        };
-        let (_, _, raw) = signed_eip1559(1, U256::ZERO, 21000, 1);
-        let raw = raw.to_string();
-        let request = serde_json::json!({"id": 1});
-        let work = intercept_send_raw(&context, &raw, &request);
-        tokio::pin!(work);
-        tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::select! { _ = entered.notified() => {}, _ = &mut work => panic!("admission should wait for the RPC") }
-        }).await.unwrap();
-        {
-            let _guard =
-                tokio::time::timeout(Duration::from_millis(250), conductor.operations.lock())
-                    .await
-                    .expect("slow RPC held the sequencing lock");
-            conductor
-                .write(
-                    session,
-                    eez_conductor::state::Change::Checkpoint { data: vec![1] },
-                )
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let mut rpc = jsonrpsee::RpcModule::new((entered.clone(), release.clone()));
+            rpc.register_async_method("eth_getCode", |_, ctx, _| async move {
+                ctx.0.notify_one();
+                ctx.1.notified().await;
+                "0x00"
+            })
+            .unwrap();
+            rpc.register_method("eth_getBalance", |_, _, _| "0xffff")
+                .unwrap();
+            rpc.register_method("eth_getTransactionCount", |_, _, _| "0x0")
+                .unwrap();
+            let server = jsonrpsee::server::ServerBuilder::default()
+                .build("127.0.0.1:0")
                 .await
                 .unwrap();
-        }
-        release.notify_one();
-        let response = tokio::time::timeout(Duration::from_secs(3), work)
-            .await
-            .unwrap()
-            .unwrap();
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        assert!(String::from_utf8_lossy(&body).contains("state changed during admission"));
-        assert!(pool.is_empty());
-        server.stop().unwrap();
-        server.stopped().await;
-        for c in members {
-            c.shutdown().await.unwrap();
+            let url = format!("http://{}", server.local_addr().unwrap());
+            let server = server.start(rpc);
+            let pool = Arc::new(HeldPool::new());
+            let recovery =
+                eez_composer::recovery::RecoveryState::new(std::collections::BTreeMap::from([(
+                    1,
+                    (
+                        pool.clone(),
+                        Arc::new(eez_composer::OptimisticallyIncluded::new()),
+                        Arc::new(eez_composer::InFlightBatches::new()),
+                    ),
+                )]));
+            conductor
+                .install_checkpoint(Arc::new(move || recovery.checkpoint()))
+                .unwrap();
+            let slot = Arc::new(std::sync::OnceLock::new());
+            slot.set(conductor.clone()).unwrap();
+            let context = Ctx {
+                conductor: Some(slot),
+                ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                client: reqwest::Client::new(),
+                upstream_rpc_url: url.clone(),
+                direction: Direction::Inbound,
+                held_pool: pool.clone(),
+                validation_provider: RootProvider::new_http(url.parse().unwrap()),
+                expected_source_chain_id: 1,
+                tx_gas_limit_cap: Arc::new(|| Ok(None)),
+                composer_info: Arc::new(test_composer_info()),
+            };
+            let (_, _, raw) = signed_eip1559(1, U256::ZERO, 21000, 1);
+            let raw = raw.to_string();
+            let request = serde_json::json!({"id": 1});
+            let work = intercept_send_raw(&context, &raw, &request);
+            tokio::pin!(work);
+            tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::select! { _ = entered.notified() => {}, _ = &mut work => panic!("admission should wait for the RPC") }
+        }).await.unwrap();
+            {
+                let _guard =
+                    tokio::time::timeout(Duration::from_millis(250), conductor.operations.lock())
+                        .await
+                        .expect("slow RPC held the sequencing lock");
+                conductor
+                    .write(
+                        session,
+                        eez_conductor::state::Change::Checkpoint { data: vec![1] },
+                    )
+                    .await
+                    .unwrap();
+            }
+            if demote {
+                conductor.pause();
+            }
+            release.notify_one();
+            let response = tokio::time::timeout(Duration::from_secs(3), work)
+                .await
+                .unwrap()
+                .unwrap();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            if demote {
+                assert!(
+                    body["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("state changed during admission")
+                );
+                assert!(pool.is_empty());
+            } else {
+                assert!(body.get("error").is_none(), "{body}");
+                assert_eq!(pool.len(), 1);
+                assert_eq!(
+                    conductor.state().checkpoint,
+                    conductor.checkpoint_data().unwrap()
+                );
+            }
+            server.stop().unwrap();
+            server.stopped().await;
+            for c in members {
+                c.shutdown().await.unwrap();
+            }
         }
     }
 
