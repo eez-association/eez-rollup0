@@ -1010,57 +1010,67 @@ where
         block: Option<&crate::BuiltSyncBlock>,
     ) -> Result<(), String> {
         let journal = self.inner.committer.journal();
-        let target = if journal.is_some() {
-            ctx.submitter
-                .pin_target(target)
-                .await
-                .map_err(|e| e.to_string())?
-        } else {
-            target
-        };
-        let delivery = crate::recovery::Delivery {
-            rollup_id,
-            sync_height,
-            bundle,
-            post_batch_hash,
-            expected_final_root,
-            target,
-        };
-        let id = format!("{rollup_id}:{post_batch_hash}");
-        let authority = if let Some(journal) = &journal {
-            let conductor = journal.conductor();
-            let session = conductor.session().await.map_err(|e| e.to_string())?;
-            if let Some(block) = block {
-                self.inner
-                    .committer
-                    .validate_payload(block.payload.clone())
+        let result = async {
+            let target = if journal.is_some() {
+                ctx.submitter
+                    .pin_target(target)
                     .await
-                    .inspect_err(|_| conductor.pause())
-                    .map_err(|e| e.to_string())?;
-            }
-            let bytes = serde_json::to_vec(&delivery).map_err(|e| e.to_string())?;
-            if let Err(error) = journal
-                .delivery(
+                    .map_err(|e| e.to_string())?
+            } else {
+                target
+            };
+            let delivery = crate::recovery::Delivery {
+                rollup_id,
+                sync_height,
+                bundle,
+                post_batch_hash,
+                expected_final_root,
+                target,
+            };
+            let id = format!("{rollup_id}:{post_batch_hash}");
+            let authority = if let Some(journal) = &journal {
+                let conductor = journal.conductor();
+                let session = conductor.session().await.map_err(|e| e.to_string())?;
+                if let Some(block) = block {
+                    self.inner
+                        .committer
+                        .validate_payload(block.payload.clone())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                let bytes = serde_json::to_vec(&delivery).map_err(|e| e.to_string())?;
+                if let Err(error) = journal
+                    .delivery(
+                        session,
+                        id.clone(),
+                        bytes,
+                        block.map(|b| (&b.payload, &b.header)),
+                    )
+                    .await
+                {
+                    return Err(error.to_string());
+                }
+                Some(super::recovery::DeliveryAuthority {
+                    conductor: conductor.clone(),
                     session,
-                    id.clone(),
-                    bytes,
-                    block.map(|b| (&b.payload, &b.header)),
-                )
-                .await
-            {
-                conductor.pause();
-                return Err(error.to_string());
-            }
-            Some(super::recovery::DeliveryAuthority {
-                conductor: conductor.clone(),
-                session,
-                id: id.clone(),
-            })
-        } else {
-            None
-        };
-        self.start_observer(id, delivery, optimistic, staged, authority);
-        Ok(())
+                    id: id.clone(),
+                })
+            } else {
+                None
+            };
+            self.start_observer(id, delivery, optimistic, staged, authority);
+            Ok(())
+        }
+        .await;
+        // Every caller has staged pool/ledger mutations already. Any failure
+        // before durable authorization must restore those mutations before a
+        // fallback block can checkpoint an orphaned Pending batch.
+        if result.is_err()
+            && let Some(journal) = journal
+        {
+            journal.conductor().pause();
+        }
+        result
     }
 
     /// The limits a Sync block's drain charges against: the emission caps, and

@@ -39,6 +39,147 @@ const L1_TARGET: u64 = 42;
 /// One proof time before the slot's proof-start cutoff.
 const START_MS: u64 = SLOT_TIMESTAMP * 1000 - 100 - 2 * 1000;
 
+#[tokio::test]
+async fn failed_target_pinning_cannot_checkpoint_an_orphaned_pending_batch() {
+    use alloy_rpc_types_engine::ExecutionData;
+    use eez_conductor::{Conductor, state::Session};
+    use eez_driver::{DriverResult, block_committer::PayloadJournal};
+
+    struct PinFailureJournal(Conductor);
+    #[async_trait]
+    impl PayloadJournal<EezEngineTypes> for PinFailureJournal {
+        fn conductor(&self) -> &Conductor {
+            &self.0
+        }
+        async fn commit(
+            &self,
+            _: Session,
+            _: &ExecutionData,
+            _: &SealedHeader,
+        ) -> DriverResult<()> {
+            panic!("fallback must be fenced")
+        }
+        async fn checkpoint(&self, _: Session) -> DriverResult<()> {
+            panic!("failed staging must restore first")
+        }
+        async fn delivery(
+            &self,
+            _: Session,
+            _: String,
+            _: Vec<u8>,
+            _: Option<(&ExecutionData, &SealedHeader)>,
+        ) -> DriverResult<()> {
+            panic!("pinning must fail before authorization")
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let sockets: Vec<_> = (0..3)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let addresses: Vec<_> = sockets.iter().map(|s| s.local_addr().unwrap()).collect();
+    let peers: std::collections::BTreeMap<_, _> = addresses
+        .iter()
+        .enumerate()
+        .map(|(i, a)| ((i + 1) as u64, format!("http://{a}")))
+        .collect();
+    drop(sockets);
+    let mut members = Vec::new();
+    for (i, address) in addresses.iter().enumerate() {
+        members.push(Conductor::start(serde_json::from_value(serde_json::json!({
+            "id": i + 1, "cluster": "pin-failure", "listen": address, "peers": peers,
+            "storage": dir.path().join(format!("{i}.db")), "token": "trusted-test-cluster-secret-token", "bootstrap": i == 0
+        })).unwrap()).await.unwrap());
+    }
+    let (conductor, session) = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            for c in &members {
+                if let Some(session) = c.candidate()
+                    && c.activate(session, 1, c.state().revision).await.is_ok()
+                {
+                    return (c.clone(), session);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let fixture = Fixture::new(None, 0);
+    let recovery = crate::recovery::RecoveryState::new(std::collections::BTreeMap::from([(
+        1,
+        (
+            Arc::new(crate::HeldPool::new()),
+            fixture.optimistic.clone(),
+            Arc::new(crate::InFlightBatches::new()),
+        ),
+    )]));
+    let checkpoint_source = recovery.clone();
+    conductor
+        .install_checkpoint(Arc::new(move || checkpoint_source.checkpoint()))
+        .unwrap();
+    conductor.save_checkpoint(session).await.unwrap();
+    let durable = conductor.state().checkpoint;
+    fixture
+        .batcher
+        .inner
+        .committer
+        .install_journal(Arc::new(PinFailureJournal(conductor.clone())))
+        .unwrap();
+    let built = fixture.rich(&[], 1).built;
+    let batch = B256::repeat_byte(1);
+    let rollup = &fixture.batcher.inner.rollups[&1];
+    fixture.batcher.begin_batch(
+        1,
+        rollup,
+        1,
+        batch,
+        fixture.parent.clone(),
+        built.header.hash(),
+        vec![],
+    );
+    assert!(fixture.optimistic.is_pending(1, batch));
+    let result = fixture
+        .batcher
+        .spawn_bundle_observer(
+            &fixture.batcher.inner.posting,
+            1,
+            1,
+            vec![Bytes::from_static(&[1])],
+            batch,
+            built.header.hash(),
+            fixture.optimistic.clone(),
+            BundleTarget::NextBlock,
+            None,
+            Some(&built),
+        )
+        .await;
+    assert!(result.is_err());
+    assert!(
+        !conductor.is_ready(),
+        "pre-authorization errors must fence fallback production"
+    );
+    assert!(conductor.state().deliveries.is_empty());
+    assert_eq!(conductor.state().checkpoint, durable);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            fixture
+                .batcher
+                .inner
+                .committer
+                .commit_produced(built.payload, built.header)
+        )
+        .await
+        .unwrap()
+        .is_err()
+    );
+    recovery.restore(&durable).unwrap();
+    assert!(!fixture.optimistic.is_pending(1, batch));
+    for c in members {
+        c.shutdown().await.unwrap();
+    }
+}
+
 /// The prover's answer to a batch with effects; anchor-only batches prove.
 type RichAnswer = fn(&ProvingContext) -> Result<Bytes, ProverError>;
 
