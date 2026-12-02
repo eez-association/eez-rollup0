@@ -26,6 +26,7 @@ use std::sync::Arc;
 use alloy_consensus::Header;
 use alloy_eips::Encodable2718;
 use alloy_primitives::{Address, B256, Bytes, TxHash};
+use alloy_rpc_types_engine::ExecutionData;
 use async_trait::async_trait;
 use eez_driver::{
     BlockCommitterHandle, L1BlockRef, ParentContext, RollupTiming, SyncSlotBatcher, SyncSlotBlock,
@@ -34,17 +35,18 @@ use eez_driver::{
 use eez_engine::EezEngineTypes;
 use eez_evm::EezEvmConfig;
 use eez_l1::{BundleTarget, L1Event, Submitter};
+use eez_primitives::Block;
 use eez_protocol::abi::ExecutionEntrySol;
 use eez_protocol::l1_context::LiveSettlementContext;
 use eez_timing::SharedClock;
-use reth_primitives_traits::{AlloyBlockHeader, SealedHeader};
+use reth_primitives_traits::{AlloyBlockHeader, RecoveredBlock, SealedHeader};
 use reth_storage_api::{BlockReader, StateProviderFactory, TransactionsProvider};
 use tokio::sync::broadcast;
 use tracing::{Level, event};
 
 use crate::attestation_quorum::AttestationQuorum;
 use crate::disposition::{BatchDisposition, BatchTx};
-use crate::local::{BuiltSyncBlock, SyncCandidates};
+use crate::local::SyncCandidates;
 use crate::rollup::RollupState;
 
 mod batcher;
@@ -84,8 +86,10 @@ pub trait Composer: Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// Fails before the drain is classified, with the drain re-queued
-    /// untouched; the Sequencer then commits a plain Sync block with no post.
+    /// No rich Sync block, its txs already dealt with by the composer that
+    /// drained them: re-queued, or each charged an attempt when the
+    /// sequencer's reth refused the block. The Sequencer then commits a
+    /// plain Sync block with no post.
     async fn compose_sync(&self, ticket: SyncTicket) -> Result<SyncDrain, String>;
 
     /// What became of `rollup_id`'s last rich Sync block. `Some` only after a
@@ -147,9 +151,12 @@ pub struct SyncDrain {
 /// A rich Sync block and everything its postBatch is built from.
 #[derive(Debug)]
 pub struct RichSyncBlock {
-    /// The block: its payload, header, and the recovered block the terminal
-    /// witness re-executes.
-    pub built: BuiltSyncBlock,
+    /// The block's engine payload, the one the Sequencer commits.
+    pub payload: ExecutionData,
+    /// The block's sealed header.
+    pub header: SealedHeader<Header>,
+    /// The block with its senders, which the terminal witness re-executes.
+    pub block: RecoveredBlock<Block>,
     /// The claims: the anchor's candidate and one per effect.
     pub candidates: SyncCandidates,
     /// Each inbound survivor's composition with its held tx's hash, in drain
@@ -183,14 +190,21 @@ pub enum CandidateOutcome {
     },
     /// No postBatch was built for it: its txs re-queue uncharged.
     NotPosted,
-    /// The prover failed it; `charge_attempt` counts an attempt for each tx.
+    /// The sequencer's reth refused the block when it imported it: each tx is
+    /// charged an attempt and re-queues, and one that reaches
+    /// [`MAX_BUNDLE_ATTEMPTS`] leaves with its nonce suffix.
+    BlockRefused,
+    /// The prover could not finish its proof: it was unavailable, ran out of
+    /// time or aborted. Its txs re-queue; `charge_attempt` charges each an
+    /// attempt.
     ProverFailed {
         /// Whether each tx is charged an attempt.
         charge_attempt: bool,
     },
     /// The prover rejected it. A `culprit` is a held tx the batcher matched to a
     /// validated rejection: the composer evicts its nonce suffix and recomposes
-    /// the rest against `budget`. Without one, every tx is charged an attempt.
+    /// the rest against `budget`. Without one, as after a prover error that is
+    /// not retryable, every tx is charged an attempt.
     Rejected {
         /// The held tx the rejection names.
         culprit: Option<TxHash>,
