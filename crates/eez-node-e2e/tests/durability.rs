@@ -76,7 +76,7 @@ async fn restart_with_datadir_ahead_of_l1_retreats_before_production() {
             .unwrap();
     let dropped = wait_for(Duration::from_mins(1), || async {
         Ok(restarted
-            .signals_since(0)?
+            .signals_since(eez_testkit::SignalCursor::START)?
             .into_iter()
             .find(|s| s.name == signals::COMPOSER_UNSETTLED_TAIL_DROPPED))
     })
@@ -113,7 +113,7 @@ async fn restart_with_datadir_ahead_of_l1_retreats_before_production() {
     // Catchup ignores the speculative cap, so the restarted chain's height says nothing;
     // the order does: the tail goes before the first Sync slot.
     let order: Vec<_> = restarted
-        .signals_since(0)
+        .signals_since(eez_testkit::SignalCursor::START)
         .unwrap()
         .into_iter()
         .map(|s| s.name)

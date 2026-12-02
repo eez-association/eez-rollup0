@@ -1820,7 +1820,7 @@ async fn assert_destination_untouched(rpc: &str, target: Address, label: &str) {
 
 async fn wait_for_poison_eviction(
     w: &eez_testkit::CrossChainWorld,
-    cursor: usize,
+    cursor: eez_testkit::SignalCursor,
     hash: TxHash,
     _direction: &str,
     label: &str,

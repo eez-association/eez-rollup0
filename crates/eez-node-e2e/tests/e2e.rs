@@ -1295,7 +1295,7 @@ async fn follower_follows_over_p2p() {
     // `imported >= 2` means the ancestors came from devp2p peers.
     let seq_rpc = seq.l2_rpc_url();
     wait_for(DEFAULT_TIMEOUT, || async {
-        for s in b.signals_since(0)? {
+        for s in b.signals_since(eez_testkit::SignalCursor::START)? {
             if s.name != signals::FOLLOWER_HEAD_ADVANCED || s.u64("imported")? < 2 {
                 continue;
             }
@@ -1689,7 +1689,7 @@ async fn fresh_follower_syncs_history_from_peers() {
         .unwrap();
     let waiting = wait_for(Duration::from_secs(40), || async {
         Ok(lonely
-            .signals_since(0)?
+            .signals_since(eez_testkit::SignalCursor::START)?
             .into_iter()
             .find(|s| s.name == signals::NODE_SYNC_WAITING_FOR_PEERS))
     })
@@ -1733,7 +1733,7 @@ async fn fresh_follower_syncs_history_from_peers() {
     // reth reports the synced root as safe before boot reaches the L1 scan.
     let first_scan = wait_for(DEFAULT_TIMEOUT, || async {
         Ok(synced
-            .signals_since(0)?
+            .signals_since(eez_testkit::SignalCursor::START)?
             .into_iter()
             .find(|s| s.name == signals::DERIVER_CATCH_UP_START))
     })
@@ -1820,7 +1820,10 @@ async fn follower_restart_below_finalized_resyncs_from_peers() {
     let first_signal = |name: &'static str| {
         let node = &restarted;
         wait_for(DEFAULT_TIMEOUT, move || async move {
-            Ok(node.signals_since(0)?.into_iter().find(|s| s.name == name))
+            Ok(node
+                .signals_since(eez_testkit::SignalCursor::START)?
+                .into_iter()
+                .find(|s| s.name == name))
         })
     };
     // Waiting for peers means the Sync path, not Seed; a best block above 0 means it rewound to f > 0.
