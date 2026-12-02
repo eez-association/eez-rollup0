@@ -12,8 +12,8 @@ use alloy_rpc_types_eth::BlockNumberOrTag;
 use eez_deriver::ReconcileCheckpoint;
 use eez_testkit::{
     ANVIL_ADDR_3, ANVIL_KEY_1, Chain, Harness, NodeBinary, NodeConfig, NodeHandle,
-    STAGING_USER_KEY, block_number_and_hash_at, send_l2_value_transfer_confirmed, signals,
-    wait_for, wait_for_latest_height, wait_for_new_attested_safe_block,
+    STAGING_USER_KEY, Topology, block_number_and_hash_at, send_l2_value_transfer_confirmed,
+    signals, wait_for, wait_for_latest_height, wait_for_new_attested_safe_block,
     wait_for_safe_chain_contains,
 };
 
@@ -100,7 +100,7 @@ async fn restart_with_datadir_ahead_of_l1_retreats_before_production() {
         dropped.fields
     );
     // The signal saw the transfer on the restarted chain; reth losing its receipt shows the unwind.
-    let l2 = ProviderBuilder::new().connect_http(restarted.l2_rpc_url().parse().unwrap());
+    let l2 = ProviderBuilder::new().connect_http(restarted.sequencer_rpc_url().parse().unwrap());
     wait_for(Duration::from_mins(1), || async {
         Ok(l2
             .get_transaction_receipt(staged_tx)
@@ -132,6 +132,7 @@ async fn restart_with_datadir_ahead_of_l1_retreats_before_production() {
         0,
         "the unfunded poster must not accidentally make the staged suffix L1-canonical"
     );
+    restarted.assert_pair_converged().await;
     restarted.assert_no_process_death();
 }
 
@@ -222,6 +223,7 @@ async fn settled_safe_prefix_survives_restart_and_fresh_follower_replay() {
             });
     }
 
+    restarted.assert_pair_converged().await;
     restarted.assert_no_divergence_failure_logs();
     restarted.assert_no_process_death();
     follower.assert_no_divergence_failure_logs();
@@ -252,7 +254,7 @@ async fn l1_only_restart_restores_finalized() {
             NodeHandle::start_with_datadir("finalized-before-restart", datadir.path(), &cfg, &env)
                 .await
                 .unwrap();
-        let rpc = node.l2_rpc_url();
+        let rpc = node.sequencer_rpc_url();
         wait_for(TIMEOUT, || async {
             Ok(tag_number(&rpc, BlockNumberOrTag::Finalized)
                 .await?
@@ -274,32 +276,46 @@ async fn l1_only_restart_restores_finalized() {
     // Stopping L1 freezes its finality; only the boot can then raise finalized.
     chain.set_interval_mining(0).await.unwrap();
     let (l1_finalized, root) = chain.finalized_commitment().await.unwrap();
+    // A pair's processes boot L1-only, each from its own datadir under this one.
+    let process_dirs = match Topology::current() {
+        Topology::Single => vec![datadir.path().to_path_buf()],
+        Topology::Pair => vec![
+            datadir.path().join("sequencer"),
+            datadir.path().join("composer"),
+        ],
+    };
     // Below the boot checkpoint, L1 finality names no batch the restarted node indexes.
-    let checkpoint =
-        ReconcileCheckpoint::load(datadir.path()).expect("the node saved no boot checkpoint");
-    assert!(
-        l1_finalized < checkpoint.l1_block,
-        "L1 finalized #{l1_finalized} is not below the boot checkpoint at L1 #{}",
-        checkpoint.l1_block
-    );
+    for dir in &process_dirs {
+        let checkpoint = ReconcileCheckpoint::load(dir)
+            .unwrap_or_else(|| panic!("no boot checkpoint in {}", dir.display()));
+        assert!(
+            l1_finalized < checkpoint.l1_block,
+            "L1 finalized #{l1_finalized} is not below the boot checkpoint at L1 #{} in {}",
+            checkpoint.l1_block,
+            dir.display(),
+        );
+    }
 
     let restarted =
         NodeHandle::start_with_datadir("finalized-after-restart", datadir.path(), &cfg, &env)
             .await
             .unwrap();
-    let rpc = restarted.l2_rpc_url();
-    // Boot takes seconds; with L1 stopped, a longer wait changes nothing.
-    wait_for(Duration::from_secs(30), || async {
-        Ok(block_number_and_hash_at(&rpc, BlockNumberOrTag::Finalized)
-            .await?
-            .filter(|(_, hash)| *hash == root))
-    })
-    .await
-    .unwrap_or_else(|err| {
-        panic!("boot did not raise finalized to L1's finalized root {root}: {err:#}")
-    });
+    // Each process of a pair raises its own finalized; a single process serves both URLs.
+    for rpc in [restarted.sequencer_rpc_url(), restarted.l2_rpc_url()] {
+        // Boot takes seconds; with L1 stopped, a longer wait changes nothing.
+        wait_for(Duration::from_secs(30), || async {
+            Ok(block_number_and_hash_at(&rpc, BlockNumberOrTag::Finalized)
+                .await?
+                .filter(|(_, hash)| *hash == root))
+        })
+        .await
+        .unwrap_or_else(|err| {
+            panic!("boot did not raise finalized at {rpc} to L1's finalized root {root}: {err:#}")
+        });
+    }
 
     // Once L1 runs again, the restarted node settles a new batch.
+    let rpc = restarted.sequencer_rpc_url();
     let safe = tag_number(&rpc, BlockNumberOrTag::Safe)
         .await
         .unwrap()
@@ -315,6 +331,7 @@ async fn l1_only_restart_restores_finalized() {
     })
     .await
     .expect("restarted composer never settled a new batch");
+    restarted.assert_pair_converged().await;
     restarted.assert_no_process_death();
 }
 

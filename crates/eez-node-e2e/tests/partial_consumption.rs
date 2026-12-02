@@ -381,6 +381,7 @@ async fn inclusion_revert_settles_a_mixed_prefix_and_follower_converges() {
     })
     .await
     .expect("settlement did not continue after partial consumption");
+    w.node.assert_pair_converged().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -468,6 +469,7 @@ async fn inclusion_revert_can_settle_only_the_anchor() {
         .unwrap();
     assert_settlements_use_dispatched_sync_heights(&records).unwrap();
     assert_follower_reaches(&w, (settled.0, settled.1)).await;
+    w.node.assert_pair_converged().await;
     w.node.assert_no_divergence_failure_logs();
     w.node.assert_no_process_death();
 }

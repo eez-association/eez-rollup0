@@ -1558,18 +1558,32 @@ pub async fn send_l2_value_transfer_confirmed(
     timeout: Duration,
 ) -> Result<alloy_primitives::TxHash> {
     let hash = send_l2_value_transfer(rpc_url, signing_key, to, value).await?;
+    wait_for_l2_success(rpc_url, hash, timeout).await?;
+    Ok(hash)
+}
+
+/// Waits until the L2 transaction `hash` is in a block on `rpc_url` and
+/// succeeded.
+///
+/// # Errors
+///
+/// It reverted, or no receipt came within `timeout`.
+pub async fn wait_for_l2_success(
+    rpc_url: &str,
+    hash: alloy_primitives::TxHash,
+    timeout: Duration,
+) -> Result<()> {
     let provider = ProviderBuilder::new().connect_http(rpc_url.parse()?);
     wait_for(timeout, || async {
         let Some(receipt) = provider.get_transaction_receipt(hash).await? else {
             return Ok(None);
         };
         if !receipt.status() {
-            bail!("L2 value transfer reverted: {hash}");
+            bail!("L2 transaction reverted: {hash}");
         }
         Ok(Some(()))
     })
-    .await?;
-    Ok(hash)
+    .await
 }
 
 /// Return the latest safe block's state root, or `None` before one exists.
@@ -3043,6 +3057,19 @@ impl<'a> Chain<'a> {
             .request("eez_mine", ())
             .await
             .context("eez_mine")?;
+        Ok(())
+    }
+
+    /// Mines the next slot's block, stamped on the slot grid, once that slot
+    /// has begun: a sequencer skips the slot of an L1 block off the grid. For
+    /// an L1 whose mining is paused.
+    pub async fn mine_slot(&self) -> Result<()> {
+        let provider = ProviderBuilder::new().connect_http(self.rpc_url.parse()?);
+        let _: serde_json::Value = provider
+            .client()
+            .request("eez_mineSlot", ())
+            .await
+            .context("eez_mineSlot")?;
         Ok(())
     }
 
