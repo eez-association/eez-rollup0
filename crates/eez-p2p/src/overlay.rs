@@ -1,9 +1,7 @@
-use std::{
-    env, fmt, io,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{env, fmt, io, time::Duration};
 
 use eez_seq_sig::{Envelope, VerifiedHead};
+use eez_timing::{Clock as _, SystemClock};
 use eyre::{WrapErr, bail, eyre};
 use futures_util::StreamExt;
 use libp2p::{
@@ -275,7 +273,9 @@ impl Overlay {
                 message_id,
                 message,
             })) => {
-                let verdict = self.validator.check(&message.data, now_ms());
+                let verdict = self
+                    .validator
+                    .check(&message.data, SystemClock.now_unix_ms());
                 let acceptance = match &verdict {
                     Verdict::Accept(_) => MessageAcceptance::Accept,
                     Verdict::Ignore => MessageAcceptance::Ignore,
@@ -490,12 +490,6 @@ fn var(name: &str) -> eyre::Result<Option<String>> {
         Err(env::VarError::NotPresent) => Ok(None),
         Err(error) => Err(eyre!("{name}: {error}")),
     }
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
 }
 
 #[cfg(test)]

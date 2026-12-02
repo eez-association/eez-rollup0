@@ -3817,6 +3817,7 @@ dependencies = [
  "alloy-signer-local",
  "eez-primitives",
  "eez-seq-sig",
+ "eez-timing",
  "eyre",
  "futures-util",
  "libp2p",

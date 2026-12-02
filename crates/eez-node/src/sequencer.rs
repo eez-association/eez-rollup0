@@ -14,8 +14,8 @@ use alloy_signer_local::PrivateKeySigner;
 use eez_composer::{Batcher, RollupState};
 use eez_deriver::Deriver;
 use eez_driver::{
-    BlockCommitterHandle, DEFAULT_MAX_SPECULATIVE_DEPTH, RollupTiming, Sequencer, SharedClock,
-    SyncSlotBatcherHandle, SystemClock, spawn_l1_anchored,
+    BlockCommitterHandle, Clock as _, DEFAULT_MAX_SPECULATIVE_DEPTH, RollupTiming, Sequencer,
+    SharedClock, SyncSlotBatcherHandle, SystemClock, spawn_l1_anchored,
 };
 use eez_engine::EezEngineTypes;
 use eez_l1::{
@@ -611,11 +611,7 @@ where
                     overlay.run(Some(head_store.subscribe()), None),
                 );
             }
-            let now_ms = u64::try_from(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)?
-                    .as_millis(),
-            )?;
+            let now_ms = SystemClock.now_unix_ms();
             task_executor.spawn_critical_task(
                 "eez-head-signer",
                 head_signer::run_head_signer(

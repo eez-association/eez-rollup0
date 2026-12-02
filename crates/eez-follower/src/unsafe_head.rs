@@ -17,17 +17,12 @@
 //! those blocks to the [`RefuseTxs`] hook, as the Deriver does for the blocks
 //! it replaces.
 
-use std::{
-    collections::HashSet,
-    ops::RangeInclusive,
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::HashSet, ops::RangeInclusive, sync::Arc, time::Duration};
 
 use alloy_consensus::Header;
 use alloy_eips::BlockNumHash;
 use alloy_primitives::B256;
-use eez_driver::{BlockCommitterHandle, RefuseTxs};
+use eez_driver::{BlockCommitterHandle, Clock as _, RefuseTxs, SystemClock};
 use eez_engine::EezEngineTypes;
 use eez_l1::L1CanonicalHead;
 use eez_primitives::{Block, BlockBody};
@@ -289,10 +284,10 @@ where
                         continue;
                     };
                     // The feed passes only heads newer than their source's latest.
-                    self.tracker.observe(head, now_ms());
+                    self.tracker.observe(head, SystemClock.now_unix_ms());
                     // Take the whole burst first, so one fetch serves the newest head.
                     while let Ok(head) = self.heads.try_recv() {
-                        self.tracker.observe(head, now_ms());
+                        self.tracker.observe(head, SystemClock.now_unix_ms());
                     }
                     self.follow_best().await
                 }
@@ -492,12 +487,6 @@ impl Rejections {
             );
         }
     }
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
 }
 
 /// Walks back from `target` to the first locally known block, fetching the

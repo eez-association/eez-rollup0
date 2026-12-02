@@ -16,7 +16,7 @@ pub mod scheduler;
 pub mod timing;
 
 #[doc(inline)]
-pub use clock::{Clock, SharedClock, SystemClock, TokioClock};
+pub use clock::{Clock, SharedClock, SystemClock, TokioClock, millis};
 #[doc(inline)]
 pub use scheduler::{L1BlockRef, SlotEvent, SlotKind, SlotScheduler, SyncSlotTrigger};
 #[doc(inline)]
