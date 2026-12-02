@@ -1,0 +1,148 @@
+// compose.v1: a composer and the sequencer whose chain it follows. The
+// composer dials and calls every RPC; the sequencer asks it for blocks with
+// tickets on the subscription.
+//
+// Presence rules for every message:
+// - Every scalar is `optional` and required unless its comment says Optional.
+//   An absent required scalar is an error, never zero.
+// - A hash is `bytes` of exactly 32, an address of exactly 20. Empty means
+//   absent, which is an error unless the comment says Optional.
+// - Message fields and oneofs are required unless the comment says Optional.
+// - A block is named by its hash, with its number alongside.
+syntax = "proto3";
+
+package compose.v1;
+
+service Compose {
+  // The handshake, then the signed heads in signing order with tickets between
+  // them. Up to 8 composer processes, each in its own session: an older
+  // subscription of the same process ends with ABORTED, and a ninth process
+  // gets RESOURCE_EXHAUSTED unless a disconnected one's session can go.
+  rpc Subscribe(SubscribeRequest) returns (stream Frame);
+  // The answer to a ticket. Every connected composer gets each ticket; the
+  // sequencer takes the best block among the answers.
+  rpc Submit(Answer) returns (SubmitReply);
+}
+
+// The protocol version and the config both sides must agree on; any
+// difference is refused with FAILED_PRECONDITION naming it.
+message SubscribeRequest {
+  optional uint32 version = 1;
+  optional uint64 rollup_id = 2;
+  optional uint64 l2_chain_id = 3;
+  // The L2 genesis block hash.
+  bytes genesis_hash = 4;
+  // The EEZ registry on L1.
+  bytes registry = 5;
+  // The EEZL2 predeploy on L2.
+  bytes eezl2 = 6;
+  optional uint64 l1_block_time_ms = 7;
+  optional uint64 l2_block_time_ms = 8;
+  // A digest of the L2 chain spec: its genesis hash and every hardfork with
+  // its activation condition.
+  bytes chain_spec_digest = 9;
+  // The version of the rules the composer builds and checks blocks by.
+  optional uint32 block_rules_version = 10;
+  // Optional: a name for the sequencer's logs; it proves nothing.
+  string name = 11;
+  // 32 random bytes the composer process chose when it started; their
+  // keccak256's first 16 bytes are its instance, which keys its session.
+  // Submit carries it too. Neither side logs it.
+  bytes secret = 12;
+}
+
+// The first frame is the welcome; every later one is a head or a ticket. A
+// ticket comes after the head of its parent.
+message Frame {
+  optional uint64 rollup_id = 1;
+  oneof kind {
+    Welcome welcome = 2;
+    // A signed head: an eez-seq-sig envelope in the p2p overlay's wire
+    // encoding (Snappy-compressed RLP), the bytes the overlay gossips.
+    bytes head = 3;
+    Ticket ticket = 4;
+  }
+}
+
+message Welcome {
+  optional uint32 version = 1;
+  // The address that signs the heads.
+  bytes sequencer = 2;
+  // 16 random bytes the sequencer process chose when it started.
+  bytes instance = 3;
+}
+
+message Unit {}
+
+// An L2 block.
+message BlockRef {
+  optional uint64 number = 1;
+  bytes hash = 2;
+}
+
+// The sequencer's request for one block: the child of `parent` at `timestamp`,
+// answered with Submit within `time_left_ms`. A catch-up block is a Live
+// ticket with a past timestamp.
+message Ticket {
+  // Unique within one sequencer process.
+  optional uint64 id = 1;
+  BlockRef parent = 2;
+  optional uint64 timestamp = 3;
+  oneof kind {
+    Unit live = 4;
+    Unit future = 5;
+    // A Sync block without cross-chain effects.
+    Unit sync_plain = 6;
+  }
+  // The time left to answer when the ticket was sent, in milliseconds; each
+  // side counts it on its own monotonic clock.
+  optional uint64 time_left_ms = 8;
+}
+
+message Answer {
+  optional uint64 ticket_id = 1;
+  oneof kind {
+    // The block, as consensus RLP, with no system transaction.
+    bytes block = 2;
+    // The composer could not build it, and why.
+    string failed = 5;
+    // The composer had not adopted the parent shortly before the deadline, and
+    // why.
+    string not_ready = 6;
+  }
+  // The sequencer process the ticket came from, as its welcome's instance
+  // named it.
+  bytes sequencer_instance = 7;
+  // The composer process's secret, as in its SubscribeRequest.
+  bytes secret = 8;
+}
+
+enum SubmitRefusal {
+  SUBMIT_REFUSAL_UNSPECIFIED = 0;
+  // No such ticket was issued to this composer.
+  SUBMIT_REFUSAL_UNKNOWN_TICKET = 1;
+  // The ticket closed before the answer was taken: at its deadline, or
+  // early, on the other composers' answers.
+  SUBMIT_REFUSAL_LATE = 2;
+  // This composer already answered the ticket.
+  SUBMIT_REFUSAL_DUPLICATE = 3;
+  SUBMIT_REFUSAL_MALFORMED = 4;
+  // The answer is for a ticket of another sequencer process.
+  SUBMIT_REFUSAL_WRONG_SEQUENCER = 5;
+  // No session of this sequencer process belongs to the secret.
+  SUBMIT_REFUSAL_UNKNOWN_SESSION = 6;
+  // The answer fails a check against its ticket, which the detail names: a
+  // header field the header rule fixes or a system tx.
+  SUBMIT_REFUSAL_INVALID = 7;
+}
+
+message SubmitReply {
+  oneof outcome {
+    // The sequencer received the answer; it may take another composer's
+    // block for the ticket.
+    Unit accepted = 1;
+    SubmitRefusal refused = 2;
+  }
+  // Optional: what was wrong, for the logs.
+  string detail = 3;
+}

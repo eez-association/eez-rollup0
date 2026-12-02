@@ -3473,6 +3473,7 @@ dependencies = [
  "prost",
  "protoc-bin-vendored",
  "serde_json",
+ "thiserror 2.0.20",
  "tokio",
  "tokio-stream",
  "tonic",
