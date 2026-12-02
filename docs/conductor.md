@@ -93,9 +93,11 @@ to another member. Ordinary Reth RPC reads remain available on replicas.
    and observer/finality-audit mutations. This favors correctness but can delay
    admission while composition is running.
 5. Standbys import committed payloads through the existing block committer.
-   They produce no new blocks or signed heads. A health watchdog pauses a stalled
-   producer and requests transfer; a stalled process stays quarantined from
-   production until restarted. Losing quorum prevents new authorizations.
+   They produce no new blocks or signed heads. A health watchdog quarantines a
+   stalled producer, disabling its elections and leader heartbeats so the other
+   voters can elect a replacement. It keeps voting and importing committed state,
+   but cannot accept leadership, including explicit transfers, until restarted.
+   `/status` exposes this as `quarantined`. Losing quorum prevents new authorizations.
    Already-authorized bundles may finish delivery after demotion.
 
 Heads are indexed by hash and may move backward or change at the same height.
@@ -120,6 +122,13 @@ never changes an authorized bundle's target, and only observes an expired target
 The embedded `Testing` chain's bundle shim ignores targets and forwards into a
 mempool, so HA startup rejects that mode. Local chain-level testing needs a shared
 devnet L1 and a target-enforcing builder.
+
+For a 12-second devnet using rbuilder's sample true-value bidder, set
+`slot_delta_to_start_bidding_ms = -12000` in the global builder TOML configuration.
+Its default eight-second bidding window ignores candidates received earlier,
+without revisiting them when the window opens. Catch-up bundles can produce
+their candidate as soon as the parent arrives, so the bidding window must cover
+the full L1 slot for those bundles to be submitted.
 
 ## Validation and current scope
 

@@ -90,7 +90,7 @@ impl Connection {
         }
         .await;
         result.map_err(|e: eyre::Report| {
-            RPCError::Unreachable(Unreachable::new(&std::io::Error::other(e.to_string())))
+            RPCError::Unreachable(Unreachable::new(&std::io::Error::other(format!("{e:#}"))))
         })
     }
 }
@@ -188,12 +188,15 @@ async fn rpc(
                     .pre_vote(serde_json::from_value(body)?)
                     .await?,
             )?,
-            "transfer" => serde_json::to_value(
-                conductor
-                    .raft
-                    .handle_transfer_leader(serde_json::from_value(body)?)
-                    .await?,
-            )?,
+            "transfer" => {
+                let request: TransferLeaderRequest<TypeConfig> = serde_json::from_value(body)?;
+                // Explicit transfer campaigns bypass OpenRaft's automatic
+                // election switch. A quarantined voter must refuse those too.
+                if conductor.is_quarantined() && *request.to_node_id() == conductor.config.id {
+                    eyre::bail!("quarantined member cannot accept leadership");
+                }
+                serde_json::to_value(conductor.raft.handle_transfer_leader(request).await?)?
+            }
             "snapshot" => {
                 let request: SnapshotRequest = serde_json::from_value(body)?;
                 serde_json::to_value(
@@ -234,7 +237,7 @@ async fn status(
         return Err(StatusCode::UNAUTHORIZED);
     }
     Ok(Json(
-        serde_json::json!({"metrics": *conductor.raft.metrics().borrow_watched(), "ready": conductor.is_ready(), "state": conductor.state()}),
+        serde_json::json!({"metrics": *conductor.raft.metrics().borrow_watched(), "ready": conductor.is_ready(), "quarantined": conductor.is_quarantined(), "state": conductor.state()}),
     ))
 }
 

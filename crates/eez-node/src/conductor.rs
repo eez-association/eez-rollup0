@@ -138,7 +138,6 @@ pub(crate) async fn run<P>(
     P: BlockReader<Block = eez_primitives::Block, Header = Header> + Clone + Send + Sync + 'static,
 {
     let mut ticks = tokio::time::interval(Duration::from_millis(100));
-    let mut unhealthy = None;
     let mut last_candidate = None;
     loop {
         ticks.tick().await;
@@ -148,25 +147,14 @@ pub(crate) async fn run<P>(
             conductor.progress().await;
         }
         let stalled = conductor.stalled().await;
-        if candidate.is_some() && candidate != unhealthy && (stalled || unhealthy.is_some()) {
-            unhealthy = candidate;
-            conductor.pause();
-            if let Some(target) = conductor
-                .peers()
-                .keys()
-                .copied()
-                .filter(|id| candidate.is_some_and(|s| s.node != *id))
-                // Rotate through the membership rather than bouncing between
-                // the two lowest IDs when both have quarantined themselves.
-                .min_by_key(|id| (candidate.is_some_and(|s| *id < s.node), *id))
-            {
-                let _ = conductor.transfer(target).await;
-            }
+        if candidate.is_some() && stalled {
+            conductor.quarantine();
             tracing::warn!(
                 ?candidate,
-                "sequencer stalled or unable to reconcile; relinquishing leadership"
+                "sequencer stalled or unable to reconcile; quarantined from leadership until restart"
             );
         }
+        let candidate = conductor.candidate();
         // The controller must keep checking health while a stuck operation owns
         // this lock. A stale operation cannot publish in the successor's term.
         let Ok(_operation) = conductor.operations.try_lock() else {
@@ -189,7 +177,7 @@ pub(crate) async fn run<P>(
             if let Some(session) = candidate { conductor.confirm(session).await?; }
             let expected_revision = conductor.state().revision;
             let superseded = restore(&conductor, &committer, &provider, &recovery, &l1_head, &reader).await?;
-            if let Some(session) = candidate.filter(|s| Some(*s) != unhealthy) {
+            if let Some(session) = candidate {
                 conductor.activate(session, u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?, expected_revision).await?;
                 if superseded || conductor.state().head.is_none() {
                     commit_local_head(&conductor, session, &committer, &provider, &l1_head).await?;

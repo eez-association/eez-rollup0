@@ -152,11 +152,12 @@ fn head(hash: &str, parent: &str, number: u64) -> Head {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct Request {
     session: Option<Session>,
     change: Option<Change>,
     snapshot: bool,
+    quarantine: bool,
 }
 
 /// Child process used by the integration test; no test-only HTTP commands are
@@ -180,6 +181,9 @@ async fn worker() {
             let request: Request = serde_json::from_slice(&fs::read(&input).unwrap()).unwrap();
             fs::remove_file(input).unwrap();
             let result: Result<()> = async {
+                if request.quarantine {
+                    conductor.quarantine();
+                }
                 if request.snapshot {
                     let last = conductor
                         .raft
@@ -368,10 +372,79 @@ impl Cluster {
                 session: None,
                 change: Some(change),
                 snapshot: false,
+                ..Request::default()
             },
         )
         .await
     }
+}
+
+#[tokio::test]
+async fn quarantined_leader_yields_with_next_member_down() {
+    let mut cluster = Cluster::new();
+    let leader = cluster.leader(None).await;
+    let stopped = (leader + 1) % 3;
+    let survivor = (leader + 2) % 3;
+    cluster.stop(stopped);
+    cluster
+        .request(
+            leader,
+            Request {
+                quarantine: true,
+                ..Request::default()
+            },
+        )
+        .await
+        .unwrap();
+    let started = Instant::now();
+    assert_eq!(cluster.leader(Some(leader)).await, survivor);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(cluster.status(leader).await.unwrap()["quarantined"], true);
+
+    // Only these two processes remain. Committing proves that the quarantined
+    // member still votes and replicates rather than being removed from quorum.
+    cluster
+        .write(survivor, Change::Checkpoint { data: vec![42] })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = cluster.status(leader).await.unwrap();
+            assert_eq!(status["ready"], false);
+            if status["state"]["checkpoint"] == serde_json::json!([42]) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Leadership-transfer elections bypass OpenRaft's election timer switch.
+    // Even an explicit operator transfer must not activate the quarantined node.
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{}/admin/transfer/{}",
+            cluster.configs[survivor].peers[&(survivor as u64 + 1)],
+            leader + 1
+        ))
+        .bearer_auth(&cluster.configs[survivor].token)
+        .header("x-eez-cluster", &cluster.configs[survivor].cluster)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED);
+    for _ in 0..100 {
+        let status = cluster.status(leader).await.unwrap();
+        assert_eq!(status["ready"], false);
+        assert_eq!(status["metrics"]["state"], "Follower");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(cluster.leader(Some(leader)).await, survivor);
+    cluster
+        .write(survivor, Change::Checkpoint { data: vec![43] })
+        .await
+        .unwrap();
 }
 
 async fn read_response(path: &Path) -> Result<(), String> {
@@ -460,6 +533,7 @@ async fn process_failover() {
                 session: None,
                 change: None,
                 snapshot: true,
+                ..Request::default()
             },
         )
         .await
@@ -500,7 +574,8 @@ async fn process_failover() {
                 Request {
                     session: Some(old_session),
                     change: Some(Change::Checkpoint { data: vec![99] }),
-                    snapshot: false
+                    snapshot: false,
+                    ..Request::default()
                 }
             )
             .await
@@ -597,7 +672,8 @@ async fn paused_old_leader_cannot_publish_after_takeover() {
                 Request {
                     session: Some(old_session),
                     change: Some(Change::Checkpoint { data: vec![99] }),
-                    snapshot: false
+                    snapshot: false,
+                    ..Request::default()
                 }
             )
             .await

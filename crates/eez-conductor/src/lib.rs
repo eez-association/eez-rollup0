@@ -15,7 +15,10 @@ use std::{
     collections::BTreeMap,
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, OnceLock, RwLock},
+    sync::{
+        Arc, OnceLock, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::{Mutex, watch};
@@ -115,6 +118,7 @@ pub struct Conductor {
     store: storage::Store,
     config: Arc<Config>,
     ready: Arc<RwLock<Option<Session>>>,
+    quarantined: Arc<AtomicBool>,
     pub operations: Arc<Mutex<()>>,
     progress: Arc<Mutex<tokio::time::Instant>>,
     shutdown: watch::Sender<bool>,
@@ -170,6 +174,7 @@ impl Conductor {
             store,
             config: Arc::new(config),
             ready: Arc::new(RwLock::new(None)),
+            quarantined: Arc::new(AtomicBool::new(false)),
             operations: Arc::new(Mutex::new(())),
             progress: Arc::new(Mutex::new(tokio::time::Instant::now())),
             shutdown: watch::channel(false).0,
@@ -219,6 +224,9 @@ impl Conductor {
         self.store.state.subscribe()
     }
     pub fn candidate(&self) -> Option<Session> {
+        if self.is_quarantined() {
+            return None;
+        }
         let metrics = self.raft.metrics().borrow_watched().clone();
         (metrics.current_leader == Some(self.config.id)
             && metrics.state == openraft::ServerState::Leader)
@@ -229,6 +237,20 @@ impl Conductor {
     }
     pub fn pause(&self) {
         *self.ready.write().unwrap() = None;
+    }
+
+    /// Keep voting and replicating, but relinquish production until restart.
+    /// Suppressing heartbeats lets the remaining voters elect a successor;
+    /// disabling campaigns prevents this unhealthy process winning again.
+    pub fn quarantine(&self) {
+        self.quarantined.store(true, Ordering::Relaxed);
+        self.pause();
+        self.raft.runtime_config().elect(false);
+        self.raft.runtime_config().heartbeat(false);
+    }
+
+    pub fn is_quarantined(&self) -> bool {
+        self.quarantined.load(Ordering::Relaxed)
     }
     pub fn is_ready(&self) -> bool {
         self.candidate()
