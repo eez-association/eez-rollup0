@@ -625,6 +625,19 @@ pub(crate) mod tests {
     use crate::held_pool::HeldTx;
     use crate::ingress::Direction;
     use alloy_primitives::U256;
+    use reth_chainspec::{ChainSpec, ChainSpecBuilder, MAINNET};
+
+    /// The block gas limit of [`chain_spec`].
+    pub(crate) const BLOCK_GAS_LIMIT: u64 = 30_000_000;
+
+    /// Mainnet's forks through Cancun, on a genesis whose gas limit is
+    /// [`BLOCK_GAS_LIMIT`].
+    pub(crate) fn chain_spec() -> ChainSpec {
+        ChainSpecBuilder::mainnet()
+            .genesis(MAINNET.genesis().clone().with_gas_limit(BLOCK_GAS_LIMIT))
+            .cancun_activated()
+            .build()
+    }
 
     pub(crate) fn held(sender: Address, direction: Direction, nonce: u64, hash_byte: u8) -> HeldTx {
         HeldTx {

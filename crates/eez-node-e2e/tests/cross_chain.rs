@@ -2311,7 +2311,7 @@ async fn inbound_capacity_in_empty_sync_block_is_evicted_and_nonce_released() {
         .unwrap();
     let nonce = onchain_nonce(&l1_rpc, INBOUND_USER).await.unwrap();
     let cursor = w.node.signal_cursor().unwrap();
-    // Each delivery fits the 2^24 cap; two cannot fit the 30M Sync block.
+    // Each delivery fits the 2^24 cap; two cannot fit the 29M Sync block.
     // This is the only held tx, so Capacity occurs with no accepted groups.
     let rejected = sign_and_send(
         &w.l1_xchain(),

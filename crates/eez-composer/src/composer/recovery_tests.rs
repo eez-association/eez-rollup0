@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::attestation_quorum::AttestationQuorum;
-use crate::composer::tests::held;
+use crate::composer::tests::{chain_spec, held};
 use crate::composer::{CrossChainExecCtx, CrossChainWiring, L1Posting, LocalComposer};
 use crate::held_pool::{HeldPool, HeldTx};
 use crate::in_flight::{InFlightBatches, MAX_BUNDLE_ATTEMPTS};
@@ -16,7 +16,6 @@ use eez_driver::{BlockCommitterHandle, RollupTiming};
 use eez_evm::EezEvmConfig;
 use eez_l1::{BatchRecord, L1CanonicalHead, L1ReaderConfig, SubmitterConfig, scan::PostId};
 use eez_prover::{ProverError, ProvingContext};
-use reth_chainspec::ChainSpecBuilder;
 use reth_engine_primitives::{BeaconEngineMessage, ConsensusEngineHandle, OnForkChoiceUpdated};
 use reth_payload_builder::PayloadBuilderHandle;
 use reth_primitives_traits::SealedHeader;
@@ -77,10 +76,7 @@ impl Drop for Fixture {
 impl Fixture {
     fn new(l1_provider: RootProvider) -> Self {
         let l2 = Arc::new(MockEthProvider::new());
-        let evm_config = EezEvmConfig::new(Arc::new(
-            ChainSpecBuilder::mainnet().cancun_activated().build(),
-        ))
-        .unwrap();
+        let evm_config = EezEvmConfig::new(Arc::new(chain_spec())).unwrap();
         let (engine_tx, mut engine_rx) = mpsc::unbounded_channel();
         let engine = tokio::spawn(async move {
             while let Some(message) = engine_rx.recv().await {

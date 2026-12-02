@@ -229,9 +229,10 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
         }
     };
 
-    // L2 reth. `EezPayloadBuilder` writes `gas_limit`/`extra_data` from
-    // shared `eez-driver` constants so deriver replay and sequencer builds
-    // yield identical headers.
+    // L2 reth. Beyond the timestamp and the fee recipient its payload
+    // attributes give, `EezPayloadBuilder` takes a block's attributes from
+    // `eez_driver::next_block_attributes`, as the Deriver's replay does, so
+    // both yield identical headers.
     let l1_source_chain_id = match &embedded_l1 {
         EmbeddedL1::Ethereum(l1_handle) => l1_handle.node.chain_spec().chain().id(),
         EmbeddedL1::Chiado(chiado_handle) => chiado_handle.node.chain_spec().inner.chain().id(),

@@ -14,14 +14,14 @@ use std::time::Duration;
 use alloy_eips::{Decodable2718, Encodable2718, Typed2718};
 use alloy_primitives::{Address, B256, Bytes, TxHash};
 use alloy_rpc_types_engine::ExecutionData;
-use eez_driver::{BUILDER_GAS_LIMIT, BlockCommitterHandle, DeriveOutcome};
+use eez_driver::{BlockCommitterHandle, DeriveOutcome, next_block_attributes};
 use eez_engine::EezEngineTypes;
 use eez_evm::EezEvmConfig;
 use eez_l1::{BatchRecord, L1CanonicalHead, L1Event, L1Reader, Post, PostId};
 use eez_primitives::EezTxEnvelope as TransactionSigned;
 use eez_primitives::SYSTEM_TX_TYPE;
 use eez_protocol::outbound_gate::OutboundCallObservation;
-use reth_chainspec::{ChainSpec, EthereumHardforks};
+use reth_chainspec::ChainSpec;
 use reth_evm::database::StateProviderDatabase;
 use reth_evm::{ConfigureEvm, NextBlockEnvAttributes, execute::BlockBuilder};
 use reth_payload_primitives::PayloadTypes;
@@ -866,23 +866,17 @@ where
             })?;
         let db = StateProviderDatabase::new(state_provider.as_ref().into_evm_state_provider());
 
-        // Chainspec-aware deriver
-        // prevents STF mismatches w.r.t. payload builder
-        let chain_spec = &self.inner.chain_spec;
+        // The timestamp follows the parent's; the DA carries the beneficiary
+        // and the extra data; the header rule fixes the rest.
         let attributes = NextBlockEnvAttributes {
-            timestamp,
-            suggested_fee_recipient: header.beneficiary,
-            prev_randao: B256::ZERO,
-            gas_limit: BUILDER_GAS_LIMIT,
-            parent_beacon_block_root: chain_spec
-                .is_cancun_active_at_timestamp(timestamp)
-                .then_some(B256::ZERO),
-            withdrawals: chain_spec
-                .is_shanghai_active_at_timestamp(timestamp)
-                .then(alloy_eips::eip4895::Withdrawals::default),
             extra_data: header.extra_data.clone(),
-            slot_number: None,
+            ..next_block_attributes(
+                self.inner.chain_spec.as_ref(),
+                timestamp,
+                header.beneficiary,
+            )
         };
+        let block_gas_limit = attributes.gas_limit;
 
         let mut builder = self
             .inner
@@ -898,7 +892,7 @@ where
         let mut gas_used = 0u64;
         for (tx_idx, plan) in plans.iter().enumerate() {
             let raw = plan
-                .at_position(BUILDER_GAS_LIMIT, gas_used)
+                .at_position(block_gas_limit, gas_used)
                 .map_err(DeriverError::L2Provider)?;
             let tx_bytes = raw.to_vec();
             let tx = TransactionSigned::decode_2718(&mut tx_bytes.as_slice()).map_err(|e| {

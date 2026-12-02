@@ -13,7 +13,7 @@ use alloy_primitives::{TxHash, U64};
 use alloy_provider::{ProviderBuilder, mock::Asserter};
 use alloy_sol_types::SolValue as _;
 use async_trait::async_trait;
-use eez_driver::{BUILDER_GAS_LIMIT, BlockCommitterHandle, ParentContext, SyncSlotBatcher as _};
+use eez_driver::{BlockCommitterHandle, ParentContext, SyncSlotBatcher as _};
 use eez_engine::EezEngineTypes;
 use eez_evm::EezEvmConfig;
 use eez_l1::{L1CanonicalHead, L1ReaderConfig, SubmitterConfig};
@@ -28,6 +28,7 @@ use tokio::sync::mpsc;
 use super::*;
 use crate::attestation_quorum::{AttestationQuorum, QuorumMember};
 use crate::composer::Composer;
+use crate::composer::tests::{BLOCK_GAS_LIMIT, chain_spec};
 use crate::disposition::BatchDisposition;
 use crate::ingress::Direction;
 use crate::rollup::RollupConfig;
@@ -137,7 +138,7 @@ impl Fixture {
         let parent = SealedHeader::seal_slow(Header {
             number: 0,
             timestamp: SLOT_TIMESTAMP - 1,
-            gas_limit: BUILDER_GAS_LIMIT,
+            gas_limit: BLOCK_GAS_LIMIT,
             base_fee_per_gas: Some(0),
             excess_blob_gas: Some(0),
             blob_gas_used: Some(0),
@@ -145,10 +146,7 @@ impl Fixture {
         });
         let l2 = Arc::new(MockEthProvider::new());
         l2.add_header(parent.hash(), parent.header().clone());
-        let evm_config = EezEvmConfig::new(Arc::new(
-            ChainSpecBuilder::mainnet().cancun_activated().build(),
-        ))
-        .unwrap();
+        let evm_config = EezEvmConfig::new(Arc::new(chain_spec())).unwrap();
         let rpc = Asserter::new();
         for _ in 0..signs {
             if blob_posting.is_some() {

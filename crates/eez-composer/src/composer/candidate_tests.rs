@@ -2,11 +2,10 @@
 
 use alloy_provider::{ProviderBuilder, mock::Asserter};
 use eez_protocol::ChainDialect;
-use reth_chainspec::ChainSpecBuilder;
 use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
 
 use super::*;
-use crate::composer::tests::held;
+use crate::composer::tests::{BLOCK_GAS_LIMIT, chain_spec, held};
 use crate::composer::{BlobBytes, CrossChainExecCtx};
 use crate::disposition::TxDisposition;
 use crate::in_flight::InFlightBatches;
@@ -24,7 +23,7 @@ fn header(number: u64, timestamp: u64) -> SealedHeader<Header> {
     SealedHeader::seal_slow(Header {
         number,
         timestamp,
-        gas_limit: BUILDER_GAS_LIMIT,
+        gas_limit: BLOCK_GAS_LIMIT,
         base_fee_per_gas: Some(0),
         excess_blob_gas: Some(0),
         blob_gas_used: Some(0),
@@ -45,10 +44,7 @@ impl Fixture {
         // The L1 side composes against its best block.
         let best = header(7, 1_000);
         chain.add_header(best.hash(), best.header().clone());
-        let evm_config = EezEvmConfig::new(Arc::new(
-            ChainSpecBuilder::mainnet().cancun_activated().build(),
-        ))
-        .unwrap();
+        let evm_config = EezEvmConfig::new(Arc::new(chain_spec())).unwrap();
         let l2_client = crate::LocalChainClient::new_entry(
             chain.as_ref().clone(),
             evm_config.clone(),

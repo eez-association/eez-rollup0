@@ -8,7 +8,6 @@ use alloy_consensus::Header;
 use alloy_eips::Encodable2718;
 use alloy_primitives::{Address, B256, Bytes, TxHash, U256};
 use async_trait::async_trait;
-use eez_driver::BUILDER_GAS_LIMIT;
 use eez_evm::EezEvmConfig;
 use eez_l1::BundleTarget;
 use reth_primitives_traits::{AlloyBlockHeader, SealedHeader};
@@ -1454,7 +1453,7 @@ impl CrossChainDrain {
                     deferred_count,
                     gas_used,
                     declared,
-                    block_gas_limit = BUILDER_GAS_LIMIT,
+                    block_gas_limit = self.draft.gas_limit(),
                     "Sync block gas limit reached; {{deferred_count}} held tx(s) stay queued for a later Sync slot",
                 );
             } else {
@@ -1669,7 +1668,7 @@ impl CrossChainDrain {
                     // Native loads use the remaining budget. The append below
                     // checks the user's declared limit after actual load gas.
                     let declared = user_declared;
-                    match block_gas_fit(self.draft.gas_used(), declared, BUILDER_GAS_LIMIT) {
+                    match block_gas_fit(self.draft.gas_used(), declared, self.draft.gas_limit()) {
                         BlockGasFit::Accept => {}
                         BlockGasFit::Defer => {
                             self.end = DrainEnd::Cut {
@@ -1689,7 +1688,7 @@ impl CrossChainDrain {
                                 tx_idx = idx,
                                 tx_hash = %held.hash,
                                 declared,
-                                block_gas_limit = BUILDER_GAS_LIMIT,
+                                block_gas_limit = self.draft.gas_limit(),
                                 "outbound [load, user] pair declares more gas than a whole L2 block; no slot can ever take it — evicting (resubmit with a lower gas limit)",
                             );
                             push_poison_root(&mut self.poison, &mut self.poison_gaps, held);
@@ -2181,7 +2180,10 @@ impl CrossChainDrain {
                             self.end = DrainEnd::Cut {
                                 cut: BudgetCut::BlockGas(BlockGasCut {
                                     gas_used: self.draft.gas_used(),
-                                    declared: eez_primitives::SYSTEM_TX_GAS_CAP,
+                                    declared: eez_primitives::system_tx_gas_limit(
+                                        self.draft.gas_limit(),
+                                        0,
+                                    ),
                                 }),
                                 rest: abort_rest(Some((idx, held)), &mut in_iter, Vec::new()),
                             };
@@ -2245,7 +2247,10 @@ impl CrossChainDrain {
                     self.end = DrainEnd::Cut {
                         cut: BudgetCut::BlockGas(BlockGasCut {
                             gas_used: self.draft.gas_used(),
-                            declared: eez_primitives::SYSTEM_TX_GAS_CAP,
+                            declared: eez_primitives::system_tx_gas_limit(
+                                self.draft.gas_limit(),
+                                0,
+                            ),
                         }),
                         rest: abort_rest(Some((idx, held)), &mut in_iter, Vec::new()),
                     };
