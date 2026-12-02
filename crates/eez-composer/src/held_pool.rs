@@ -194,8 +194,17 @@ impl HeldPool {
         serde_json::to_vec(&*self.state.lock().unwrap()).map_err(|e| e.to_string())
     }
     pub(crate) fn restore(&self, bytes: &[u8]) -> Result<(), String> {
-        let state = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-        *self.state.lock().unwrap() = state;
+        let mut restored: PoolState = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let mut state = self.state.lock().unwrap();
+        // L1-driven reorgs also run on standbys, outside Raft authority. Their
+        // local refusal obligations must survive restoring an older leader's
+        // checkpoint; otherwise reth can reinsert those cross-chain txs into
+        // ordinary L2 blocks. This merge changes no queued/in-flight ownership.
+        for (hash, until) in &state.refused {
+            let restored_until = restored.refused.entry(*hash).or_default();
+            *restored_until = (*restored_until).max(*until);
+        }
+        *state = restored;
         Ok(())
     }
 
@@ -479,6 +488,21 @@ mod tests {
             restored.restore(&checkpoint).unwrap();
             assert_eq!(checkpoint, restored.checkpoint().unwrap());
         }
+    }
+
+    #[test]
+    fn restore_preserves_locally_derived_refusals_until_their_expiry() {
+        let pool = HeldPool::new();
+        let old_checkpoint = pool.checkpoint().unwrap();
+        let hash = B256::repeat_byte(42);
+        pool.refuse([hash], 100);
+        pool.restore(&old_checkpoint).unwrap();
+        assert!(pool.holds(&hash));
+        let successor = HeldPool::new();
+        successor.restore(&pool.checkpoint().unwrap()).unwrap();
+        assert!(successor.holds(&hash));
+        successor.refuse([], 100 + REFUSED_BLOCKS);
+        assert!(!successor.holds(&hash));
     }
 
     proptest! {
