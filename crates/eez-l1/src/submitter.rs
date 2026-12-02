@@ -247,7 +247,9 @@ impl Submitter {
             eez_blob::post_batch_tx_hash(raw).map_err(|e| L1Error::Submission(e.to_string()))?;
         let tip = self.inner.build_target_provider().get_block_number().await;
         let mut reply = RelayReply::Unanswered("replaying an earlier authorization".into());
-        if tip.is_ok_and(|tip| tip < block) {
+        // An unavailable tip is not evidence that the target has expired. The
+        // exact-target relay enforces expiry, including for a first dispatch.
+        if !tip.is_ok_and(|tip| tip >= block) {
             let hexes: Vec<_> = raw_txs
                 .iter()
                 .map(|t| hex::encode_prefixed(t.as_ref()))
@@ -1006,7 +1008,7 @@ mod tests {
             assert!(
                 matches!(outcome.outcome, SendOutcome::Included { tx_hash, l1_block: 1, .. } if tx_hash == hash)
             );
-            assert_eq!(sends.load(Ordering::Relaxed), usize::from(!fail_tip_read));
+            assert_eq!(sends.load(Ordering::Relaxed), 1);
             server.stop().unwrap();
             server.stopped().await;
         }
