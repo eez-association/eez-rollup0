@@ -199,26 +199,27 @@ impl Submitter {
             .ok_or_else(|| L1Error::Submission("empty committed bundle".into()))?;
         let hash =
             eez_blob::post_batch_tx_hash(raw).map_err(|e| L1Error::Submission(e.to_string()))?;
-        let tip = self
-            .inner
-            .build_target_provider()
-            .get_block_number()
-            .await
-            .map_err(|e| L1Error::Provider(e.to_string()))?;
-        if tip < block {
+        let tip = self.inner.build_target_provider().get_block_number().await;
+        if tip.is_ok_and(|tip| tip < block) {
             let hexes: Vec<_> = raw_txs
                 .iter()
                 .map(|t| hex::encode_prefixed(t.as_ref()))
                 .collect();
             let refs: Vec<_> = hexes.iter().map(String::as_str).collect();
-            post_bundle(
+            if let Err(error) = post_bundle(
                 &self.inner.http,
                 self.inner.config.builder_rpc_url.as_str(),
                 &refs,
                 block,
                 timestamp,
             )
-            .await?;
+            .await
+            {
+                // An earlier sender (or this request with a lost response) may
+                // already have delivered these authorized bytes. Only L1 can
+                // establish failure; a relay rejection is not a final verdict.
+                tracing::warn!(%error, %hash, block, "committed bundle resend failed; observing L1");
+            }
         }
         self.inner.observe(hash, block, timestamp).await
     }
@@ -788,6 +789,116 @@ mod tests {
     use alloy_primitives::{Address, B256, TxHash};
 
     #[tokio::test]
+    async fn committed_bundle_errors_wait_for_the_original_submission_to_land() {
+        use super::{BundleTarget, SendOutcome, Submitter};
+        use alloy_consensus::{SignableTransaction, TxEnvelope, TxLegacy};
+        use alloy_eips::eip2718::Encodable2718;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        for fail_tip_read in [false, true] {
+            let landed = Arc::new(AtomicBool::new(false));
+            let reads = Arc::new(AtomicUsize::new(0));
+            let sends = Arc::new(AtomicUsize::new(0));
+            let tx = TxEnvelope::Legacy(
+                TxLegacy::default().into_signed(alloy_primitives::Signature::test_signature()),
+            );
+            let raw = alloy_primitives::Bytes::from(tx.encoded_2718());
+            let hash = eez_blob::post_batch_tx_hash(&raw).unwrap();
+            let mut rpc = jsonrpsee::RpcModule::new(());
+            let tip_reads = AtomicUsize::new(0);
+            rpc.register_method("eth_blockNumber", move |_, _, _| {
+                let first = tip_reads.fetch_add(1, Ordering::Relaxed) == 0;
+                if fail_tip_read && first {
+                    Err(jsonrpsee::types::ErrorObjectOwned::owned(
+                        -32000,
+                        "temporary RPC failure",
+                        None::<()>,
+                    ))
+                } else {
+                    Ok("0x0")
+                }
+            })
+            .unwrap();
+            let count = sends.clone();
+            rpc.register_method("eth_sendBundle", move |_, _, _| {
+                count.fetch_add(1, Ordering::Relaxed);
+                Err::<(), _>(jsonrpsee::types::ErrorObjectOwned::owned(
+                    -32000,
+                    "duplicate bundle",
+                    None::<()>,
+                ))
+            })
+            .unwrap();
+            let visible = landed.clone();
+            let count = reads.clone();
+            rpc.register_method("eth_getTransactionReceipt", move |_, _, _| {
+                count.fetch_add(1, Ordering::Relaxed);
+                if !visible.load(Ordering::Relaxed) { return serde_json::Value::Null; }
+                serde_json::json!({
+                    "transactionHash": hash, "transactionIndex": "0x0", "blockHash": B256::repeat_byte(1),
+                    "blockNumber": "0x1", "from": Address::ZERO, "to": Address::ZERO,
+                    "cumulativeGasUsed": "0x5208", "gasUsed": "0x5208", "effectiveGasPrice": "0x1",
+                    "status": "0x1", "type": "0x0", "logs": [], "logsBloom": format!("0x{}", "00".repeat(256))
+                })
+            }).unwrap();
+            rpc.register_method("eth_getLogs", |_, _, _| serde_json::json!([]))
+                .unwrap();
+            let server = jsonrpsee::server::ServerBuilder::default()
+                .build("127.0.0.1:0")
+                .await
+                .unwrap();
+            let url: url::Url = format!("http://{}", server.local_addr().unwrap())
+                .parse()
+                .unwrap();
+            let server = server.start(rpc);
+            let submitter = Submitter::new(crate::SubmitterConfig {
+                reader: crate::L1ReaderConfig {
+                    rpc_url: url.clone(),
+                    trace_rpc_url: url.clone(),
+                    eez: Address::ZERO,
+                    rollup_id: 1,
+                    deploy_block: 0,
+                    beacon_url: None,
+                },
+                builder_rpc_url: url,
+                target_rpc_url: None,
+                poster: alloy_signer_local::PrivateKeySigner::random(),
+            });
+            let task = tokio::spawn(async move {
+                submitter
+                    .send_committed_bundle(&[raw], BundleTarget::ExactBlock { block: 1 })
+                    .await
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while reads.load(Ordering::Relaxed) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(
+                !task.is_finished(),
+                "transport failure must leave the delivery unresolved"
+            );
+            landed.store(true, Ordering::Relaxed);
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(outcome, SendOutcome::Included { tx_hash, l1_block: 1, .. } if tx_hash == hash)
+            );
+            assert_eq!(sends.load(Ordering::Relaxed), usize::from(!fail_tip_read));
+            server.stop().unwrap();
+            server.stopped().await;
+        }
+    }
+
+    #[tokio::test]
     async fn committed_bundles_never_fall_back_or_resubmit_expired_targets() {
         use super::{BundleTarget, SendOutcome, Submitter};
         use alloy_consensus::{SignableTransaction, TxEnvelope, TxLegacy};
@@ -872,11 +983,7 @@ mod tests {
                     },
                 )
                 .await;
-            if expired {
-                assert!(matches!(outcome, Ok(SendOutcome::Dropped { .. })));
-            } else {
-                assert!(matches!(outcome, Err(L1Error::BundleRpcUnsupported)));
-            }
+            assert!(matches!(outcome, Ok(SendOutcome::Dropped { .. })));
             assert_eq!(bundle_count.load(Ordering::Relaxed), usize::from(!expired));
             assert_eq!(mempool_count.load(Ordering::Relaxed), 0);
             server.stop().unwrap();

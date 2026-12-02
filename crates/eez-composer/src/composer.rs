@@ -4943,6 +4943,15 @@ async fn observe_bundle_outcome(
     } else {
         submitter.send_bundle(&bundle, target).await
     };
+    if conductor.is_some()
+        && let Err(error) = &outcome
+    {
+        // Retain the durable delivery and Pending ledger entry. The next
+        // reconciliation will restart observation; an error is not L1 evidence
+        // that previously authorized bytes cannot still settle.
+        tracing::warn!(%error, %delivery_id, "committed delivery unresolved; retaining for observation");
+        return;
+    }
     // How far L1 got with this batch, attributed to our own postBatch tx.
     let settlement = match &outcome {
         Ok(SendOutcome::Included { settlement, .. }) => Some(settlement),
