@@ -551,14 +551,32 @@ where
         header: SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>,
         feed_witness: bool,
     ) -> DriverResult<DeriveOutcome> {
+        // L1 reconciliation and replica replay are authoritative independently
+        // of production leadership. Witness capture must not imply journaling.
+        self.send_derived(payload, header, feed_witness, None).await
+    }
+
+    /// Commit locally produced work under the caller's production authority.
+    pub async fn commit_produced(
+        &self,
+        payload: <T as PayloadTypes>::ExecutionData,
+        header: SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>,
+    ) -> DriverResult<DeriveOutcome> {
+        self.send_derived(payload, header, true, self.production_session().await?)
+            .await
+    }
+
+    async fn send_derived(
+        &self,
+        payload: <T as PayloadTypes>::ExecutionData,
+        header: SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>,
+        feed_witness: bool,
+        session: Option<Session>,
+    ) -> DriverResult<DeriveOutcome> {
         let (response_tx, response_rx) = oneshot::channel();
         self.sender
             .send(CommitCommand::Derive {
-                session: if feed_witness {
-                    self.production_session().await?
-                } else {
-                    None
-                },
+                session,
                 payload,
                 header,
                 feed_witness,
@@ -1047,7 +1065,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn standby_and_queued_uncommitted_payloads_never_reach_engine() {
+    async fn production_is_fenced_but_derived_witness_replay_is_allowed() {
         let dir = tempfile::tempdir().unwrap();
         let config = serde_json::json!({
             "id": 1, "cluster": "gate-test", "listen": "127.0.0.1:0",
@@ -1058,7 +1076,15 @@ mod tests {
             .await
             .unwrap();
         let (engine_tx, mut engine_rx) = mpsc::unbounded_channel();
-        let handle = spawn_committer(ConsensusEngineHandle::new(engine_tx), sealed(0));
+        let (witness_tx, mut witness_rx) = mpsc::unbounded_channel();
+        let handle = BlockCommitterHandle::<EthEngineTypes>::spawn(
+            sealed(0),
+            sealed(0),
+            B256::ZERO,
+            ConsensusEngineHandle::new(engine_tx),
+            PayloadBuilderHandle::new(mpsc::unbounded_channel().0),
+            Some(witness_tx),
+        );
         handle
             .install_journal(Arc::new(RejectJournal(conductor.clone())))
             .unwrap();
@@ -1074,7 +1100,7 @@ mod tests {
             alloy_rpc_types_engine::ExecutionData::from_block_unchecked(header.hash(), &block);
         assert!(matches!(
             handle
-                .commit_derived(payload.clone(), header.clone(), true)
+                .commit_produced(payload.clone(), header.clone())
                 .await,
             Err(DriverError::Coordination(_))
         ));
@@ -1085,8 +1111,8 @@ mod tests {
         handle
             .sender
             .send(CommitCommand::Derive {
-                payload,
-                header,
+                payload: payload.clone(),
+                header: header.clone(),
                 feed_witness: true,
                 session: Some(Session { term: 1, node: 1 }),
                 response,
@@ -1103,6 +1129,40 @@ mod tests {
             Err(mpsc::error::TryRecvError::Empty)
         ));
         assert_eq!(handle.last_header().number, 0);
+        tokio::spawn(async move {
+            while let Some(msg) = engine_rx.recv().await {
+                let valid =
+                    alloy_rpc_types_engine::PayloadStatus::from_status(PayloadStatusEnum::Valid);
+                match msg {
+                    BeaconEngineMessage::NewPayload { tx, .. } => {
+                        let _ = tx.send(Ok(valid));
+                    }
+                    BeaconEngineMessage::ForkchoiceUpdated { tx, .. } => {
+                        let _ = tx.send(Ok(reth_engine_primitives::OnForkChoiceUpdated::valid(
+                            valid,
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        // Model composition holding mutable pool/ledger state. A Deriver
+        // replacement must neither wait for this lock nor snapshot that state.
+        let _operation = conductor.operations.lock().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            handle.commit_derived(payload, header.clone(), true),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(witness_rx.recv().await, Some(header.hash()));
+        assert_eq!(handle.last_header().hash(), header.hash());
+        assert_eq!(
+            conductor.state().revision,
+            0,
+            "derived replacement must not journal a checkpoint"
+        );
         conductor.shutdown().await.unwrap();
     }
 

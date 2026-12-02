@@ -681,9 +681,7 @@ where
         let block_timestamp = built.header.timestamp();
         let _outcome = self
             .committer
-            // feed_witness=true: this is a PRODUCED Sync block — emit it to the
-            // prover witness-capture feed (the follower/deriver passes false).
-            .commit_derived(built.payload, built.header, true)
+            .commit_produced(built.payload, built.header)
             .await?;
 
         event!(

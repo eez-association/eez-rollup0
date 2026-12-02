@@ -1461,6 +1461,12 @@ where
         loop {
             let event = l1_events.recv().await;
             let closed = matches!(event, Err(broadcast::error::RecvError::Closed));
+            let journal = self.inner.committer.journal();
+            let _operation = if let Some(journal) = &journal {
+                Some(journal.conductor().operations.lock().await)
+            } else {
+                None
+            };
             self.inner.on_l1_event(&event, our_address);
             if closed {
                 break;
@@ -2308,10 +2314,7 @@ where
         ) {
             // feed_witness=true: a PRODUCED block — later historical
             // chunks need its witness in the store.
-            Ok(built) => match committer
-                .commit_derived(built.payload, built.header, true)
-                .await
-            {
+            Ok(built) => match committer.commit_produced(built.payload, built.header).await {
                 Ok(_) => {
                     event!(
                         name: "eez.composer.recovery.substituted",
