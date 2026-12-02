@@ -28,6 +28,7 @@ pub mod block_builder;
 pub mod block_committer;
 pub mod error;
 pub mod header_rule;
+pub mod refused;
 pub mod sequencer;
 pub mod slot;
 #[cfg(test)]
@@ -48,6 +49,8 @@ pub use eez_timing::{
 pub use error::{DriverError, DriverResult};
 #[doc(inline)]
 pub use header_rule::{BUILDER_EXTRA_DATA, next_block_attributes};
+#[doc(inline)]
+pub use refused::{REFUSED_BLOCKS, RefuseTxs, RefusedTxs, cross_chain_user_txs};
 #[doc(inline)]
 pub use sequencer::{DEFAULT_MAX_SPECULATIVE_DEPTH, Sequencer};
 #[doc(inline)]

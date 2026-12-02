@@ -5,7 +5,7 @@
 //! Engine validation delegates to:
 //! <https://github.com/paradigmxyz/reth/blob/v2.7.0/crates/ethereum/node/src/engine.rs>.
 
-use crate::{EezNetworkBuilder, EezPayloadBuilder, EezPoolBuilder, HeldTxs};
+use crate::{EezNetworkBuilder, EezPayloadBuilder, EezPoolBuilder, PoolRefusals};
 use alloy_rpc_types_engine::{ExecutionData, PayloadAttributes};
 use eez_engine::EezEngineTypes;
 use eez_evm::EezEvmConfig;
@@ -32,10 +32,19 @@ use reth_primitives_traits::SealedBlock;
 use reth_provider::EthStorage;
 use std::{future::ready, sync::Arc};
 
-/// The L2 node. A composer's pool also refuses the cross-chain txs it holds.
-#[derive(Debug, Default, Clone)]
+/// The L2 node. Its pool also turns away the cross-chain txs its
+/// [`PoolRefusals`] name.
+#[derive(Debug, Clone)]
 pub struct EezNode {
-    pub held: Option<HeldTxs>,
+    refusals: PoolRefusals,
+}
+
+impl EezNode {
+    /// The node whose pool turns away what `refusals` name.
+    #[must_use]
+    pub const fn new(refusals: PoolRefusals) -> Self {
+        Self { refusals }
+    }
 }
 
 impl NodeTypes for EezNode {
@@ -60,7 +69,7 @@ impl EezNode {
             .node_types::<N>()
             .pool(EezPoolBuilder::new(
                 eez_primitives::SYSTEM_ADDRESS,
-                self.held.clone(),
+                self.refusals.clone(),
             ))
             .executor(EezExecutorBuilder)
             .payload(BasicPayloadServiceBuilder::new(EezPayloadBuilder::default()))

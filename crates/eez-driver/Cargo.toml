@@ -8,8 +8,9 @@ description            = "Engine-API consumer that drives a reth node to produce
 
 [features]
 default = []
+# Blocks and a recording refuse hook for other crates' tests.
+test-utils = []
 witness = [
-    "dep:eez-primitives",
     "dep:eez-prover",
     "dep:eyre",
     "reth-evm/witness",
@@ -21,10 +22,10 @@ witness = [
 
 [dependencies]
 # eez — enabled only for the Composer's per-block proving witness path.
-eez-primitives = { workspace = true, optional = true }
 eez-prover = { workspace = true, optional = true }
 
 eez-l1.workspace = true
+eez-primitives.workspace = true
 eez-timing.workspace = true
 # reth
 reth-chainspec.workspace                  = true
@@ -55,6 +56,7 @@ tracing.workspace     = true
 
 [dev-dependencies]
 reth-ethereum-primitives.workspace = true
+reth-provider = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

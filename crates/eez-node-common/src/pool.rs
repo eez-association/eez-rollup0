@@ -1,6 +1,7 @@
 //! L2 pool that disables blobs and refuses SYSTEM_ADDRESS txs. Native system
 //! txs ride in Sync blocks over the Engine API; the pool gate also covers reorg
-//! reinjection. A composer's pool also refuses the cross-chain txs it holds.
+//! reinjection. Every node's pool also refuses the cross-chain txs of the Sync
+//! blocks it dropped, and a composer's those it holds.
 //!
 //! Pool setup adapted from reth's `EthereumPoolBuilder` at the pinned revision:
 //! <https://github.com/paradigmxyz/reth/blob/v2.7.0/crates/ethereum/node/src/node.rs>.
@@ -9,6 +10,7 @@ use std::{any::Any, fmt, sync::Arc};
 
 use crate::pool_transaction::EezPooledTransaction;
 use alloy_primitives::{Address, TxHash};
+use eez_driver::RefusedTxs;
 use eez_primitives::EezTxEnvelope;
 use reth_chainspec::EthereumHardforks;
 use reth_evm::ConfigureEvm;
@@ -18,7 +20,7 @@ use reth_node_builder::{
     components::{PoolBuilder, TxPoolBuilder},
     node::{FullNodeTypes, NodeTypes},
 };
-use reth_primitives_traits::SealedBlock;
+use reth_primitives_traits::{AlloyBlockHeader as _, SealedBlock};
 use reth_transaction_pool::{
     CoinbaseTipOrdering, Pool, PoolTransaction, TransactionOrigin, TransactionValidationOutcome,
     TransactionValidationTaskExecutor, TransactionValidator,
@@ -37,14 +39,43 @@ pub type EezTransactionPool<Client, S, Evm> = Pool<
     S,
 >;
 
-/// Whether the composer holds a tx. A reorg hands reth such a tx back, and the
-/// next Live block would mine it as a plain L2 call.
+/// The cross-chain txs a node's L2 pool turns away: those of the Sync blocks
+/// it dropped, and on a composer those it holds. A reorg hands reth such a tx
+/// back, and a block built from the pool would mine it as a plain L2 call.
 #[derive(Clone)]
-pub struct HeldTxs(pub Arc<dyn Fn(&TxHash) -> bool + Send + Sync>);
+pub struct PoolRefusals {
+    refused: RefusedTxs,
+    held: Option<Arc<dyn Fn(&TxHash) -> bool + Send + Sync>>,
+}
 
-impl fmt::Debug for HeldTxs {
+impl PoolRefusals {
+    /// Turns away what `refused` holds; its refusals expire as the head moves.
+    #[must_use]
+    pub fn new(refused: RefusedTxs) -> Self {
+        Self {
+            refused,
+            held: None,
+        }
+    }
+
+    /// Also turns away the txs a composer holds, as `held` tells.
+    #[must_use]
+    pub fn with_held(mut self, held: impl Fn(&TxHash) -> bool + Send + Sync + 'static) -> Self {
+        self.held = Some(Arc::new(held));
+        self
+    }
+
+    fn refuses(&self, hash: &TxHash) -> bool {
+        self.refused.refuses(hash) || self.held.as_ref().is_some_and(|held| held(hash))
+    }
+}
+
+impl fmt::Debug for PoolRefusals {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("HeldTxs")
+        f.debug_struct("PoolRefusals")
+            .field("refused", &self.refused)
+            .field("held", &self.held.is_some())
+            .finish()
     }
 }
 
@@ -52,8 +83,8 @@ impl fmt::Debug for HeldTxs {
 enum Refused {
     #[error("SYSTEM_ADDRESS transactions are not accepted via the mempool")]
     SystemSender,
-    #[error("held cross-chain transactions are included only by the composer")]
-    Held,
+    #[error("held or refused cross-chain transactions are included only by a composer")]
+    CrossChain,
 }
 
 impl PoolTransactionError for Refused {
@@ -68,20 +99,20 @@ impl PoolTransactionError for Refused {
 }
 
 /// Prevents RPC, gossip, and reorg reinjection from admitting the reserved
-/// sender or a tx the composer holds.
+/// sender or a tx the [`PoolRefusals`] name.
 #[derive(Debug)]
 pub struct SystemAddressGate<V> {
     inner: V,
     system_address: Address,
-    held: Option<HeldTxs>,
+    refusals: PoolRefusals,
 }
 
 impl<V> SystemAddressGate<V> {
-    pub const fn new(inner: V, system_address: Address, held: Option<HeldTxs>) -> Self {
+    pub const fn new(inner: V, system_address: Address, refusals: PoolRefusals) -> Self {
         Self {
             inner,
             system_address,
-            held,
+            refusals,
         }
     }
 }
@@ -94,8 +125,9 @@ where
         if self.system_address == tx.sender() {
             return Some(Refused::SystemSender);
         }
-        let held = self.held.as_ref().is_some_and(|held| (held.0)(tx.hash()));
-        held.then_some(Refused::Held)
+        self.refusals
+            .refuses(tx.hash())
+            .then_some(Refused::CrossChain)
     }
 
     fn reject(
@@ -169,6 +201,9 @@ where
     }
 
     fn on_new_head_block(&self, new_tip_block: &SealedBlock<Self::Block>) {
+        self.refusals
+            .refused
+            .expire(new_tip_block.header().number());
         self.inner.on_new_head_block(new_tip_block);
     }
 }
@@ -177,14 +212,14 @@ where
 #[derive(Debug, Clone)]
 pub struct EezPoolBuilder {
     system_address: Address,
-    held: Option<HeldTxs>,
+    refusals: PoolRefusals,
 }
 
 impl EezPoolBuilder {
-    pub const fn new(system_address: Address, held: Option<HeldTxs>) -> Self {
+    pub const fn new(system_address: Address, refusals: PoolRefusals) -> Self {
         Self {
             system_address,
-            held,
+            refusals,
         }
     }
 }
@@ -224,7 +259,7 @@ where
 
             let system_address = self.system_address;
             let validator = eth_validator
-                .map(|inner| SystemAddressGate::new(inner, system_address, self.held.clone()));
+                .map(|inner| SystemAddressGate::new(inner, system_address, self.refusals.clone()));
 
             let transaction_pool = TxPoolBuilder::new(ctx)
                 .with_validator(validator)
@@ -297,7 +332,8 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_system_sender_and_admits_others() {
-        let gate = SystemAddressGate::new(AcceptAll, SYSTEM, None);
+        let gate =
+            SystemAddressGate::new(AcceptAll, SYSTEM, PoolRefusals::new(RefusedTxs::default()));
 
         let out = gate
             .validate_transaction(TransactionOrigin::External, pooled_tx(SYSTEM, 0))
@@ -313,9 +349,39 @@ mod tests {
         assert!(out.is_valid());
     }
 
+    /// A refused tx is turned away until the pool's head passes its window.
+    #[tokio::test]
+    async fn a_refused_tx_is_turned_away_until_its_window_closes() {
+        let refused = RefusedTxs::default();
+        let gate = SystemAddressGate::new(AcceptAll, SYSTEM, PoolRefusals::new(refused.clone()));
+        let tx = pooled_tx(USER, 0);
+        refused.refuse([*tx.hash()], 10);
+        let head = |number| {
+            SealedBlock::seal_slow(reth_ethereum_primitives::Block {
+                header: alloy_consensus::Header {
+                    number,
+                    ..Default::default()
+                },
+                body: Default::default(),
+            })
+        };
+
+        gate.on_new_head_block(&head(10 + eez_driver::REFUSED_BLOCKS - 1));
+        let out = gate
+            .validate_transaction(TransactionOrigin::External, tx.clone())
+            .await;
+        assert!(out.is_invalid());
+        gate.on_new_head_block(&head(10 + eez_driver::REFUSED_BLOCKS));
+        let out = gate
+            .validate_transaction(TransactionOrigin::External, tx)
+            .await;
+        assert!(out.is_valid());
+    }
+
     #[tokio::test]
     async fn batch_keeps_input_order() {
-        let gate = SystemAddressGate::new(AcceptAll, SYSTEM, None);
+        let gate =
+            SystemAddressGate::new(AcceptAll, SYSTEM, PoolRefusals::new(RefusedTxs::default()));
         let batch = vec![
             (TransactionOrigin::External, pooled_tx(USER, 0)),
             (TransactionOrigin::External, pooled_tx(SYSTEM, 1)),

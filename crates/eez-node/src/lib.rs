@@ -252,12 +252,11 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
         rollup_config.rollup_id,
         sequencer_key.is_some(),
     )?;
-    // Before launch: the L2 pool refuses the cross-chain txs this pool holds.
+    // Before launch: the L2 pool turns away the cross-chain txs this pool holds
+    // or refused.
     let held_pool = Arc::new(HeldPool::new());
     let handle = builder
-        .node(EezNode {
-            held: Some(composer::l2_pool_filter(&held_pool)),
-        })
+        .node(EezNode::new(composer::pool_refusals(&held_pool)))
         .extend_rpc_modules(move |ctx| {
             composer_rpc::install_composer_rpc(ctx, composer_info.clone())
         })

@@ -535,7 +535,7 @@ async fn a_batch_replaced_at_its_height_is_forgotten() {
         vec![kept.hash]
     );
     assert!(
-        fixture.pool.holds(&replaced.hash),
+        fixture.pool.contains(&replaced.hash),
         "the replaced batch's reservation stays"
     );
 }
@@ -571,7 +571,10 @@ async fn txs_released_before_finality_return_on_an_l1_reorg() {
 
     let outcome = fixture.batcher.reconcile_slot_batches(1, rollup, 12).await;
     assert!(outcome.is_none(), "nothing failed");
-    assert!(!fixture.pool.holds(&settled.hash), "the cursor released it");
+    assert!(
+        !fixture.pool.contains(&settled.hash),
+        "the cursor released it"
+    );
     assert!(
         rollup.optimistic.partial_to_dispose(12).is_none(),
         "the partial sweep disposed its batch"

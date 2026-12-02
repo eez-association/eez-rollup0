@@ -18,7 +18,7 @@ use eez_composer::composer::CrossChainWiring;
 use eez_composer::{Composer, HeldPool, LocalChainClient, LocalComposer, RollupPool};
 use eez_driver::{BlockBuilder, BlockCommitterHandle, EthAttributesBuilder, LocalBlockBuilder};
 use eez_engine::EezEngineTypes;
-use eez_node_common::HeldTxs;
+use eez_node_common::PoolRefusals;
 use eez_protocol::rollup_id::RollupId;
 use reth_storage_api::{
     BlockNumReader, BlockReader, HeaderProvider, StateProviderFactory, TransactionsProvider,
@@ -27,10 +27,11 @@ use tracing::{Level, event};
 
 use crate::{Shared, composer_rpc, ingress};
 
-/// The L2 pool's filter: it refuses the cross-chain txs `held_pool` holds.
-pub(crate) fn l2_pool_filter(held_pool: &Arc<HeldPool>) -> HeldTxs {
+/// What the L2 pool turns away: the cross-chain txs `held_pool` refused, or
+/// holds queued or in flight.
+pub(crate) fn pool_refusals(held_pool: &Arc<HeldPool>) -> PoolRefusals {
     let held = Arc::clone(held_pool);
-    HeldTxs(Arc::new(move |hash| held.holds(hash)))
+    PoolRefusals::new(held_pool.refused()).with_held(move |hash| held.contains(hash))
 }
 
 /// What `eez_composerInfo` serves: this composer's contracts and networks.
