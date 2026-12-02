@@ -235,7 +235,7 @@ where
                         );
                         break;
                     };
-                    if let Err(err) = self.advance(event).await {
+                    if let Err(err) = self.advance_coordinated(event).await {
                         event!(
                             name: "eez.sequencer.advance.failed",
                             Level::ERROR,
@@ -256,6 +256,35 @@ where
                 }
             }
         }
+    }
+
+    async fn advance_coordinated(&mut self, event: SlotEvent) -> DriverResult<()> {
+        let Some(journal) = self.committer.journal() else {
+            return Box::pin(self.advance(event)).await;
+        };
+        let conductor = journal.conductor().clone();
+        // Skip standby ticks instead of accumulating a stale schedule backlog.
+        if !conductor.is_ready() {
+            return Ok(());
+        }
+        let _operation = conductor.operations.lock().await;
+        let Ok(session) = conductor.session().await else {
+            conductor.pause();
+            return Ok(());
+        };
+        let result = conductor
+            .scope(session, Box::pin(self.advance(event)))
+            .await;
+        if result.is_err() {
+            conductor.pause();
+            return result;
+        }
+        if let Err(error) = journal.checkpoint(session).await {
+            conductor.pause();
+            return Err(error);
+        }
+        conductor.progress().await;
+        result
     }
 
     /// Dispatch on slot event variant.

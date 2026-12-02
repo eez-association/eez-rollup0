@@ -1,0 +1,113 @@
+//! Durable application state paired with a quorum-committed unsafe head.
+use std::{collections::BTreeMap, sync::Arc};
+
+use alloy_primitives::{B256, Bytes};
+use serde::{Deserialize, Serialize};
+
+use crate::{HeldPool, OptimisticallyIncluded};
+
+#[derive(Debug, Clone)]
+pub struct RecoveryState {
+    rollups: BTreeMap<u64, (Arc<HeldPool>, Arc<OptimisticallyIncluded>)>,
+}
+
+impl RecoveryState {
+    pub(crate) fn new(
+        rollups: BTreeMap<u64, (Arc<HeldPool>, Arc<OptimisticallyIncluded>)>,
+    ) -> Self {
+        Self { rollups }
+    }
+
+    /// The caller serializes mutations with the conductor's operations lock.
+    pub fn checkpoint(&self) -> Result<Vec<u8>, String> {
+        let data = self
+            .rollups
+            .iter()
+            .map(|(id, (pool, ledger))| Ok((*id, (pool.checkpoint()?, ledger.checkpoint()?))))
+            .collect::<Result<BTreeMap<_, _>, String>>()?;
+        serde_json::to_vec(&data).map_err(|e| e.to_string())
+    }
+
+    pub fn restore(&self, bytes: &[u8]) -> Result<(), String> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let data: BTreeMap<u64, (Vec<u8>, Vec<u8>)> =
+            serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        if !data.keys().eq(self.rollups.keys()) {
+            return Err("checkpoint rollups do not match this node".into());
+        }
+        for (id, (pool_bytes, ledger_bytes)) in data {
+            let (pool, ledger) = &self.rollups[&id];
+            pool.restore(&pool_bytes)?;
+            ledger.restore(&ledger_bytes)?;
+        }
+        Ok(())
+    }
+}
+
+/// Contains completed proofs inside the signed transactions. Replaying this
+/// record never regenerates a proof, signs a transaction, or changes its target.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Delivery {
+    pub rollup_id: u64,
+    pub sync_height: u64,
+    pub bundle: Vec<Bytes>,
+    pub post_batch_hash: B256,
+    pub expected_final_root: B256,
+    pub target: eez_l1::BundleTarget,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Direction, HeldTx};
+    use alloy_consensus::Header;
+    use alloy_primitives::Address;
+    use reth_primitives_traits::SealedHeader;
+
+    #[test]
+    fn checkpoint_restores_queued_and_in_flight_transactions_and_verdicts() {
+        let pool = Arc::new(HeldPool::new());
+        let ledger = Arc::new(OptimisticallyIncluded::new());
+        let recovery = RecoveryState::new(BTreeMap::from([(1, (pool.clone(), ledger.clone()))]));
+        let tx = HeldTx {
+            raw_tx: Bytes::from_static(&[1, 2, 3]),
+            hash: B256::repeat_byte(1),
+            attempts: 2,
+            sender: Address::repeat_byte(2),
+            nonce: 7,
+            direction: Direction::Inbound,
+            max_fee_per_gas: 10,
+            priority_fee_per_gas: 1,
+        };
+        pool.push_contiguous(tx.clone(), 7).unwrap();
+        let queued = recovery.checkpoint().unwrap();
+        let drained = pool.pop_all();
+        assert_eq!(drained.len(), 1);
+        ledger.begin(
+            10,
+            B256::repeat_byte(3),
+            SealedHeader::seal_slow(Header::default()),
+            B256::repeat_byte(4),
+            drained,
+        );
+        ledger.mark_failed(10, B256::repeat_byte(3), true);
+        let in_flight = recovery.checkpoint().unwrap();
+        recovery.restore(&queued).unwrap();
+        assert_eq!(pool.len(), 1);
+        assert!(ledger.blocking_height(0).is_none());
+        recovery.restore(&in_flight).unwrap();
+        assert!(pool.is_empty());
+        assert!(pool.holds(&tx.hash));
+        let failed = ledger.take_failed_for_recovery(0).unwrap();
+        assert_eq!(failed.txs[0].raw_tx, tx.raw_tx);
+        assert_eq!(failed.txs[0].attempts, 2);
+        assert!(failed.slot_skipped);
+        assert!(
+            RecoveryState::new(BTreeMap::new())
+                .restore(&queued)
+                .is_err()
+        );
+    }
+}

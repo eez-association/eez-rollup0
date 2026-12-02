@@ -233,6 +233,7 @@ pub const STARTING_UP_MSG: &str =
 /// Shared, cheaply-clonable per-connection context.
 #[derive(Clone)]
 struct Ctx {
+    conductor: Option<Arc<std::sync::OnceLock<eez_conductor::Conductor>>>,
     /// False until the deriver has reconciled with L1. Submissions are refused
     /// until then rather than queued into a pool nothing is draining yet.
     ready: Arc<std::sync::atomic::AtomicBool>,
@@ -284,6 +285,7 @@ pub async fn run_cross_chain_front(
     tx_gas_limit_cap: TxGasLimitCapResolver,
     ready: Arc<std::sync::atomic::AtomicBool>,
     composer_info: Arc<Value>,
+    conductor: Option<Arc<std::sync::OnceLock<eez_conductor::Conductor>>>,
 ) -> eyre::Result<()> {
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let listener = TcpListener::bind(addr).await?;
@@ -300,6 +302,7 @@ pub async fn run_cross_chain_front(
         "cross-chain front listening (forward eth_* to source chain; intercept sendRawTransaction)",
     );
     let ctx = Ctx {
+        conductor,
         ready,
         client,
         upstream_rpc_url,
@@ -546,6 +549,33 @@ async fn intercept_send_raw(
         return None;
     }
     let id = json.get("id").cloned().unwrap_or(Value::Null);
+    let conductor = ctx.conductor.as_ref().and_then(|slot| slot.get());
+    if ctx.conductor.is_some() && conductor.is_none() {
+        return Some(rpc_error(
+            id,
+            -32000,
+            "sequencer coordinator is initializing",
+        ));
+    }
+    let _operation = if let Some(c) = conductor {
+        Some(c.operations.lock().await)
+    } else {
+        None
+    };
+    let session = if let Some(c) = conductor {
+        match c.session().await {
+            Ok(session) => Some(session),
+            Err(_) => {
+                return Some(rpc_error(
+                    id,
+                    -32000,
+                    "sequencer standby or quorum unavailable; retry the active endpoint",
+                ));
+            }
+        }
+    } else {
+        None
+    };
     let tx_gas_limit_cap = match (ctx.tx_gas_limit_cap)() {
         Ok(cap) => cap,
         Err(error) => {
@@ -574,7 +604,19 @@ async fn intercept_send_raw(
     )
     .await
     {
-        Admission::Held(hash) => serde_json::json!({ "jsonrpc": "2.0", "result": hash, "id": id }),
+        Admission::Held(hash) => {
+            if let (Some(c), Some(session)) = (conductor, session)
+                && let Err(error) = c.save_checkpoint(session).await
+            {
+                c.pause();
+                return Some(rpc_error(
+                    id,
+                    -32000,
+                    &format!("transaction was not acknowledged by quorum: {error}"),
+                ));
+            }
+            serde_json::json!({ "jsonrpc": "2.0", "result": hash, "id": id })
+        }
         Admission::Rejected(msg) => {
             event!(
                 name: "eez.xchain_front.rejected",
@@ -675,12 +717,42 @@ mod tests {
             cap,
             ready,
             Arc::new(test_composer_info()),
+            None,
         )
         .await
     }
 
     fn test_composer_info() -> Value {
         serde_json::json!({"version": "front-test"})
+    }
+
+    #[tokio::test]
+    async fn ha_front_rejects_until_conductor_is_installed() {
+        let pool = Arc::new(HeldPool::new());
+        let context = Ctx {
+            conductor: Some(Arc::new(std::sync::OnceLock::new())),
+            ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            client: reqwest::Client::new(),
+            upstream_rpc_url: "http://127.0.0.1:1".into(),
+            direction: Direction::Inbound,
+            held_pool: pool.clone(),
+            validation_provider: RootProvider::new_http("http://127.0.0.1:1".parse().unwrap()),
+            expected_source_chain_id: 1,
+            tx_gas_limit_cap: Arc::new(|| Ok(None)),
+            composer_info: Arc::new(test_composer_info()),
+        };
+        let (_, _, raw) = signed_eip1559(1, U256::ZERO, 21000, 1);
+        let response =
+            intercept_send_raw(&context, &raw.to_string(), &serde_json::json!({"id": 1}))
+                .await
+                .unwrap();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let response: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            response["error"]["message"],
+            "sequencer coordinator is initializing"
+        );
+        assert!(pool.is_empty());
     }
 
     fn test_signer() -> PrivateKeySigner {

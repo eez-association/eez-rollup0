@@ -45,6 +45,7 @@ pub mod local;
 pub mod optimistic;
 pub mod overlay;
 mod prover_retry;
+pub mod recovery;
 pub mod rollup;
 
 #[doc(inline)]

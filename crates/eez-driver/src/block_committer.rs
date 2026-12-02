@@ -17,7 +17,8 @@
 //! (reth's persisted safe/finalized, or genesis on a fresh chain).
 
 use core::fmt;
-use std::sync::Arc;
+use eez_conductor::{Conductor, state::Session};
+use std::sync::{Arc, OnceLock};
 
 use alloy_primitives::B256;
 use alloy_rpc_types_engine::{
@@ -39,6 +40,31 @@ use crate::error::{DriverError, DriverResult};
 /// more than a couple at a time would indicate the engine is wedged
 /// anyway.
 const COMMAND_BUFFER: usize = 16;
+
+/// Application adapter for commit-before-publication. Installed once at boot;
+/// all handle clones and the actor share the same adapter.
+#[async_trait::async_trait]
+pub trait PayloadJournal<T: PayloadTypes>: Send + Sync {
+    fn conductor(&self) -> &Conductor;
+    async fn commit(
+        &self,
+        session: Session,
+        payload: &T::ExecutionData,
+        header: &SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>,
+    ) -> DriverResult<()>;
+    async fn checkpoint(&self, session: Session) -> DriverResult<()>;
+    async fn delivery(
+        &self,
+        session: Session,
+        id: String,
+        data: Vec<u8>,
+        block: Option<(
+            &T::ExecutionData,
+            &SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>,
+        )>,
+    ) -> DriverResult<()>;
+}
+type Journal<T> = Arc<OnceLock<Arc<dyn PayloadJournal<T>>>>;
 
 /// Successful result of [`BlockCommitterHandle::commit_sequenced`].
 pub struct CommitOutcome<T: PayloadTypes> {
@@ -68,6 +94,7 @@ pub enum ForkchoiceOutcome {
 
 enum CommitCommand<T: PayloadTypes> {
     Sequence {
+        session: Option<Session>,
         attrs: EthPayloadAttributes,
         response: oneshot::Sender<DriverResult<CommitOutcome<T>>>,
     },
@@ -92,6 +119,7 @@ enum CommitCommand<T: PayloadTypes> {
         response: oneshot::Sender<DriverResult<()>>,
     },
     Derive {
+        session: Option<Session>,
         payload: <T as PayloadTypes>::ExecutionData,
         header: SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>,
         /// Emit this block to the prover witness feed. TRUE only for a PRODUCED
@@ -126,6 +154,7 @@ pub struct DeriveOutcome {
 /// lag).
 pub struct BlockCommitterHandle<T: PayloadTypes> {
     sender: mpsc::Sender<CommitCommand<T>>,
+    journal: Journal<T>,
     last_header: watch::Receiver<SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>>,
     /// Held by Deriver across a whole batch reconcile; blocks
     /// `commit_sequenced` so sequencer ticks can't interleave
@@ -136,6 +165,7 @@ impl<T: PayloadTypes> Clone for BlockCommitterHandle<T> {
     fn clone(&self) -> Self {
         Self {
             sender: self.sender.clone(),
+            journal: self.journal.clone(),
             last_header: self.last_header.clone(),
             reconcile_lock: Arc::clone(&self.reconcile_lock),
         }
@@ -171,7 +201,9 @@ where
         let (sender, receiver) = mpsc::channel(COMMAND_BUFFER);
         let initial_hash = initial_header.hash();
         let (head_tx, last_header) = watch::channel(initial_header);
+        let journal = Arc::new(OnceLock::new());
         let actor = Actor {
+            journal: journal.clone(),
             receiver,
             to_engine,
             payload_builder,
@@ -183,10 +215,20 @@ where
         };
         tokio::spawn(actor.run());
         Self {
+            journal,
             sender,
             last_header,
             reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+
+    pub fn install_journal(&self, journal: Arc<dyn PayloadJournal<T>>) -> DriverResult<()> {
+        self.journal
+            .set(journal)
+            .map_err(|_| DriverError::Coordination("journal already installed".into()))
+    }
+    pub fn journal(&self) -> Option<Arc<dyn PayloadJournal<T>>> {
+        self.journal.get().cloned()
     }
 
     /// [`Self::spawn`] with anchors read from `provider`: head from the best
@@ -317,6 +359,7 @@ where
         let (response_tx, response_rx) = oneshot::channel();
         self.sender
             .send(CommitCommand::Sequence {
+                session: self.production_session().await?,
                 attrs,
                 response: response_tx,
             })
@@ -481,6 +524,18 @@ where
             .map_err(|_| DriverError::CommitterClosed)?
     }
 
+    async fn production_session(&self) -> DriverResult<Option<Session>> {
+        match self.journal.get() {
+            Some(journal) => journal
+                .conductor()
+                .session()
+                .await
+                .map(Some)
+                .map_err(|e| DriverError::Coordination(e.to_string())),
+            None => Ok(None),
+        }
+    }
+
     /// Commit a Deriver-built [`ExecutionData`] via `newPayloadV3` +
     /// head-FCU. `safe` / `finalized` are unchanged; move them via
     /// [`Self::advance_safe_finalized`].
@@ -499,6 +554,11 @@ where
         let (response_tx, response_rx) = oneshot::channel();
         self.sender
             .send(CommitCommand::Derive {
+                session: if feed_witness {
+                    self.production_session().await?
+                } else {
+                    None
+                },
                 payload,
                 header,
                 feed_witness,
@@ -513,6 +573,7 @@ where
 }
 
 struct Actor<T: PayloadTypes> {
+    journal: Journal<T>,
     receiver: mpsc::Receiver<CommitCommand<T>>,
     to_engine: ConsensusEngineHandle<T>,
     payload_builder: PayloadBuilderHandle<T>,
@@ -561,8 +622,12 @@ where
     async fn run(mut self) {
         while let Some(cmd) = self.receiver.recv().await {
             match cmd {
-                CommitCommand::Sequence { attrs, response } => {
-                    let result = self.process_sequence(attrs).await;
+                CommitCommand::Sequence {
+                    attrs,
+                    session,
+                    response,
+                } => {
+                    let result = self.process_sequence(attrs, session).await;
                     let _ = response.send(result);
                 }
                 CommitCommand::RefreshForkchoice { response } => {
@@ -592,12 +657,15 @@ where
                     let _ = response.send(Ok(()));
                 }
                 CommitCommand::Derive {
+                    session,
                     payload,
                     header,
                     feed_witness,
                     response,
                 } => {
-                    let result = self.process_derive(payload, header, feed_witness).await;
+                    let result = self
+                        .process_derive(payload, header, feed_witness, session)
+                        .await;
                     let _ = response.send(result);
                 }
                 CommitCommand::ReorgTo {
@@ -762,7 +830,15 @@ where
         payload: <T as PayloadTypes>::ExecutionData,
         header: SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>,
         feed_witness: bool,
+        session: Option<Session>,
     ) -> DriverResult<DeriveOutcome> {
+        if let Some(session) = session {
+            self.journal
+                .get()
+                .expect("journal required for session")
+                .commit(session, &payload, &header)
+                .await?;
+        }
         let block_hash = payload.block_hash();
         let block_number = payload.block_number();
 
@@ -810,6 +886,15 @@ where
             self.feed_witness(block_hash);
         }
 
+        if session.is_some() {
+            self.journal
+                .get()
+                .expect("journal required for session")
+                .conductor()
+                .progress()
+                .await;
+        }
+
         Ok(DeriveOutcome {
             block_hash,
             block_number,
@@ -819,7 +904,17 @@ where
     async fn process_sequence(
         &mut self,
         attrs: EthPayloadAttributes,
+        session: Option<Session>,
     ) -> DriverResult<CommitOutcome<T>> {
+        if let Some(session) = session {
+            self.journal
+                .get()
+                .expect("journal required for session")
+                .conductor()
+                .confirm(session)
+                .await
+                .map_err(|e| DriverError::Coordination(e.to_string()))?;
+        }
         let head_block_hash = self.head_tx.borrow().hash();
         let state = ForkchoiceState {
             head_block_hash,
@@ -845,6 +940,13 @@ where
 
         let header: SealedHeader<_> = payload.block().sealed_header().clone();
         let exec_payload = T::block_to_payload(payload.block().clone(), None);
+        if let Some(session) = session {
+            self.journal
+                .get()
+                .expect("journal required for session")
+                .commit(session, &exec_payload, &header)
+                .await?;
+        }
 
         let np = self
             .to_engine
@@ -875,6 +977,16 @@ where
         // Prover-feed trigger (prover-chain P1): the block is now canonical, so
         // the witness task's `recovered_block(hash)` resolves on the first try.
         self.feed_witness(header.hash());
+        // Catch-up can span many blocks and outlast the health timeout. Count
+        // each quorum-committed, engine-applied block as application progress.
+        if session.is_some() {
+            self.journal
+                .get()
+                .expect("journal required for session")
+                .conductor()
+                .progress()
+                .await;
+        }
         Ok(CommitOutcome { header })
     }
 }
@@ -905,6 +1017,94 @@ mod tests {
     use reth_ethereum_engine_primitives::EthEngineTypes;
     use reth_ethereum_primitives::BlockBody;
     use reth_primitives_traits::SealedBlock;
+
+    struct RejectJournal(Conductor);
+    #[async_trait::async_trait]
+    impl PayloadJournal<EthEngineTypes> for RejectJournal {
+        fn conductor(&self) -> &Conductor {
+            &self.0
+        }
+        async fn commit(
+            &self,
+            _: Session,
+            _: &alloy_rpc_types_engine::ExecutionData,
+            _: &SealedHeader,
+        ) -> DriverResult<()> {
+            Err(DriverError::Coordination("lost quorum".into()))
+        }
+        async fn checkpoint(&self, _: Session) -> DriverResult<()> {
+            unreachable!()
+        }
+        async fn delivery(
+            &self,
+            _: Session,
+            _: String,
+            _: Vec<u8>,
+            _: Option<(&alloy_rpc_types_engine::ExecutionData, &SealedHeader)>,
+        ) -> DriverResult<()> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn standby_and_queued_uncommitted_payloads_never_reach_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = serde_json::json!({
+            "id": 1, "cluster": "gate-test", "listen": "127.0.0.1:0",
+            "peers": {"1": "http://127.0.0.1:1", "2": "http://127.0.0.1:2", "3": "http://127.0.0.1:3"},
+            "storage": dir.path().join("raft.db"), "token": "trusted-test-cluster-secret-token"
+        });
+        let conductor = Conductor::start(serde_json::from_value(config).unwrap())
+            .await
+            .unwrap();
+        let (engine_tx, mut engine_rx) = mpsc::unbounded_channel();
+        let handle = spawn_committer(ConsensusEngineHandle::new(engine_tx), sealed(0));
+        handle
+            .install_journal(Arc::new(RejectJournal(conductor.clone())))
+            .unwrap();
+        let block = reth_ethereum_primitives::Block {
+            header: Header {
+                number: 1,
+                ..Default::default()
+            },
+            body: BlockBody::default(),
+        };
+        let header = SealedHeader::seal_slow(block.header.clone());
+        let payload =
+            alloy_rpc_types_engine::ExecutionData::from_block_unchecked(header.hash(), &block);
+        assert!(matches!(
+            handle
+                .commit_derived(payload.clone(), header.clone(), true)
+                .await,
+            Err(DriverError::Coordination(_))
+        ));
+        // Work already queued before demotion must also fail at the actor's
+        // commit-before-engine boundary. The engine channel is real; its RPC
+        // responses are deliberately absent so an accidental send cannot pass.
+        let (response, reply) = oneshot::channel();
+        handle
+            .sender
+            .send(CommitCommand::Derive {
+                payload,
+                header,
+                feed_witness: true,
+                session: Some(Session { term: 1, node: 1 }),
+                response,
+            })
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), reply)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result, Err(DriverError::Coordination(_))));
+        assert!(matches!(
+            engine_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(handle.last_header().number, 0);
+        conductor.shutdown().await.unwrap();
+    }
 
     fn sealed(number: u64) -> SealedHeader {
         SealedHeader::seal_slow(Header {

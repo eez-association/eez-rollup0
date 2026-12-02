@@ -1,0 +1,343 @@
+//! Trusted operational consensus. L1 remains the settlement authority.
+//!
+//! A node must restore the committed application state before marking a Raft
+//! term ready. Every proposal carries the term captured before work began.
+mod network;
+pub mod state;
+mod storage;
+
+use eyre::{Result, bail, eyre};
+use openraft::async_runtime::WatchReceiver;
+use openraft::impls::BasicNode;
+use serde::{Deserialize, Serialize};
+use state::{Change, Command, Session, State};
+use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, OnceLock, RwLock},
+    time::Duration,
+};
+use tokio::sync::{Mutex, watch};
+
+openraft::declare_raft_types!(pub TypeConfig: D = Command, R = Result<(), String>);
+type Raft = openraft::Raft<TypeConfig, storage::Store>;
+
+tokio::task_local! { static WORK_SESSION: Session; }
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub id: u64,
+    pub cluster: String,
+    pub listen: SocketAddr,
+    pub peers: BTreeMap<u64, String>,
+    pub storage: PathBuf,
+    pub token: String,
+    #[serde(default)]
+    pub bootstrap: bool,
+    #[serde(default = "default_rpc_timeout")]
+    pub rpc_timeout_ms: u64,
+    #[serde(default = "default_health_timeout")]
+    pub health_timeout_ms: u64,
+    #[serde(default = "default_heartbeat")]
+    pub heartbeat_ms: u64,
+    #[serde(default = "default_election_min")]
+    pub election_min_ms: u64,
+    #[serde(default = "default_election_max")]
+    pub election_max_ms: u64,
+}
+fn default_heartbeat() -> u64 {
+    100
+}
+fn default_election_min() -> u64 {
+    500
+}
+fn default_election_max() -> u64 {
+    1000
+}
+fn default_rpc_timeout() -> u64 {
+    2000
+}
+fn default_health_timeout() -> u64 {
+    10000
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("id", &self.id)
+            .field("cluster", &self.cluster)
+            .field("listen", &self.listen)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Config {
+    pub fn validate(&self) -> Result<()> {
+        if self.id == 0
+            || self.cluster.is_empty()
+            || !self.peers.contains_key(&self.id)
+            || self.peers.contains_key(&0)
+        {
+            bail!("conductor requires a nonzero member ID, cluster identity and own peer entry");
+        }
+        if self.peers.len() < 3 {
+            bail!("conductor requires at least three voters");
+        }
+        if self.token.len() < 32 {
+            bail!("conductor token must contain at least 32 bytes");
+        }
+        if self.rpc_timeout_ms == 0 || self.health_timeout_ms <= self.rpc_timeout_ms {
+            bail!("conductor health timeout must exceed the positive RPC timeout");
+        }
+        for address in self.peers.values() {
+            let url = reqwest::Url::parse(address)?;
+            if !matches!(url.scheme(), "http" | "https")
+                || url.host_str().is_none()
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
+                bail!("invalid conductor peer URL");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Shared by sequencing, composition, signing and ingress. `operations` lets
+/// the application take a consistent checkpoint across its in-memory stores.
+#[derive(Clone)]
+pub struct Conductor {
+    raft: Raft,
+    store: storage::Store,
+    config: Arc<Config>,
+    ready: Arc<RwLock<Option<Session>>>,
+    pub operations: Arc<Mutex<()>>,
+    progress: Arc<Mutex<tokio::time::Instant>>,
+    shutdown: watch::Sender<bool>,
+    checkpoint: Arc<OnceLock<Arc<dyn Fn() -> Result<Vec<u8>, String> + Send + Sync>>>,
+}
+
+impl std::fmt::Debug for Conductor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Conductor")
+            .field("id", &self.config.id)
+            .field("cluster", &self.config.cluster)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Conductor {
+    pub async fn start(config: Config) -> Result<Self> {
+        config.validate()?;
+        let listener = tokio::net::TcpListener::bind(config.listen).await?;
+        let store = storage::Store::open(
+            config.storage.clone(),
+            format!("v1:{}:{}", config.cluster, config.id),
+        )
+        .await?;
+        let raft_config = Arc::new(
+            openraft::Config {
+                cluster_name: config.cluster.clone(),
+                enable_pre_vote: Some(true),
+                heartbeat_interval: config.heartbeat_ms,
+                election_timeout_min: config.election_min_ms,
+                election_timeout_max: config.election_max_ms,
+                snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(128),
+                max_in_snapshot_log_to_keep: 128,
+                // A command may contain a full recovery checkpoint. OpenRaft's
+                // default batch of 300 entries can exceed the HTTP body limit
+                // during restart catch-up even though each command fits.
+                max_payload_entries: 1,
+                ..Default::default()
+            }
+            .validate()?,
+        );
+        let network = network::Network::new(&config)?;
+        let raft = Raft::new(
+            config.id,
+            raft_config,
+            network,
+            store.clone(),
+            store.clone(),
+        )
+        .await?;
+        let conductor = Self {
+            raft,
+            store,
+            config: Arc::new(config),
+            ready: Arc::new(RwLock::new(None)),
+            operations: Arc::new(Mutex::new(())),
+            progress: Arc::new(Mutex::new(tokio::time::Instant::now())),
+            shutdown: watch::channel(false).0,
+            checkpoint: Arc::new(OnceLock::new()),
+        };
+        network::serve(listener, conductor.clone());
+        if conductor.config.bootstrap && !conductor.raft.is_initialized().await? {
+            let peers = conductor
+                .config
+                .peers
+                .iter()
+                .map(|(id, addr)| (*id, BasicNode::new(addr)))
+                .collect::<BTreeMap<_, _>>();
+            conductor.raft.initialize(peers).await?;
+        }
+        Ok(conductor)
+    }
+
+    pub fn install_checkpoint(
+        &self,
+        checkpoint: Arc<dyn Fn() -> Result<Vec<u8>, String> + Send + Sync>,
+    ) -> Result<()> {
+        self.checkpoint
+            .set(checkpoint)
+            .map_err(|_| eyre!("checkpoint already installed"))
+    }
+    pub fn checkpoint_data(&self) -> Result<Vec<u8>> {
+        self.checkpoint
+            .get()
+            .ok_or_else(|| eyre!("checkpoint not installed"))?()
+        .map_err(eyre::Report::msg)
+    }
+    pub async fn save_checkpoint(&self, session: Session) -> Result<()> {
+        self.write(
+            session,
+            Change::Checkpoint {
+                data: self.checkpoint_data()?,
+            },
+        )
+        .await
+    }
+
+    pub fn state(&self) -> State {
+        self.store.state.borrow().clone()
+    }
+    pub fn subscribe(&self) -> watch::Receiver<State> {
+        self.store.state.subscribe()
+    }
+    pub fn candidate(&self) -> Option<Session> {
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        (metrics.current_leader == Some(self.config.id)
+            && metrics.state == openraft::ServerState::Leader)
+            .then_some(Session {
+                term: metrics.current_term,
+                node: self.config.id,
+            })
+    }
+    pub fn pause(&self) {
+        *self.ready.write().unwrap() = None;
+    }
+    pub fn is_ready(&self) -> bool {
+        self.candidate()
+            .is_some_and(|s| *self.ready.read().unwrap() == Some(s))
+    }
+    pub fn timeout(&self) -> Duration {
+        Duration::from_millis(self.config.rpc_timeout_ms)
+    }
+
+    pub async fn confirm(&self, session: Session) -> Result<()> {
+        if self.candidate() != Some(session) {
+            bail!("not the current Raft leader");
+        }
+        tokio::time::timeout(
+            self.timeout(),
+            self.raft
+                .ensure_linearizable(openraft::ReadPolicy::ReadIndex),
+        )
+        .await??;
+        if self.candidate() != Some(session) {
+            bail!("leadership changed during quorum check");
+        }
+        Ok(())
+    }
+
+    pub async fn session(&self) -> Result<Session> {
+        let session = WORK_SESSION
+            .try_with(|s| *s)
+            .ok()
+            .or(*self.ready.read().unwrap())
+            .ok_or_else(|| eyre!("sequencer is on standby"))?;
+        if *self.ready.read().unwrap() != Some(session) {
+            bail!("sequencer is not ready in this term");
+        }
+        self.confirm(session).await?;
+        Ok(session)
+    }
+
+    pub async fn activate(
+        &self,
+        session: Session,
+        epoch_ms: u64,
+        expected_revision: u64,
+    ) -> Result<()> {
+        self.confirm(session).await?;
+        self.propose(Command {
+            session,
+            change: Change::Activate {
+                epoch_ms,
+                expected_revision,
+            },
+        })
+        .await?;
+        self.confirm(session).await?;
+        *self.ready.write().unwrap() = Some(session);
+        self.progress().await;
+        Ok(())
+    }
+
+    pub async fn write(&self, session: Session, change: Change) -> Result<()> {
+        if *self.ready.read().unwrap() != Some(session) {
+            bail!("sequencer is not ready in proposal term");
+        }
+        self.propose(Command { session, change }).await
+    }
+
+    async fn propose(&self, command: Command) -> Result<()> {
+        if serde_json::to_vec(&command)?.len() > 16 * 1024 * 1024 {
+            bail!("conductor proposal exceeds 16 MiB");
+        }
+        if self.candidate() != Some(command.session) {
+            bail!("stale proposal term");
+        }
+        let response =
+            tokio::time::timeout(self.timeout(), self.raft.client_write(command)).await??;
+        response.data.map_err(|message| eyre!(message))
+    }
+
+    pub async fn scope<F: Future>(&self, session: Session, work: F) -> F::Output {
+        WORK_SESSION.scope(session, work).await
+    }
+    pub async fn progress(&self) {
+        *self.progress.lock().await = tokio::time::Instant::now();
+    }
+    pub fn health_timeout(&self) -> Duration {
+        Duration::from_millis(self.config.health_timeout_ms)
+    }
+    pub async fn stalled(&self) -> bool {
+        self.progress.lock().await.elapsed() > self.health_timeout()
+    }
+
+    pub async fn transfer(&self, target: u64) -> Result<()> {
+        if !self.config.peers.contains_key(&target) || target == self.config.id {
+            bail!("invalid transfer target");
+        }
+        self.pause();
+        self.raft.trigger().transfer_leader(target).await?;
+        Ok(())
+    }
+    pub fn peers(&self) -> &BTreeMap<u64, String> {
+        &self.config.peers
+    }
+    pub async fn shutdown(&self) -> Result<()> {
+        self.pause();
+        self.shutdown.send_replace(true);
+        self.raft.shutdown().await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -20,6 +20,7 @@ witness = [
 ]
 
 [dependencies]
+eez-conductor.workspace = true
 # eez — enabled only for the Composer's per-block proving witness path.
 eez-primitives = { workspace = true, optional = true }
 eez-prover = { workspace = true, optional = true }
@@ -52,6 +53,8 @@ tokio.workspace       = true
 tracing.workspace     = true
 
 [dev-dependencies]
+serde_json.workspace = true
+tempfile = "3"
 reth-ethereum-primitives.workspace = true
 
 [lints]

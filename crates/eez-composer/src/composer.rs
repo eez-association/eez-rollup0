@@ -1315,6 +1315,7 @@ struct Inner<L2: BlockReader> {
     /// the emission decision, the boundary math, and the span guard in
     /// `prepare_post_batch_raw` can never disagree about the cap mid-run.
     emission: EmissionLimits,
+    observers: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 impl<L2: BlockReader> std::fmt::Debug for Composer<L2> {
@@ -1363,8 +1364,76 @@ where
                 committer,
                 witness_source,
                 emission,
+                observers: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             }),
         })
+    }
+
+    fn start_observer(
+        &self,
+        id: String,
+        delivery: crate::recovery::Delivery,
+        optimistic: Arc<OptimisticallyIncluded>,
+        conductor: Option<eez_conductor::Conductor>,
+    ) {
+        let tracked = conductor.is_some();
+        if tracked && !self.inner.observers.lock().unwrap().insert(id.clone()) {
+            return;
+        }
+        let observers = self.inner.observers.clone();
+        let submitter = self.inner.submitter.clone();
+        tokio::spawn(async move {
+            observe_bundle_outcome(
+                delivery.rollup_id,
+                delivery.sync_height,
+                delivery.bundle,
+                delivery.post_batch_hash,
+                delivery.expected_final_root,
+                optimistic,
+                submitter,
+                delivery.target,
+                conductor,
+                &id,
+            )
+            .await;
+            if tracked {
+                observers.lock().unwrap().remove(&id);
+            }
+        });
+    }
+
+    /// State that must survive a sequencer process failure.
+    pub fn recovery_state(&self) -> crate::recovery::RecoveryState {
+        crate::recovery::RecoveryState::new(
+            self.inner
+                .rollups
+                .iter()
+                .map(|(id, rollup)| (*id, (rollup.held_pool.clone(), rollup.optimistic.clone())))
+                .collect(),
+        )
+    }
+
+    /// Resume exact, already-authorized submissions after takeover.
+    pub fn resume_deliveries(&self, conductor: &eez_conductor::Conductor) -> Result<(), String> {
+        if !conductor.is_ready() {
+            return Ok(());
+        }
+        for (id, bytes) in conductor.state().deliveries {
+            let delivery: crate::recovery::Delivery =
+                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            let rollup = self
+                .inner
+                .rollups
+                .get(&delivery.rollup_id)
+                .ok_or("unknown delivery rollup")?;
+            self.start_observer(
+                id,
+                delivery,
+                rollup.optimistic.clone(),
+                Some(conductor.clone()),
+            );
+        }
+        Ok(())
     }
 
     /// Run loop. Drains `l1_events` (subscribed by the caller before
@@ -1526,14 +1595,26 @@ where
             let Some(fin_l2) = rollup.l1_head.highest_l2_at_or_below_l1(block_number) else {
                 continue;
             };
-            let finalized = rollup.optimistic.take_finalized(fin_l2);
-            if finalized.is_empty() {
-                continue;
-            }
             let rollup_id = *rollup_id;
             let submitter = self.submitter.clone();
             let held_pool = rollup.held_pool.clone();
+            let optimistic = rollup.optimistic.clone();
+            let conductor = self.committer.journal().map(|j| j.conductor().clone());
             tokio::spawn(async move {
+                let _operation = if let Some(c) = &conductor {
+                    Some(c.operations.lock().await)
+                } else {
+                    None
+                };
+                let session = if let Some(c) = &conductor {
+                    match c.session().await {
+                        Ok(s) => Some(s),
+                        Err(_) => return,
+                    }
+                } else {
+                    None
+                };
+                let finalized = optimistic.take_finalized(fin_l2);
                 for (sync_height, post_batch_hash, txs) in finalized {
                     match submitter.receipt_exists(post_batch_hash).await {
                         Ok(true) => {
@@ -1580,6 +1661,12 @@ where
                             held_pool.release_in_flight_batch(&txs);
                         }
                     }
+                }
+                if let (Some(c), Some(session)) = (&conductor, session)
+                    && let Err(error) = c.save_checkpoint(session).await
+                {
+                    c.pause();
+                    tracing::warn!(%error, "could not commit finality audit");
                 }
             });
         }
@@ -3067,7 +3154,9 @@ where
             built.header.hash(),
             Arc::clone(&rollup.optimistic),
             bundle_target,
-        );
+            Some(&built),
+        )
+        .await?;
         Ok(Some(SyncSlotBlock {
             payload: built.payload,
             header: built.header,
@@ -3213,7 +3302,9 @@ where
             empty_built.header.hash(),
             Arc::clone(&rollup.optimistic),
             bundle_target,
-        );
+            Some(&empty_built),
+        )
+        .await?;
         Ok(Some(SyncSlotBlock {
             payload: empty_built.payload,
             header: empty_built.header,
@@ -3356,7 +3447,9 @@ where
                 boundary_header.hash(),
                 Arc::clone(&rollup.optimistic),
                 historical_target,
-            );
+                None,
+            )
+            .await?;
             return Ok(());
         }
         Err(format!(
@@ -3419,7 +3512,7 @@ where
     /// and records only the verdict in the optimistic ledger; it holds neither
     /// the Composer nor the block committer, so chain recovery stays in slot
     /// context through `recover_failed_batch`.
-    fn spawn_bundle_observer(
+    async fn spawn_bundle_observer(
         &self,
         ctx: &CrossChainExecCtx,
         rollup_id: u64,
@@ -3429,18 +3522,50 @@ where
         expected_final_root: B256,
         optimistic: Arc<OptimisticallyIncluded>,
         target: BundleTarget,
-    ) {
-        let submitter = ctx.submitter.clone();
-        tokio::spawn(observe_bundle_outcome(
+        block: Option<&crate::BuiltSyncBlock>,
+    ) -> Result<(), String> {
+        let journal = self.inner.committer.journal();
+        let target = if journal.is_some() {
+            ctx.submitter
+                .pin_target(target)
+                .await
+                .map_err(|e| e.to_string())?
+        } else {
+            target
+        };
+        let delivery = crate::recovery::Delivery {
             rollup_id,
             sync_height,
             bundle,
             post_batch_hash,
             expected_final_root,
-            optimistic,
-            submitter,
             target,
-        ));
+        };
+        let id = format!("{rollup_id}:{post_batch_hash}");
+        if let Some(journal) = &journal {
+            let conductor = journal.conductor();
+            let session = conductor.session().await.map_err(|e| e.to_string())?;
+            let bytes = serde_json::to_vec(&delivery).map_err(|e| e.to_string())?;
+            if let Err(error) = journal
+                .delivery(
+                    session,
+                    id.clone(),
+                    bytes,
+                    block.map(|b| (&b.payload, &b.header)),
+                )
+                .await
+            {
+                conductor.pause();
+                return Err(error.to_string());
+            }
+        }
+        self.start_observer(
+            id,
+            delivery,
+            optimistic,
+            journal.map(|j| j.conductor().clone()),
+        );
+        Ok(())
     }
 
     /// Read committed DA from the parent's ancestry, including pending blocks.
@@ -4802,8 +4927,22 @@ async fn observe_bundle_outcome(
     optimistic: Arc<OptimisticallyIncluded>,
     submitter: Submitter,
     target: BundleTarget,
+    conductor: Option<eez_conductor::Conductor>,
+    delivery_id: &str,
 ) {
-    let outcome = submitter.send_bundle(&bundle, target).await;
+    let session = if let Some(c) = &conductor {
+        match c.session().await {
+            Ok(s) => Some(s),
+            Err(_) => return,
+        }
+    } else {
+        None
+    };
+    let outcome = if conductor.is_some() {
+        submitter.send_committed_bundle(&bundle, target).await
+    } else {
+        submitter.send_bundle(&bundle, target).await
+    };
     // How far L1 got with this batch, attributed to our own postBatch tx.
     let settlement = match &outcome {
         Ok(SendOutcome::Included { settlement, .. }) => Some(settlement),
@@ -4868,32 +5007,54 @@ async fn observe_bundle_outcome(
             "bundle submission/observation errored; treating as a drop (re-queue; slot recovery re-verifies via cursor)",
         ),
     }
-    if settled {
-        optimistic.mark_settled(sync_height, post_batch_hash);
-    } else if applied_any {
-        // Inclusion means any timestamp pin was satisfied, so this was not a
-        // skipped slot. L1 kept part of the batch, so this height stays
-        // canonical and recovery owes only the tail disposition — no rollback.
-        optimistic.mark_settled_partial(sync_height, post_batch_hash);
+    let slot_skipped = if settled || applied_any {
+        false
     } else {
-        // L1 ran nothing of this batch, so the height is unratified and the
-        // reorg path is correct.
-        //
-        // slot_skipped = the drop was NOT attributable to the bundled txs →
-        // requeue without counting an attempt toward poison-eviction.
-        let slot_skipped = match &outcome {
-            // Never reached the relay, so it says nothing about the txs. A
-            // relay-side REJECTION is L1Error::Submission and still counts.
+        match &outcome {
             Err(L1Error::Provider(_)) => true,
-            // Pin unsatisfiable (block ts != pin, or unreadable), not the txs.
             _ => match target {
                 BundleTarget::Exact { block, timestamp } => {
                     submitter.block_timestamp(block).await.ok().flatten() != Some(timestamp)
                 }
-                BundleTarget::NextBlock | BundleTarget::ExactBlock { .. } => false,
+                _ => false,
             },
-        };
+        }
+    };
+    let _operation = if let Some(c) = &conductor {
+        Some(c.operations.lock().await)
+    } else {
+        None
+    };
+    if let (Some(c), Some(session)) = (&conductor, session)
+        && (c.session().await.ok() != Some(session)
+            || !c.state().deliveries.contains_key(delivery_id))
+    {
+        return;
+    }
+    if settled {
+        optimistic.mark_settled(sync_height, post_batch_hash);
+    } else if applied_any {
+        optimistic.mark_settled_partial(sync_height, post_batch_hash);
+    } else {
         optimistic.mark_failed(sync_height, post_batch_hash, slot_skipped);
+    }
+    if let (Some(c), Some(session)) = (&conductor, session) {
+        let result = async {
+            let checkpoint = c.checkpoint_data()?;
+            c.write(
+                session,
+                eez_conductor::state::Change::RetireDelivery {
+                    id: delivery_id.into(),
+                    checkpoint,
+                },
+            )
+            .await
+        }
+        .await;
+        if let Err(error) = result {
+            c.pause();
+            tracing::warn!(%error, "could not commit delivery outcome");
+        }
     }
 }
 

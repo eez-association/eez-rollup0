@@ -35,7 +35,7 @@ const TARGET_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const NEXT_BLOCK_SLACK: u64 = 2;
 
 /// Which L1 block the bundle should land in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BundleTarget {
     /// Resolved to `latest + NEXT_BLOCK_SLACK` at send time. Unpinned —
     /// used for off-cadence catch-up.
@@ -157,6 +157,70 @@ impl Submitter {
     #[must_use]
     pub fn poster_address(&self) -> alloy_primitives::Address {
         self.inner.config.poster.address()
+    }
+
+    /// Freeze next-available targeting before durable HA authorization.
+    pub async fn pin_target(&self, target: BundleTarget) -> L1Result<BundleTarget> {
+        if target != BundleTarget::NextBlock {
+            return Ok(target);
+        }
+        let block = self
+            .inner
+            .build_target_provider()
+            .get_block_number()
+            .await
+            .map_err(|e| L1Error::Provider(format!("get_block_number: {e}")))?;
+        Ok(BundleTarget::ExactBlock {
+            block: block
+                .checked_add(NEXT_BLOCK_SLACK)
+                .ok_or_else(|| L1Error::Submission("target block overflow".into()))?,
+        })
+    }
+
+    /// Replay a quorum-authorized bundle without changing its bytes or target.
+    /// HA requires an atomic relay: a mempool fallback could outlive the target
+    /// and compete with a replacement batch signed by the next leader.
+    pub async fn send_committed_bundle(
+        &self,
+        raw_txs: &[alloy_primitives::Bytes],
+        target: BundleTarget,
+    ) -> L1Result<SendOutcome> {
+        let (block, timestamp) = match target {
+            BundleTarget::Exact { block, timestamp } => (block, Some(timestamp)),
+            BundleTarget::ExactBlock { block } => (block, None),
+            BundleTarget::NextBlock => {
+                return Err(L1Error::Submission(
+                    "committed bundle must have an exact target".into(),
+                ));
+            }
+        };
+        let raw = raw_txs
+            .first()
+            .ok_or_else(|| L1Error::Submission("empty committed bundle".into()))?;
+        let hash =
+            eez_blob::post_batch_tx_hash(raw).map_err(|e| L1Error::Submission(e.to_string()))?;
+        let tip = self
+            .inner
+            .build_target_provider()
+            .get_block_number()
+            .await
+            .map_err(|e| L1Error::Provider(e.to_string()))?;
+        if tip < block {
+            let hexes: Vec<_> = raw_txs
+                .iter()
+                .map(|t| hex::encode_prefixed(t.as_ref()))
+                .collect();
+            let refs: Vec<_> = hexes.iter().map(String::as_str).collect();
+            post_bundle(
+                &self.inner.http,
+                self.inner.config.builder_rpc_url.as_str(),
+                &refs,
+                block,
+                timestamp,
+            )
+            .await?;
+        }
+        self.inner.observe(hash, block, timestamp).await
     }
 
     /// Atomically bundle already-signed, 2718-encoded `raw_txs`
@@ -722,6 +786,103 @@ mod tests {
     use crate::error::L1Error;
     use crate::scan::{Post, PostId, Settlement};
     use alloy_primitives::{Address, B256, TxHash};
+
+    #[tokio::test]
+    async fn committed_bundles_never_fall_back_or_resubmit_expired_targets() {
+        use super::{BundleTarget, SendOutcome, Submitter};
+        use alloy_consensus::{SignableTransaction, TxEnvelope, TxLegacy};
+        use alloy_eips::eip2718::Encodable2718;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        for expired in [false, true] {
+            let bundle_count = Arc::new(AtomicUsize::new(0));
+            let mempool_count = Arc::new(AtomicUsize::new(0));
+            let mut rpc = jsonrpsee::RpcModule::new(());
+            rpc.register_method(
+                "eth_blockNumber",
+                move |_, _, _| if expired { "0x2" } else { "0x0" },
+            )
+            .unwrap();
+            let count = bundle_count.clone();
+            rpc.register_method("eth_sendBundle", move |_, _, _| {
+                count.fetch_add(1, Ordering::Relaxed);
+                Err::<serde_json::Value, _>(jsonrpsee::types::ErrorObjectOwned::owned(
+                    -32601,
+                    "unsupported",
+                    None::<()>,
+                ))
+            })
+            .unwrap();
+            let count = mempool_count.clone();
+            rpc.register_method("eth_sendRawTransaction", move |_, _, _| {
+                count.fetch_add(1, Ordering::Relaxed);
+                serde_json::json!(B256::ZERO)
+            })
+            .unwrap();
+            rpc.register_method("eth_getTransactionReceipt", |_, _, _| {
+                serde_json::Value::Null
+            })
+            .unwrap();
+            rpc.register_method("eth_getBlockByNumber", |_, _, _| {
+                let mut block: alloy_rpc_types_eth::Block = Default::default();
+                block.header.inner.number = 1;
+                block.header.inner.timestamp = 2;
+                serde_json::to_value(block).unwrap()
+            })
+            .unwrap();
+            let server = jsonrpsee::server::ServerBuilder::default()
+                .build("127.0.0.1:0")
+                .await
+                .unwrap();
+            let url: url::Url = format!("http://{}", server.local_addr().unwrap())
+                .parse()
+                .unwrap();
+            let server = server.start(rpc);
+            let submitter = Submitter::new(crate::SubmitterConfig {
+                reader: crate::L1ReaderConfig {
+                    rpc_url: url.clone(),
+                    trace_rpc_url: url.clone(),
+                    eez: Address::ZERO,
+                    rollup_id: 1,
+                    deploy_block: 0,
+                    beacon_url: None,
+                },
+                builder_rpc_url: url,
+                target_rpc_url: None,
+                poster: alloy_signer_local::PrivateKeySigner::random(),
+            });
+            let tx = TxEnvelope::Legacy(
+                TxLegacy::default().into_signed(alloy_primitives::Signature::test_signature()),
+            );
+            let raw = alloy_primitives::Bytes::from(tx.encoded_2718());
+            assert!(matches!(
+                submitter
+                    .send_committed_bundle(std::slice::from_ref(&raw), BundleTarget::NextBlock)
+                    .await,
+                Err(L1Error::Submission(_))
+            ));
+            let outcome = submitter
+                .send_committed_bundle(
+                    &[raw],
+                    BundleTarget::Exact {
+                        block: 1,
+                        timestamp: 1,
+                    },
+                )
+                .await;
+            if expired {
+                assert!(matches!(outcome, Ok(SendOutcome::Dropped { .. })));
+            } else {
+                assert!(matches!(outcome, Err(L1Error::BundleRpcUnsupported)));
+            }
+            assert_eq!(bundle_count.load(Ordering::Relaxed), usize::from(!expired));
+            assert_eq!(mempool_count.load(Ordering::Relaxed), 0);
+            server.stop().unwrap();
+            server.stopped().await;
+        }
+    }
 
     const PIN: u64 = 1_700_000_012;
 

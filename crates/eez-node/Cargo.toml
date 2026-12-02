@@ -8,6 +8,9 @@ description            = "eez Rollup-0 node — vanilla reth driven by an eez se
 default-run            = "eez-composer"
 
 [dependencies]
+async-trait.workspace = true
+alloy-rpc-types-engine.workspace = true
+eez-conductor.workspace = true
 eez-primitives.workspace = true
 eez-engine.workspace = true
 eez-evm.workspace = true

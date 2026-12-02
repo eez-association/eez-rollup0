@@ -29,7 +29,7 @@ use crate::ingress::Direction;
 
 /// A cross-chain transaction held between submission and Sync-slot
 /// composition.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct HeldTx {
     /// RLP-encoded source transaction (signed envelope). Handed to
     /// the composer's chained simulation verbatim.
@@ -97,7 +97,7 @@ const REFUSED_BLOCKS: u64 = 64;
 
 /// All pool state under one lock, so queue membership, hash dedupe and
 /// nonce reservations can never disagree with each other.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct PoolState {
     /// Queued txs awaiting the next Sync-slot drain, in FIFO order.
     txs: VecDeque<HeldTx>,
@@ -178,6 +178,15 @@ pub struct HeldPool {
 }
 
 impl HeldPool {
+    pub(crate) fn checkpoint(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(&*self.state.lock().unwrap()).map_err(|e| e.to_string())
+    }
+    pub(crate) fn restore(&self, bytes: &[u8]) -> Result<(), String> {
+        let state = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        *self.state.lock().unwrap() = state;
+        Ok(())
+    }
+
     /// Empty pool — no held txs.
     #[must_use]
     pub fn new() -> Self {

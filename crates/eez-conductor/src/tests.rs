@@ -1,0 +1,610 @@
+use super::*;
+use state::Head;
+use std::{
+    fs,
+    path::Path,
+    process::{Child, Command as Process, Stdio},
+    time::Instant,
+};
+
+struct Builder;
+impl
+    openraft::testing::log::StoreBuilder<
+        TypeConfig,
+        storage::Store,
+        storage::Store,
+        tempfile::TempDir,
+    > for Builder
+{
+    async fn build(
+        &self,
+    ) -> Result<
+        (tempfile::TempDir, storage::Store, storage::Store),
+        openraft::StorageError<TypeConfig>,
+    > {
+        let dir = tempfile::tempdir().unwrap();
+        let store = storage::Store::open(dir.path().join("raft.db"), "test".into())
+            .await
+            .unwrap();
+        Ok((dir, store.clone(), store))
+    }
+}
+
+#[tokio::test]
+async fn openraft_storage_suite() {
+    openraft::testing::log::Suite::test_all(Builder)
+        .await
+        .unwrap();
+}
+
+#[test]
+fn state_fences_terms_and_preserves_replacements() {
+    let mut state = State::default();
+    let session = Session { term: 2, node: 1 };
+    let mut apply = |change| state.apply(Command { session, change }, 2, 1);
+    apply(Change::Activate {
+        epoch_ms: 9,
+        expected_revision: 0,
+    })
+    .unwrap();
+    let original = head("a", "parent", 5);
+    apply(Change::Head {
+        expected: None,
+        head: original.clone(),
+        checkpoint: vec![1],
+    })
+    .unwrap();
+    apply(Change::Delivery {
+        id: "bundle".into(),
+        data: vec![2],
+        checkpoint: vec![3],
+        head: Some(head("b", "parent", 5)),
+        expected: Some("a".into()),
+    })
+    .unwrap();
+    assert_eq!(state.blocks["a"], original);
+    assert_eq!(state.head.as_ref().unwrap().hash, "b");
+    assert_eq!(state.checkpoint, vec![3]);
+    let before = serde_json::to_value(&state).unwrap();
+    for (command, term, node) in [
+        (
+            Command {
+                session,
+                change: Change::Activate {
+                    epoch_ms: 99,
+                    expected_revision: 0,
+                },
+            },
+            2,
+            1,
+        ),
+        (
+            Command {
+                session,
+                change: Change::Checkpoint { data: vec![9] },
+            },
+            3,
+            2,
+        ),
+        (
+            Command {
+                session: Session { term: 3, node: 2 },
+                change: Change::Checkpoint { data: vec![9] },
+            },
+            3,
+            2,
+        ),
+        (
+            Command {
+                session,
+                change: Change::Head {
+                    expected: Some("a".into()),
+                    head: head("c", "b", 6),
+                    checkpoint: vec![],
+                },
+            },
+            2,
+            1,
+        ),
+        (
+            Command {
+                session,
+                change: Change::Delivery {
+                    id: "bundle".into(),
+                    data: vec![99],
+                    checkpoint: vec![],
+                    head: None,
+                    expected: Some("b".into()),
+                },
+            },
+            2,
+            1,
+        ),
+    ] {
+        assert!(state.apply(command, term, node).is_err());
+        assert_eq!(serde_json::to_value(&state).unwrap(), before);
+    }
+    let successor = Session { term: 3, node: 2 };
+    state
+        .apply(
+            Command {
+                session: successor,
+                change: Change::Activate {
+                    epoch_ms: 1,
+                    expected_revision: state.revision,
+                },
+            },
+            3,
+            2,
+        )
+        .unwrap();
+    assert_eq!(state.epoch_ms, 10);
+}
+
+fn head(hash: &str, parent: &str, number: u64) -> Head {
+    Head {
+        hash: hash.into(),
+        parent: parent.into(),
+        number,
+        anchor: None,
+        payload: vec![1, 2, 3],
+        header: vec![4, 5],
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Request {
+    session: Option<Session>,
+    change: Option<Change>,
+    snapshot: bool,
+}
+
+/// Child process used by the integration test; no test-only HTTP commands are
+/// exposed by the production server. Commands arrive through a private file.
+#[tokio::test]
+#[ignore = "spawned by process_failover"]
+async fn worker() {
+    let path = PathBuf::from(std::env::var("EEZ_CONDUCTOR_TEST_CONFIG").unwrap());
+    let config: Config = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let conductor = Conductor::start(config).await.unwrap();
+    loop {
+        if !conductor.is_ready()
+            && let Some(session) = conductor.candidate()
+        {
+            let _ = conductor
+                .activate(session, 1, conductor.state().revision)
+                .await;
+        }
+        let input = path.with_extension("request");
+        if input.exists() {
+            let request: Request = serde_json::from_slice(&fs::read(&input).unwrap()).unwrap();
+            fs::remove_file(input).unwrap();
+            let result: Result<()> = async {
+                if request.snapshot {
+                    let last = conductor
+                        .raft
+                        .metrics()
+                        .borrow_watched()
+                        .last_applied
+                        .unwrap();
+                    conductor.raft.trigger().snapshot().await?;
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        loop {
+                            let metrics = conductor.raft.metrics().borrow_watched().clone();
+                            if metrics.snapshot.is_some_and(|s| s.index >= last.index) {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await?;
+                    conductor.raft.trigger().purge_log(last.index).await?;
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        loop {
+                            if conductor
+                                .raft
+                                .metrics()
+                                .borrow_watched()
+                                .purged
+                                .is_some_and(|p| p.index >= last.index)
+                            {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await?;
+                }
+                if let Some(change) = request.change {
+                    let session = match request.session {
+                        Some(s) => s,
+                        None => conductor.session().await?,
+                    };
+                    conductor.write(session, change).await?;
+                }
+                Ok(())
+            }
+            .await;
+            fs::write(
+                path.with_extension("response"),
+                serde_json::to_vec(&result.map_err(|e| e.to_string())).unwrap(),
+            )
+            .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+struct Cluster {
+    dir: tempfile::TempDir,
+    configs: Vec<Config>,
+    children: Vec<Option<Child>>,
+}
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        for child in self.children.iter_mut().flatten() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+impl Cluster {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let sockets: Vec<_> = (0..3)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let peers: BTreeMap<_, _> = sockets
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i as u64 + 1, format!("http://{}", s.local_addr().unwrap())))
+            .collect();
+        let configs: Vec<_> = sockets
+            .iter()
+            .enumerate()
+            .map(|(i, socket)| Config {
+                id: i as u64 + 1,
+                cluster: "process-test".into(),
+                listen: socket.local_addr().unwrap(),
+                peers: peers.clone(),
+                storage: dir.path().join(format!("{i}.db")),
+                token: "trusted-test-cluster-secret-token".into(),
+                bootstrap: i == 0,
+                rpc_timeout_ms: 1000,
+                health_timeout_ms: 5000,
+                heartbeat_ms: 100,
+                election_min_ms: 500,
+                election_max_ms: 1000,
+            })
+            .collect();
+        drop(sockets);
+        let mut cluster = Self {
+            dir,
+            configs,
+            children: vec![None, None, None],
+        };
+        for i in 0..3 {
+            cluster.start(i);
+        }
+        cluster
+    }
+    fn path(&self, i: usize) -> PathBuf {
+        self.dir.path().join(format!("{i}.json"))
+    }
+    fn start(&mut self, i: usize) {
+        let path = self.path(i);
+        fs::write(&path, serde_json::to_vec(&self.configs[i]).unwrap()).unwrap();
+        let log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path.with_extension("log"))
+            .unwrap();
+        self.children[i] = Some(
+            Process::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "tests::worker", "--nocapture"])
+                .env("EEZ_CONDUCTOR_TEST_CONFIG", path)
+                .stdout(Stdio::from(log.try_clone().unwrap()))
+                .stderr(Stdio::from(log))
+                .spawn()
+                .unwrap(),
+        );
+    }
+    fn stop(&mut self, i: usize) {
+        let mut child = self.children[i].take().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    async fn status(&self, i: usize) -> Option<serde_json::Value> {
+        reqwest::Client::new()
+            .get(format!("{}/status", self.configs[i].peers[&(i as u64 + 1)]))
+            .bearer_auth(&self.configs[i].token)
+            .header("x-eez-cluster", &self.configs[i].cluster)
+            .timeout(Duration::from_millis(300))
+            .send()
+            .await
+            .ok()?
+            .json()
+            .await
+            .ok()
+    }
+    async fn leader(&self, excluding: Option<usize>) -> usize {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            for i in 0..3 {
+                if Some(i) != excluding
+                    && self.children[i].is_some()
+                    && self.status(i).await.is_some_and(|s| s["ready"] == true)
+                {
+                    return i;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no leader; logs: {}",
+                self.logs()
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    fn logs(&self) -> String {
+        (0..3)
+            .map(|i| fs::read_to_string(self.path(i).with_extension("log")).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    async fn request(&self, i: usize, request: Request) -> Result<(), String> {
+        let input = self.path(i).with_extension("request");
+        let output = self.path(i).with_extension("response");
+        let temp = self.path(i).with_extension("temp");
+        let _ = fs::remove_file(&output);
+        fs::write(&temp, serde_json::to_vec(&request).unwrap()).unwrap();
+        fs::rename(temp, input).unwrap();
+        read_response(&output).await
+    }
+    async fn write(&self, i: usize, change: Change) -> Result<(), String> {
+        self.request(
+            i,
+            Request {
+                session: None,
+                change: Some(change),
+                snapshot: false,
+            },
+        )
+        .await
+    }
+}
+
+async fn read_response(path: &Path) -> Result<(), String> {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Ok(bytes) = fs::read(path)
+                && let Ok(result) = serde_json::from_slice(&bytes)
+            {
+                return result;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("worker command timed out")
+}
+
+#[tokio::test]
+async fn process_restart_replays_large_checkpoints() {
+    let mut cluster = Cluster::new();
+    let leader = cluster.leader(None).await;
+    let lagger = (leader + 1) % 3;
+    cluster.stop(lagger);
+    // Each command fits the 16 MiB proposal limit, but batching these six
+    // JSON byte arrays exceeds the 64 MiB HTTP limit. Stay below the snapshot
+    // threshold so the restarted process must replay the actual log entries.
+    for value in 200..206 {
+        cluster
+            .write(
+                leader,
+                Change::Checkpoint {
+                    data: vec![value; 3 * 1024 * 1024],
+                },
+            )
+            .await
+            .unwrap();
+    }
+    cluster
+        .write(leader, Change::Checkpoint { data: vec![42] })
+        .await
+        .unwrap();
+    let expected = cluster.status(leader).await.unwrap()["metrics"]["last_applied"].clone();
+    cluster.start(lagger);
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if cluster.status(lagger).await.is_some_and(|s| {
+                s["metrics"]["last_applied"] == expected
+                    && s["state"]["checkpoint"] == serde_json::json!([42])
+                    && s["metrics"]["snapshot"].is_null()
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|e| panic!("large checkpoint catch-up failed: {e}; {}", cluster.logs()));
+}
+
+#[tokio::test]
+async fn process_failover() {
+    let mut cluster = Cluster::new();
+    let first = cluster.leader(None).await;
+    let old_session: Session =
+        serde_json::from_value(cluster.status(first).await.unwrap()["state"]["session"].clone())
+            .unwrap();
+    let lagger = (first + 1) % 3;
+    cluster.stop(lagger);
+    cluster
+        .write(
+            first,
+            Change::Delivery {
+                id: "signed-bundle".into(),
+                data: vec![10, 20],
+                checkpoint: vec![30, 40],
+                head: Some(head("h5", "h4", 5)),
+                expected: None,
+            },
+        )
+        .await
+        .unwrap();
+    cluster
+        .request(
+            first,
+            Request {
+                session: None,
+                change: None,
+                snapshot: true,
+            },
+        )
+        .await
+        .unwrap();
+    cluster.start(lagger);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if cluster.status(lagger).await.is_some_and(|s| {
+                s["state"]["head"]["hash"] == "h5" && !s["metrics"]["snapshot"].is_null()
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|e| {
+        panic!(
+            "lagging process did not receive snapshot: {e}; logs: {}",
+            cluster.logs()
+        )
+    });
+    let failed_at = Instant::now();
+    cluster.stop(first);
+    let next = cluster.leader(Some(first)).await;
+    let takeover = failed_at.elapsed();
+    let state = &cluster.status(next).await.unwrap()["state"];
+    assert_eq!(state["head"]["hash"], "h5");
+    assert_eq!(state["checkpoint"], serde_json::json!([30, 40]));
+    assert_eq!(
+        state["deliveries"]["signed-bundle"],
+        serde_json::json!([10, 20])
+    );
+    assert!(
+        cluster
+            .request(
+                next,
+                Request {
+                    session: Some(old_session),
+                    change: Some(Change::Checkpoint { data: vec![99] }),
+                    snapshot: false
+                }
+            )
+            .await
+            .is_err()
+    );
+    cluster
+        .write(
+            next,
+            Change::Head {
+                expected: Some("h5".into()),
+                head: head("replacement", "h3", 4),
+                checkpoint: vec![50],
+            },
+        )
+        .await
+        .unwrap();
+    cluster.start(first);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if cluster
+                .status(first)
+                .await
+                .is_some_and(|s| s["state"]["head"]["hash"] == "replacement")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for i in 0..3 {
+        if i != next {
+            cluster.stop(i);
+        }
+    }
+    assert!(
+        cluster
+            .write(next, Change::Checkpoint { data: vec![99] })
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        cluster.status(next).await.unwrap()["state"]["checkpoint"],
+        serde_json::json!([50])
+    );
+    // No authentication, no access to operational state.
+    assert_eq!(
+        reqwest::get(format!(
+            "{}/status",
+            cluster.configs[next].peers[&(next as u64 + 1)]
+        ))
+        .await
+        .unwrap()
+        .status(),
+        401
+    );
+    eprintln!(
+        "three-process takeover: {takeover:?}; snapshot catch-up, restart, rewind, stale-term and quorum-loss checks passed"
+    );
+}
+
+#[tokio::test]
+async fn paused_old_leader_cannot_publish_after_takeover() {
+    let cluster = Cluster::new();
+    let first = cluster.leader(None).await;
+    let old_session: Session =
+        serde_json::from_value(cluster.status(first).await.unwrap()["state"]["session"].clone())
+            .unwrap();
+    let pid = cluster.children[first].as_ref().unwrap().id().to_string();
+    assert!(
+        Process::new("kill")
+            .args(["-STOP", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let next = cluster.leader(Some(first)).await;
+    cluster
+        .write(next, Change::Checkpoint { data: vec![42] })
+        .await
+        .unwrap();
+    assert!(
+        Process::new("kill")
+            .args(["-CONT", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        cluster
+            .request(
+                first,
+                Request {
+                    session: Some(old_session),
+                    change: Some(Change::Checkpoint { data: vec![99] }),
+                    snapshot: false
+                }
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        cluster.status(next).await.unwrap()["state"]["checkpoint"],
+        serde_json::json!([42])
+    );
+}

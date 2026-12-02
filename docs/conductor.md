@@ -1,0 +1,152 @@
+# Trusted sequencer high availability
+
+`EEZ_CONDUCTOR_CONFIG=/absolute/path/member.json` enables embedded OpenRaft
+coordination in `eez-composer`. Without it, the existing standalone path runs.
+This follows op-conductor's commit-before-publication pattern, with application
+state specific to Rollup0. It does not change L1 settlement or tolerate malicious
+sequencers.
+
+Run three complete composer replicas in separate failure domains. Each needs its
+own L2 database, embedded L1 node, conductor database, ports, and prover access.
+They must follow the same L1 and use the same genesis, registry, rollup ID,
+sequencer signing key, poster account, and composition settings. Two voters must
+remain reachable. Kubernetes can restart processes; OpenRaft coordinates which
+healthy replica may produce.
+
+## Configuration
+
+Example for member 1:
+
+```json
+{
+  "id": 1,
+  "cluster": "rollup0-production",
+  "listen": "10.0.0.11:9546",
+  "peers": {
+    "1": "http://10.0.0.11:9546",
+    "2": "http://10.0.0.12:9546",
+    "3": "http://10.0.0.13:9546"
+  },
+  "storage": "/var/lib/eez/conductor/member-1.redb",
+  "token": "replace-with-a-random-shared-secret-of-at-least-32-bytes",
+  "bootstrap": true,
+  "heartbeat_ms": 100,
+  "election_min_ms": 500,
+  "election_max_ms": 1000,
+  "rpc_timeout_ms": 2000,
+  "health_timeout_ms": 10000
+}
+```
+
+Change `id`, `listen`, and `storage` for each member. Keep the peer map identical;
+set `bootstrap: false` on members 2 and 3. Bootstrap exactly one member of a new
+cluster. Restart with the same member ID and persistent storage; never bootstrap
+a replacement cluster over existing replicas or copy one member's database to
+another ID. This version supports a fixed membership of at least three;
+online membership changes are not exposed. A majority must remain reachable:
+six voters require four for quorum and tolerate two failures. Odd memberships
+use one fewer replica for the same failure tolerance.
+
+Use private networking, restrict access to trusted members/operators, and protect
+the configuration file and database. HTTP bearer authentication is provided;
+terminate TLS at a trusted proxy or use an encrypted private network for traffic
+between hosts. The listener itself serves HTTP. HTTPS peer URLs support a TLS
+proxy. These credentials authorize operational RPCs and are not a Byzantine
+security boundary.
+
+The node appends the chain ID, registry, rollup ID, and genesis hash to `cluster`.
+The resulting identity is also bound to the database. Peer requests require both
+`Authorization: Bearer <token>` and `x-eez-cluster: <effective identity>`.
+The identity format is
+`<cluster>:<chain ID>:<registry address>:<rollup ID>:<genesis hash>`.
+
+The same authenticated listener provides:
+
+| Endpoint | Behavior |
+| --- | --- |
+| `GET /ready` | 200 only for an activated leader that can confirm quorum; otherwise 503 |
+| `GET /status` | Raft metrics, readiness, and the committed application state |
+| `POST /admin/transfer/<member ID>` | Pause this producer and request leadership transfer |
+
+Route transaction submissions to the member passing `/ready`. Standby
+cross-chain fronts return a retryable JSON-RPC error; they do not forward writes
+to another member. Ordinary Reth RPC reads remain available on replicas.
+
+## Commit and takeover behavior
+
+1. A member joins Raft only after its initial engine/L1 catch-up, so a booting
+   replica cannot displace a working leader. Raft elects a candidate. The application confirms quorum, restores committed
+   payloads and the held-pool/optimistic-ledger checkpoint, and checks its L1
+   settlement ancestry. Activation compares the restored state revision and
+   commits a monotonically increasing signed-head epoch.
+2. Each production operation captures `(term, member ID)` before starting.
+   The block committer commits the complete execution payload and header through
+   Raft before passing a produced block to the engine for canonicalization.
+   The state machine rejects commands belonging to another term or member.
+3. Sync composition commits the exact signed L1 bundle, fixed target, recovery
+   checkpoint, and proposed Sync payload atomically before starting submission.
+   A successor can submit those same bytes without re-signing or re-proving.
+   Completed observer verdicts and removal of their delivery records commit
+   together. Work whose proof was still being generated must be retried.
+4. Cross-chain admission commits the checkpoint before returning success.
+   The shared operation lock serializes admissions, composition, restoration,
+   and observer/finality-audit mutations. This favors correctness but can delay
+   admission while composition is running.
+5. Standbys import committed payloads through the existing block committer.
+   They produce no new blocks or signed heads. A health watchdog pauses a stalled
+   producer and requests transfer; a stalled process stays quarantined from
+   production until restarted. Losing quorum prevents new authorizations.
+   Already-authorized bundles may finish delivery after demotion.
+
+Heads are indexed by hash and may move backward or change at the same height.
+The L1 Deriver remains authoritative: replay cannot replace an L1-settled block,
+and a committed branch whose recorded settlement origin was reorged is discarded
+in favor of the local L1-confirmed head. Missing L1 evidence prevents promotion.
+Existing optimistic recovery handles the retained transaction obligations.
+
+Raft logs, votes, applied state, and snapshots use redb transactions. An RPC/write
+acknowledgment follows durable storage. Snapshots are generated every 128 entries;
+finalized payload history is pruned as L1 finality advances. This first version
+uses bounded JSON records: proposals and application state are limited to 16 MiB,
+and HTTP bodies to 64 MiB. Exceeding the state limit fails closed. These limits
+and the full-state checkpoint cost must be sized and load-tested before using
+this implementation for a busy chain.
+
+## L1 submission requirement
+
+HA requires a relay that actually enforces exact block/timestamp targets and
+bundle semantics. The HA submission path never falls back to the public mempool,
+never changes an authorized bundle's target, and only observes an expired target.
+The embedded `Testing` chain's bundle shim ignores targets and forwards into a
+mempool, so HA startup rejects that mode. Local chain-level testing needs a shared
+devnet L1 and a target-enforcing builder.
+
+## Validation and current scope
+
+Run coordinator tests with local loopback networking enabled:
+
+```sh
+CARGO_INCREMENTAL=0 cargo test --locked -p eez-conductor --lib -- --nocapture
+```
+
+These run OpenRaft's storage conformance suite and launch real OS processes with
+HTTP peer RPCs and temporary redb databases. They cover leader death, snapshot
+installation after log compaction, restart, prepared-data survival, rewinds,
+quorum loss, and a suspended former leader resuming after takeover. Test children
+are killed/reaped and their temporary databases removed, including on failure.
+Driver tests separately check the commit-before-engine boundary with a mocked
+engine; composer tests restore queued/in-flight transactions and failed verdicts.
+HTTP relay tests check that HA never uses the mempool fallback or resubmits an
+expired target.
+
+Election settings are not an end-to-end recovery guarantee. Takeover also needs
+application replay, L1 reconciliation, prover availability, RPC routing, and time
+before the builder's inclusion deadline. No every-L1-block or zero-downtime claim
+is established by coordinator tests. Complete L1/devnet failure injection and
+load testing are still required before production rollout.
+
+Ordinary Reth mempool transactions are not quorum-persisted on admission by this
+integration; their normal gossip/rebroadcast behavior remains. Partial proof jobs
+are not migrated. All replicas must retain enough L2 state to replay the unsafe
+tail and regenerate witnesses. This is an operational HA layer for trusted
+replicas, not decentralized sequencing.

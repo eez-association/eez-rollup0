@@ -67,7 +67,7 @@ pub struct FailedBatch {
 }
 
 /// Resolution state of one optimistically-committed Sync block's batch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Resolution {
     /// Bundle submitted; outcome not yet known.
     Pending,
@@ -86,7 +86,7 @@ enum Resolution {
     SettledPartial,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct InFlight {
     txs: Vec<HeldTx>,
     /// Hash of the bundle's postBatch L1 tx — the finality audit
@@ -112,6 +112,15 @@ pub struct OptimisticallyIncluded {
 }
 
 impl OptimisticallyIncluded {
+    pub(crate) fn checkpoint(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(&*self.by_sync_height.lock().unwrap()).map_err(|e| e.to_string())
+    }
+    pub(crate) fn restore(&self, bytes: &[u8]) -> Result<(), String> {
+        let state = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        *self.by_sync_height.lock().unwrap() = state;
+        Ok(())
+    }
+
     /// Empty ledger.
     #[must_use]
     pub fn new() -> Self {

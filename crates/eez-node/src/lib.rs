@@ -7,6 +7,7 @@
 //!
 mod bundle_rpc;
 mod composer_rpc;
+mod conductor;
 mod head_signer;
 mod ingress;
 mod l1_embedded;
@@ -345,6 +346,13 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
     // the L1 outlives the node.
     let embedded_l1: EmbeddedL1<_, _> = {
         let l1_cfg = build_embedded_l1_config()?;
+        if env::var_os("EEZ_CONDUCTOR_CONFIG").is_some()
+            && matches!(l1_cfg.kind, l1_embedded::L1ChainKind::Testing)
+        {
+            eyre::bail!(
+                "HA requires a shared L1 and a target-enforcing bundle relay; the embedded testing chain's mempool bundle shim is unsupported"
+            );
+        }
         match l1_cfg.kind {
             l1_embedded::L1ChainKind::Devnet => {
                 let node_cfg = l1_embedded::build_devnet_node_config(&l1_cfg)?;
@@ -473,6 +481,25 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
     if p2p_config.is_some() && sequencer_key.is_none() {
         eyre::bail!("EEZ_P2P_LISTEN requires EEZ_SEQUENCER_KEY on a composer");
     }
+    let conductor_config = match env::var("EEZ_CONDUCTOR_CONFIG") {
+        Ok(path) => {
+            let mut config: eez_conductor::Config = serde_json::from_slice(&std::fs::read(path)?)?;
+            // Peers from another chain/domain must never exchange votes or state.
+            config.cluster = format!(
+                "{}:{l2_chain_id}:{eez_registry}:{}:{}",
+                config.cluster,
+                rollup_config.rollup_id,
+                builder.config().chain.genesis_hash()
+            );
+            config.validate()?;
+            Some(config)
+        }
+        Err(env::VarError::NotPresent) => None,
+        Err(error) => return Err(error.into()),
+    };
+    let conductor_slot = conductor_config
+        .as_ref()
+        .map(|_| Arc::new(std::sync::OnceLock::new()));
     // Before launch: the L2 pool refuses the cross-chain txs this pool holds.
     let held_pool = Arc::new(HeldPool::new());
     let held = Arc::clone(&held_pool);
@@ -585,6 +612,7 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
         let tx_gas_limit_cap: ingress::TxGasLimitCapResolver =
             Arc::new(move || cap_source.current_declared_tx_gas_limit_cap());
         let front_info = Arc::clone(&front_composer_info);
+        let front_conductor = conductor_slot.clone();
         task_executor.spawn_critical_task(spec.task, async move {
             ingress::run_cross_chain_front(
                 port,
@@ -596,6 +624,7 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
                 tx_gas_limit_cap,
                 ready,
                 front_info,
+                front_conductor,
             )
             .await
             .unwrap_or_else(|e| panic!("configured cross-chain front exited: {e:#}"));
@@ -907,6 +936,26 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
     .await?;
     drop_unsettled_tail(&provider, &block_committer, l1_head.cursor()).await?;
 
+    // A process still booting/catching up must not become Raft leader and hold
+    // up already-healthy replicas. Join only once the engine and L1 are ready.
+    let conductor = if let Some(config) = conductor_config {
+        let conductor = eez_conductor::Conductor::start(config).await?;
+        let recovery = composer.recovery_state();
+        conductor.install_checkpoint(Arc::new(move || recovery.checkpoint()))?;
+        block_committer.install_journal(Arc::new(conductor::Journal(
+            conductor.clone(),
+            l1_head.clone(),
+        )))?;
+        conductor_slot
+            .as_ref()
+            .expect("HA slot configured")
+            .set(conductor.clone())
+            .map_err(|_| eyre::eyre!("conductor initialized twice"))?;
+        Some(conductor)
+    } else {
+        None
+    };
+
     event!(
         name: "eez.node.deriver.spawned",
         Level::INFO,
@@ -919,6 +968,21 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
     task_executor.spawn_critical_task("eez-deriver", async move {
         deriver_run.run(deriver_events).await;
     });
+
+    if let Some(conductor) = &conductor {
+        task_executor.spawn_critical_task(
+            "eez-conductor",
+            conductor::run(
+                conductor.clone(),
+                block_committer.clone(),
+                provider.clone(),
+                composer.clone(),
+                composer.recovery_state(),
+                l1_head.clone(),
+                l1_reader.clone(),
+            ),
+        );
+    }
 
     // Signing only after boot: a syncing composer would sign stale heads under
     // the newest version, which followers prefer.
@@ -939,20 +1003,34 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
             task_executor
                 .spawn_critical_task("eez-p2p", overlay.run(Some(head_store.subscribe()), None));
         }
-        let now_ms = u64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_millis(),
-        )?;
-        task_executor.spawn_critical_task(
-            "eez-head-signer",
-            head_signer::run_head_signer(
-                block_committer.subscribe_head(),
-                provider.clone(),
-                eez_seq_sig::HeadSigner::new(key, domain, now_ms),
-                head_store,
-            ),
-        );
+        if let Some(conductor) = &conductor {
+            task_executor.spawn_critical_task(
+                "eez-head-signer",
+                head_signer::run_coordinated_head_signer(
+                    block_committer.subscribe_head(),
+                    provider.clone(),
+                    key,
+                    domain,
+                    head_store,
+                    conductor.clone(),
+                ),
+            );
+        } else {
+            let now_ms = u64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_millis(),
+            )?;
+            task_executor.spawn_critical_task(
+                "eez-head-signer",
+                head_signer::run_head_signer(
+                    block_committer.subscribe_head(),
+                    provider.clone(),
+                    eez_seq_sig::HeadSigner::new(key, domain, now_ms),
+                    head_store,
+                ),
+            );
+        }
     }
 
     event!(name: "eez.node.sequencer.spawned", Level::INFO, mode = "composer", "spawning eez sequencer (L1-anchored)");
@@ -975,7 +1053,11 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
     );
     xchain_ready.store(true, std::sync::atomic::Ordering::Relaxed);
 
-    handle.wait_for_node_exit().await
+    let result = handle.wait_for_node_exit().await;
+    if let Some(conductor) = conductor {
+        conductor.shutdown().await?;
+    }
+    result
 }
 
 /// Rewinds the head to `settled`, L1's cursor, and returns how many transactions

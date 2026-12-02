@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/eez-conductor",
     "crates/eez-blob",
     "crates/eez-composer",
     "crates/eez-control-rpc",
@@ -32,6 +33,10 @@ license = "MIT"
 rust-version = "1.96"
 
 [workspace.dependencies]
+eez-conductor = { path = "crates/eez-conductor" }
+openraft = { version = "=0.10.1", default-features = false, features = ["tokio-rt", "serde"] }
+redb = "3"
+axum = "0.8"
 # async + tracing + errors
 tokio              = { version = "1", features = ["full"] }
 async-trait        = "0.1"

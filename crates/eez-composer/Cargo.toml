@@ -7,6 +7,9 @@ rust-version.workspace = true
 description            = "Composer umbrella — owns per-rollup Sequencer/Scheduler/HeldPool maps and the shared Aggregator/Submitter/Prover."
 
 [dependencies]
+serde.workspace = true
+serde_json.workspace = true
+eez-conductor.workspace = true
 eez-primitives.workspace = true
 eez-engine.workspace = true
 eez-evm.workspace = true
@@ -56,7 +59,6 @@ tracing.workspace      = true
 [dev-dependencies]
 alloy-transport = { version = "2", default-features = false }
 jsonrpsee.workspace = true
-serde_json.workspace = true
 reth-engine-primitives.workspace = true
 reth-payload-builder.workspace = true
 # MockEthProvider: an in-memory StateProviderFactory for the prefix-state
