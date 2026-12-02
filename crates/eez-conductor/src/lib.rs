@@ -276,6 +276,11 @@ impl Conductor {
         self.candidate()
             .is_some_and(|s| *self.ready.read().unwrap() == Some(s))
     }
+    /// Local fence for a session already checked against quorum. Durable
+    /// mutations must still commit through Raft before being acknowledged.
+    pub fn is_current(&self, session: Session) -> bool {
+        self.candidate() == Some(session) && *self.ready.read().unwrap() == Some(session)
+    }
     pub fn timeout(&self) -> Duration {
         Duration::from_millis(self.config.rpc_timeout_ms)
     }

@@ -90,8 +90,10 @@ to another member. Ordinary Reth RPC reads remain available on replicas.
    together. Work whose proof was still being generated must be retried.
 4. Cross-chain admission commits the checkpoint before returning success.
    The shared operation lock serializes admissions, composition, restoration,
-   and observer/finality-audit mutations. This favors correctness but can delay
-   admission while composition is running.
+   and observer/finality-audit mutations. Admission validation and finality
+   receipt reads run outside it and recheck authority/snapshot identity before
+   mutation. Bounded Raft checkpoint writes remain serialized. Composition can
+   still delay admission while it owns the mutable pool and ledger.
 5. Standbys import committed payloads through the existing block committer.
    They produce no new blocks or signed heads. A health watchdog quarantines a
    stalled producer, disabling its elections and leader heartbeats so the other

@@ -68,7 +68,6 @@ pub(crate) async fn run_coordinated_head_signer<P>(
             last_signed = None;
             continue;
         }
-        let _operation = conductor.operations.lock().await;
         let Ok(session) = conductor.session().await else {
             store.send_replace(None);
             continue;
@@ -100,6 +99,11 @@ pub(crate) async fn run_coordinated_head_signer<P>(
         }
         if let Some(envelope) = sign_head(&blocks, &heads, active_signer, &header).await
             && conductor.session().await.ok() == Some(session)
+            && conductor
+                .state()
+                .head
+                .as_ref()
+                .is_some_and(|head| head.hash == header.hash().to_string())
             && heads.borrow().hash() == header.hash()
         {
             last_signed = Some(header.hash());

@@ -64,6 +64,7 @@ pub enum Admission {
 /// nonce for this direction. An existing queued nonce may be replaced in
 /// place. A gapped held tx would poison the all-or-nothing bundle and break
 /// bundle-mates' chains.
+#[allow(clippy::too_many_arguments)]
 async fn gate_and_hold(
     envelope: &TxEnvelope,
     raw_tx: &Bytes,
@@ -72,7 +73,20 @@ async fn gate_and_hold(
     expected_source_chain_id: u64,
     tx_gas_limit_cap: Option<u64>,
     validation_provider: &RootProvider,
+    conductor: Option<&eez_conductor::Conductor>,
 ) -> Admission {
+    let authority = if let Some(c) = conductor {
+        match c.session().await {
+            Ok(session) => Some((session, c.state().revision)),
+            Err(_) => {
+                return Admission::Rejected(
+                    "sequencer standby or quorum unavailable; retry the active endpoint".into(),
+                );
+            }
+        }
+    } else {
+        None
+    };
     if let Err(msg) = validate_front_envelope(
         envelope,
         direction,
@@ -146,6 +160,18 @@ async fn gate_and_hold(
         Ok(n) => n,
         Err(e) => return Admission::Rejected(format!("source-chain nonce lookup failed: {e}")),
     };
+    // Source-chain reads and quorum checks happen before the mutation lock.
+    // Discard a stale validation snapshot instead of admitting against it.
+    let _operation = if let Some(c) = conductor {
+        Some(c.operations.lock().await)
+    } else {
+        None
+    };
+    if let (Some(c), Some((session, revision))) = (conductor, authority)
+        && (!c.is_current(session) || c.state().revision != revision)
+    {
+        return Admission::Rejected("sequencer state changed during admission; retry".into());
+    }
     if let Err(err) = held_pool.push_contiguous(tx, on_chain) {
         return Admission::Rejected(match err {
             AdmissionError::Nonce { expected, on_chain } => format!(
@@ -160,6 +186,14 @@ async fn gate_and_hold(
                 "replacement underpriced for {sender} nonce {nonce}: max_fee_per_gas {offered_max_fee} (need {required_max_fee}), priority fee {offered_priority_fee} (need {required_priority_fee})"
             ),
         });
+    }
+    if let (Some(c), Some((session, _))) = (conductor, authority)
+        && let Err(error) = c.save_checkpoint(session).await
+    {
+        c.pause();
+        return Admission::Rejected(format!(
+            "transaction was not acknowledged by quorum: {error}"
+        ));
     }
     event!(
         name: "eez.ingress.cross_chain.push",
@@ -557,25 +591,6 @@ async fn intercept_send_raw(
             "sequencer coordinator is initializing",
         ));
     }
-    let _operation = if let Some(c) = conductor {
-        Some(c.operations.lock().await)
-    } else {
-        None
-    };
-    let session = if let Some(c) = conductor {
-        match c.session().await {
-            Ok(session) => Some(session),
-            Err(_) => {
-                return Some(rpc_error(
-                    id,
-                    -32000,
-                    "sequencer standby or quorum unavailable; retry the active endpoint",
-                ));
-            }
-        }
-    } else {
-        None
-    };
     let tx_gas_limit_cap = match (ctx.tx_gas_limit_cap)() {
         Ok(cap) => cap,
         Err(error) => {
@@ -601,20 +616,11 @@ async fn intercept_send_raw(
         ctx.expected_source_chain_id,
         tx_gas_limit_cap,
         &ctx.validation_provider,
+        conductor,
     )
     .await
     {
         Admission::Held(hash) => {
-            if let (Some(c), Some(session)) = (conductor, session)
-                && let Err(error) = c.save_checkpoint(session).await
-            {
-                c.pause();
-                return Some(rpc_error(
-                    id,
-                    -32000,
-                    &format!("transaction was not acknowledged by quorum: {error}"),
-                ));
-            }
             serde_json::json!({ "jsonrpc": "2.0", "result": hash, "id": id })
         }
         Admission::Rejected(msg) => {
@@ -693,6 +699,7 @@ mod tests {
             expected_source_chain_id,
             Some(EIP_7825_TX_GAS_LIMIT),
             validation_provider,
+            None,
         )
         .await
     }
@@ -724,6 +731,110 @@ mod tests {
 
     fn test_composer_info() -> Value {
         serde_json::json!({"version": "front-test"})
+    }
+
+    #[tokio::test]
+    async fn slow_admission_releases_operations_and_rejects_stale_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let sockets: Vec<_> = (0..3)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let addresses: Vec<_> = sockets.iter().map(|s| s.local_addr().unwrap()).collect();
+        let peers: std::collections::BTreeMap<_, _> = addresses
+            .iter()
+            .enumerate()
+            .map(|(i, a)| ((i + 1) as u64, format!("http://{a}")))
+            .collect();
+        drop(sockets);
+        let mut members = Vec::new();
+        for (i, address) in addresses.iter().enumerate() {
+            members.push(eez_conductor::Conductor::start(serde_json::from_value(serde_json::json!({
+                "id": i + 1, "cluster": "admission-lock", "listen": address, "peers": peers,
+                "storage": dir.path().join(format!("{i}.db")), "token": "trusted-test-cluster-secret-token", "bootstrap": i == 0
+            })).unwrap()).await.unwrap());
+        }
+        let (conductor, session) = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                for c in &members {
+                    if let Some(session) = c.candidate()
+                        && c.activate(session, 1, c.state().revision).await.is_ok()
+                    {
+                        return (c.clone(), session);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut rpc = jsonrpsee::RpcModule::new((entered.clone(), release.clone()));
+        rpc.register_async_method("eth_getCode", |_, ctx, _| async move {
+            ctx.0.notify_one();
+            ctx.1.notified().await;
+            "0x00"
+        })
+        .unwrap();
+        rpc.register_method("eth_getBalance", |_, _, _| "0xffff")
+            .unwrap();
+        rpc.register_method("eth_getTransactionCount", |_, _, _| "0x0")
+            .unwrap();
+        let server = jsonrpsee::server::ServerBuilder::default()
+            .build("127.0.0.1:0")
+            .await
+            .unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let server = server.start(rpc);
+        let pool = Arc::new(HeldPool::new());
+        let slot = Arc::new(std::sync::OnceLock::new());
+        slot.set(conductor.clone()).unwrap();
+        let context = Ctx {
+            conductor: Some(slot),
+            ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            client: reqwest::Client::new(),
+            upstream_rpc_url: url.clone(),
+            direction: Direction::Inbound,
+            held_pool: pool.clone(),
+            validation_provider: RootProvider::new_http(url.parse().unwrap()),
+            expected_source_chain_id: 1,
+            tx_gas_limit_cap: Arc::new(|| Ok(None)),
+            composer_info: Arc::new(test_composer_info()),
+        };
+        let (_, _, raw) = signed_eip1559(1, U256::ZERO, 21000, 1);
+        let raw = raw.to_string();
+        let request = serde_json::json!({"id": 1});
+        let work = intercept_send_raw(&context, &raw, &request);
+        tokio::pin!(work);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::select! { _ = entered.notified() => {}, _ = &mut work => panic!("admission should wait for the RPC") }
+        }).await.unwrap();
+        {
+            let _guard =
+                tokio::time::timeout(Duration::from_millis(250), conductor.operations.lock())
+                    .await
+                    .expect("slow RPC held the sequencing lock");
+            conductor
+                .write(
+                    session,
+                    eez_conductor::state::Change::Checkpoint { data: vec![1] },
+                )
+                .await
+                .unwrap();
+        }
+        release.notify_one();
+        let response = tokio::time::timeout(Duration::from_secs(3), work)
+            .await
+            .unwrap()
+            .unwrap();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&body).contains("state changed during admission"));
+        assert!(pool.is_empty());
+        server.stop().unwrap();
+        server.stopped().await;
+        for c in members {
+            c.shutdown().await.unwrap();
+        }
     }
 
     #[tokio::test]

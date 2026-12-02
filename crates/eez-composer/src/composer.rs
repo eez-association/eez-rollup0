@@ -1601,11 +1601,6 @@ where
             let optimistic = rollup.optimistic.clone();
             let conductor = self.committer.journal().map(|j| j.conductor().clone());
             tokio::spawn(async move {
-                let _operation = if let Some(c) = &conductor {
-                    Some(c.operations.lock().await)
-                } else {
-                    None
-                };
                 let session = if let Some(c) = &conductor {
                     match c.session().await {
                         Ok(s) => Some(s),
@@ -1614,53 +1609,44 @@ where
                 } else {
                     None
                 };
-                let finalized = optimistic.take_finalized(fin_l2);
-                for (sync_height, post_batch_hash, txs) in finalized {
-                    match submitter.receipt_exists(post_batch_hash).await {
-                        Ok(true) => {
-                            held_pool.release_in_flight_batch(&txs);
-                            event!(
-                                name: "eez.composer.finality_audit.ok",
-                                Level::DEBUG,
-                                rollup_id,
-                                sync_height,
-                                post_batch_hash = %post_batch_hash,
-                                "finalized batch audited: postBatch receipt present; ledger entry dropped",
-                            );
-                        }
-                        Ok(false) => {
-                            // Detection + tx recovery only —
-                            // repairing the L2 history is the
-                            // Deriver's job.
-                            event!(
-                                name: "eez.composer.finality_audit.rolled_out",
-                                Level::ERROR,
-                                rollup_id,
-                                sync_height,
-                                post_batch_hash = %post_batch_hash,
-                                tx_count = txs.len(),
-                                "finalized batch has NO postBatch receipt on L1 — reorg rolled it out unobserved; re-queueing its user_txs (front)",
-                            );
-                            held_pool.push_front_batch(txs);
-                        }
-                        Err(err) => {
-                            // Inconclusive: re-queueing txs that
-                            // actually landed would burn nonces
-                            // and poison the next bundle's simulation,
-                            // so an inconclusive audit does not recover
-                            // transactions speculatively.
-                            event!(
-                                name: "eez.composer.finality_audit.check_failed",
-                                Level::ERROR,
-                                rollup_id,
-                                sync_height,
-                                post_batch_hash = %post_batch_hash,
-                                error = %err,
-                                "finality-audit receipt lookup failed; ledger entry dropped UNAUDITED",
-                            );
-                            held_pool.release_in_flight_batch(&txs);
+                let mut audited = Vec::new();
+                for (height, post) in optimistic.finalized_batches(fin_l2) {
+                    let budget = conductor.as_ref().map_or(
+                        std::time::Duration::from_secs(30),
+                        eez_conductor::Conductor::timeout,
+                    );
+                    match tokio::time::timeout(budget, submitter.receipt_exists(post)).await {
+                        Ok(Ok(included)) => audited.push((height, post, included)),
+                        error => {
+                            tracing::warn!(?error, %post, "finality audit inconclusive; retaining ledger entry")
                         }
                     }
+                }
+                let _operation = if let Some(c) = &conductor {
+                    Some(c.operations.lock().await)
+                } else {
+                    None
+                };
+                if let (Some(c), Some(session)) = (&conductor, session)
+                    && !c.is_current(session)
+                {
+                    return;
+                }
+                let mut changed = false;
+                for (height, post, included) in audited {
+                    let Some(txs) = optimistic.take_finalized(height, post) else {
+                        continue;
+                    };
+                    changed = true;
+                    if included {
+                        held_pool.release_in_flight_batch(&txs);
+                    } else {
+                        tracing::error!(rollup_id, height, %post, "finalized batch has no L1 receipt; re-queueing transactions");
+                        held_pool.push_front_batch(txs);
+                    }
+                }
+                if !changed {
+                    return;
                 }
                 if let (Some(c), Some(session)) = (&conductor, session)
                     && let Err(error) = c.save_checkpoint(session).await

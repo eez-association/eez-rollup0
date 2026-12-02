@@ -353,26 +353,30 @@ impl OptimisticallyIncluded {
             .collect()
     }
 
-    /// L1 finality reached `finalized_l2`: extract the Settled entries
-    /// at or below it as `(sync_height, post_batch_hash, txs)` for the
-    /// caller's finality audit. The entries are removed — but NOT
-    /// dropped blind: the caller verifies each postBatch receipt still
-    /// exists on L1 before discarding, catching the
-    /// L1Watcher-missed-a-reorg case where a rolled-out batch would
-    /// otherwise leave phantom effects on L2. Pending and Failed
-    /// entries stay (their own resolution paths own them).
+    /// Read-only candidates: keep transaction obligations in the ledger while
+    /// the caller audits receipts without holding the application mutation lock.
     #[must_use]
-    pub fn take_finalized(&self, finalized_l2: u64) -> Vec<(u64, TxHash, Vec<HeldTx>)> {
-        let mut map = self.by_sync_height.lock().unwrap();
-        let heights: Vec<u64> = map
+    pub fn finalized_batches(&self, finalized_l2: u64) -> Vec<(u64, TxHash)> {
+        self.by_sync_height
+            .lock()
+            .unwrap()
             .range(..=finalized_l2)
             .filter(|(_, e)| e.resolution == Resolution::Settled)
-            .map(|(h, _)| *h)
-            .collect();
-        heights
-            .into_iter()
-            .filter_map(|h| map.remove(&h).map(|e| (h, e.post_batch_hash, e.txs)))
+            .map(|(height, e)| (*height, e.post_batch_hash))
             .collect()
+    }
+
+    /// Claim exactly the audited batch. A replacement or reorg during the RPC
+    /// invalidates the snapshot and must leave the new entry untouched.
+    pub fn take_finalized(&self, height: u64, post: TxHash) -> Option<Vec<HeldTx>> {
+        let mut map = self.by_sync_height.lock().unwrap();
+        if !map
+            .get(&height)
+            .is_some_and(|e| e.post_batch_hash == post && e.resolution == Resolution::Settled)
+        {
+            return None;
+        }
+        map.remove(&height).map(|e| e.txs)
     }
 }
 
@@ -566,7 +570,9 @@ mod tests {
                         }
                     }
                     5 => {
-                        let _ = ledger.take_finalized(cursor);
+                        for (height, post) in ledger.finalized_batches(cursor) {
+                            let _ = ledger.take_finalized(height, post);
+                        }
                     }
                     _ => {
                         let rolled_back = ledger.take_rolled_out(cursor);
@@ -810,16 +816,33 @@ mod tests {
         pool.begin(10, pb_hash(0xa), hdr(), B256::ZERO, vec![tx(1)]);
         pool.mark_settled(10, pb_hash(0xa));
         pool.begin(15, pb_hash(0xb), hdr(), B256::ZERO, vec![tx(2)]); // Pending — stays
-        let finalized = pool.take_finalized(12);
-        // The settled entry is returned with its postBatch hash so the
-        // caller can audit the receipt; the pending entry stays.
-        assert_eq!(finalized.len(), 1);
-        let (height, post_batch_hash, txs) = &finalized[0];
-        assert_eq!(*height, 10);
-        assert_eq!(*post_batch_hash, pb_hash(0xa));
-        assert_eq!(txs.len(), 1);
-        assert!(pool.take_finalized(12).is_empty());
+        let finalized = pool.finalized_batches(12);
+        assert_eq!(finalized, vec![(10, pb_hash(0xa))]);
+        assert_eq!(
+            pool.finalized_batches(12),
+            finalized,
+            "reading must not remove obligations"
+        );
+        assert!(pool.take_finalized(10, pb_hash(0xc)).is_none());
+        assert_eq!(pool.take_finalized(10, pb_hash(0xa)).unwrap().len(), 1);
+        assert!(pool.finalized_batches(12).is_empty());
         assert!(pool.take_rolled_out(0).is_empty());
         assert_eq!(pool.blocking_height(12), Some(15));
+    }
+
+    #[test]
+    fn stale_finality_audit_cannot_remove_replacement_batch() {
+        let pool = OptimisticallyIncluded::new();
+        pool.begin(10, pb_hash(0xa), hdr(), B256::ZERO, vec![tx(1)]);
+        pool.mark_settled(10, pb_hash(0xa));
+        let audited = pool.finalized_batches(10);
+        pool.begin(10, pb_hash(0xb), hdr(), B256::ZERO, vec![tx(2)]);
+        assert!(pool.take_finalized(audited[0].0, audited[0].1).is_none());
+        assert_eq!(pool.blocking_height(0), Some(10));
+        pool.mark_failed(10, pb_hash(0xb), false);
+        assert_eq!(
+            pool.take_failed_for_recovery(0).unwrap().txs[0].hash,
+            tx(2).hash
+        );
     }
 }
