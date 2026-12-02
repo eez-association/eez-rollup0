@@ -508,7 +508,7 @@ dependencies = [
  "futures",
  "futures-utils-wasm",
  "http",
- "lru 0.18.5",
+ "lru",
  "parking_lot",
  "pin-project",
  "reqwest 0.13.4",
@@ -2979,9 +2979,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
@@ -3471,7 +3471,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "ed25519",
  "rand_core 0.10.1",
  "sha2 0.11.0",
@@ -3528,6 +3528,7 @@ dependencies = [
  "eez-primitives",
  "eez-protocol",
  "eez-prover",
+ "eez-timing",
  "evm2",
  "futures-util",
  "gnosis-primitives",
@@ -3627,6 +3628,7 @@ dependencies = [
  "eez-l1",
  "eez-primitives",
  "eez-prover",
+ "eez-timing",
  "evm2",
  "eyre",
  "reth-chainspec",
@@ -3703,16 +3705,19 @@ dependencies = [
  "eez-p2p",
  "eez-primitives",
  "eez-protocol",
- "eez-prover-stateful",
  "eez-seq-sig",
  "eyre",
  "reth-chainspec",
  "reth-consensus-common",
+ "reth-db",
  "reth-network",
  "reth-network-p2p",
+ "reth-node-api",
  "reth-payload-primitives",
  "reth-primitives-traits",
+ "reth-provider",
  "reth-storage-api",
+ "reth-tasks",
  "thiserror 2.0.20",
  "tokio",
  "tracing",
@@ -3889,6 +3894,7 @@ dependencies = [
  "alloy-sol-types",
  "anyhow",
  "eez-control-rpc",
+ "eez-deriver",
  "eez-follower",
  "eez-node",
  "eez-primitives",
@@ -4047,43 +4053,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "eez-prover-stateful"
-version = "0.1.0"
-dependencies = [
- "alloy-consensus",
- "alloy-eips",
- "alloy-primitives",
- "alloy-rlp",
- "alloy-rpc-types-debug",
- "alloy-rpc-types-engine",
- "async-trait",
- "eez-composer",
- "eez-driver",
- "eez-engine",
- "eez-evm",
- "eez-primitives",
- "eez-proof-signer",
- "evm2",
- "eyre",
- "lru 0.16.4",
- "reth-chain-state",
- "reth-chainspec",
- "reth-consensus",
- "reth-engine-primitives",
- "reth-ethereum-consensus",
- "reth-evm",
- "reth-execution-types",
- "reth-payload-builder",
- "reth-payload-primitives",
- "reth-primitives-traits",
- "reth-provider",
- "reth-storage-api",
- "reth-trie-common",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "eez-seq-sig"
 version = "0.1.0"
 dependencies = [
@@ -4134,6 +4103,14 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tonic",
+]
+
+[[package]]
+name = "eez-timing"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.20",
+ "tokio",
 ]
 
 [[package]]
@@ -6938,15 +6915,6 @@ dependencies = [
 
 [[package]]
 name = "lru"
-version = "0.16.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f66e8d5d03f609abc3a39e6f08e4164ebf1447a732906d39eb9b99b7919ef39"
-dependencies = [
- "hashbrown 0.16.1",
-]
-
-[[package]]
-name = "lru"
 version = "0.18.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ef9ac18847474e638e3702b76c65d4eb93428471a74778ef0f1be711717f89b5"
@@ -8859,7 +8827,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "itertools 0.14.0",
  "kasuari",
- "lru 0.18.5",
+ "lru",
  "palette",
  "serde",
  "strum 0.28.0",
@@ -15015,7 +14983,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
 dependencies = [
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "rand_core 0.10.1",
  "zeroize",
 ]

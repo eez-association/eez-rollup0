@@ -76,16 +76,19 @@ to another member. Ordinary Reth RPC reads remain available on replicas.
 
 1. A member joins Raft only after its initial engine/L1 catch-up, so a booting
    replica cannot displace a working leader. Raft elects a candidate. The application confirms quorum, restores committed
-   payloads and the held-pool/optimistic-ledger checkpoint, and checks its L1
-   settlement ancestry. Activation compares the restored state revision and
+   payloads and the held-pool, in-flight transaction-body, and optimistic-ledger
+   checkpoint, and checks its L1
+   settlement ancestry. Unfinished local candidates are discarded before restore. Activation compares the restored state revision and
    commits a monotonically increasing signed-head epoch.
 2. Each production operation captures `(term, member ID)` before starting.
-   The block committer commits the complete execution payload and header through
-   Raft before passing a produced block to the engine for canonicalization.
+   The block committer first requires engine validation, then commits the complete
+   execution payload and header through Raft before canonicalizing the block.
    The state machine rejects commands belonging to another term or member.
 3. Sync composition commits the exact signed L1 bundle, fixed target, recovery
    checkpoint, and proposed Sync payload atomically before starting submission.
-   A successor can submit those same bytes without re-signing or re-proving.
+   The sender waits for the Sync block to commit before sending its bundle.
+   A successor imports the committed payload before resuming those same bytes,
+   without re-signing or re-proving.
    Completed observer verdicts and removal of their delivery records commit
    together. Work whose proof was still being generated must be retried.
 4. Cross-chain admission commits the checkpoint before returning success.

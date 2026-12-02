@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use alloy_eips::{Decodable2718, Encodable2718, Typed2718};
@@ -136,6 +136,9 @@ where
     /// used to compute the FCU when advancing finalized without
     /// disturbing safe (and vice versa).
     safe_l2_block: AtomicU64,
+    /// An L1 reorg lowered the cursor and L2 has not moved back to it yet.
+    /// Catch-up redoes the retreat while this is set.
+    l2_retreat_owed: AtomicBool,
     /// Cross-chain system-tx reconstruction config. `Some` enables
     /// L1-entries → L2 system-tx prepending in `reconcile_batch_blocks`;
     /// `None` falls back to pure-user-tx STF. See [`Deriver::new`] docs.
@@ -215,6 +218,7 @@ where
                 deploy_block,
                 l1_head,
                 safe_l2_block: AtomicU64::new(0),
+                l2_retreat_owed: AtomicBool::new(false),
                 system_tx_cfg,
                 boot,
                 refuse_txs,
@@ -441,10 +445,9 @@ where
     /// tip when the range was empty (nothing below it can hold our events).
     async fn catch_up_inner(&self) -> DeriverResult<u64> {
         let _guard = self.inner.committer.begin_reconcile().await;
-        let old_cursor = self.inner.l1_head.cursor();
         let anchor = self.revalidate_index_tail().await?;
         let cursor = self.inner.l1_head.cursor();
-        if cursor < old_cursor {
+        if self.inner.l2_retreat_owed.load(Ordering::Acquire) {
             self.retreat_l2_to_cursor(cursor).await?;
         }
         match anchor {
@@ -1009,6 +1012,7 @@ where
     ///
     /// On a fatal error (`is_fatal`), to stop the node.
     pub async fn run(self, mut rx: broadcast::Receiver<L1Event>) {
+        let mut resync_pending = false;
         // Defensive re-anchor: a cheap no-op in the normal boot order;
         // load-bearing for any caller that subscribed rx late.
         if let Err(err) = self.catch_up().await {
@@ -1018,8 +1022,9 @@ where
                 Level::ERROR,
                 event_name = "eez.deriver.resync.failed",
                 error = %err,
-                "post-subscribe resync failed; deriver may have a gap",
+                "post-subscribe resync failed; will retry at the next L1 event",
             );
+            resync_pending = true;
         }
 
         event!(
@@ -1031,6 +1036,10 @@ where
         loop {
             match rx.recv().await {
                 Ok(event) => {
+                    // A pending resync runs before each event; NewHead comes once per L1 block.
+                    if resync_pending && !self.try_recover(&mut resync_pending).await {
+                        return;
+                    }
                     if let Err(err) = self.handle_event(event).await {
                         stop_if_fatal(&err);
                         if matches!(&err, DeriverError::CommitterClosed) {
@@ -1052,7 +1061,7 @@ where
                             error = %err,
                             "deriver failed to handle event; resyncing from L1",
                         );
-                        if !self.try_recover().await {
+                        if !self.try_recover(&mut resync_pending).await {
                             return;
                         }
                     }
@@ -1064,7 +1073,7 @@ where
                         skipped,
                         "L1 event stream lagged; resyncing from L1",
                     );
-                    if !self.try_recover().await {
+                    if !self.try_recover(&mut resync_pending).await {
                         return;
                     }
                 }
@@ -1080,11 +1089,14 @@ where
         }
     }
 
-    /// Post-failure recovery via [`Self::catch_up`]. Returns `false` only
-    /// when the committer is gone and the loop must exit; a failed resync is
-    /// logged and retried at the next L1 event. Panics on an [`is_fatal`] one.
-    async fn try_recover(&self) -> bool {
-        match self.catch_up().await {
+    /// Post-failure recovery via [`Self::catch_up`]. Sets `pending` while it
+    /// fails, so [`Self::run`] retries it at the next L1 event. Returns `false`
+    /// only when the committer is gone and the loop must exit. Panics on an
+    /// [`is_fatal`] error.
+    async fn try_recover(&self, pending: &mut bool) -> bool {
+        let result = self.catch_up().await;
+        *pending = result.is_err();
+        match result {
             Ok(()) => {
                 event!(
                     name: "eez.deriver.resync.recovered",
@@ -1112,7 +1124,7 @@ where
                     Level::ERROR,
                     event_name = "eez.deriver.resync.failed",
                     error = %err,
-                    "resync failed; will retry after the next L1 event",
+                    "resync failed; will retry at the next L1 event",
                 );
                 true
             }
@@ -1410,16 +1422,23 @@ where
         Ok(())
     }
 
-    /// Drop indexed batches above `common_ancestor`. Crossing the seed floor is
-    /// fatal: the floor is L1-finalized, so it never rewinds L2.
+    /// Drop indexed batches above `common_ancestor`, and owe an L2 retreat if
+    /// the cursor dropped. Crossing the seed floor is fatal: the floor is
+    /// L1-finalized, so it never rewinds L2.
     fn retreat_index(&self, common_ancestor: u64) -> DeriverResult<(u64, u64, usize)> {
-        self.inner
+        let old_cursor = self.inner.l1_head.cursor();
+        let retreat = self
+            .inner
             .l1_head
             .retreat_on_l1_reorg(common_ancestor)
             .map_err(|floor| DeriverError::BelowSeedFloor {
                 l1_block: common_ancestor,
                 floor_l1_block: floor.l1_block,
-            })
+            })?;
+        if retreat.0 < old_cursor {
+            self.inner.l2_retreat_owed.store(true, Ordering::Release);
+        }
+        Ok(retreat)
     }
 
     /// Retreat reth's safe/finalized anchors to the L1-derived cursor and drop
@@ -1447,6 +1466,7 @@ where
             self.inner.committer.reorg_to(safe_header).await?;
         }
         self.inner.safe_l2_block.store(cursor, Ordering::Release);
+        self.inner.l2_retreat_owed.store(false, Ordering::Release);
         Ok(safe_hash)
     }
 
@@ -1506,40 +1526,64 @@ where
     }
 
     async fn on_l1_finalized(&self, l1_finalized_block: u64) -> DeriverResult<()> {
-        // Find highest batch with l1_block <= l1_finalized_block.
-        // That batch's last_l2_block is the new L2 finalized head.
-        let new_finalized = self
+        // The highest batch at or below L1's finalized block names the L2 one.
+        let target = self
             .inner
             .l1_head
             .highest_l2_at_or_below_l1(l1_finalized_block)
             .unwrap_or(0);
-        let old_finalized = self.inner.l1_head.finalized_l2();
-        if new_finalized <= old_finalized {
-            return Ok(());
+        if let Some(l2_finalized) = self.raise_finalized(target).await? {
+            event!(
+                name: "eez.deriver.finalized.advanced",
+                Level::INFO,
+                event_name = "eez.deriver.finalized.advanced",
+                l1_finalized_block,
+                l2_finalized,
+                "advanced L2 finalized head from L1 finality",
+            );
         }
-        // Bound by safe — finalized never exceeds safe.
-        let current_safe = self.inner.safe_l2_block.load(Ordering::Acquire);
-        let bounded = new_finalized.min(current_safe);
-        if bounded <= old_finalized {
-            return Ok(());
-        }
+        Ok(())
+    }
 
+    /// Boot in L1-only mode: raises finalized to `l2_block`, the local
+    /// canonical block whose hash L1's finalized state stores. reth saves its
+    /// own finalized number only with a later block, so after an unclean stop
+    /// it can come back lower, down to genesis.
+    ///
+    /// # Errors
+    ///
+    /// `l2_provider` (a header lookup failed) or a committer error.
+    pub async fn restore_finalized(&self, l2_block: u64) -> DeriverResult<()> {
+        let before = self.inner.l1_head.finalized_l2();
+        if let Some(l2_finalized) = self.raise_finalized(l2_block).await? {
+            event!(
+                name: "eez.deriver.finalized.restored",
+                Level::INFO,
+                before,
+                target = l2_block,
+                l2_finalized,
+                "raised L2 finalized at boot to the block L1's finalized state names",
+            );
+        }
+        Ok(())
+    }
+
+    /// Moves finalized up to `target`, never past safe and never down; returns
+    /// the new finalized block when it moved.
+    async fn raise_finalized(&self, target: u64) -> DeriverResult<Option<u64>> {
+        let current_safe = self.inner.safe_l2_block.load(Ordering::Acquire);
+        let finalized = target.min(current_safe);
+        if finalized <= self.inner.l1_head.finalized_l2() {
+            return Ok(None);
+        }
         let safe_header = self.l2_sealed_header_at(current_safe)?;
-        let finalized_hash = self.l2_hash_at(bounded)?;
+        let finalized_hash = self.l2_hash_at(finalized)?;
         self.inner
             .committer
             .advance_safe_finalized(safe_header, finalized_hash)
             .await?;
-        self.inner.l1_head.set_finalized_l2(bounded);
-        event!(
-            name: "eez.deriver.finalized.advanced",
-            Level::INFO,
-            event_name = "eez.deriver.finalized.advanced",
-            l1_finalized_block,
-            l2_finalized = bounded,
-            "advanced L2 finalized head from L1 finality",
-        );
-        Ok(())
+        self.inner.l1_head.set_finalized_l2(finalized);
+        Ok(Some(finalized))
     }
 
     fn l2_sealed_header_at(
@@ -1557,6 +1601,24 @@ where
 
     fn l2_hash_at(&self, l2_block: u64) -> DeriverResult<B256> {
         Ok(self.l2_sealed_header_at(l2_block)?.hash())
+    }
+
+    /// Whether height `number` is on the local chain, by [`on_local_chain`].
+    fn is_local(&self, number: u64) -> bool {
+        on_local_chain(number, self.inner.committer.last_header().number())
+    }
+
+    /// The hash of the local chain's block `number`; `None` above its head.
+    fn local_hash(&self, number: u64) -> DeriverResult<Option<B256>> {
+        if !self.is_local(number) {
+            return Ok(None);
+        }
+        Ok(self
+            .inner
+            .l2_provider
+            .sealed_header(number)
+            .map_err(|e| DeriverError::L2Provider(e.to_string()))?
+            .map(|header| header.hash()))
     }
 
     /// Height of the canonical block with hash `commitment`, if we hold one.
@@ -1978,11 +2040,7 @@ where
             }
         } else if range_already_derived(
             stale_boundary,
-            self.inner
-                .l2_provider
-                .sealed_header(from_block + last_index as u64)
-                .map_err(|e| DeriverError::L2Provider(e.to_string()))?
-                .map(|header| header.hash()),
+            self.local_hash(from_block + last_index as u64)?,
             settlement.final_state,
         ) {
             event!(
@@ -2029,13 +2087,13 @@ where
                 // Skip only identical blocks: a needless rewrite wedges reth.
                 // Txs alone do not identify one; the header inputs seal in too.
                 let header_inputs = BlockHeaderInputs::from_span(decoded, i)?;
-                let local_matches =
-                    local_block_matches(&self.inner.l2_provider, l2_block, &block_txs)?
-                        && local_header_inputs_match(
-                            &self.inner.l2_provider,
-                            l2_block,
-                            &header_inputs,
-                        )?;
+                let local_matches = self.is_local(l2_block)
+                    && local_block_matches(&self.inner.l2_provider, l2_block, &block_txs)?
+                    && local_header_inputs_match(
+                        &self.inner.l2_provider,
+                        l2_block,
+                        &header_inputs,
+                    )?;
                 let should_replay = suffix_replay.required(local_matches);
                 event!(
                     name: "eez.deriver.reconcile.block",
@@ -2338,6 +2396,13 @@ mod header_inputs_tests {
         header.extra_data = Bytes::from_static(b"other");
         assert!(!header_inputs_match(&header, &expected), "extraData");
     }
+}
+
+/// Whether height `number` is on the local chain whose head is at `tip`. A
+/// block above the head is not, even where a read by number still returns
+/// one: a retreat leaves its blocks readable.
+const fn on_local_chain(number: u64, tip: u64) -> bool {
+    number <= tip
 }
 
 fn local_batch_boundary_matches<L2>(l2_provider: &Arc<L2>, from_block: u64) -> DeriverResult<bool>

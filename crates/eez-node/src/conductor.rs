@@ -7,7 +7,7 @@ use std::{
 use alloy_consensus::{BlockHeader as _, Header};
 use alloy_primitives::B256;
 use alloy_rpc_types_engine::ExecutionData;
-use eez_composer::{Composer, recovery::RecoveryState};
+use eez_composer::{Batcher, recovery::RecoveryState};
 use eez_conductor::{
     Conductor,
     state::{Change, Head, Session},
@@ -130,7 +130,7 @@ pub(crate) async fn run<P>(
     conductor: Conductor,
     committer: BlockCommitterHandle<EezEngineTypes>,
     provider: P,
-    composer: Composer<P>,
+    composer: Batcher<P>,
     recovery: RecoveryState,
     l1_head: Arc<L1CanonicalHead>,
     reader: L1Reader,
@@ -176,6 +176,7 @@ pub(crate) async fn run<P>(
             let _reconcile = committer.begin_reconcile().await;
             if let Some(session) = candidate { conductor.confirm(session).await?; }
             let expected_revision = conductor.state().revision;
+            composer.discard_candidates();
             let superseded = restore(&conductor, &committer, &provider, &recovery, &l1_head, &reader).await?;
             if conductor.is_quarantined() && conductor.resume_campaigning(expected_revision).await {
                 tracing::info!("application reconciled; sequencer eligible for leadership again");
