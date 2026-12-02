@@ -129,6 +129,13 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
     // the L1 outlives the node.
     let embedded_l1: EmbeddedL1<_, _> = {
         let l1_cfg = build_embedded_l1_config()?;
+        if env::var_os("EEZ_CONDUCTOR_CONFIG").is_some()
+            && matches!(l1_cfg.kind, l1_embedded::L1ChainKind::Testing)
+        {
+            eyre::bail!(
+                "HA requires a shared L1 and a target-enforcing bundle relay; the embedded testing chain's mempool bundle shim is unsupported"
+            );
+        }
         match l1_cfg.kind {
             l1_embedded::L1ChainKind::Devnet => {
                 let node_cfg = l1_embedded::build_devnet_node_config(&l1_cfg)?;
