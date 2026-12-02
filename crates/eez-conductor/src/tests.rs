@@ -8,6 +8,56 @@ use std::{
 };
 
 struct Builder;
+
+#[tokio::test(start_paused = true)]
+async fn work_budget_bounds_slow_proofs_and_does_not_renew_failed_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let config: Config = serde_json::from_value(serde_json::json!({
+        "id": 1, "cluster": "work-budget", "listen": "127.0.0.1:0",
+        "peers": {"1": "http://127.0.0.1:1", "2": "http://127.0.0.1:2", "3": "http://127.0.0.1:3"},
+        "storage": dir.path().join("raft.db"), "token": "trusted-test-cluster-secret-token"
+    }))
+    .unwrap();
+    let conductor = Conductor::start(config).await.unwrap();
+    let session = Session { term: 1, node: 1 };
+    let budget = Duration::from_secs(22);
+    conductor
+        .scope(session, budget, async {
+            tokio::time::advance(Duration::from_secs(11)).await;
+            assert!(
+                !conductor.stalled().await,
+                "a proof within its slot budget is healthy"
+            );
+            conductor.progress().await; // A catch-up block really completed.
+            tokio::time::advance(Duration::from_secs(11)).await;
+            assert!(
+                !conductor.stalled().await,
+                "later proof work gets the same allowance after real progress"
+            );
+            tokio::time::advance(Duration::from_secs(12)).await;
+            assert!(conductor.stalled().await, "stuck work must still expire");
+        })
+        .await;
+    conductor
+        .scope(session, budget, async {
+            assert!(
+                conductor.stalled().await,
+                "retrying without progress cannot renew health"
+            );
+            conductor.progress().await;
+            assert!(!conductor.stalled().await);
+        })
+        .await;
+    // Cancelling a future removes its exemption too.
+    let work = conductor.scope(session, budget, std::future::pending::<()>());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(11), work)
+            .await
+            .is_err()
+    );
+    assert!(conductor.stalled().await);
+    conductor.shutdown().await.unwrap();
+}
 impl
     openraft::testing::log::StoreBuilder<
         TypeConfig,

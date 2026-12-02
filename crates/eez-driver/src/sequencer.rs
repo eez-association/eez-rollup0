@@ -272,19 +272,36 @@ where
             conductor.pause();
             return Ok(());
         };
-        let result = conductor
-            .scope(session, Box::pin(self.advance(event)))
-            .await;
-        if result.is_err() {
-            conductor.pause();
-            return result;
-        }
-        if let Err(error) = journal.checkpoint(session).await {
-            conductor.pause();
-            return Err(error);
-        }
-        conductor.progress().await;
-        result
+        conductor
+            .scope(
+                session,
+                self.timing.l1_block_time() + conductor.health_timeout(),
+                async {
+                    let result = Box::pin(self.advance(event)).await;
+                    if let Err(error) = &result {
+                        // Retry unchanged application state without restoring or
+                        // reactivating. Uncertain coordination and partial
+                        // mutations still fail closed.
+                        let state = conductor.state();
+                        if matches!(error, DriverError::Coordination(_))
+                            || state.head.as_ref().is_none_or(|head| {
+                                head.hash != self.committer.last_header().hash().to_string()
+                            })
+                            || conductor.checkpoint_data().ok() != Some(state.checkpoint)
+                        {
+                            conductor.pause();
+                        }
+                        return result;
+                    }
+                    if let Err(error) = journal.checkpoint(session).await {
+                        conductor.pause();
+                        return Err(error);
+                    }
+                    conductor.progress().await;
+                    result
+                },
+            )
+            .await
     }
 
     /// Dispatch on slot event variant.

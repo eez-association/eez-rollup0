@@ -118,6 +118,7 @@ pub struct Conductor {
     quarantined: Arc<RwLock<Option<tokio::time::Instant>>>,
     pub operations: Arc<Mutex<()>>,
     progress: Arc<Mutex<tokio::time::Instant>>,
+    work_budget: Arc<RwLock<Option<Duration>>>,
     shutdown: watch::Sender<bool>,
     checkpoint: Arc<OnceLock<Arc<dyn Fn() -> Result<Vec<u8>, String> + Send + Sync>>>,
 }
@@ -174,6 +175,7 @@ impl Conductor {
             quarantined: Arc::new(RwLock::new(None)),
             operations: Arc::new(Mutex::new(())),
             progress: Arc::new(Mutex::new(tokio::time::Instant::now())),
+            work_budget: Arc::new(RwLock::new(None)),
             shutdown: watch::channel(false).0,
             checkpoint: Arc::new(OnceLock::new()),
         };
@@ -347,7 +349,18 @@ impl Conductor {
         response.data.map_err(|message| eyre!(message))
     }
 
-    pub async fn scope<F: Future>(&self, session: Session, work: F) -> F::Output {
+    /// Budget a productive operation that can legitimately take longer than
+    /// the idle health timeout. Only real progress renews the allowance.
+    /// The caller holds `operations`, so scopes cannot overlap.
+    pub async fn scope<F: Future>(&self, session: Session, budget: Duration, work: F) -> F::Output {
+        struct ResetBudget<'a>(&'a RwLock<Option<Duration>>);
+        impl Drop for ResetBudget<'_> {
+            fn drop(&mut self) {
+                *self.0.write().unwrap() = None;
+            }
+        }
+        *self.work_budget.write().unwrap() = Some(budget);
+        let _reset = ResetBudget(&self.work_budget);
         WORK_SESSION.scope(session, work).await
     }
     pub async fn progress(&self) {
@@ -357,7 +370,14 @@ impl Conductor {
         Duration::from_millis(self.config.health_timeout_ms)
     }
     pub async fn stalled(&self) -> bool {
-        self.progress.lock().await.elapsed() > self.health_timeout()
+        let elapsed = self.progress.lock().await.elapsed();
+        let budget = self
+            .work_budget
+            .read()
+            .unwrap()
+            .unwrap_or_default()
+            .max(self.health_timeout());
+        elapsed > budget
     }
 
     pub async fn transfer(&self, target: u64) -> Result<()> {
