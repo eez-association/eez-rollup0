@@ -1,9 +1,10 @@
 //! Tickets over a real loopback socket: when they go out, what a block answer
 //! must pass, and how a build ends without a composer's block.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use alloy_primitives::B256;
+use eez_composer::{CandidateOutcome, Composer as _};
 use eez_control_rpc::compose::v1::{Dispose, SubmitRefusal, Unit, answer, frame};
 use eez_driver::{DriverError, SlotKind};
 use eez_primitives::Block;
@@ -11,8 +12,9 @@ use reth_primitives_traits::SealedBlock;
 use tokio::time::Instant;
 
 use crate::support::{
-    FEE_RECIPIENT, NewPayloadAnswer, Sequencer, WAIT, block_with, chain, changed, ended,
-    is_accepted, refusal, secret, system_tx, unavailable, user_tx,
+    Composer, FEE_RECIPIENT, HOUR_MS, NewPayloadAnswer, Sequencer, SkewedClock, WAIT, block_with,
+    chain, changed, ended, is_accepted, l1_parent, refusal, rich_block, secret,
+    sync_ticket_due_soon, system_tx, unavailable, user_tx,
 };
 use crate::{Ticket, TicketKind};
 
@@ -148,6 +150,52 @@ async fn every_block_check_refuses_its_block() {
     }
     let (reply, _) = sequencer.composer.check(block(good), &ticket);
     assert!(is_accepted(&reply), "{reply:?}");
+}
+
+/// A ticket's deadline goes out as the time left, so a ticket does not
+/// depend on the two wall clocks agreeing: with the sequencer's an hour off
+/// either way, a rich Sync ticket due by the sequencer's clock is composed
+/// and taken, and a block ticket whose parent the composer never adopts is
+/// answered "not ready" shortly before its deadline.
+#[tokio::test]
+async fn a_composer_answers_in_time_whatever_the_wall_clocks_say() {
+    let blocks = chain(3);
+    let deadline = Duration::from_millis(400);
+    for offset in [-HOUR_MS, HOUR_MS] {
+        let clock = SkewedClock(offset);
+        let mut sequencer = Sequencer::start_with(deadline, Arc::new(SkewedClock(offset))).await;
+        sequencer.publish(&blocks[0]);
+        let composer = Composer::start(&sequencer, &blocks[0]).await;
+        let slot = sync_ticket_due_soon(&blocks[0], &clock);
+        composer.will_compose(rich_block(
+            blocks[0].num_hash(),
+            slot.timestamp,
+            FEE_RECIPIENT,
+            l1_parent().hash,
+        ));
+        let drain = ended(sequencer.compose(slot)).await.unwrap();
+        assert!(drain.block.is_some(), "clock off by {offset} ms");
+        sequencer
+            .composer
+            .candidate_outcome(1, CandidateOutcome::NotPosted)
+            .await
+            .unwrap();
+
+        // The composer's head stays on block 0.
+        sequencer.publish(&blocks[1]);
+        let started = Instant::now();
+        let reason = unavailable(ended(sequencer.build(SlotKind::Live, &blocks[1])).await);
+        let waited = started.elapsed();
+        assert!(
+            reason.starts_with("the composer was not ready: the parent was not adopted in time"),
+            "clock off by {offset} ms: {reason}"
+        );
+        assert!(
+            waited >= deadline / 2,
+            "clock off by {offset} ms: not ready after {waited:?}"
+        );
+        assert_eq!(composer.built(), 0);
+    }
 }
 
 /// The head moves off the parent of an outstanding ticket, as when the

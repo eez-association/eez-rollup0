@@ -4,7 +4,7 @@ version.workspace      = true
 edition.workspace      = true
 license.workspace      = true
 rust-version.workspace = true
-description            = "compose.v1 over gRPC: the sequencer's signed-head stream, block server and ticketed block builder."
+description            = "compose.v1 over gRPC: the sequencer's signed-head stream, block server and ticketed block builder, and the composer's client and block producer."
 
 [dependencies]
 alloy-consensus.workspace         = true

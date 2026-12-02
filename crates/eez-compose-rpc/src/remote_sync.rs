@@ -474,6 +474,16 @@ impl Composer for RemoteComposers {
     }
 }
 
+#[cfg(test)]
+impl RemoteComposers {
+    pub(crate) fn held_ticket(&self) -> Option<u64> {
+        self.lock()
+            .sync_answers
+            .as_ref()
+            .map(|answers| answers.ticket.id)
+    }
+}
+
 /// A rich Sync block's header against the header rule, its L1 context
 /// against the ticket's, and what it says of its txs against their bytes.
 pub(crate) fn check_rich(

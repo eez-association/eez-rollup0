@@ -3,8 +3,11 @@
 //!
 //! The sequencer's [`ComposeServer`] streams its signed heads and the
 //! [`Ticket`]s of its [`RemoteComposers`], which takes the best answer its
-//! reth accepts.
+//! reth accepts. The composer's [`SequencerClient`] feeds the heads to the
+//! unsafe-head follower, and its [`BlockProducer`] answers each ticket once
+//! the follower has adopted the parent.
 
+mod block_producer;
 mod client;
 mod config;
 #[cfg(test)]
@@ -12,6 +15,8 @@ mod frame_tests;
 #[cfg(test)]
 mod link_tests;
 mod outbox;
+#[cfg(test)]
+mod producer_tests;
 mod remote_composers;
 mod remote_sync;
 mod secret;
@@ -33,6 +38,7 @@ mod wire_tests;
 
 use std::time::Duration;
 
+pub use block_producer::{BlockProducer, HeldPoolComposer};
 pub use client::{
     EndpointError, FrameNumber, Refused, Request, SequencerClient, SequencerEndpoint,
 };
