@@ -4,26 +4,29 @@
 use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet, VecDeque},
+    iter,
     sync::Arc,
     time::Duration,
 };
 
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{B128, B256};
+use eez_composer::CandidateOutcome;
 use eez_control_rpc::compose::v1::{
     self as wire, SubmitRefusal, answer::Kind as AnswerKind, submit_reply,
 };
 use eez_control_rpc::presence;
 use eez_driver::{DriverError, DriverResult};
-use eez_timing::millis;
+use eez_timing::{deadline::proof_start_cutoff_ms, millis};
 use tokio::{sync::Notify, time::Instant};
 use tonic::Status;
 use tracing::{Level, event};
 
-use crate::remote_composers::{CheckedAnswer, RemoteComposers, State, refused};
+use crate::remote_composers::{CheckedAnswer, Payload, RemoteComposers, State, refused};
 use crate::secret::Secret;
 use crate::sessions::STRIKE_TICKETS;
 use crate::ticket::{Ticket, TicketKind};
+use crate::wire::outcome_name;
 
 /// Closed tickets remembered at most, each until its deadline: an answer in
 /// time still says whether its composer keeps up.
@@ -41,6 +44,9 @@ pub(crate) struct TicketOut {
 #[derive(Debug)]
 pub(crate) struct Received {
     pub(crate) composer: B128,
+    /// The numbering of its session's frames when it arrived, which its
+    /// outcome is sent in.
+    pub(crate) numbering: u64,
     pub(crate) name: String,
     /// Its place among the ticket's answers, from 0.
     pub(crate) arrival: u32,
@@ -144,6 +150,7 @@ enum Answering {
 pub(crate) struct Arrived {
     pub(crate) ticket: Ticket,
     composer: B128,
+    numbering: u64,
     name: String,
     arrival: u32,
     /// Why it is late: its ticket closed early, so it only says whether its
@@ -161,6 +168,7 @@ pub(crate) struct Pending {
 /// The fault of a block a composer sent, and why: its composer is struck.
 #[derive(Clone, Debug)]
 pub(crate) struct Verdict {
+    pub(crate) outcome: CandidateOutcome,
     pub(crate) reason: String,
 }
 
@@ -168,6 +176,10 @@ pub(crate) struct Verdict {
 pub(crate) struct Sorted {
     /// The answers that carry a block, best first.
     pub(crate) blocks: VecDeque<Received>,
+    /// The composer of the first "nothing to compose".
+    pub(crate) nothing: Option<String>,
+    /// A composer failed to build its block, or its checks refused it.
+    pub(crate) failed: bool,
     /// Why each other composer gave no block.
     pub(crate) reasons: Vec<(String, String)>,
 }
@@ -325,9 +337,9 @@ impl RemoteComposers {
     }
 
     /// Closes ticket `id`; returns the answers recorded and why each other
-    /// composer gave none. A composer it was not queued for, or that gave no
-    /// answer by the deadline, falls behind; one whose answer is still being
-    /// checked is judged by its check.
+    /// composer gave none. Unless the ticket is a rich Sync one, a composer it
+    /// was not queued for, or that gave no answer by the deadline, falls
+    /// behind; one whose answer is still being checked is judged by its check.
     fn close_ticket(&self, id: u64) -> Collected {
         let mut state = self.lock();
         let Some(open) = state.open.take_if(|open| open.ticket.id == id) else {
@@ -335,6 +347,7 @@ impl RemoteComposers {
         };
         let expired = Instant::now() >= open.deadline;
         let allowed_ms = millis(open.allowed);
+        let rich = open.ticket.kind.is_rich();
         state.close(open.closed(open.deadline));
         let mut collected = Collected {
             answers: open.answers,
@@ -366,6 +379,7 @@ impl RemoteComposers {
         }
         let fell: Vec<_> = behind
             .into_iter()
+            .filter(|_| !rich)
             .filter_map(|(composer, reason)| {
                 let name = state.sessions.fell_behind(composer)?;
                 Some((composer, name, reason))
@@ -380,11 +394,12 @@ impl RemoteComposers {
 
     /// Takes a composer's answer: the reply for `Submit`, and the answer for
     /// the ticket's collector. The checks run after the cheap refusals,
-    /// outside the state lock and on a blocking task, since they decode the
-    /// block and hash every tx; the ticket stays open for them until its
-    /// deadline. Once the answer arrived, its checks and its record run on a
-    /// task of their own, to the end even when `Submit` is dropped; checks
-    /// that panic refuse it.
+    /// outside the state lock and on a blocking task, since decoding a rich
+    /// Sync block recovers every tx's sender; the ticket stays open for them
+    /// until its deadline. Once the answer arrived, its checks and its record
+    /// run on a task of their own, to the end even when `Submit` is dropped;
+    /// checks that panic refuse it. A refused answer gets no outcome: its
+    /// composer releases a rich Sync block on the refusal.
     ///
     /// # Errors
     ///
@@ -453,10 +468,11 @@ impl RemoteComposers {
         };
         let mut guard = self.lock();
         let state = &mut *guard;
-        let Some(name) = state.sessions.get(composer).map(|s| s.name.clone()) else {
+        let Some(session) = state.sessions.get(composer) else {
             let detail = "no session of this sequencer process belongs to the secret";
             return refuse(SubmitRefusal::UnknownSession, detail.to_owned());
         };
+        let (name, numbering) = (session.name.clone(), session.outbox.numbering());
         let now = Instant::now();
         let not_a_target = "the ticket did not go to this composer";
         let Some(open) = state.open.as_mut().filter(|open| open.ticket.id == id) else {
@@ -487,6 +503,7 @@ impl RemoteComposers {
             let arrived = Arrived {
                 ticket: closed.ticket.clone(),
                 composer,
+                numbering,
                 name,
                 arrival: 0,
                 closed: Some("the ticket closed early, on the other composers' answers"),
@@ -509,6 +526,7 @@ impl RemoteComposers {
         let arrived = Arrived {
             ticket: open.ticket.clone(),
             composer,
+            numbering,
             name,
             arrival,
             closed: None,
@@ -529,18 +547,23 @@ impl RemoteComposers {
         let Arrived {
             ticket,
             composer,
+            numbering,
             name,
             arrival,
             closed,
         } = arrived;
         let id = ticket.id;
+        let rich = ticket.kind.is_rich();
         let gas_used = checked.block().map_or(0, |(header, ..)| header.gas_used);
         let mut guard = self.lock();
         let state = &mut *guard;
         // A usable answer in time catches its composer up; any other puts it
-        // behind.
+        // behind, except on a rich Sync ticket, whose deadline is the proof
+        // cutoff's.
         let fell = if checked.is_usable() {
             state.sessions.kept_up(composer);
+            None
+        } else if rich {
             None
         } else {
             state.sessions.fell_behind(composer)
@@ -556,6 +579,7 @@ impl RemoteComposers {
                 }
                 open.answers.push(Received {
                     composer,
+                    numbering,
                     name,
                     arrival,
                     gas_used,
@@ -581,18 +605,28 @@ impl RemoteComposers {
     /// ranked, and why each other composer gave none.
     pub(crate) fn sort(&self, ticket: &Ticket, collected: Collected) -> Sorted {
         let mut blocks = Vec::new();
+        let mut nothing = None;
+        let mut failed = false;
         let mut reasons = Vec::new();
         for received in collected.answers {
             let reason = match received.answer {
-                CheckedAnswer::Block(..) => {
+                CheckedAnswer::Block(..) | CheckedAnswer::Rich(..) => {
                     blocks.push(received);
+                    continue;
+                }
+                CheckedAnswer::Nothing => {
+                    nothing.get_or_insert(received.name);
                     continue;
                 }
                 CheckedAnswer::NotReady(reason) => format!("the composer was not ready: {reason}"),
                 CheckedAnswer::Failed(error) => {
+                    failed = true;
                     format!("the composer could not build the block: {error}")
                 }
-                CheckedAnswer::Refused(reason) => reason,
+                CheckedAnswer::Refused(reason) => {
+                    failed = true;
+                    reason
+                }
             };
             reasons.push((received.name, reason));
         }
@@ -608,42 +642,73 @@ impl RemoteComposers {
         rank(&mut blocks, |composer| struck.contains(&composer));
         Sorted {
             blocks: blocks.into(),
+            nothing,
+            failed,
             reasons,
         }
     }
 
     /// Imports the blocks of `answers` to `ticket`, asked at `asked`, best
-    /// first, until this sequencer's reth accepts one; returns it, or why
-    /// each was refused. A block reth refused gets that [`Verdict`] again,
-    /// without an import, for every other answer that carries it.
+    /// first, until this sequencer's reth accepts one; returns it with the
+    /// answers behind it, or why each was refused. A block in `judged`, where
+    /// each one reth refuses goes, gets that [`Verdict`] without an import.
+    /// With `until`, no answer is tried once it has passed, but the first
+    /// when `try_first`; the answers left then are released, each refused
+    /// for time.
     ///
     /// # Errors
     ///
     /// This node could not import a block for another reason than reth
-    /// refusing it.
+    /// refusing it; the answers left are released.
     pub(crate) async fn take_best(
         &self,
         ticket: &Ticket,
         mut answers: VecDeque<Received>,
+        judged: &mut HashMap<B256, Verdict>,
+        until: Option<Instant>,
+        try_first: bool,
         asked: Instant,
-    ) -> DriverResult<Result<Received, Vec<(String, String)>>> {
-        let mut judged: HashMap<B256, Verdict> = HashMap::new();
+    ) -> DriverResult<Result<(Received, VecDeque<Received>), Vec<(String, String)>>> {
+        let rich = ticket.kind.is_rich();
         let mut refusals = Vec::new();
+        let mut first = true;
         while let Some(answer) = answers.pop_front() {
+            let bound = !(try_first && first);
+            first = false;
+            if bound && until.is_some_and(|until| Instant::now() >= until) {
+                let reason = "the ticket's deadline passed before it was imported";
+                refusals.extend(
+                    iter::once(&answer)
+                        .chain(&answers)
+                        .map(|left| (left.name.clone(), reason.to_owned())),
+                );
+                event!(
+                    name: "eez.sequencer.rich_block.out_of_time",
+                    Level::INFO,
+                    event_name = "eez.sequencer.rich_block.out_of_time",
+                    ticket = ticket.id,
+                    left = answers.len() + 1,
+                    "the Sync ticket {{ticket}} is out of time; none of the {{left}} rich Sync blocks left is proven",
+                );
+                self.release(ticket, iter::once(answer).chain(answers), judged);
+                return Ok(Err(refusals));
+            }
             let Some((header, payload, bytes)) = answer.answer.block() else {
                 continue;
             };
             let (block, payload) = (header.num_hash(), payload.clone());
             let verdict = match judged.get(&block.hash) {
                 Some(verdict) => verdict.clone(),
-                None => match self.inner.committer.import(payload).await {
+                None => match self.import(ticket, payload, block).await {
                     Ok(()) => {
+                        let label = if rich { "rich" } else { "block" };
                         let elapsed = asked.elapsed();
-                        self.answered(ticket, &answer.name, "block", Some(block), elapsed, bytes);
-                        return Ok(Ok(answer));
+                        self.answered(ticket, &answer.name, label, Some(block), elapsed, bytes);
+                        return Ok(Ok((answer, answers)));
                     }
                     Err(DriverError::InvalidPayload(error)) => {
                         let verdict = Verdict {
+                            outcome: CandidateOutcome::BlockRefused,
                             reason: format!(
                                 "this sequencer's reth refused block {}: {error}",
                                 block.hash
@@ -652,25 +717,52 @@ impl RemoteComposers {
                         judged.insert(block.hash, verdict.clone());
                         verdict
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        if rich {
+                            let reason = format!("the block was not imported: {error}");
+                            self.give_up(
+                                answer.composer,
+                                answer.numbering,
+                                ticket.id,
+                                block,
+                                &reason,
+                            );
+                            self.release(ticket, answers, judged);
+                        }
+                        return Err(error);
+                    }
                 },
             };
-            self.judge(ticket, answer.composer, &answer.name, block, &verdict);
+            self.judge(
+                ticket,
+                answer.composer,
+                answer.numbering,
+                &answer.name,
+                block,
+                &verdict,
+            );
             refusals.push((answer.name, verdict.reason));
         }
         Ok(Err(refusals))
     }
 
-    /// Strikes `composer`, named `name`, for `block`, its answer to `ticket`.
+    /// Strikes `composer`, named `name`, for `block`, its answer to `ticket`,
+    /// and sends it `verdict` in `numbering` when the block is a rich Sync
+    /// one.
     pub(crate) fn judge(
         &self,
         ticket: &Ticket,
         composer: B128,
+        numbering: u64,
         name: &str,
         block: BlockNumHash,
         verdict: &Verdict,
     ) {
+        if ticket.kind.is_rich() {
+            self.send_outcome(composer, numbering, ticket.id, block, &verdict.outcome);
+        }
         self.lock().sessions.strike(composer, ticket.id);
+        let outcome = outcome_name(&verdict.outcome);
         let reason = &verdict.reason;
         event!(
             name: "eez.sequencer.composer.strike",
@@ -681,10 +773,60 @@ impl RemoteComposers {
             ticket = ticket.id,
             block.number = block.number,
             block.hash = %block.hash,
+            outcome,
             strike_tickets = STRIKE_TICKETS,
             %reason,
-            "composer {{name}} sent block {{block.number}}, which is at fault; its blocks rank last for {{strike_tickets}} tickets: {{reason}}",
+            "composer {{name}} sent block {{block.number}}, which is at fault ({{outcome}}); its blocks rank last for {{strike_tickets}} tickets: {{reason}}",
         );
+    }
+
+    /// Imports `payload`, the block `block` answering `ticket`, into this
+    /// sequencer's reth without moving its head; the commit adopts it. A rich
+    /// Sync block's import is logged with the time left to its proof cutoff.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::InvalidPayload`] when reth refused the block, any other
+    /// when this node could not import it.
+    async fn import(
+        &self,
+        ticket: &Ticket,
+        payload: Payload,
+        block: BlockNumHash,
+    ) -> Result<(), DriverError> {
+        let started = Instant::now();
+        let imported = self.inner.committer.import(payload).await;
+        if !ticket.kind.is_rich() {
+            return imported;
+        }
+        let import_ms = millis(started.elapsed());
+        let cutoff_left_ms = i128::from(proof_start_cutoff_ms(self.inner.timing, ticket.timestamp))
+            - i128::from(self.inner.clock.now_unix_ms());
+        match &imported {
+            Ok(()) => event!(
+                name: "eez.sequencer.rich_block.imported",
+                Level::INFO,
+                event_name = "eez.sequencer.rich_block.imported",
+                ticket = ticket.id,
+                block.number = block.number,
+                block.hash = %block.hash,
+                import_ms,
+                cutoff_left_ms,
+                "imported the rich Sync block {{block.number}} in {{import_ms}} ms, {{cutoff_left_ms}} ms before the proof-start cutoff",
+            ),
+            Err(error) => event!(
+                name: "eez.sequencer.rich_block.not_imported",
+                Level::WARN,
+                event_name = "eez.sequencer.rich_block.not_imported",
+                ticket = ticket.id,
+                block.number = block.number,
+                block.hash = %block.hash,
+                import_ms,
+                %error,
+                "this sequencer did not import the rich Sync block {{block.number}}: {{error}}",
+            ),
+        }
+        imported
     }
 }
 
@@ -697,7 +839,7 @@ fn fell_behind(ticket: u64, composer: B128, name: &str, reason: &str) {
         name,
         ticket,
         %reason,
-        "composer {{name}} fell behind on ticket {{ticket}}: {{reason}}; until it answers one in time with a block, a ticket waits for it only while no usable answer has arrived",
+        "composer {{name}} fell behind on ticket {{ticket}}: {{reason}}; until it answers one in time with a block or nothing to compose, a ticket waits for it only while no usable answer has arrived",
     );
 }
 
@@ -721,10 +863,11 @@ mod tests {
     fn received(composer: u8, arrival: u32) -> Received {
         Received {
             composer: B128::repeat_byte(composer),
+            numbering: 1,
             name: composer.to_string(),
             arrival,
             gas_used: 300,
-            answer: CheckedAnswer::NotReady(String::new()),
+            answer: CheckedAnswer::Nothing,
         }
     }
 

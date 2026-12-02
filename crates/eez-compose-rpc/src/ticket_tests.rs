@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use alloy_primitives::B256;
-use eez_control_rpc::compose::v1::{SubmitRefusal, answer};
+use eez_control_rpc::compose::v1::{Dispose, SubmitRefusal, Unit, answer, frame};
 use eez_driver::{DriverError, SlotKind};
 use eez_primitives::Block;
 use reth_primitives_traits::SealedBlock;
@@ -12,11 +12,12 @@ use tokio::time::Instant;
 
 use crate::support::{
     FEE_RECIPIENT, NewPayloadAnswer, Sequencer, WAIT, block_with, chain, changed, ended,
-    is_accepted, refusal, system_tx, unavailable, user_tx,
+    is_accepted, refusal, secret, system_tx, unavailable, user_tx,
 };
 use crate::{Ticket, TicketKind};
 
-/// A ticket goes out only after the head of its parent.
+/// A ticket goes out only after the head of its parent; frames pushed while it
+/// waits for that head go out meanwhile.
 #[tokio::test]
 async fn a_ticket_goes_out_only_after_the_head_of_its_parent() {
     let blocks = chain(3);
@@ -27,6 +28,15 @@ async fn a_ticket_goes_out_only_after_the_head_of_its_parent() {
 
     // The Sequencer builds on block 1 before its head is signed.
     let build = sequencer.build(SlotKind::Live, &blocks[1]);
+    let dispose = frame::Kind::Dispose(Dispose::default());
+    sequencer
+        .composer
+        .push_frame(secret(0x1c).instance(), composer.numbering, dispose)
+        .unwrap();
+    assert!(matches!(
+        composer.next(WAIT).await,
+        Some(frame::Kind::Dispose(_))
+    ));
     assert_eq!(
         composer.next(Duration::from_millis(300)).await,
         None,
@@ -124,6 +134,11 @@ async fn every_block_check_refuses_its_block() {
             answer::Kind::Block(vec![0xc0]),
             SubmitRefusal::Malformed,
             "the block",
+        ),
+        (
+            answer::Kind::Nothing(Unit {}),
+            SubmitRefusal::Invalid,
+            "does not fit",
         ),
     ];
     for (answer, expected, detail) in rows {

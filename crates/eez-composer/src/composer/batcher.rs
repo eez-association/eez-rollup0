@@ -353,9 +353,10 @@ where
     }
 
     /// Prove and stage a rich Sync block's postBatch, telling the composer what
-    /// became of the candidate. A rejection naming a held tx comes back
-    /// recomposed without it and is prepared again; any other failure degrades
-    /// to a minimal postBatch.
+    /// became of the candidate. A candidate not staged may come back replaced,
+    /// by the rest recomposed without a named culprit or by another composer's
+    /// answer, and is prepared again; otherwise the slot degrades to a minimal
+    /// postBatch.
     async fn stage_rich_block(
         &self,
         ctx: &L1Posting,
@@ -487,8 +488,9 @@ where
                 }
             );
             match composer.candidate_outcome(rollup_id, outcome).await {
-                // Each recomposition carries strictly fewer held txs, bounding
-                // this loop by the original drain size.
+                // A recomposition carries strictly fewer held txs; another
+                // composer's answer is one of at most a few, taken only before
+                // its ticket's deadline. Either way the loop is bounded.
                 Ok(Some(recomposed)) => rich = recomposed,
                 // The composer re-queued the rest of the candidate.
                 Err(_) if recompose => {

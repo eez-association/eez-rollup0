@@ -82,7 +82,7 @@ struct SlotTarget<'a> {
 /// decisions on the held pool. Every message is plain owned data.
 #[async_trait]
 pub trait Composer: Send + Sync + 'static {
-    /// Drain the ticket's rollup's held pool and compose a rich Sync block.
+    /// Compose a rich Sync block from the ticket's rollup's held txs.
     ///
     /// # Errors
     ///
@@ -92,9 +92,14 @@ pub trait Composer: Send + Sync + 'static {
     /// plain Sync block with no post.
     async fn compose_sync(&self, ticket: SyncTicket) -> Result<SyncDrain, String>;
 
-    /// What became of `rollup_id`'s last rich Sync block. `Some` only after a
-    /// [`CandidateOutcome::Rejected`] that names a culprit: the rest of the
-    /// candidate recomposed without it, for the batcher to prepare again.
+    /// Hear what became of `rollup_id`'s last rich Sync block; the composer
+    /// that built it carries the outcome out on its txs. `Some` is another
+    /// rich Sync block for the batcher to prepare in its place: the rest of a
+    /// local composer's block recomposed without the culprit a
+    /// [`CandidateOutcome::Rejected`] names, or, after a
+    /// [`CandidateOutcome::Rejected`] or a [`CandidateOutcome::BlockRefused`],
+    /// another composer process's answer to the same ticket, before its
+    /// deadline.
     ///
     /// # Errors
     ///
