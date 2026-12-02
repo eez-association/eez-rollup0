@@ -261,7 +261,7 @@ impl ComposerSide {
         // CrossChainExecCtx: the L2 addresses needed to wrap
         // EvmComposer's `(load_table, execute)` calldata pairs
         // into unsigned native L2 system txs at Sync-slot time,
-        // and the L1 RPC for inbound source-chain reads.
+        // and the L1 RPC where the drain reads the rollup's escrow.
         let exec_ctx = Arc::new(eez_composer::CrossChainExecCtx {
             eezl2_address,
             l2_chain_id: shared.chain_spec.chain().id(),

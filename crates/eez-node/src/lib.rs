@@ -72,7 +72,8 @@ struct Shared<P> {
     provider: P,
     /// The L2 EVM config, the one the engine validates with.
     evm_config: eez_evm::EezEvmConfig,
-    /// The L1 RPC: postBatch submission and inbound source-chain reads.
+    /// The L1 RPC: postBatch submission, the escrow read and recovery's
+    /// inbound nonce reads.
     l1_provider: alloy_provider::RootProvider,
     /// The L2 node's task executor.
     task_executor: reth_tasks::TaskExecutor,
@@ -326,9 +327,9 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
         }
     };
 
-    // Submission RPC for postBatch and inbound source-chain reads. This can
-    // differ from the embedded L1 used for local source simulation (the E2E
-    // harness deliberately uses Anvil here).
+    // The L1 RPC for postBatch submission, the escrow read and recovery's
+    // inbound nonce reads. This can differ from the embedded L1 used for local
+    // source simulation (the E2E harness deliberately uses Anvil here).
     let l1_rpc_url: reqwest::Url = env::var("EEZ_L1_RPC_URL")
         .map_err(|_| eyre::eyre!("EEZ_L1_RPC_URL required for L1 forwarding"))?
         .parse()

@@ -41,7 +41,7 @@ pub use block_builder::{BlockBuilder, EthAttributesBuilder, LocalBlockBuilder};
 pub use block_committer::{BlockCommitterHandle, BuiltBlock, DeriveOutcome, ForkchoiceOutcome};
 #[doc(inline)]
 pub use eez_timing::{
-    Clock, MAX_BLOCKS_PER_BATCH, MAX_BLOCKS_PER_CATCHUP, RollupTiming, SharedClock,
+    Clock, L1BlockRef, MAX_BLOCKS_PER_BATCH, MAX_BLOCKS_PER_CATCHUP, RollupTiming, SharedClock,
     SlotComposition, SlotEvent, SlotKind, SystemClock, TokioClock,
 };
 #[doc(inline)]

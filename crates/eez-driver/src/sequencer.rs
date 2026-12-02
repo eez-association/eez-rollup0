@@ -40,7 +40,7 @@ use crate::block_committer::{BlockCommitterHandle, BuiltBlock};
 use crate::error::{DriverError, DriverResult};
 use crate::slot::{SyncSlotBatcherHandle, SyncSlotMode};
 use eez_timing::deadline::misses_l1_slot;
-use eez_timing::{RollupTiming, SharedClock, SlotComposition, SlotEvent, SlotKind};
+use eez_timing::{L1BlockRef, RollupTiming, SharedClock, SlotComposition, SlotEvent, SlotKind};
 
 /// How often the sequencer re-publishes the current forkchoice state.
 ///
@@ -277,7 +277,7 @@ where
         &mut self,
         sync_slot_block_height: u64,
         sync_slot_timestamp: u64,
-        l1_head: u64,
+        l1_head: L1BlockRef,
     ) -> DriverResult<()> {
         let rollup_id = self.rollup_id;
         let composer = Arc::clone(&self.composer);
@@ -351,16 +351,10 @@ where
                     header: last_header.clone(),
                 };
                 let prebuilt = composer
-                    // Supply the immediate next L1 block for a cap-triggered
-                    // historical chunk. The ordinary catch-up marker remains
+                    // Name the L1 head: a cap-triggered historical chunk aims
+                    // at its child. The ordinary catch-up marker remains
                     // unpinned so it can survive an L1 reorg.
-                    .prepare_sync_slot(
-                        rollup_id,
-                        parent,
-                        sync_ts,
-                        Some(l1_head + 1),
-                        SyncSlotMode::Catchup,
-                    )
+                    .prepare_sync_slot(rollup_id, parent, sync_ts, l1_head, SyncSlotMode::Catchup)
                     .await;
                 if let Some(built) = prebuilt {
                     if let Err(err) = self.commit_one_prebuilt(SlotKind::Sync, built).await {
@@ -447,7 +441,8 @@ where
                         Level::WARN,
                         sync_slot_block_height,
                         sync_slot_timestamp,
-                        l1_head,
+                        l1_head = l1_head.number,
+                        l1_head_hash = %l1_head.hash,
                         "trigger too late for the immediate L1 slot; committing an empty block and holding the pool — next slot's batch covers it",
                     );
                     // Empty mode keeps this grid height batch-boundary-eligible
@@ -461,7 +456,7 @@ where
                             rollup_id,
                             parent,
                             expected_sync_ts,
-                            None,
+                            l1_head,
                             SyncSlotMode::Empty,
                         )
                         .await
@@ -470,13 +465,13 @@ where
                         header: last_header.clone(),
                     };
                     composer
-                        // Steady: aim the immediate next L1 block, pinned to
+                        // Steady: aim the child of the L1 head, pinned to
                         // expected_sync_ts (re-derivable; == the L1 slot ts on-grid).
                         .prepare_sync_slot(
                             rollup_id,
                             parent,
                             expected_sync_ts,
-                            Some(l1_head + 1),
+                            l1_head,
                             SyncSlotMode::Steady,
                         )
                         .await
@@ -635,7 +630,12 @@ mod tests {
     /// The Sync block of the first slot: height 6, one L1 block after genesis.
     const SYNC_HEIGHT: u64 = 6;
     const SYNC_TS: u64 = GENESIS_TS + 12;
-    const L1_HEAD: u64 = 500;
+    /// The L1 head the trigger was armed from.
+    const L1_HEAD: L1BlockRef = L1BlockRef {
+        number: 500,
+        hash: B256::repeat_byte(0x50),
+        timestamp: GENESIS_TS,
+    };
     /// The trigger instant, `proof_window_open` after the anchor head.
     const TRIGGER_MS: u64 = (GENESIS_TS + 6) * 1_000;
     /// The last instant at which the bundle still makes the L1 slot.
@@ -645,7 +645,7 @@ mod tests {
     struct ComposeCall {
         parent: u64,
         timestamp: u64,
-        target: Option<u64>,
+        l1_parent: L1BlockRef,
         mode: SyncSlotMode,
         /// Engine calls logged before this compose call.
         engine_calls: usize,
@@ -721,13 +721,13 @@ mod tests {
             _rollup_id: u64,
             parent: ParentContext,
             timestamp: u64,
-            target_l1_block: Option<u64>,
+            l1_parent: L1BlockRef,
             mode: SyncSlotMode,
         ) -> Option<SyncSlotBlock> {
             self.calls.lock().unwrap().push(ComposeCall {
                 parent: parent.header.number(),
                 timestamp,
-                target: target_l1_block,
+                l1_parent,
                 mode,
                 engine_calls: self.engine.calls().len(),
             });
@@ -872,7 +872,7 @@ mod tests {
             vec![ComposeCall {
                 parent: 5,
                 timestamp: SYNC_TS,
-                target: Some(L1_HEAD + 1),
+                l1_parent: L1_HEAD,
                 mode: SyncSlotMode::Steady,
                 engine_calls: 5 * 4,
             }]
@@ -903,7 +903,7 @@ mod tests {
             vec![ComposeCall {
                 parent: 5,
                 timestamp: SYNC_TS,
-                target: None,
+                l1_parent: L1_HEAD,
                 mode: SyncSlotMode::Empty,
                 engine_calls: 5 * 4,
             }]

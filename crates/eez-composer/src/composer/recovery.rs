@@ -13,9 +13,7 @@ use reth_storage_api::{BlockReader, StateProviderFactory, TransactionsProvider};
 use tokio::sync::broadcast;
 use tracing::{Level, event};
 
-use super::nonces::{
-    inbound_source_nonces_for_drain, outbound_source_nonces_for_drain, partition_stale,
-};
+use super::nonces::{inbound_source_nonces_for_recovery, partition_stale, source_nonces_in_state};
 use super::{Batcher, Inner};
 use crate::disposition::{BatchDisposition, BatchTx, TxDisposition};
 use crate::ingress::Direction;
@@ -507,7 +505,9 @@ where
         head: B256,
     ) -> Option<HashMap<(Address, Direction), u64>> {
         let mut nonces = match rollup.l2_provider.state_by_block_hash(head) {
-            Ok(state) => outbound_source_nonces_for_drain(state.as_ref(), rollup_id, txs),
+            Ok(state) => {
+                source_nonces_in_state(state.as_ref(), rollup_id, txs, Direction::Outbound)
+            }
             Err(error) => {
                 event!(
                     name: "eez.composer.recovery.l2_head_unreadable",
@@ -521,7 +521,7 @@ where
             }
         };
         nonces.extend(
-            inbound_source_nonces_for_drain(
+            inbound_source_nonces_for_recovery(
                 &self.inner.posting.l1_provider,
                 rollup_id,
                 txs,

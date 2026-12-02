@@ -35,8 +35,12 @@ use crate::rollup::RollupConfig;
 
 const SLOT_TIMESTAMP: u64 = 1001;
 const TIMING: RollupTiming = RollupTiming::new(5000, 1000, 1000, 100);
-/// The L1 block every slot's bundle targets.
-const L1_TARGET: u64 = 42;
+/// The L1 block every slot's bundle extends.
+const L1_PARENT: L1BlockRef = L1BlockRef {
+    number: 41,
+    hash: B256::repeat_byte(0x41),
+    timestamp: SLOT_TIMESTAMP - 5,
+};
 /// One proof time before the slot's proof-start cutoff.
 const START_MS: u64 = SLOT_TIMESTAMP * 1000 - 100 - 2 * 1000;
 
@@ -306,7 +310,7 @@ impl Fixture {
                 .map(|hash| Bytes::copy_from_slice(&hash[..]))
                 .collect(),
             l1_context: eez_protocol::l1_context::LiveSettlementContext {
-                parent_hash: B256::repeat_byte(0x41),
+                parent_hash: L1_PARENT.hash,
                 timestamp: SLOT_TIMESTAMP,
             },
             txs: held
@@ -328,7 +332,7 @@ impl Fixture {
         *self.composer.reply.lock().unwrap() = Some(reply);
     }
 
-    /// A steady slot whose bundle is pinned to [`L1_TARGET`].
+    /// A steady slot on [`L1_PARENT`], its bundle pinned to the child.
     async fn steady_slot(&self) -> Option<SyncSlotBlock> {
         self.batcher
             .prepare_sync_slot(
@@ -337,7 +341,7 @@ impl Fixture {
                     header: self.parent.clone(),
                 },
                 SLOT_TIMESTAMP,
-                Some(L1_TARGET),
+                L1_PARENT,
                 SyncSlotMode::Steady,
             )
             .await
@@ -552,7 +556,7 @@ async fn an_empty_slot_reads_its_committed_range_once() {
                 header: committed.clone(),
             },
             SLOT_TIMESTAMP,
-            Some(L1_TARGET),
+            L1_PARENT,
             SyncSlotMode::Steady,
         )
         .await
