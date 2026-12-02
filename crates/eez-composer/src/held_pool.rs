@@ -19,7 +19,7 @@
 //! dedupe, and in-flight nonce reservations atomic. Held-pool operations
 //! are infrequent (per sync slot, per L1 event) and never hot-path.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Mutex;
 
 use alloy_primitives::{Address, Bytes, TxHash};
@@ -113,8 +113,8 @@ const REFUSED_BLOCKS: u64 = 64;
 struct PoolState {
     /// Queued txs awaiting the next Sync-slot drain, in FIFO order.
     txs: VecDeque<HeldTx>,
-    /// Hashes of the queued txs — O(1) duplicate-submission check.
-    by_hash: HashSet<TxHash>,
+    /// Ordered indexes keep checkpoints byte-stable across restores.
+    by_hash: BTreeSet<TxHash>,
     /// Txs drained into a bundle whose outcome is not yet known
     /// (`hash → (sender, direction, nonce)`). The nonce stays reserved —
     /// still counted by admission, not replaceable — until the bundle
@@ -122,9 +122,9 @@ struct PoolState {
     /// Invariant: every drained tx must eventually be released, re-queued,
     /// or evicted by its caller; a forgotten reservation bricks its nonce
     /// slot (admission forever expects past it).
-    in_flight: HashMap<TxHash, (Address, Direction, u64)>,
+    in_flight: BTreeMap<TxHash, (Address, Direction, u64)>,
     /// Txs a reorg drops, held until this L2 height.
-    refused: HashMap<TxHash, u64>,
+    refused: BTreeMap<TxHash, u64>,
 }
 
 impl PoolState {
@@ -438,6 +438,8 @@ impl HeldPool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
     use alloy_primitives::B256;
     use proptest::prelude::*;
@@ -460,6 +462,22 @@ mod tests {
             sender: Address::repeat_byte(byte),
             nonce: u64::from(byte),
             direction,
+        }
+    }
+
+    #[test]
+    fn checkpoint_bytes_survive_restore_with_all_indexes_populated() {
+        let pool = HeldPool::new();
+        for byte in 1..=32 {
+            insert(&pool, tx(byte), u64::from(byte));
+        }
+        pool.pop_n(16);
+        pool.refuse((33..=64).map(B256::repeat_byte), 100);
+        let checkpoint = pool.checkpoint().unwrap();
+        for _ in 0..10 {
+            let restored = HeldPool::new();
+            restored.restore(&checkpoint).unwrap();
+            assert_eq!(checkpoint, restored.checkpoint().unwrap());
         }
     }
 
