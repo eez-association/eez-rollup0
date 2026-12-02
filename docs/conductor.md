@@ -83,7 +83,11 @@ to another member. Ordinary Reth RPC reads remain available on replicas.
 2. Each production operation captures `(term, member ID)` before starting.
    The block committer first requires engine validation, then commits the complete
    execution payload and header through Raft before canonicalizing the block.
-   The state machine rejects commands belonging to another term or member.
+   A head update also includes any missing parents adopted locally by the Deriver.
+   The state machine checks a contiguous path to the L1-settled L2 base before
+   accepting the head or its delivery. This also covers a produced child racing
+   the controller's publication of a reorg replacement. The state machine rejects
+   commands belonging to another term or member.
 3. Sync composition commits the exact signed L1 bundle, fixed target, recovery
    checkpoint, and proposed Sync payload atomically before starting submission.
    The sender waits for the Sync block to commit before sending its bundle.
@@ -91,11 +95,16 @@ to another member. Ordinary Reth RPC reads remain available on replicas.
    without re-signing or re-proving.
    Completed observer verdicts and removal of their delivery records commit
    together. Work whose proof was still being generated must be retried.
+   Failure anywhere after staging but before delivery authorization pauses
+   production until the committed checkpoint is restored, including failure to
+   resolve an exact target. A fallback block cannot preserve an orphaned batch.
 4. Cross-chain admission commits the checkpoint before returning success.
    The shared operation lock serializes admissions, composition, restoration,
    and observer/finality-audit mutations. Admission validation and finality
-   receipt reads run outside it and recheck authority/snapshot identity before
-   mutation. Bounded Raft checkpoint writes remain serialized. Composition can
+   receipt reads run outside it and recheck leadership or the audited batch's
+   identity before mutation. Unrelated Raft revisions do not invalidate admission;
+   nonce reservations are checked atomically. Bounded checkpoint writes remain
+   serialized. Composition can
    still delay admission while it owns the mutable pool and ledger.
 5. Standbys import committed payloads through the existing block committer.
    They produce no new blocks or signed heads. A health watchdog quarantines a
@@ -168,3 +177,11 @@ integration; their normal gossip/rebroadcast behavior remains. Partial proof job
 are not migrated. All replicas must retain enough L2 state to replay the unsafe
 tail and regenerate witnesses. This is an operational HA layer for trusted
 replicas, not decentralized sequencing.
+
+L1-driven refusal obligations also arise on standbys. Restore preserves those
+local obligations alongside the committed refusals, while replacing queued and
+in-flight ownership with the committed checkpoint.
+
+The Raft log/checkpoint format in this initial implementation is not versioned.
+All voters must run the same build; rolling upgrades from earlier draft formats
+are unsupported.

@@ -1,5 +1,5 @@
 use super::*;
-use state::Head;
+use state::{Branch, Head};
 use std::{
     fs,
     path::Path,
@@ -100,7 +100,7 @@ fn state_fences_terms_and_preserves_replacements() {
     let original = head("a", "parent", 5);
     apply(Change::Head {
         expected: None,
-        head: original.clone(),
+        branch: branch(original.clone()),
         checkpoint: vec![1],
     })
     .unwrap();
@@ -108,7 +108,7 @@ fn state_fences_terms_and_preserves_replacements() {
         id: "bundle".into(),
         data: vec![2],
         checkpoint: vec![3],
-        head: Some(head("b", "parent", 5)),
+        branch: Some(branch(head("b", "parent", 5))),
         expected: Some("a".into()),
     })
     .unwrap();
@@ -149,7 +149,7 @@ fn state_fences_terms_and_preserves_replacements() {
                 session,
                 change: Change::Head {
                     expected: Some("a".into()),
-                    head: head("c", "b", 6),
+                    branch: branch(head("c", "b", 6)),
                     checkpoint: vec![],
                 },
             },
@@ -163,7 +163,7 @@ fn state_fences_terms_and_preserves_replacements() {
                     id: "bundle".into(),
                     data: vec![99],
                     checkpoint: vec![],
-                    head: None,
+                    branch: None,
                     expected: Some("b".into()),
                 },
             },
@@ -189,6 +189,88 @@ fn state_fences_terms_and_preserves_replacements() {
         )
         .unwrap();
     assert_eq!(state.epoch_ms, 10);
+}
+
+fn branch(head: Head) -> Branch {
+    Branch {
+        settled: (head.number - 1, head.parent.clone()),
+        blocks: vec![head],
+    }
+}
+
+#[test]
+fn reorg_child_requires_replacement_parent_in_the_same_atomic_write() {
+    let session = Session { term: 1, node: 1 };
+    let mut state = State::default();
+    state
+        .apply(
+            Command {
+                session,
+                change: Change::Activate {
+                    epoch_ms: 1,
+                    expected_revision: 0,
+                },
+            },
+            1,
+            1,
+        )
+        .unwrap();
+    state
+        .apply(
+            Command {
+                session,
+                change: Change::Head {
+                    expected: None,
+                    branch: branch(head("old", "safe", 5)),
+                    checkpoint: vec![1],
+                },
+            },
+            1,
+            1,
+        )
+        .unwrap();
+    let before = serde_json::to_value(&state).unwrap();
+    for delivery in [false, true] {
+        for complete in [false, true] {
+            let mut proposed = state.clone();
+            let mut blocks = vec![head("child", "replacement", 6)];
+            if complete {
+                blocks.insert(0, head("replacement", "safe", 5));
+            }
+            let branch = Branch {
+                settled: (4, "safe".into()),
+                blocks,
+            };
+            let change = if delivery {
+                Change::Delivery {
+                    expected: Some("old".into()),
+                    branch: Some(branch),
+                    checkpoint: vec![2],
+                    id: "bundle".into(),
+                    data: vec![3],
+                }
+            } else {
+                Change::Head {
+                    expected: Some("old".into()),
+                    branch,
+                    checkpoint: vec![2],
+                }
+            };
+            let result = proposed.apply(Command { session, change }, 1, 1);
+            if complete {
+                result.unwrap();
+                assert_eq!(proposed.head.as_ref().unwrap().hash, "child");
+                assert_eq!(
+                    proposed.blocks["child"].parent,
+                    proposed.blocks["replacement"].hash
+                );
+                assert_eq!(proposed.checkpoint, vec![2]);
+            } else {
+                assert!(result.unwrap_err().contains("ancestry unavailable"));
+                assert_eq!(serde_json::to_value(proposed).unwrap(), before);
+            }
+        }
+    }
 }
 
 fn head(hash: &str, parent: &str, number: u64) -> Head {
@@ -648,7 +730,7 @@ async fn process_failover() {
                 id: "signed-bundle".into(),
                 data: vec![10, 20],
                 checkpoint: vec![30, 40],
-                head: Some(head("h5", "h4", 5)),
+                branch: Some(branch(head("h5", "h4", 5))),
                 expected: None,
             },
         )
@@ -714,7 +796,13 @@ async fn process_failover() {
             next,
             Change::Head {
                 expected: Some("h5".into()),
-                head: head("replacement", "h3", 4),
+                branch: Branch {
+                    settled: (3, "h3".into()),
+                    blocks: vec![
+                        head("replacement", "h3", 4),
+                        head("child", "replacement", 5),
+                    ],
+                },
                 checkpoint: vec![50],
             },
         )
@@ -726,7 +814,7 @@ async fn process_failover() {
             if cluster
                 .status(first)
                 .await
-                .is_some_and(|s| s["state"]["head"]["hash"] == "replacement")
+                .is_some_and(|s| s["state"]["head"]["hash"] == "child")
             {
                 break;
             }
@@ -735,8 +823,19 @@ async fn process_failover() {
     })
     .await
     .unwrap();
+    // The controller never published the replacement separately. Crash the
+    // producer immediately after its child and verify both survive takeover.
+    cluster.stop(next);
+    let next = cluster.leader(Some(next)).await;
+    let recovered = cluster.status(next).await.unwrap();
+    assert_eq!(recovered["state"]["head"]["hash"], "child");
+    assert_eq!(
+        recovered["state"]["blocks"]["child"]["parent"],
+        "replacement"
+    );
+    assert_eq!(recovered["state"]["blocks"]["replacement"]["parent"], "h3");
     for i in 0..3 {
-        if i != next {
+        if i != next && cluster.children[i].is_some() {
             cluster.stop(i);
         }
     }

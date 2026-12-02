@@ -15,6 +15,15 @@ pub struct Head {
     pub header: Vec<u8>,
 }
 
+/// An unsafe branch rooted in an L1-settled L2 block. `blocks` supplies any
+/// ancestors absent from the journal and ends with the proposed head. A local
+/// Deriver replacement and its first produced child must commit atomically.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Branch {
+    pub settled: (u64, String),
+    pub blocks: Vec<Head>,
+}
+
 /// A fence captured before starting work. Never refreshed midway through a job.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Session {
@@ -48,7 +57,7 @@ pub enum Change {
     /// replacing the new head. Reconciliation may move height backwards.
     Head {
         expected: Option<String>,
-        head: Head,
+        branch: Branch,
         checkpoint: Vec<u8>,
     },
     Checkpoint {
@@ -60,7 +69,7 @@ pub enum Change {
         id: String,
         data: Vec<u8>,
         checkpoint: Vec<u8>,
-        head: Option<Head>,
+        branch: Option<Branch>,
         expected: Option<String>,
     },
     RetireDelivery {
@@ -141,14 +150,13 @@ impl State {
             match command.change {
                 Change::Head {
                     expected,
-                    head,
+                    branch,
                     checkpoint,
                 } => {
                     if self.head.as_ref().map(|h| &h.hash) != expected.as_ref() {
                         return Err("committed head changed".into());
                     }
-                    self.blocks.insert(head.hash.clone(), head.clone());
-                    self.head = Some(head);
+                    self.adopt_branch(branch)?;
                     self.checkpoint = checkpoint;
                 }
                 Change::Checkpoint { data } => self.checkpoint = data,
@@ -156,7 +164,7 @@ impl State {
                     id,
                     data,
                     checkpoint,
-                    head,
+                    branch,
                     expected,
                 } => {
                     if self.head.as_ref().map(|h| &h.hash) != expected.as_ref() {
@@ -167,9 +175,8 @@ impl State {
                     {
                         return Err("delivery identity reused with different bytes".into());
                     }
-                    if let Some(head) = head {
-                        self.blocks.insert(head.hash.clone(), head.clone());
-                        self.head = Some(head);
+                    if let Some(branch) = branch {
+                        self.adopt_branch(branch)?;
                     }
                     self.deliveries.insert(id, data);
                     self.checkpoint = checkpoint;
@@ -189,6 +196,46 @@ impl State {
             }
         }
         self.revision = revision;
+        Ok(())
+    }
+
+    fn adopt_branch(&mut self, branch: Branch) -> Result<(), String> {
+        let head = branch.blocks.last().ok_or("empty branch")?.clone();
+        for block in branch.blocks {
+            if let Some(existing) = self.blocks.get(&block.hash)
+                && existing != &block
+            {
+                // The settlement anchor may advance without changing a block.
+                if existing.parent != block.parent
+                    || existing.number != block.number
+                    || existing.payload != block.payload
+                    || existing.header != block.header
+                {
+                    return Err("block identity reused with different contents".into());
+                }
+            }
+            self.blocks.insert(block.hash.clone(), block);
+        }
+        let (settled_number, settled_hash) = branch.settled;
+        let mut cursor = &head;
+        while cursor.number > settled_number {
+            if cursor.number == settled_number + 1 && cursor.parent == settled_hash {
+                self.head = Some(head);
+                return Ok(());
+            }
+            let parent = self
+                .blocks
+                .get(&cursor.parent)
+                .ok_or("committed ancestry unavailable")?;
+            if parent.number.checked_add(1) != Some(cursor.number) {
+                return Err("non-contiguous committed ancestry".into());
+            }
+            cursor = parent;
+        }
+        if cursor.number != settled_number || cursor.hash != settled_hash {
+            return Err("branch does not descend from its settled base".into());
+        }
+        self.head = Some(head);
         Ok(())
     }
 }

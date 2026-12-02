@@ -10,7 +10,7 @@ use alloy_rpc_types_engine::ExecutionData;
 use eez_composer::{Batcher, recovery::RecoveryState};
 use eez_conductor::{
     Conductor,
-    state::{Change, Head, Session},
+    state::{Branch, Change, Head, Session},
 };
 use eez_driver::{
     BlockCommitterHandle, DriverError, DriverResult, block_committer::PayloadJournal,
@@ -21,7 +21,61 @@ use eyre::{Result, bail, eyre};
 use reth_primitives_traits::SealedHeader;
 use reth_storage_api::BlockReader;
 
-pub(crate) struct Journal(pub Conductor, pub Arc<L1CanonicalHead>);
+pub(crate) struct Journal<P>(pub Conductor, pub Arc<L1CanonicalHead>, pub P);
+
+impl<P> Journal<P>
+where
+    P: BlockReader<Block = eez_primitives::Block, Header = Header>,
+{
+    /// Called with the operations and reconciliation locks held. L1 derivation
+    /// can adopt blocks without Raft authority, including on standbys. Gather
+    /// any such parents in the same write as the next produced head/delivery.
+    fn branch(&self, payload: &ExecutionData, header: &SealedHeader<Header>) -> Result<Branch> {
+        let safe = self
+            .2
+            .sealed_header(self.1.cursor())?
+            .ok_or_else(|| eyre!("L1-settled local header unavailable"))?;
+        let state = self.0.state();
+        let mut cursor = encode(payload, header, &self.1)?;
+        let mut blocks = vec![cursor.clone()];
+        while cursor.number > safe.number {
+            if cursor.number == safe.number + 1 {
+                if cursor.parent != safe.hash().to_string() {
+                    bail!("proposed branch does not descend from L1");
+                }
+                break;
+            }
+            let parent = if let Some(parent) = state.blocks.get(&cursor.parent) {
+                parent.clone()
+            } else {
+                let hash: B256 = cursor.parent.parse()?;
+                let block = self
+                    .2
+                    .block_by_hash(hash)?
+                    .ok_or_else(|| eyre!("local parent block unavailable"))?;
+                let payload = ExecutionData::from_block_unchecked(hash, &block);
+                let header = SealedHeader::seal_slow(block.header);
+                let parent = encode(&payload, &header, &self.1)?;
+                blocks.push(parent.clone());
+                parent
+            };
+            if parent.number.checked_add(1) != Some(cursor.number) || parent.hash != cursor.parent {
+                bail!("non-contiguous local ancestry");
+            }
+            cursor = parent;
+        }
+        if cursor.number < safe.number
+            || (cursor.number == safe.number && cursor.hash != safe.hash().to_string())
+        {
+            bail!("proposed branch is behind L1");
+        }
+        blocks.reverse();
+        Ok(Branch {
+            settled: (safe.number, safe.hash().to_string()),
+            blocks,
+        })
+    }
+}
 
 fn coordination(error: impl std::fmt::Display) -> DriverError {
     DriverError::Coordination(error.to_string())
@@ -58,7 +112,10 @@ fn decode(head: &Head) -> Result<(ExecutionData, SealedHeader<Header>)> {
 }
 
 #[async_trait::async_trait]
-impl PayloadJournal<EezEngineTypes> for Journal {
+impl<P> PayloadJournal<EezEngineTypes> for Journal<P>
+where
+    P: BlockReader<Block = eez_primitives::Block, Header = Header> + Send + Sync + 'static,
+{
     fn conductor(&self) -> &Conductor {
         &self.0
     }
@@ -80,7 +137,7 @@ impl PayloadJournal<EezEngineTypes> for Journal {
                     session,
                     Change::Head {
                         expected: previous,
-                        head: encode(payload, header, &self.1)?,
+                        branch: self.branch(payload, header)?,
                         checkpoint: self.0.checkpoint_data()?,
                     },
                 )
@@ -104,8 +161,8 @@ impl PayloadJournal<EezEngineTypes> for Journal {
         data: Vec<u8>,
         block: Option<(&ExecutionData, &SealedHeader<Header>)>,
     ) -> DriverResult<()> {
-        let head = block
-            .map(|(payload, header)| encode(payload, header, &self.1))
+        let branch = block
+            .map(|(payload, header)| self.branch(payload, header))
             .transpose()
             .map_err(coordination)?;
         self.0
@@ -115,7 +172,7 @@ impl PayloadJournal<EezEngineTypes> for Journal {
                     id,
                     data,
                     checkpoint: self.0.checkpoint_data().map_err(coordination)?,
-                    head,
+                    branch,
                     expected: self.0.state().head.map(|h| h.hash),
                 },
             )
@@ -208,7 +265,7 @@ async fn commit_local_head<P>(
     l1_head: &Arc<L1CanonicalHead>,
 ) -> Result<()>
 where
-    P: BlockReader<Block = eez_primitives::Block, Header = Header>,
+    P: BlockReader<Block = eez_primitives::Block, Header = Header> + Clone + Send + Sync + 'static,
 {
     let header = committer.last_header();
     if conductor
@@ -222,7 +279,7 @@ where
         .block_by_hash(header.hash())?
         .ok_or_else(|| eyre!("local head block unavailable"))?;
     let payload = ExecutionData::from_block_unchecked(header.hash(), &block);
-    Journal(conductor.clone(), l1_head.clone())
+    Journal(conductor.clone(), l1_head.clone(), provider.clone())
         .commit(session, &payload, &header)
         .await?;
     Ok(())
@@ -316,4 +373,57 @@ where
         committer.reorg_to(header).await?;
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reth_provider::test_utils::MockEthProvider;
+
+    #[tokio::test]
+    async fn first_child_journals_unpublished_deriver_ancestors() {
+        let dir = tempfile::tempdir().unwrap();
+        let conductor = Conductor::start(serde_json::from_value(serde_json::json!({
+            "id": 1, "cluster": "deriver-ancestry", "listen": "127.0.0.1:0",
+            "peers": {"1": "http://127.0.0.1:1", "2": "http://127.0.0.1:2", "3": "http://127.0.0.1:3"},
+            "storage": dir.path().join("raft.db"), "token": "trusted-test-cluster-secret-token"
+        })).unwrap()).await.unwrap();
+        let provider = MockEthProvider::<eez_primitives::EezPrimitives>::new();
+        let safe = SealedHeader::seal_slow(Header::default());
+        provider.add_header(safe.hash(), safe.header().clone());
+        let replacement = eez_primitives::Block {
+            header: Header {
+                number: 1,
+                parent_hash: safe.hash(),
+                ..Default::default()
+            },
+            body: Default::default(),
+        };
+        let replacement_header = SealedHeader::seal_slow(replacement.header.clone());
+        provider.add_block(replacement_header.hash(), replacement);
+        let child = eez_primitives::Block {
+            header: Header {
+                number: 2,
+                parent_hash: replacement_header.hash(),
+                ..Default::default()
+            },
+            body: Default::default(),
+        };
+        let header = SealedHeader::seal_slow(child.header.clone());
+        let payload = ExecutionData::from_block_unchecked(header.hash(), &child);
+        // Deliberately skip the controller's local-head publication: the next
+        // production/delivery write must supply R even when Raft has never seen it.
+        let journal = Journal(
+            conductor.clone(),
+            Arc::new(L1CanonicalHead::default()),
+            provider,
+        );
+        let branch = journal.branch(&payload, &header).unwrap();
+        assert_eq!(branch.settled, (0, safe.hash().to_string()));
+        assert_eq!(branch.blocks.len(), 2);
+        assert_eq!(branch.blocks[0].hash, replacement_header.hash().to_string());
+        assert_eq!(branch.blocks[1].parent, branch.blocks[0].hash);
+        assert_eq!(decode(&branch.blocks[0]).unwrap().1, replacement_header);
+        conductor.shutdown().await.unwrap();
+    }
 }

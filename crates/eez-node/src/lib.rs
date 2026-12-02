@@ -435,6 +435,7 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
         block_committer.install_journal(Arc::new(conductor::Journal(
             conductor.clone(),
             sequencer_side.l1_head.clone(),
+            shared.provider.clone(),
         )))?;
         conductor_slot
             .as_ref()

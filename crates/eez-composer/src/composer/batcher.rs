@@ -1031,7 +1031,11 @@ where
             let authority = if let Some(journal) = &journal {
                 let conductor = journal.conductor();
                 let session = conductor.session().await.map_err(|e| e.to_string())?;
+                let _reconcile = self.inner.committer.begin_reconcile().await;
                 if let Some(block) = block {
+                    if block.header.parent_hash != self.inner.committer.last_header().hash() {
+                        return Err("Sync parent changed before delivery authorization".into());
+                    }
                     self.inner
                         .committer
                         .validate_payload(block.payload.clone())

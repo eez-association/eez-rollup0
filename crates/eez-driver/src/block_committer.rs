@@ -1142,7 +1142,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_or_unvalidated_payloads_never_enter_the_journal() {
-        use eez_conductor::state::{Change, Head};
+        use eez_conductor::state::{Branch, Change, Head};
         use std::sync::{
             Mutex,
             atomic::{AtomicBool, Ordering},
@@ -1173,13 +1173,16 @@ mod tests {
                         session,
                         Change::Head {
                             expected: self.conductor.state().head.map(|h| h.hash),
-                            head: Head {
-                                hash: header.hash().to_string(),
-                                parent: header.parent_hash.to_string(),
-                                number: header.number,
-                                anchor: None,
-                                payload: serde_json::to_vec(payload).unwrap(),
-                                header: serde_json::to_vec(header.header()).unwrap(),
+                            branch: Branch {
+                                settled: (header.number - 1, header.parent_hash.to_string()),
+                                blocks: vec![Head {
+                                    hash: header.hash().to_string(),
+                                    parent: header.parent_hash.to_string(),
+                                    number: header.number,
+                                    anchor: None,
+                                    payload: serde_json::to_vec(payload).unwrap(),
+                                    header: serde_json::to_vec(header.header()).unwrap(),
+                                }],
                             },
                             checkpoint: vec![],
                         },
