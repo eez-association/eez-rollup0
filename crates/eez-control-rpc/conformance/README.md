@@ -131,3 +131,6 @@ The recorded devnet windows in
 fill part of that gap. They are proven end to end through `RemoteProver`, so they
 cover blocks with transactions, multi-window sessions, prevalidation, rewinds,
 positive blob settlement and tampered-input refusal against the live signatures.
+They include Sync blocks with inbound, outbound and mixed cross-chain effects,
+deposits and withdrawals, partial consumption, live posting contexts and a
+two-attester quorum.
