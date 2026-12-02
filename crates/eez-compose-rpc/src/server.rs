@@ -1,0 +1,401 @@
+//! The sequencer's side of `compose.v1`.
+
+use std::{
+    net::SocketAddr,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
+
+use alloy_primitives::{Address, B256};
+use eez_control_rpc::compose::v1::{
+    Answer, Frame, SubmitReply, SubscribeRequest, Welcome,
+    compose_server::{Compose, ComposeServer as ComposeService},
+    frame,
+};
+use eez_seq_sig::Envelope;
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, oneshot, watch},
+};
+use tokio_stream::{Stream, wrappers::ReceiverStream};
+use tonic::{Request, Response, Status, transport::server::TcpIncoming};
+use tracing::{Level, event};
+
+use crate::config::describe;
+use crate::secret::Secret;
+use crate::selection::TicketOut;
+use crate::{
+    COMPOSE_VERSION, ComposeConfig, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, MAX_MESSAGE_BYTES,
+    RemoteComposers,
+};
+
+/// Frames queued for one subscriber.
+pub(crate) const SUBSCRIBER_QUEUE: usize = 64;
+
+/// How long a writer waits for room in its subscriber's queue before it ends
+/// the subscription.
+const SEND_WAIT: Duration = Duration::from_secs(5);
+
+type Frames = mpsc::Sender<Result<Frame, Status>>;
+
+/// Serves `compose.v1`. A subscriber whose config matches gets a welcome, the
+/// current signed head and then the newest head each time its writer finds
+/// a newer one, and its session's tickets, each subscription from its own
+/// writer task and queue. `heads` keeps only the newest head, so a head
+/// replaced while the writer waits to send is never sent.
+#[derive(Debug, Clone)]
+pub struct ComposeServer {
+    config: ComposeConfig,
+    sequencer: Address,
+    heads: watch::Receiver<Option<Envelope>>,
+    composers: RemoteComposers,
+}
+
+impl ComposeServer {
+    /// A server for the heads `sequencer` signs into `heads`.
+    pub fn new(
+        config: ComposeConfig,
+        sequencer: Address,
+        heads: watch::Receiver<Option<Envelope>>,
+        composers: RemoteComposers,
+    ) -> Self {
+        Self {
+            config,
+            sequencer,
+            heads,
+            composers,
+        }
+    }
+
+    /// Serves on `listener` until the listener fails.
+    ///
+    /// # Errors
+    ///
+    /// The transport fails to accept connections.
+    pub async fn serve(self, listener: TcpListener) -> Result<(), tonic::transport::Error> {
+        let service = ComposeService::new(self)
+            .max_decoding_message_size(MAX_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_MESSAGE_BYTES);
+        let router = tonic::transport::Server::builder()
+            .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
+            .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
+            .add_service(service);
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        router.serve_with_incoming(incoming).await
+    }
+
+    fn welcome(&self) -> Frame {
+        Frame {
+            rollup_id: Some(self.config.rollup_id),
+            kind: Some(frame::Kind::Welcome(Welcome {
+                version: Some(COMPOSE_VERSION),
+                sequencer: self.sequencer.to_vec(),
+                instance: self.composers.instance().to_vec(),
+            })),
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl Compose for ComposeServer {
+    type SubscribeStream = FrameStream;
+
+    async fn subscribe(
+        &self,
+        request: Request<SubscribeRequest>,
+    ) -> Result<Response<Self::SubscribeStream>, Status> {
+        let remote = request.remote_addr();
+        let refuse = |status: Status| {
+            event!(
+                name: "eez.sequencer.composer.refused",
+                Level::WARN,
+                event_name = "eez.sequencer.composer.refused",
+                remote = ?remote,
+                code = ?status.code(),
+                reason = status.message(),
+                "refused a composer's subscription: {{reason}}",
+            );
+            status
+        };
+        let (version, composer) = ComposeConfig::from_request(request.get_ref())
+            .map_err(|e| refuse(Status::invalid_argument(e.to_string())))?;
+        let instance = Secret::from_wire(&request.get_ref().secret, "secret")
+            .map_err(|e| refuse(Status::invalid_argument(e.to_string())))?
+            .instance();
+        let mismatches = self.config.mismatches(version, &composer);
+        if !mismatches.is_empty() {
+            return Err(refuse(Status::failed_precondition(describe(&mismatches))));
+        }
+        let subscribed = self
+            .composers
+            .subscribe(instance, &request.get_ref().name)
+            .map_err(refuse)?;
+        let name = subscribed.name.clone();
+        let (frames, queue) = mpsc::channel(SUBSCRIBER_QUEUE);
+        event!(
+            name: "eez.sequencer.composer.connected",
+            Level::INFO,
+            event_name = "eez.sequencer.composer.connected",
+            remote = ?remote,
+            %instance,
+            name,
+            "composer {{name}} subscribed to the signed heads",
+        );
+        let subscription = subscribed.id;
+        let writer = Writer {
+            frames,
+            heads: self.heads.clone(),
+            tickets: subscribed.tickets,
+            composers: self.composers.clone(),
+            subscription,
+            rollup_id: self.config.rollup_id,
+            remote,
+            last_head: None,
+            waiting: None,
+        };
+        let composers = self.composers.clone();
+        let welcome = self.welcome();
+        tokio::spawn(async move {
+            writer.run(welcome).await;
+            composers.unsubscribe(subscription);
+        });
+        Ok(Response::new(FrameStream {
+            frames: ReceiverStream::new(queue),
+            ended: Some(subscribed.ended),
+            done: false,
+        }))
+    }
+
+    async fn submit(&self, request: Request<Answer>) -> Result<Response<SubmitReply>, Status> {
+        let reply = self.composers.answer(request.into_inner()).await?;
+        Ok(Response::new(reply))
+    }
+}
+
+/// A subscription's frames. Once the subscription is ended it sends only the
+/// reason, as ABORTED, and ends, dropping what is queued.
+pub struct FrameStream {
+    frames: ReceiverStream<Result<Frame, Status>>,
+    /// Fires with the reason when the subscription is ended; `None` once it
+    /// can no longer fire.
+    ended: Option<oneshot::Receiver<String>>,
+    /// The end was sent.
+    done: bool,
+}
+
+impl std::fmt::Debug for FrameStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FrameStream")
+            .field("done", &self.done)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Stream for FrameStream {
+    type Item = Result<Frame, Status>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.done {
+            return Poll::Ready(None);
+        }
+        if let Some(ended) = this.ended.as_mut() {
+            match Pin::new(ended).poll(cx) {
+                Poll::Ready(Ok(reason)) => {
+                    this.done = true;
+                    return Poll::Ready(Some(Err(Status::aborted(reason))));
+                }
+                // Unsubscribed without being ended: what is queued still goes out.
+                Poll::Ready(Err(_)) => this.ended = None,
+                Poll::Pending => {}
+            }
+        }
+        Pin::new(&mut this.frames).poll_next(cx)
+    }
+}
+
+/// One subscription's writer: the welcome, then each signed head and each
+/// ticket after the head of its parent; a ticket whose parent's head has not
+/// gone out by its deadline is dropped, logged. A queue full for [`SEND_WAIT`]
+/// ends it.
+struct Writer {
+    frames: Frames,
+    heads: watch::Receiver<Option<Envelope>>,
+    tickets: mpsc::Receiver<TicketOut>,
+    composers: RemoteComposers,
+    subscription: u64,
+    rollup_id: u64,
+    remote: Option<SocketAddr>,
+    /// The block of the last head sent.
+    last_head: Option<B256>,
+    /// A ticket whose parent's head has not been sent yet.
+    waiting: Option<TicketOut>,
+}
+
+impl Writer {
+    async fn run(mut self, welcome: Frame) {
+        if !self.send(welcome).await {
+            return;
+        }
+        let mut head_changed = true;
+        loop {
+            if head_changed && !self.send_head().await {
+                return;
+            }
+            if let Some(out) = self
+                .waiting
+                .take_if(|out| Some(out.ticket.parent.hash) == self.last_head)
+            {
+                if out.deadline <= tokio::time::Instant::now() {
+                    self.withheld(&out);
+                } else if !self.send_ticket(out).await {
+                    return;
+                }
+            }
+            head_changed = false;
+            let withhold_at = self.waiting.as_ref().map(|out| out.deadline);
+            tokio::select! {
+                changed = self.heads.changed() => {
+                    if changed.is_err() {
+                        event!(
+                            name: "eez.sequencer.composer.heads_closed",
+                            Level::WARN,
+                            event_name = "eez.sequencer.composer.heads_closed",
+                            remote = ?self.remote,
+                            "head store dropped; ending the subscription",
+                        );
+                        return;
+                    }
+                    head_changed = true;
+                },
+                Some(out) = self.tickets.recv() => {
+                    if let Some(older) = self.waiting.replace(out) {
+                        self.withheld(&older);
+                    }
+                }
+                () = tokio::time::sleep_until(withhold_at.unwrap_or_else(tokio::time::Instant::now)),
+                    if withhold_at.is_some() =>
+                {
+                    if let Some(out) = self.waiting.take() {
+                        self.withheld(&out);
+                    }
+                }
+                () = self.frames.closed() => {
+                    self.disconnected();
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Sends the current head; false once the subscription is over.
+    async fn send_head(&mut self) -> bool {
+        let Some(envelope) = self.heads.borrow_and_update().clone() else {
+            return true;
+        };
+        match eez_p2p::encode(&envelope) {
+            Ok(bytes) => {
+                let frame = Frame {
+                    rollup_id: Some(self.rollup_id),
+                    kind: Some(frame::Kind::Head(bytes)),
+                };
+                if !self.send(frame).await {
+                    return false;
+                }
+                self.last_head = Some(envelope.head.block_hash);
+            }
+            Err(error) => event!(
+                name: "eez.sequencer.composer.head_skipped",
+                Level::WARN,
+                event_name = "eez.sequencer.composer.head_skipped",
+                remote = ?self.remote,
+                number = envelope.head.number,
+                %error,
+                "signed head {{number}} not sent: {{error}}",
+            ),
+        }
+        true
+    }
+
+    /// Sends `out`'s ticket, with the time left to its deadline; false once
+    /// the subscription is over.
+    async fn send_ticket(&self, out: TicketOut) -> bool {
+        let time_left = out
+            .deadline
+            .saturating_duration_since(tokio::time::Instant::now());
+        let frame = Frame {
+            rollup_id: Some(self.rollup_id),
+            kind: Some(frame::Kind::Ticket(out.ticket.to_wire(time_left))),
+        };
+        self.send(frame).await
+    }
+
+    /// Logs `out`'s ticket, which this writer drops unsent: the head of its
+    /// parent had not gone out by its deadline, or a newer ticket came first.
+    /// Its composer may be put behind for it all the same. A ticket replaced
+    /// before its deadline after it closed puts no composer behind and is not
+    /// logged; one that reaches its deadline here is logged either way.
+    fn withheld(&self, out: &TicketOut) {
+        let ticket = &out.ticket;
+        if tokio::time::Instant::now() < out.deadline && !self.composers.is_open(ticket.id) {
+            return;
+        }
+        event!(
+            name: "eez.sequencer.composer.ticket_withheld",
+            Level::WARN,
+            event_name = "eez.sequencer.composer.ticket_withheld",
+            remote = ?self.remote,
+            ticket = ticket.id,
+            kind = %ticket.kind,
+            parent.number = ticket.parent.number,
+            parent.hash = %ticket.parent.hash,
+            last_head = ?self.last_head,
+            "did not send ticket {{ticket}}: the head of its parent {{parent.number}} had not gone out by its deadline, or before the next ticket; the last head sent is {{last_head}}",
+        );
+    }
+
+    /// Queues `frame` for the subscriber once there is room, waiting at most
+    /// [`SEND_WAIT`]; false once the subscription is over.
+    async fn send(&self, frame: Frame) -> bool {
+        match tokio::time::timeout(SEND_WAIT, self.frames.send(Ok(frame))).await {
+            Ok(Ok(())) => true,
+            Ok(Err(_)) => {
+                self.disconnected();
+                false
+            }
+            Err(_) => {
+                event!(
+                    name: "eez.sequencer.composer.dropped_slow",
+                    Level::WARN,
+                    event_name = "eez.sequencer.composer.dropped_slow",
+                    remote = ?self.remote,
+                    queue = SUBSCRIBER_QUEUE,
+                    wait_ms = SEND_WAIT.as_millis() as u64,
+                    "composer's queue stayed full for {{wait_ms}} ms; ending its subscription",
+                );
+                self.composers.end_subscription(
+                    self.subscription,
+                    format!(
+                        "this subscription's queue of {SUBSCRIBER_QUEUE} frames stayed full for {} ms; subscribe again",
+                        SEND_WAIT.as_millis()
+                    ),
+                );
+                false
+            }
+        }
+    }
+
+    /// Logs a subscription the subscriber closed.
+    fn disconnected(&self) {
+        if self.composers.is_current(self.subscription) {
+            event!(
+                name: "eez.sequencer.composer.disconnected",
+                Level::WARN,
+                event_name = "eez.sequencer.composer.disconnected",
+                remote = ?self.remote,
+                "composer closed its subscription",
+            );
+        }
+    }
+}
