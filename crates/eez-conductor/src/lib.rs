@@ -15,10 +15,7 @@ use std::{
     collections::BTreeMap,
     net::SocketAddr,
     path::PathBuf,
-    sync::{
-        Arc, OnceLock, RwLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, OnceLock, RwLock},
     time::Duration,
 };
 use tokio::sync::{Mutex, watch};
@@ -118,7 +115,7 @@ pub struct Conductor {
     store: storage::Store,
     config: Arc<Config>,
     ready: Arc<RwLock<Option<Session>>>,
-    quarantined: Arc<AtomicBool>,
+    quarantined: Arc<RwLock<Option<tokio::time::Instant>>>,
     pub operations: Arc<Mutex<()>>,
     progress: Arc<Mutex<tokio::time::Instant>>,
     shutdown: watch::Sender<bool>,
@@ -174,7 +171,7 @@ impl Conductor {
             store,
             config: Arc::new(config),
             ready: Arc::new(RwLock::new(None)),
-            quarantined: Arc::new(AtomicBool::new(false)),
+            quarantined: Arc::new(RwLock::new(None)),
             operations: Arc::new(Mutex::new(())),
             progress: Arc::new(Mutex::new(tokio::time::Instant::now())),
             shutdown: watch::channel(false).0,
@@ -239,18 +236,39 @@ impl Conductor {
         *self.ready.write().unwrap() = None;
     }
 
-    /// Keep voting and replicating, but relinquish production until restart.
+    /// Keep voting and replicating, but relinquish production until recovery.
     /// Suppressing heartbeats lets the remaining voters elect a successor;
     /// disabling campaigns prevents this unhealthy process winning again.
     pub fn quarantine(&self) {
-        self.quarantined.store(true, Ordering::Relaxed);
+        self.quarantined
+            .write()
+            .unwrap()
+            .get_or_insert_with(tokio::time::Instant::now);
         self.pause();
         self.raft.runtime_config().elect(false);
         self.raft.runtime_config().heartbeat(false);
     }
 
     pub fn is_quarantined(&self) -> bool {
-        self.quarantined.load(Ordering::Relaxed)
+        self.quarantined.read().unwrap().is_some()
+    }
+
+    /// Called under the operations lock after successful application/L1
+    /// reconciliation. A cooldown gives other members a chance to lead. This
+    /// restores election eligibility only; promotion still requires activation.
+    pub async fn resume_campaigning(&self, restored_revision: u64) -> bool {
+        if self.state().revision != restored_revision {
+            return false;
+        }
+        self.progress().await;
+        let mut quarantined = self.quarantined.write().unwrap();
+        if !quarantined.is_some_and(|since| since.elapsed() >= self.health_timeout()) {
+            return false;
+        }
+        *quarantined = None;
+        self.raft.runtime_config().heartbeat(true);
+        self.raft.runtime_config().elect(true);
+        true
     }
     pub fn is_ready(&self) -> bool {
         self.candidate()

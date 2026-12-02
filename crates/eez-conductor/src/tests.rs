@@ -158,6 +158,7 @@ struct Request {
     change: Option<Change>,
     snapshot: bool,
     quarantine: bool,
+    resume_campaigning: Option<u64>,
 }
 
 /// Child process used by the integration test; no test-only HTTP commands are
@@ -183,6 +184,11 @@ async fn worker() {
             let result: Result<()> = async {
                 if request.quarantine {
                     conductor.quarantine();
+                }
+                if let Some(revision) = request.resume_campaigning
+                    && !conductor.resume_campaigning(revision).await
+                {
+                    bail!("recovery cooldown or revision check failed");
                 }
                 if request.snapshot {
                     let last = conductor
@@ -443,6 +449,78 @@ async fn quarantined_leader_yields_with_next_member_down() {
     assert_eq!(cluster.leader(Some(leader)).await, survivor);
     cluster
         .write(survivor, Change::Checkpoint { data: vec![43] })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn all_quarantined_members_recover_without_restart() {
+    let cluster = Cluster::new();
+    let leader = cluster.leader(None).await;
+    cluster
+        .write(leader, Change::Checkpoint { data: vec![7] })
+        .await
+        .unwrap();
+    for i in 0..3 {
+        cluster
+            .request(
+                i,
+                Request {
+                    quarantine: true,
+                    ..Request::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let revision = cluster.status(leader).await.unwrap()["state"]["revision"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        cluster
+            .request(
+                leader,
+                Request {
+                    resume_campaigning: Some(revision),
+                    ..Request::default()
+                }
+            )
+            .await
+            .is_err()
+    );
+    tokio::time::sleep(Duration::from_millis(5100)).await;
+    for i in 0..3 {
+        let status = cluster.status(i).await.unwrap();
+        assert_eq!(status["quarantined"], true);
+        assert_eq!(status["ready"], false);
+    }
+    // Elapsed time alone and a stale reconciliation snapshot cannot restore
+    // eligibility. The application must explicitly report successful recovery.
+    assert!(
+        cluster
+            .request(
+                leader,
+                Request {
+                    resume_campaigning: Some(u64::MAX),
+                    ..Request::default()
+                }
+            )
+            .await
+            .is_err()
+    );
+    cluster
+        .request(
+            leader,
+            Request {
+                resume_campaigning: Some(revision),
+                ..Request::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cluster.leader(None).await, leader);
+    cluster
+        .write(leader, Change::Checkpoint { data: vec![8] })
         .await
         .unwrap();
 }

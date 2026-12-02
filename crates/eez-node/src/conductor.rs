@@ -151,7 +151,7 @@ pub(crate) async fn run<P>(
             conductor.quarantine();
             tracing::warn!(
                 ?candidate,
-                "sequencer stalled or unable to reconcile; quarantined from leadership until restart"
+                "sequencer stalled or unable to reconcile; quarantined pending recovery"
             );
         }
         let candidate = conductor.candidate();
@@ -177,6 +177,9 @@ pub(crate) async fn run<P>(
             if let Some(session) = candidate { conductor.confirm(session).await?; }
             let expected_revision = conductor.state().revision;
             let superseded = restore(&conductor, &committer, &provider, &recovery, &l1_head, &reader).await?;
+            if conductor.is_quarantined() && conductor.resume_campaigning(expected_revision).await {
+                tracing::info!("application reconciled; sequencer eligible for leadership again");
+            }
             if let Some(session) = candidate {
                 conductor.activate(session, u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?, expected_revision).await?;
                 if superseded || conductor.state().head.is_none() {

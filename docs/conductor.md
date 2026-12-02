@@ -96,7 +96,10 @@ to another member. Ordinary Reth RPC reads remain available on replicas.
    They produce no new blocks or signed heads. A health watchdog quarantines a
    stalled producer, disabling its elections and leader heartbeats so the other
    voters can elect a replacement. It keeps voting and importing committed state,
-   but cannot accept leadership, including explicit transfers, until restarted.
+   but cannot accept leadership, including explicit transfers, while quarantined.
+   Successful application/L1 reconciliation after a health-timeout cooldown
+   restores election eligibility. Production still requires term activation;
+   elapsed time alone never clears quarantine.
    `/status` exposes this as `quarantined`. Losing quorum prevents new authorizations.
    Already-authorized bundles may finish delivery after demotion.
 
