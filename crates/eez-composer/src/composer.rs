@@ -3534,6 +3534,14 @@ where
         if let Some(journal) = &journal {
             let conductor = journal.conductor();
             let session = conductor.session().await.map_err(|e| e.to_string())?;
+            if let Some(block) = block {
+                self.inner
+                    .committer
+                    .validate_payload(block.payload.clone())
+                    .await
+                    .inspect_err(|_| conductor.pause())
+                    .map_err(|e| e.to_string())?;
+            }
             let bytes = serde_json::to_vec(&delivery).map_err(|e| e.to_string())?;
             if let Err(error) = journal
                 .delivery(

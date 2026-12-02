@@ -118,6 +118,10 @@ enum CommitCommand<T: PayloadTypes> {
         header: SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>,
         response: oneshot::Sender<DriverResult<()>>,
     },
+    Validate {
+        payload: <T as PayloadTypes>::ExecutionData,
+        response: oneshot::Sender<DriverResult<()>>,
+    },
     Derive {
         session: Option<Session>,
         payload: <T as PayloadTypes>::ExecutionData,
@@ -536,6 +540,20 @@ where
         }
     }
 
+    /// Execute/validate a payload without changing forkchoice or authorizing
+    /// publication. Used before durably authorizing a bundle containing it.
+    pub async fn validate_payload(
+        &self,
+        payload: <T as PayloadTypes>::ExecutionData,
+    ) -> DriverResult<()> {
+        let (response, reply) = oneshot::channel();
+        self.sender
+            .send(CommitCommand::Validate { payload, response })
+            .await
+            .map_err(|_| DriverError::CommitterClosed)?;
+        reply.await.map_err(|_| DriverError::CommitterClosed)?
+    }
+
     /// Commit a Deriver-built [`ExecutionData`] via `newPayloadV3` +
     /// head-FCU. `safe` / `finalized` are unchanged; move them via
     /// [`Self::advance_safe_finalized`].
@@ -640,6 +658,9 @@ where
     async fn run(mut self) {
         while let Some(cmd) = self.receiver.recv().await {
             match cmd {
+                CommitCommand::Validate { payload, response } => {
+                    let _ = response.send(self.validate_payload(payload).await);
+                }
                 CommitCommand::Sequence {
                     attrs,
                     session,
@@ -854,26 +875,21 @@ where
             self.journal
                 .get()
                 .expect("journal required for session")
+                .conductor()
+                .confirm(session)
+                .await
+                .map_err(|e| DriverError::Coordination(e.to_string()))?;
+        }
+        self.validate_payload(payload.clone()).await?;
+        if let Some(session) = session {
+            self.journal
+                .get()
+                .expect("journal required for session")
                 .commit(session, &payload, &header)
                 .await?;
         }
         let block_hash = payload.block_hash();
         let block_number = payload.block_number();
-
-        let np = self
-            .to_engine
-            .new_payload(payload)
-            .await
-            .map_err(|e| DriverError::EngineRpc(e.to_string()))?;
-        if matches!(
-            np.status,
-            PayloadStatusEnum::Syncing | PayloadStatusEnum::Accepted
-        ) {
-            return Err(DriverError::EngineNotReady(format!("{np:?}")));
-        }
-        if !np.is_valid() {
-            return Err(DriverError::InvalidPayload(format!("{np:?}")));
-        }
 
         // Advance reth's canonical head to the derived block. Safe /
         // finalized stay put; `advance_safe_finalized` is the only
@@ -958,21 +974,13 @@ where
 
         let header: SealedHeader<_> = payload.block().sealed_header().clone();
         let exec_payload = T::block_to_payload(payload.block().clone(), None);
+        self.validate_payload(exec_payload.clone()).await?;
         if let Some(session) = session {
             self.journal
                 .get()
                 .expect("journal required for session")
                 .commit(session, &exec_payload, &header)
                 .await?;
-        }
-
-        let np = self
-            .to_engine
-            .new_payload(exec_payload)
-            .await
-            .map_err(|e| DriverError::EngineRpc(e.to_string()))?;
-        if !np.is_valid() {
-            return Err(DriverError::InvalidPayload(format!("{np:?}")));
         }
 
         // Canonicalize the just-built block immediately (head-FCU, mirroring
@@ -1006,6 +1014,24 @@ where
                 .await;
         }
         Ok(CommitOutcome { header })
+    }
+
+    async fn validate_payload(&self, payload: T::ExecutionData) -> DriverResult<()> {
+        let np = self
+            .to_engine
+            .new_payload(payload)
+            .await
+            .map_err(|e| DriverError::EngineRpc(e.to_string()))?;
+        if matches!(
+            np.status,
+            PayloadStatusEnum::Syncing | PayloadStatusEnum::Accepted
+        ) {
+            return Err(DriverError::EngineNotReady(format!("{np:?}")));
+        }
+        if !np.is_valid() {
+            return Err(DriverError::InvalidPayload(format!("{np:?}")));
+        }
+        Ok(())
     }
 }
 
@@ -1171,6 +1197,192 @@ mod tests {
             number,
             ..Default::default()
         })
+    }
+
+    #[tokio::test]
+    async fn invalid_or_unvalidated_payloads_never_enter_the_journal() {
+        use eez_conductor::state::{Change, Head};
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+        type Events = Arc<Mutex<Vec<&'static str>>>;
+        struct CheckedJournal {
+            conductor: Conductor,
+            events: Events,
+            reject: Arc<AtomicBool>,
+        }
+        #[async_trait::async_trait]
+        impl PayloadJournal<EthEngineTypes> for CheckedJournal {
+            fn conductor(&self) -> &Conductor {
+                &self.conductor
+            }
+            async fn commit(
+                &self,
+                session: Session,
+                payload: &alloy_rpc_types_engine::ExecutionData,
+                header: &SealedHeader,
+            ) -> DriverResult<()> {
+                self.events.lock().unwrap().push("journal");
+                if self.reject.load(Ordering::Relaxed) {
+                    return Err(DriverError::Coordination("injected write failure".into()));
+                }
+                self.conductor
+                    .write(
+                        session,
+                        Change::Head {
+                            expected: self.conductor.state().head.map(|h| h.hash),
+                            head: Head {
+                                hash: header.hash().to_string(),
+                                parent: header.parent_hash.to_string(),
+                                number: header.number,
+                                anchor: None,
+                                payload: serde_json::to_vec(payload).unwrap(),
+                                header: serde_json::to_vec(header.header()).unwrap(),
+                            },
+                            checkpoint: vec![],
+                        },
+                    )
+                    .await
+                    .map_err(|e| DriverError::Coordination(e.to_string()))
+            }
+            async fn checkpoint(&self, _: Session) -> DriverResult<()> {
+                unreachable!()
+            }
+            async fn delivery(
+                &self,
+                _: Session,
+                _: String,
+                _: Vec<u8>,
+                _: Option<(&alloy_rpc_types_engine::ExecutionData, &SealedHeader)>,
+            ) -> DriverResult<()> {
+                unreachable!()
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let sockets: Vec<_> = (0..3)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let addresses: Vec<_> = sockets.iter().map(|s| s.local_addr().unwrap()).collect();
+        let peers: std::collections::BTreeMap<_, _> = addresses
+            .iter()
+            .enumerate()
+            .map(|(i, a)| ((i + 1) as u64, format!("http://{a}")))
+            .collect();
+        drop(sockets);
+        let mut members = Vec::new();
+        for (i, address) in addresses.iter().enumerate() {
+            members.push(Conductor::start(serde_json::from_value(serde_json::json!({
+                "id": i + 1, "cluster": "validation-order", "listen": address, "peers": peers,
+                "storage": dir.path().join(format!("{i}.db")), "token": "trusted-test-cluster-secret-token", "bootstrap": i == 0
+            })).unwrap()).await.unwrap());
+        }
+        let conductor = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                for c in &members {
+                    if let Some(session) = c.candidate()
+                        && c.activate(session, 1, c.state().revision).await.is_ok()
+                    {
+                        return c.clone();
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let events: Events = Arc::default();
+        let status = Arc::new(Mutex::new(PayloadStatusEnum::Valid));
+        let reject = Arc::new(AtomicBool::new(false));
+        let (engine_tx, mut engine_rx) = mpsc::unbounded_channel();
+        let rec = events.clone();
+        let response_status = status.clone();
+        tokio::spawn(async move {
+            while let Some(msg) = engine_rx.recv().await {
+                match msg {
+                    BeaconEngineMessage::NewPayload { tx, .. } => {
+                        rec.lock().unwrap().push("validate");
+                        let _ = tx.send(Ok(alloy_rpc_types_engine::PayloadStatus::from_status(
+                            response_status.lock().unwrap().clone(),
+                        )));
+                    }
+                    BeaconEngineMessage::ForkchoiceUpdated { tx, .. } => {
+                        rec.lock().unwrap().push("publish");
+                        let _ = tx.send(Ok(reth_engine_primitives::OnForkChoiceUpdated::valid(
+                            alloy_rpc_types_engine::PayloadStatus::from_status(
+                                PayloadStatusEnum::Valid,
+                            ),
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let handle = spawn_committer(ConsensusEngineHandle::new(engine_tx), sealed(0));
+        handle
+            .install_journal(Arc::new(CheckedJournal {
+                conductor: conductor.clone(),
+                events: events.clone(),
+                reject: reject.clone(),
+            }))
+            .unwrap();
+        let header = sealed(1);
+        let payload = <EthEngineTypes as PayloadTypes>::block_to_payload(
+            SealedBlock::from_sealed_parts(header.clone(), BlockBody::default()),
+            None,
+        );
+        for verdict in [
+            PayloadStatusEnum::Invalid {
+                validation_error: "bad state root".into(),
+            },
+            PayloadStatusEnum::Syncing,
+            PayloadStatusEnum::Accepted,
+        ] {
+            *status.lock().unwrap() = verdict;
+            events.lock().unwrap().clear();
+            let error = handle
+                .commit_produced(payload.clone(), header.clone())
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                DriverError::InvalidPayload(_) | DriverError::EngineNotReady(_)
+            ));
+            assert_eq!(*events.lock().unwrap(), vec!["validate"]);
+            assert!(conductor.state().head.is_none());
+            // The bundle prevalidation entry point rejects the same payload too.
+            assert!(handle.validate_payload(payload.clone()).await.is_err());
+            assert_eq!(handle.last_header().number, 0);
+        }
+        *status.lock().unwrap() = PayloadStatusEnum::Valid;
+        reject.store(true, Ordering::Relaxed);
+        events.lock().unwrap().clear();
+        assert!(
+            handle
+                .commit_produced(payload.clone(), header.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(*events.lock().unwrap(), vec!["validate", "journal"]);
+        assert!(conductor.state().head.is_none());
+        reject.store(false, Ordering::Relaxed);
+        events.lock().unwrap().clear();
+        handle
+            .commit_produced(payload, header.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["validate", "journal", "publish"]
+        );
+        assert_eq!(
+            conductor.state().head.unwrap().hash,
+            header.hash().to_string()
+        );
+        assert_eq!(handle.last_header().hash(), header.hash());
+        for c in members {
+            c.shutdown().await.unwrap();
+        }
     }
 
     #[tokio::test]

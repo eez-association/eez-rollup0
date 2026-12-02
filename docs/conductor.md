@@ -148,8 +148,9 @@ HTTP peer RPCs and temporary redb databases. They cover leader death, snapshot
 installation after log compaction, restart, prepared-data survival, rewinds,
 quorum loss, and a suspended former leader resuming after takeover. Test children
 are killed/reaped and their temporary databases removed, including on failure.
-Driver tests separately check the commit-before-engine boundary with a mocked
-engine; composer tests restore queued/in-flight transactions and failed verdicts.
+Driver tests check engine validation before durable authorization and quorum
+authorization before forkchoice publication, using a mocked engine. Composer
+tests restore queued/in-flight transactions and failed verdicts.
 HTTP relay tests check that HA never uses the mempool fallback or resubmits an
 expired target.
 
