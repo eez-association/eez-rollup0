@@ -28,17 +28,18 @@ use eez_driver::{
 };
 use eez_engine::EezEngineTypes;
 use eez_l1::BundleTarget;
-use eez_primitives::{Block, BlockBody, EezTxEnvelope};
+use eez_primitives::{Block, BlockBody, EezPrimitives, EezTxEnvelope};
 use eez_protocol::abi::ExecutionEntrySol;
 use eez_protocol::l1_context::LiveSettlementContext;
 use eez_protocol::{Composition, EvmBatch, RollupId, SourceComposition, TargetComposition};
-use eez_seq_sig::{Envelope, HeadDomain, HeadSigner};
+use eez_seq_sig::{Envelope, HeadDomain, HeadSigner, VerifiedHead};
 use reth_engine_primitives::{
     BeaconEngineMessage, BeaconOnNewPayloadError, ConsensusEngineHandle, OnForkChoiceUpdated,
 };
 use reth_payload_builder::PayloadBuilderHandle;
 use reth_payload_primitives::PayloadTypes as _;
 use reth_primitives_traits::{RecoveredBlock, SealedBlock, SealedHeader};
+use reth_provider::test_utils::MockEthProvider;
 use tokio::{
     net::TcpListener,
     sync::{mpsc, watch},
@@ -47,7 +48,10 @@ use tokio::{
 use tonic::{Streaming, transport::Channel};
 
 use crate::secret::Secret;
-use crate::{ComposeConfig, ComposeServer, RemoteComposers, Ticket};
+use crate::{
+    ComposeConfig, ComposeServer, Refused, RemoteComposers, Request, SequencerClient,
+    SequencerEndpoint, Ticket,
+};
 
 pub(crate) const WAIT: Duration = Duration::from_secs(10);
 
@@ -478,6 +482,8 @@ pub(crate) struct Sequencer {
     pub(crate) engine: Engine,
     /// Imports the blocks; its head is `chain(2)[1]`.
     pub(crate) committer: BlockCommitterHandle<EezEngineTypes>,
+    /// The blocks the server serves.
+    pub(crate) blocks: MockEthProvider<EezPrimitives>,
     pub(crate) heads: watch::Sender<Option<Envelope>>,
     pub(crate) signer: HeadSigner,
 }
@@ -498,13 +504,21 @@ impl Sequencer {
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let server = ComposeServer::new(config(), signer.address(), receiver, composer.clone());
+        let blocks = MockEthProvider::<EezPrimitives>::new();
+        let server = ComposeServer::new(
+            config(),
+            signer.address(),
+            receiver,
+            blocks.clone(),
+            composer.clone(),
+        );
         tokio::spawn(async move { server.serve(listener).await.unwrap() });
         Self {
             url,
             composer,
             engine,
             committer,
+            blocks,
             heads,
             signer,
         }
@@ -719,4 +733,31 @@ pub(crate) async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
         assert!(tokio::time::Instant::now() < deadline, "never: {what}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// The sequencer at `url`, dialled in plaintext.
+pub(crate) fn plaintext(url: &str) -> SequencerEndpoint {
+    SequencerEndpoint::new(url).unwrap()
+}
+
+/// Starts `client.follow`; returns where its heads and requests arrive and
+/// how it ended.
+pub(crate) fn follow(
+    client: SequencerClient,
+) -> (
+    mpsc::Receiver<VerifiedHead>,
+    mpsc::Receiver<Request>,
+    JoinHandle<Result<(), Refused>>,
+) {
+    let (heads, received) = mpsc::channel(64);
+    let (requests, unread) = mpsc::channel(64);
+    let task = tokio::spawn(async move { client.follow(heads, requests).await });
+    (received, unread, task)
+}
+
+pub(crate) async fn next_head(received: &mut mpsc::Receiver<VerifiedHead>) -> VerifiedHead {
+    tokio::time::timeout(WAIT, received.recv())
+        .await
+        .expect("no head within the wait")
+        .expect("head channel closed")
 }

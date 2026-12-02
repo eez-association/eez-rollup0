@@ -12,6 +12,10 @@ use eez_control_rpc::presence::{WireError, hash};
 pub(crate) struct Secret(B256);
 
 impl Secret {
+    pub(crate) fn random() -> Self {
+        Self(B256::random())
+    }
+
     /// The composer process the secret stands for.
     pub(crate) fn instance(&self) -> B128 {
         B128::from_slice(&keccak256(self.0)[..16])

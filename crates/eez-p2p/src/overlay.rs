@@ -278,7 +278,7 @@ impl Overlay {
                     .check(&message.data, SystemClock.now_unix_ms());
                 let acceptance = match &verdict {
                     Verdict::Accept(_) => MessageAcceptance::Accept,
-                    Verdict::Ignore => MessageAcceptance::Ignore,
+                    Verdict::Ignore(_) => MessageAcceptance::Ignore,
                     Verdict::Reject(_) => MessageAcceptance::Reject,
                 };
                 // Reported before forwarding, so relay never depends on the local consumer;
@@ -289,7 +289,7 @@ impl Overlay {
                     .report_message_validation_result(&message_id, &propagation_source, acceptance);
                 match verdict {
                     Verdict::Accept(head) => forward(inbound, *head),
-                    Verdict::Ignore => {}
+                    Verdict::Ignore(_) => {}
                     Verdict::Reject(reason) => {
                         event!(
                             name: "eez.p2p.message.rejected",

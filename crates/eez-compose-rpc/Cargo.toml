@@ -4,7 +4,7 @@ version.workspace      = true
 edition.workspace      = true
 license.workspace      = true
 rust-version.workspace = true
-description            = "compose.v1 over gRPC: the sequencer's signed-head stream and ticketed block builder."
+description            = "compose.v1 over gRPC: the sequencer's signed-head stream, block server and ticketed block builder."
 
 [dependencies]
 alloy-consensus.workspace         = true
@@ -17,6 +17,7 @@ eez-composer.workspace            = true
 eez-control-rpc.workspace         = true
 eez-driver.workspace              = true
 eez-engine.workspace              = true
+eez-follower.workspace            = true
 eez-l1.workspace                  = true
 eez-p2p.workspace                 = true
 eez-primitives.workspace          = true
@@ -26,6 +27,8 @@ eez-timing.workspace              = true
 reth-chainspec.workspace          = true
 reth-payload-primitives.workspace = true
 reth-primitives-traits.workspace  = true
+reth-storage-api.workspace        = true
+thiserror.workspace               = true
 tokio.workspace                   = true
 tokio-stream.workspace            = true
 tonic                             = { workspace = true, features = ["server", "channel"] }
@@ -37,6 +40,7 @@ reth-engine-primitives.workspace = true
 reth-payload-builder.workspace = true
 alloy-network.workspace       = true
 alloy-signer-local.workspace  = true
+reth-provider                 = { workspace = true, features = ["test-utils"] }
 
 [lints]
 workspace = true

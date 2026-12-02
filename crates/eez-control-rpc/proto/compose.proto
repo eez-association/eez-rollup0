@@ -25,6 +25,8 @@ service Compose {
   // The composer has applied every outcome and dispose frame up to a
   // sequence number.
   rpc Acknowledge(Acknowledgement) returns (Unit);
+  // The blocks under a head the composer cannot place on its chain.
+  rpc Blocks(BlocksRequest) returns (BlocksReply);
 }
 
 // The protocol version and the config both sides must agree on; any
@@ -378,4 +380,19 @@ message SubmitReply {
   }
   // Optional: what was wrong, for the logs.
   string detail = 3;
+}
+
+message BlocksRequest {
+  // The newest block wanted.
+  bytes from_hash = 1;
+  // How many blocks back from it, at least 1; the reply holds at most 64.
+  optional uint64 count = 2;
+}
+
+// Newest first, each block the parent of the one before it, as consensus RLP;
+// fewer when the walk reaches genesis, a block not on the sequencer's
+// canonical chain (the only one it reads blocks from), or the 16 MiB message
+// cap. The composer checks every link and adopts only signed heads.
+message BlocksReply {
+  repeated bytes blocks = 1;
 }

@@ -3,21 +3,24 @@
 use std::{
     net::SocketAddr,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
 
 use alloy_primitives::{Address, B256};
 use eez_control_rpc::compose::v1::{
-    Acknowledgement, Answer, Frame, SubmitReply, SubscribeRequest, Unit, Welcome,
+    Acknowledgement, Answer, BlocksReply, BlocksRequest, Frame, SubmitReply, SubscribeRequest,
+    Unit, Welcome,
     compose_server::{Compose, ComposeServer as ComposeService},
     frame,
 };
-use eez_control_rpc::presence::{self, WireError, required};
+use eez_control_rpc::presence::{self, WireError, hash, required};
 use eez_seq_sig::Envelope;
+use reth_storage_api::BlockReader;
 use tokio::{
     net::TcpListener,
-    sync::{mpsc, oneshot, watch},
+    sync::{Semaphore, mpsc, oneshot, watch},
 };
 use tokio_stream::{Stream, wrappers::ReceiverStream};
 use tonic::{Request, Response, Status, transport::server::TcpIncoming};
@@ -26,9 +29,10 @@ use tracing::{Level, event};
 use crate::config::describe;
 use crate::secret::Secret;
 use crate::selection::TicketOut;
+use crate::sessions::MAX_COMPOSERS;
 use crate::{
-    COMPOSE_VERSION, ComposeConfig, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, MAX_MESSAGE_BYTES,
-    RemoteComposers,
+    COMPOSE_VERSION, ComposeConfig, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, MAX_BLOCKS_PER_REPLY,
+    MAX_MESSAGE_BYTES, RemoteComposers,
 };
 
 /// Frames queued for one subscriber.
@@ -38,34 +42,51 @@ pub(crate) const SUBSCRIBER_QUEUE: usize = 64;
 /// the subscription.
 const SEND_WAIT: Duration = Duration::from_secs(5);
 
+/// Room for a block's field tag and length prefix in a `BlocksReply`.
+const BLOCK_FIELD_OVERHEAD: usize = 16;
+
+/// `Blocks` reads served at once: one for each composer a sequencer serves.
+const MAX_BLOCKS_READS: usize = MAX_COMPOSERS;
+
 type Frames = mpsc::Sender<Result<Frame, Status>>;
 
 /// Serves `compose.v1`. A subscriber whose config matches gets a welcome, the
 /// current signed head and then the newest head each time its writer finds
 /// a newer one, and its session's tickets and frames, each subscription from
 /// its own writer task and queue. `heads` keeps only the newest head, so a
-/// head replaced while the writer waits to send is never sent.
+/// head replaced while the writer waits to send is never sent: a subscriber
+/// that misses one fetches the blocks under the next with `Blocks`, which
+/// reads `chain`.
 #[derive(Debug, Clone)]
-pub struct ComposeServer {
+pub struct ComposeServer<P> {
     config: ComposeConfig,
     sequencer: Address,
     heads: watch::Receiver<Option<Envelope>>,
+    chain: Arc<P>,
     composers: RemoteComposers,
+    /// One permit for each `Blocks` read that may run.
+    reads: Arc<Semaphore>,
 }
 
-impl ComposeServer {
+impl<P> ComposeServer<P>
+where
+    P: BlockReader<Block = eez_primitives::Block> + Send + Sync + 'static,
+{
     /// A server for the heads `sequencer` signs into `heads`.
     pub fn new(
         config: ComposeConfig,
         sequencer: Address,
         heads: watch::Receiver<Option<Envelope>>,
+        chain: P,
         composers: RemoteComposers,
     ) -> Self {
         Self {
             config,
             sequencer,
             heads,
+            chain: Arc::new(chain),
             composers,
+            reads: Arc::new(Semaphore::new(MAX_BLOCKS_READS)),
         }
     }
 
@@ -100,8 +121,46 @@ impl ComposeServer {
     }
 }
 
+/// Up to `count` blocks of `chain` from `from` down by hash, newest first, as
+/// consensus RLP; fewer where the walk leaves the canonical chain, the only
+/// one `chain` reads blocks from, or the message cap ends it.
+fn blocks_back<P: BlockReader<Block = eez_primitives::Block>>(
+    chain: &P,
+    from: B256,
+    count: u64,
+) -> Result<Vec<Vec<u8>>, Status> {
+    let mut blocks = Vec::new();
+    let mut size = 0;
+    let mut hash = from;
+    while (blocks.len() as u64) < count {
+        let Some(block) = chain
+            .block_by_hash(hash)
+            .map_err(|e| Status::internal(format!("reading block {hash}: {e}")))?
+        else {
+            break;
+        };
+        let rlp = alloy_rlp::encode(&block);
+        size += rlp.len() + BLOCK_FIELD_OVERHEAD;
+        if size > MAX_MESSAGE_BYTES {
+            if blocks.is_empty() {
+                return Err(Status::resource_exhausted(format!(
+                    "block {hash} alone is {} bytes, above the {MAX_MESSAGE_BYTES}-byte message cap",
+                    rlp.len()
+                )));
+            }
+            break;
+        }
+        hash = block.header.parent_hash;
+        blocks.push(rlp);
+    }
+    Ok(blocks)
+}
+
 #[tonic::async_trait]
-impl Compose for ComposeServer {
+impl<P> Compose for ComposeServer<P>
+where
+    P: BlockReader<Block = eez_primitives::Block> + Send + Sync + 'static,
+{
     type SubscribeStream = FrameStream;
 
     async fn subscribe(
@@ -193,6 +252,42 @@ impl Compose for ComposeServer {
             .acknowledge(secret, sequencer, numbering, through)
             .map_err(Status::failed_precondition)?;
         Ok(Response::new(Unit {}))
+    }
+
+    async fn blocks(
+        &self,
+        request: Request<BlocksRequest>,
+    ) -> Result<Response<BlocksReply>, Status> {
+        let request = request.into_inner();
+        let invalid = |e: WireError| Status::invalid_argument(e.to_string());
+        let from = hash(&request.from_hash, "from_hash").map_err(invalid)?;
+        let count = required(request.count, "count").map_err(invalid)?;
+        if count == 0 {
+            return Err(Status::invalid_argument("count is 0"));
+        }
+        let Ok(permit) = Arc::clone(&self.reads).try_acquire_owned() else {
+            return Err(Status::resource_exhausted(format!(
+                "{MAX_BLOCKS_READS} Blocks reads are running; ask again"
+            )));
+        };
+        let (chain, count) = (Arc::clone(&self.chain), count.min(MAX_BLOCKS_PER_REPLY));
+        // Up to 64 reads from the database: on a blocking task, which holds
+        // the permit until they end.
+        let blocks = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            blocks_back(chain.as_ref(), from, count)
+        })
+        .await
+        .map_err(|error| Status::internal(format!("reading the blocks: {error}")))??;
+        event!(
+            name: "eez.sequencer.composer.blocks_served",
+            Level::DEBUG,
+            %from,
+            count,
+            served = blocks.len(),
+            "served blocks to a composer",
+        );
+        Ok(Response::new(BlocksReply { blocks }))
     }
 }
 

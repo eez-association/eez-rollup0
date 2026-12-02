@@ -106,7 +106,6 @@ impl ComposeConfig {
 
     /// The subscription the composer process with `secret` sends with this
     /// config, unnamed.
-    #[cfg_attr(not(test), allow(dead_code, reason = "only tests call it"))]
     pub(crate) fn subscribe_request(&self, secret: Secret) -> SubscribeRequest {
         SubscribeRequest {
             version: Some(COMPOSE_VERSION),
