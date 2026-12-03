@@ -193,7 +193,7 @@ async fn gate_and_hold(
     {
         c.pause();
         return Admission::Rejected(format!(
-            "transaction was not acknowledged by quorum: {error}"
+            "admission outcome unknown; transaction {hash} may still be included: {error}"
         ));
     }
     event!(
