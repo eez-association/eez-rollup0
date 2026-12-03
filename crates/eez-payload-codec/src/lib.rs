@@ -155,6 +155,9 @@ pub enum CodecError {
         /// Rollup named by the action's `Call.to_chain`.
         actual: u64,
     },
+    /// An encoded bracket held no call, or calls from different sources.
+    #[error("action bracket must hold at least one call, all from its initiating rollup")]
+    InvalidBracket,
     /// A bracket followed a failed return, which terminates the manifest.
     #[error("an action bracket follows a failed return")]
     ActionAfterFailure,

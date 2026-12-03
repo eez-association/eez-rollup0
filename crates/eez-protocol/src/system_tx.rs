@@ -73,30 +73,24 @@ pub fn build_outbound_load_table_txs(
     cfg: &SystemTxContext,
     source: SourceEntry,
 ) -> Result<Vec<NativeTransactionPlan>, String> {
-    let mut source = source;
-    let mut out: Vec<NativeTransactionPlan> = Vec::new();
-    for entry in entries {
-        // One entry per `loadExecutionTable`: the SyncPair pairs each load
-        // with its consuming user tx, so a single-element table is correct
-        // (the self-clean only matters across pairs, not within one). This is
-        // the canonical encoding boundary for an already-validated lean L2
-        // entry.
-        let calldata = loadExecutionTableCall {
-            _entries: vec![entry.clone()],
-            _staticEntries: Vec::new(),
-        }
-        .abi_encode();
-        let raw = encode_system_tx(
-            source.hash(),
-            cfg.eezl2_address,
-            calldata,
-            U256::ZERO, // loadExecutionTable carries no value
-            cfg.l2_chain_id,
-        )?;
-        source = source.offset(1)?;
-        out.push(raw);
+    // One `loadExecutionTable` per group, one row per sibling call in
+    // execution order: the SyncPair pairs the load with its consuming user tx,
+    // which reads the rows through the table cursor (the self-clean only
+    // matters across pairs, not within one). This is the canonical encoding
+    // boundary for already-validated lean L2 entries.
+    let calldata = loadExecutionTableCall {
+        _entries: entries.to_vec(),
+        _staticEntries: Vec::new(),
     }
-    Ok(out)
+    .abi_encode();
+    let raw = encode_system_tx(
+        source.hash(),
+        cfg.eezl2_address,
+        calldata,
+        U256::ZERO, // loadExecutionTable carries no value
+        cfg.l2_chain_id,
+    )?;
+    Ok(vec![raw])
 }
 
 /// A locally reconstructed native call, never a received envelope. Source identity
@@ -233,31 +227,40 @@ pub fn check_entry_shape(entry: &ExecutionEntrySol, dir: &str) -> Result<(), Str
 }
 
 /// Reconstruct one outbound `[load, user]` group at its original source ordinal.
+/// `group` holds the transaction's sibling calls, one entry each, in execution
+/// order.
 ///
 /// # Errors
 /// Reject unsupported entry shapes and invalid targets.
 pub fn build_outbound_pair(
-    entry: &ExecutionEntrySol,
+    group: &[ExecutionEntrySol],
     user_tx: &Bytes,
     cfg: &SystemTxContext,
     source: SourceEntry,
 ) -> Result<Vec<SyncPair>, String> {
-    check_entry_shape(entry, "outbound")?;
-    let call = entry
-        .l2ToL1Calls
-        .first()
-        .ok_or_else(|| "outbound entry must contain exactly one l2ToL1Call; found 0".to_string())?;
-    let l2_entry = build_l2_outbound_entry(OutboundEntry {
-        target: call.targetAddress,
-        source: call.sourceAddress,
-        value: call.value,
-        data: call.data.clone(),
-        l2_rollup_id: RollupId(cfg.this_rollup_id),
-        return_data: entry.returnData.clone(),
-        success: entry.success,
-    })
-    .map_err(|error| error.to_string())?;
-    let loads = build_outbound_load_table_txs(std::slice::from_ref(&l2_entry), cfg, source)?;
+    if group.is_empty() {
+        return Err("outbound group must contain at least one entry".to_string());
+    }
+    let l2_entries = group
+        .iter()
+        .map(|entry| {
+            check_entry_shape(entry, "outbound")?;
+            let call = entry.l2ToL1Calls.first().ok_or_else(|| {
+                "outbound entry must contain exactly one l2ToL1Call; found 0".to_string()
+            })?;
+            build_l2_outbound_entry(OutboundEntry {
+                target: call.targetAddress,
+                source: call.sourceAddress,
+                value: call.value,
+                data: call.data.clone(),
+                l2_rollup_id: RollupId(cfg.this_rollup_id),
+                return_data: entry.returnData.clone(),
+                success: entry.success,
+            })
+            .map_err(|error| error.to_string())
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let loads = build_outbound_load_table_txs(&l2_entries, cfg, source)?;
     Ok(loads
         .into_iter()
         .map(|load| SyncPair {
@@ -274,7 +277,7 @@ pub fn build_outbound_pair(
 /// # Errors
 /// Reject unsupported entry shapes, invalid targets and source-index overflow.
 pub fn build_cross_chain_sync_pairs(
-    outbound: &[(ExecutionEntrySol, Bytes)],
+    outbound: &[(Vec<ExecutionEntrySol>, Bytes)],
     inbound: &[ExecutionEntrySol],
     cfg: &SystemTxContext,
     source: SourceEntry,
@@ -292,8 +295,8 @@ pub fn build_cross_chain_sync_pairs(
         .collect::<Result<Vec<_>, String>>()?;
 
     // Each user must consume its load before the next load resets the execution table.
-    for (entry, user_tx) in outbound {
-        let built = build_outbound_pair(entry, user_tx, cfg, source)?;
+    for (group, user_tx) in outbound {
+        let built = build_outbound_pair(group, user_tx, cfg, source)?;
         source = source.offset(built.len() as u64)?;
         pairs.extend(built);
     }
@@ -434,7 +437,7 @@ mod tests {
         let n = 5u64;
         let user_tx = Bytes::from(vec![0xde, 0xad]);
         let pairs = build_cross_chain_sync_pairs(
-            &[(outbound_entry(), user_tx.clone())],
+            &[(vec![outbound_entry()], user_tx.clone())],
             &[inbound_entry()],
             &cfg,
             source(n),
@@ -479,8 +482,9 @@ mod tests {
         let mut multi_out = outbound_entry();
         let extra = multi_out.l2ToL1Calls[0].clone();
         multi_out.l2ToL1Calls.push(extra);
-        let err = build_cross_chain_sync_pairs(&[(multi_out, user.clone())], &[], &cfg, source(0))
-            .expect_err("N>=2 outbound must be rejected, not silently truncated");
+        let err =
+            build_cross_chain_sync_pairs(&[(vec![multi_out], user.clone())], &[], &cfg, source(0))
+                .expect_err("N>=2 outbound must be rejected, not silently truncated");
         assert!(err.contains("multi-call outbound"), "err: {err}");
         assert!(
             err.contains("multi-call support is parked"),
@@ -502,7 +506,7 @@ mod tests {
         // A single call still builds fine — the
         // guard is a no-op on the only shape the composer produces today.
         build_cross_chain_sync_pairs(
-            &[(outbound_entry(), user)],
+            &[(vec![outbound_entry()], user)],
             &[inbound_entry()],
             &cfg,
             source(0),
@@ -517,7 +521,7 @@ mod tests {
         outbound.l2ToL1Calls.clear();
 
         let err = build_cross_chain_sync_pairs(
-            &[(outbound, Bytes::from_static(&[0x01]))],
+            &[(vec![outbound], Bytes::from_static(&[0x01]))],
             &[],
             &cfg,
             source(0),
@@ -537,7 +541,7 @@ mod tests {
         let mut outbound = outbound_entry();
         outbound.success = false;
         let err = build_cross_chain_sync_pairs(
-            &[(outbound, Bytes::from_static(&[0x01]))],
+            &[(vec![outbound], Bytes::from_static(&[0x01]))],
             &[],
             &cfg,
             source(0),
@@ -561,9 +565,13 @@ mod tests {
         let user = Bytes::from(vec![0x01]);
 
         // Outbound-only == build_outbound_load_table_txs at the same source_index.
-        let out_pairs =
-            build_cross_chain_sync_pairs(&[(outbound_entry(), user.clone())], &[], &cfg, source(n))
-                .unwrap();
+        let out_pairs = build_cross_chain_sync_pairs(
+            &[(vec![outbound_entry()], user.clone())],
+            &[],
+            &cfg,
+            source(n),
+        )
+        .unwrap();
         let l2e = build_l2_outbound_entry(OutboundEntry {
             target: outbound_entry().l2ToL1Calls[0].targetAddress,
             source: outbound_entry().l2ToL1Calls[0].sourceAddress,
@@ -605,7 +613,7 @@ mod tests {
         let n = 9u64;
         let user = Bytes::from(vec![0x01, 0x02]);
         let emitted = build_cross_chain_sync_pairs(
-            &[(outbound_entry(), user.clone())],
+            &[(vec![outbound_entry()], user.clone())],
             &[inbound_entry()],
             &cfg,
             source(n),
@@ -614,7 +622,8 @@ mod tests {
         let out_rt = round_tripped(&[outbound_entry()])[0].clone();
         let in_rt = round_tripped(&[inbound_entry()])[0].clone();
         let rebuilt =
-            build_cross_chain_sync_pairs(&[(out_rt, user)], &[in_rt], &cfg, source(n)).unwrap();
+            build_cross_chain_sync_pairs(&[(vec![out_rt], user)], &[in_rt], &cfg, source(n))
+                .unwrap();
         assert_eq!(emitted.len(), rebuilt.len());
         for (e, r) in emitted.iter().zip(&rebuilt) {
             assert_eq!(
@@ -646,7 +655,10 @@ mod tests {
 
         // Composer: the whole claimed chain, sources N.. in emit order.
         let full = build_cross_chain_sync_pairs(
-            &[(o0.clone(), u0.clone()), (o1.clone(), u1.clone())],
+            &[
+                (vec![o0.clone()], u0.clone()),
+                (vec![o1.clone()], u1.clone()),
+            ],
             &[foreign.clone(), in1.clone()],
             &cfg,
             source(n),
@@ -668,7 +680,7 @@ mod tests {
         // (1 outbound + the foreign inbound); only the rest ran under this batch.
         let (skip_out, skip_in) = (1usize, 1usize);
         let prefix = build_cross_chain_sync_pairs(
-            &[(o0, u0)],
+            &[(vec![o0], u0)],
             std::slice::from_ref(&foreign),
             &cfg,
             source(n),
@@ -686,7 +698,7 @@ mod tests {
              offset assertion below is vacuous",
         );
 
-        let tail_out = [(o1, u1)];
+        let tail_out = [(vec![o1], u1)];
         let tail_in = [in1];
         let tail_at = |start: u64| {
             build_cross_chain_sync_pairs(&tail_out, &tail_in, &cfg, source(start)).unwrap()
@@ -800,11 +812,89 @@ mod tests {
         );
     }
 
+    /// A transaction's sibling calls lower to one load whose rows follow call
+    /// order, and the group takes one source ordinal: the next inbound delivery
+    /// sits at N+1, not N+2.
+    #[test]
+    fn outbound_group_lowers_to_one_load_with_a_row_per_call() {
+        use alloy_eips::eip2718::Decodable2718 as _;
+
+        let cfg = ctx();
+        let n = 5u64;
+        let first = outbound_entry();
+        let mut second = outbound_entry();
+        second.l2ToL1Calls[0].data = Bytes::from(vec![0x99, 0x88]);
+        let user_tx = Bytes::from(vec![0xde, 0xad]);
+        let pairs = build_cross_chain_sync_pairs(
+            &[(vec![first.clone(), second.clone()], user_tx.clone())],
+            &[inbound_entry()],
+            &cfg,
+            source(n),
+        )
+        .unwrap();
+
+        assert_eq!(pairs.len(), 2, "one outbound group + one inbound delivery");
+        assert_eq!(pairs[0].user_tx, Some(user_tx), "the user tx lands once");
+        let raw = pairs[0].system_tx.at_position(30_000_000, 0).unwrap();
+        let TransactionSigned::System(load) = TransactionSigned::decode_2718_exact(&raw).unwrap()
+        else {
+            panic!("expected native")
+        };
+        let rows = loadExecutionTableCall::abi_decode(&load.input)
+            .unwrap()
+            ._entries
+            .into_iter()
+            .map(|row| row.proxyEntryHash)
+            .collect::<Vec<_>>();
+        let expected = [first, second]
+            .iter()
+            .map(|entry| {
+                build_cross_chain_sync_pairs(
+                    &[(vec![entry.clone()], Bytes::new())],
+                    &[],
+                    &cfg,
+                    source(n),
+                )
+                .unwrap()
+                .remove(0)
+                .system_tx
+            })
+            .map(|plan| {
+                let raw = plan.at_position(30_000_000, 0).unwrap();
+                let TransactionSigned::System(tx) =
+                    TransactionSigned::decode_2718_exact(&raw).unwrap()
+                else {
+                    panic!("expected native")
+                };
+                loadExecutionTableCall::abi_decode(&tx.input)
+                    .unwrap()
+                    ._entries[0]
+                    .proxyEntryHash
+            })
+            .collect::<Vec<_>>();
+        assert_ne!(
+            expected[0], expected[1],
+            "the calls must be distinguishable"
+        );
+        assert_eq!(rows, expected, "one row per sibling call, in call order");
+        assert_eq!(source_of(&pairs[0].system_tx), source(n).hash());
+        assert_eq!(
+            source_of(&pairs[1].system_tx),
+            source(n + 1).hash(),
+            "the group advances the source ordinal once",
+        );
+        assert!(
+            build_outbound_pair(&[], &Bytes::new(), &cfg, source(n))
+                .unwrap_err()
+                .contains("at least one entry"),
+        );
+    }
+
     /// A2.1b: the outbound `loadExecutionTable` system tx is byte-identical
     /// whether built from the composer's in-memory entry or from the entry
     /// decoded back out of the `loadExecutionTable` calldata (the deriver's
     /// rebuild) — the Q4 shared-constructor / P-1 byte-equality. One tx per
-    /// entry (the SyncPair per-pair load).
+    /// group (the SyncPair per-pair load).
     #[test]
     fn outbound_load_table_emit_equals_deriver_rebuild() {
         use crate::entries::{OutboundEntry, build_l2_outbound_entry};

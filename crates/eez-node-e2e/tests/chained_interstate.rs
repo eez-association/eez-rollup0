@@ -323,6 +323,197 @@ async fn identical_outbound_calls_in_separate_transactions_chain_state() {
     w.node.assert_no_process_death();
 }
 
+/// Two identical outbound calls from ONE transaction settle as one L1 entry
+/// behind one `[load, user]` pair: the load carries a row per call, the user tx
+/// lands once, and each call keeps its own result — the second observes the
+/// first write and returns `changed = false`, so a swapped or reused result
+/// shows in the wrapper.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identical_outbound_calls_in_one_transaction_settle_as_one_entry() {
+    let w = setup_cross_chain_with_env(&cap_env()).await.unwrap();
+    let (l1_rpc, l2_rpc) = (w.l1_rpc(), w.l2_rpc());
+    let value = U256::from(79u64);
+    let destination_call = Bytes::from(IValue::setValueCall { v: value }.abi_encode());
+    let provider = ProviderBuilder::new().connect_http(l2_rpc.parse().unwrap());
+    let wrapped_filter = Filter::new()
+        .address(w.outbound_wrapper)
+        .event_signature(ISetterWrapper::Wrapped::SIGNATURE_HASH)
+        .from_block(0u64);
+    let wrapped_before = provider.get_logs(&wrapped_filter).await.unwrap().len();
+    assert_ne!(
+        l2_value(&l1_rpc, w.outbound_value).await.unwrap(),
+        value,
+        "the first call must change destination state",
+    );
+
+    let nonce = onchain_nonce(&l2_rpc, OUTBOUND_USER).await.unwrap();
+    let tx = sign_and_send(
+        &w.l2_xchain(),
+        OUTBOUND_USER,
+        w.l2_chain_id,
+        nonce,
+        Some(w.outbound_wrapper),
+        U256::ZERO,
+        ISetterWrapper::setSameValueTwiceCall { v: value }.abi_encode(),
+        1_200_000,
+    )
+    .await
+    .expect("two-call outbound transaction must be admitted");
+    assert_receipt_ok(&l2_rpc, tx, "two-call outbound transaction").await;
+
+    let wrapped = provider.get_logs(&wrapped_filter).await.unwrap();
+    let wrapped = &wrapped[wrapped_before..];
+    assert!(
+        wrapped.iter().all(|log| log.transaction_hash == Some(tx)),
+        "both wrapper results must come from the one source transaction",
+    );
+    let results = wrapped
+        .iter()
+        .map(|log| {
+            let event = ISetterWrapper::Wrapped::decode_log(&log.inner).unwrap();
+            (event.input, event.ok, event.changed, event.newValue)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        results,
+        vec![(value, true, true, value), (value, true, false, value)],
+        "each call must keep its own result, in call order",
+    );
+
+    // One inclusion, immediately after the load that carries both rows.
+    let receipt = provider
+        .get_transaction_receipt(tx)
+        .await
+        .unwrap()
+        .expect("landed transaction has a receipt");
+    let (block, position) = (
+        receipt.block_number.unwrap(),
+        receipt.transaction_index.unwrap(),
+    );
+    let block_transactions = provider
+        .get_block_transaction_count_by_number(block.into())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut inclusions = 0;
+    for index in 0..block_transactions {
+        let entry: serde_json::Value = provider
+            .raw_request(
+                "eth_getTransactionByBlockNumberAndIndex".into(),
+                (format!("{block:#x}"), format!("{index:#x}")),
+            )
+            .await
+            .unwrap();
+        inclusions += usize::from(entry["hash"].as_str() == Some(tx.to_string().as_str()));
+        if index + 1 == position {
+            let input = hex::decode(entry["input"].as_str().unwrap()).unwrap();
+            let load = eez_protocol::abi::loadExecutionTableCall::abi_decode(&input)
+                .expect("the user tx must follow its table load");
+            assert_eq!(load._entries.len(), 2, "one table row per sibling call");
+        }
+    }
+    assert_eq!(
+        inclusions, 1,
+        "the signed transaction must land exactly once"
+    );
+
+    let settled: Vec<Vec<Vec<Bytes>>> = wait_for(SETTLE_TIMEOUT, || async {
+        let settled: Vec<Vec<Vec<Bytes>>> = batches(&w)
+            .await
+            .iter()
+            .map(|batch| {
+                batch
+                    .entries
+                    .iter()
+                    .filter(|e| e.proxyEntryHash == B256::ZERO)
+                    .map(|e| {
+                        e.l2ToL1Calls
+                            .iter()
+                            .filter(|c| c.targetAddress == w.outbound_value)
+                            .map(|c| c.data.clone())
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|calls| !calls.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|entries| !entries.is_empty())
+            .collect();
+        Ok((!settled.is_empty()).then_some(settled))
+    })
+    .await
+    .expect("the two-call outbound transaction never reached L1");
+    assert_eq!(
+        settled,
+        vec![vec![vec![destination_call.clone(), destination_call]]],
+        "both calls must ride one immediate entry in one postBatch",
+    );
+    assert_eq!(l2_value(&l1_rpc, w.outbound_value).await.unwrap(), value);
+
+    assert_reconciled(&w).await;
+    assert_no_evictions(&w);
+    w.node.assert_no_process_death();
+}
+
+/// Two identical inbound calls from ONE L1 transaction each settle as their own
+/// delivery, and each keeps its own result: the second observes the first write
+/// and returns `changed = false`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identical_inbound_calls_in_one_transaction_settle_as_separate_deliveries() {
+    let w = setup_cross_chain_with_env(&cap_env()).await.unwrap();
+    let (l1_rpc, l2_rpc) = (w.l1_rpc(), w.l2_rpc());
+    let value = U256::from(83u64);
+    let provider = ProviderBuilder::new().connect_http(l1_rpc.parse().unwrap());
+    let wrapped_filter = Filter::new()
+        .address(w.inbound_wrapper)
+        .event_signature(ISetterWrapper::Wrapped::SIGNATURE_HASH)
+        .from_block(0u64);
+    let wrapped_before = provider.get_logs(&wrapped_filter).await.unwrap().len();
+    assert_ne!(
+        l2_value(&l2_rpc, w.value_l2).await.unwrap(),
+        value,
+        "the first call must change destination state",
+    );
+
+    let nonce = onchain_nonce(&l1_rpc, INBOUND_USER).await.unwrap();
+    let tx = sign_and_send(
+        &w.l1_xchain(),
+        INBOUND_USER,
+        DEV_CHAIN_ID,
+        nonce,
+        Some(w.inbound_wrapper),
+        U256::ZERO,
+        ISetterWrapper::setSameValueTwiceCall { v: value }.abi_encode(),
+        1_200_000,
+    )
+    .await
+    .expect("two-call inbound transaction must be admitted");
+    assert_receipt_ok(&l1_rpc, tx, "two-call inbound transaction").await;
+
+    let wrapped = provider.get_logs(&wrapped_filter).await.unwrap();
+    let wrapped = &wrapped[wrapped_before..];
+    assert!(
+        wrapped.iter().all(|log| log.transaction_hash == Some(tx)),
+        "both wrapper results must come from the one source transaction",
+    );
+    let results = wrapped
+        .iter()
+        .map(|log| {
+            let event = ISetterWrapper::Wrapped::decode_log(&log.inner).unwrap();
+            (event.input, event.ok, event.changed, event.newValue)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        results,
+        vec![(value, true, true, value), (value, true, false, value)],
+        "each call must keep its own result, in call order",
+    );
+    assert_eq!(l2_value(&l2_rpc, w.value_l2).await.unwrap(), value);
+
+    assert_reconciled(&w).await;
+    assert_no_evictions(&w);
+    w.node.assert_no_process_death();
+}
+
 /// THE issue #88 repro. Three L1→L2 `increment()` calls against one stateful
 /// L2 target, co-bundled into a single drain: the claims must chain 1, 2, 3.
 ///

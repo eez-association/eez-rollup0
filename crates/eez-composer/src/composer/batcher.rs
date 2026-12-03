@@ -1260,7 +1260,7 @@ where
         terminal_header: &reth_primitives_traits::SealedHeader<alloy_consensus::Header>,
         sync_block: Option<&reth_primitives_traits::RecoveredBlock<eez_primitives::Block>>,
         candidates: &SyncCandidates,
-        outbound_entries: &[eez_protocol::abi::ExecutionEntrySol],
+        outbound_entries: &[Vec<eez_protocol::abi::ExecutionEntrySol>],
         outbound_user_txs: &[Bytes],
         outbound_target_gas: u64,
         bundle_target: BundleTarget,

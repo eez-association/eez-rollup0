@@ -38,7 +38,7 @@ L2 configurations scheduling Amsterdam or later execution forks are rejected unt
 
 Native `GASPRICE` is zero, including nested calls. Native calls retain chain-ID validation and execution metering, but neither validate nor increment the system account nonce. The nonce stays unchanged during execution as well as afterward. Ordinary users, including the user transaction in an outbound pair, retain normal nonces and fee rules. RPC exposes zero nonce/signature/fee placeholders; they are not wire fields or authorization.
 
-An inbound call credits exactly its authorized value before execution. An outer revert/halt removes that mint while retaining gas usage; invalid execution commits nothing. Rollup0 still rejects unsupported nested/multicall settlement shapes, so outbound table loads carry zero value. There is no independent unrestricted mint field.
+An inbound call credits exactly its authorized value before execution. An outer revert/halt removes that mint while retaining gas usage; invalid execution commits nothing. Rollup0 still rejects unsupported nested settlement shapes, so outbound table loads carry zero value. There is no independent unrestricted mint field.
 
 Residual ETH at SYSTEM and EEZL2 is preserved across groups and block finalization. Outgoing value accumulates at SYSTEM; the native envelope does not introduce automatic balance clearing. The ordinary fee-collector configuration is unchanged.
 
