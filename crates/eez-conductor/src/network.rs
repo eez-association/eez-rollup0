@@ -159,8 +159,14 @@ impl RaftNetworkV2<TypeConfig> for Connection {
 }
 
 fn authenticated(conductor: &Conductor, headers: &HeaderMap) -> bool {
-    headers.get("authorization").and_then(|h| h.to_str().ok())
-        == Some(format!("Bearer {}", conductor.config.token).as_str())
+    use subtle::ConstantTimeEq;
+    let expected = format!("Bearer {}", conductor.config.token);
+    // Constant time over the token bytes, so response timing does not reveal
+    // how much of a guessed token matched.
+    let token_ok = headers
+        .get("authorization")
+        .is_some_and(|h| bool::from(h.as_bytes().ct_eq(expected.as_bytes())));
+    token_ok
         && headers.get("x-eez-cluster").and_then(|h| h.to_str().ok())
             == Some(conductor.config.cluster.as_str())
 }

@@ -982,6 +982,24 @@ async fn process_failover() {
             .status(),
         401
     );
+    // A same-length wrong token is refused even with the right cluster header.
+    let config = &cluster.configs[next];
+    let wrong_token: String = config
+        .token
+        .chars()
+        .map(|c| if c == 'x' { 'y' } else { 'x' })
+        .collect();
+    assert_eq!(
+        reqwest::Client::new()
+            .get(format!("{}/status", config.peers[&(next as u64 + 1)]))
+            .bearer_auth(wrong_token)
+            .header("x-eez-cluster", &config.cluster)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
     eprintln!(
         "three-process takeover: {takeover:?}; snapshot catch-up, restart, rewind, stale-term and quorum-loss checks passed"
     );
