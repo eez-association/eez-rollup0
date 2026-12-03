@@ -389,6 +389,9 @@ impl Conductor {
         if !self.config.peers.contains_key(&target) || target == self.config.id {
             bail!("invalid transfer target");
         }
+        if self.candidate().is_none() {
+            bail!("only the current Raft leader can transfer leadership");
+        }
         self.pause();
         self.raft.trigger().transfer_leader(target).await?;
         Ok(())

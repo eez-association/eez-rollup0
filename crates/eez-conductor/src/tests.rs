@@ -722,6 +722,22 @@ async fn process_failover() {
         serde_json::from_value(cluster.status(first).await.unwrap()["state"]["session"].clone())
             .unwrap();
     let lagger = (first + 1) % 3;
+    assert_eq!(
+        reqwest::Client::new()
+            .post(format!(
+                "{}/admin/transfer/{}",
+                cluster.configs[lagger].peers[&(lagger as u64 + 1)],
+                first + 1
+            ))
+            .bearer_auth(&cluster.configs[lagger].token)
+            .header("x-eez-cluster", &cluster.configs[lagger].cluster)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400,
+        "a standby must not acknowledge a transfer it cannot perform"
+    );
     cluster.stop(lagger);
     cluster
         .write(
