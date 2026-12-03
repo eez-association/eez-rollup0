@@ -2139,7 +2139,7 @@ mod tests {
             .expect("a withheld bundle must not wait on L1");
 
         assert_eq!(connections.load(Ordering::SeqCst), 0);
-        let failed = optimistic.take_failed_for_recovery(0).unwrap();
+        let failed = optimistic.failed_for_recovery(0).unwrap();
         assert!(failed.slot_skipped);
 
         // A block reth rejected charges its txs.
@@ -2210,7 +2210,7 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), observer)
             .await
             .unwrap();
-        optimistic.take_failed_for_recovery(0).unwrap()
+        optimistic.failed_for_recovery(0).unwrap()
     }
 
     /// A landed post whose settlement was unread and that L1 then applied
@@ -2253,7 +2253,7 @@ mod tests {
             return false;
         }
         optimistic
-            .take_failed_for_recovery(0)
+            .failed_for_recovery(0)
             .is_some_and(|failed| failed.slot_skipped)
     }
 

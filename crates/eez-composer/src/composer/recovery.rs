@@ -361,7 +361,7 @@ where
             // nothing beyond the tx disposition and the slot proceeds normally.
             self.recover_partial_batch(rollup_id, rollup, partial).await;
         }
-        let failed = rollup.optimistic.take_failed_for_recovery(cursor)?;
+        let failed = rollup.optimistic.failed_for_recovery(cursor)?;
         Some(self.recover_failed_batch(rollup_id, rollup, failed).await)
     }
 
@@ -566,7 +566,6 @@ where
                     error = %err,
                     "user receipt lookup failed; retaining failed batch for retry",
                 );
-                rollup.optimistic.reinsert_failed(failed);
                 return RecoveryOutcome::HeadUnchanged;
             }
         };
@@ -588,7 +587,6 @@ where
                 // The cursor proves the height settled, not that these txs ran: a
                 // rival or partial batch may have settled it. Back in the ledger
                 // below the cursor, the entry goes to nonce disposition.
-                rollup.optimistic.reinsert_failed(failed);
                 event!(
                     name: "eez.composer.recovery.stale_verdict",
                     Level::WARN,
@@ -606,7 +604,6 @@ where
                 && match rollup.l2_provider.block_hash(sync_height) {
                     Ok(hash) => hash == Some(failed.block),
                     Err(_) => {
-                        rollup.optimistic.reinsert_failed(failed);
                         return RecoveryOutcome::HeadUnchanged;
                     }
                 };
@@ -631,9 +628,14 @@ where
             // The failed block stays canonical until a sibling replaces it, so keep
             // the entry Failed for the next slot. A rewind would lose the pure L2 txs.
             if replaces && matches!(outcome, RecoveryOutcome::HeadUnchanged) {
-                rollup.optimistic.reinsert_failed(failed);
                 return RecoveryOutcome::HeadUnchanged;
             }
+        }
+        if !rollup
+            .optimistic
+            .finish_failed_recovery(sync_height, failed.post_batch_hash)
+        {
+            return outcome;
         }
         let disposition = recovered_disposition(
             failed.post_batch_hash,

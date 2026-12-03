@@ -66,6 +66,9 @@ struct Fixture {
     pool: Arc<HeldPool>,
     in_flight: Arc<InFlightBatches>,
     engine: tokio::task::JoinHandle<()>,
+    hold_adoption: Arc<std::sync::atomic::AtomicBool>,
+    adoption_started: Arc<tokio::sync::Notify>,
+    resume_adoption: Arc<tokio::sync::Notify>,
 }
 
 impl Drop for Fixture {
@@ -76,16 +79,32 @@ impl Drop for Fixture {
 
 impl Fixture {
     fn new(l1_provider: RootProvider) -> Self {
+        Self::with_reader_rpc(l1_provider, "http://127.0.0.1:1")
+    }
+
+    fn with_reader_rpc(l1_provider: RootProvider, rpc: &str) -> Self {
         let l2 = Arc::new(MockEthProvider::new());
         let evm_config = EezEvmConfig::new(Arc::new(
             ChainSpecBuilder::mainnet().cancun_activated().build(),
         ))
         .unwrap();
         let (engine_tx, mut engine_rx) = mpsc::unbounded_channel();
+        let hold_adoption = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let adoption_started = Arc::new(tokio::sync::Notify::new());
+        let resume_adoption = Arc::new(tokio::sync::Notify::new());
+        let (hold, started, resume) = (
+            hold_adoption.clone(),
+            adoption_started.clone(),
+            resume_adoption.clone(),
+        );
         let engine = tokio::spawn(async move {
             while let Some(message) = engine_rx.recv().await {
                 match message {
                     BeaconEngineMessage::ForkchoiceUpdated { tx, .. } => {
+                        if hold.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                            started.notify_one();
+                            resume.notified().await;
+                        }
                         tx.send(Ok(OnForkChoiceUpdated::valid(
                             alloy_rpc_types_engine::PayloadStatus::from_status(
                                 alloy_rpc_types_engine::PayloadStatusEnum::Valid,
@@ -93,7 +112,13 @@ impl Fixture {
                         )))
                         .unwrap();
                     }
-                    _ => panic!("recovery fixture only expects rollback FCUs"),
+                    BeaconEngineMessage::NewPayload { tx, .. } => {
+                        tx.send(Ok(alloy_rpc_types_engine::PayloadStatus::from_status(
+                            alloy_rpc_types_engine::PayloadStatusEnum::Valid,
+                        )))
+                        .unwrap();
+                    }
+                    _ => panic!("unexpected recovery engine message"),
                 }
             }
         });
@@ -108,8 +133,8 @@ impl Fixture {
         let signer =
             alloy_signer_local::PrivateKeySigner::from_bytes(&B256::repeat_byte(1)).unwrap();
         let reader = L1ReaderConfig {
-            rpc_url: "http://127.0.0.1:1".parse().unwrap(),
-            trace_rpc_url: "http://127.0.0.1:1".parse().unwrap(),
+            rpc_url: rpc.parse().unwrap(),
+            trace_rpc_url: rpc.parse().unwrap(),
             eez: Address::ZERO,
             rollup_id: 1,
             deploy_block: 0,
@@ -204,6 +229,9 @@ impl Fixture {
             pool,
             in_flight,
             engine,
+            hold_adoption,
+            adoption_started,
+            resume_adoption,
         }
     }
 
@@ -542,6 +570,81 @@ async fn a_batch_replaced_at_its_height_is_forgotten() {
         fixture.pool.holds(&replaced.hash),
         "the replaced batch's reservation stays"
     );
+}
+
+#[tokio::test]
+async fn sibling_commit_keeps_failed_transactions_in_the_checkpoint() {
+    let mut rpc = jsonrpsee::RpcModule::new(());
+    rpc.register_method("eth_getTransactionReceipt", |_, _, _| {
+        serde_json::Value::Null
+    })
+    .unwrap();
+    let server = jsonrpsee::server::ServerBuilder::default()
+        .build("127.0.0.1:0")
+        .await
+        .unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let server = server.start(rpc);
+    let fixture = Fixture::with_reader_rpc(
+        ProviderBuilder::default().connect_mocked_client(Asserter::new()),
+        &url,
+    );
+    let rollup = fixture.rollup();
+    let tx = held(SENDER, Direction::Outbound, 0, 1);
+    fixture.pool.push_contiguous(tx.clone(), 0).unwrap();
+    fixture.in_flight.begin(BATCH, fixture.pool.pop_all());
+    for h in [header(9), header(10)] {
+        rollup.l2_provider.add_header(h.hash(), h.header().clone());
+    }
+    let _ = rollup
+        .optimistic
+        .begin(10, BATCH, header(9), header(10).hash(), vec![(&tx).into()]);
+    rollup.optimistic.mark_failed(10, BATCH, true);
+    let recovery_state = crate::recovery::RecoveryState::new(std::collections::BTreeMap::from([(
+        1,
+        (
+            fixture.pool.clone(),
+            rollup.optimistic.clone(),
+            fixture.in_flight.clone(),
+        ),
+    )]));
+    fixture
+        .hold_adoption
+        .store(true, std::sync::atomic::Ordering::Release);
+    let recovery = fixture.batcher.recover_batches(1, rollup, 0);
+    tokio::pin!(recovery);
+    tokio::select! {
+        () = fixture.adoption_started.notified() => {},
+        result = &mut recovery => panic!("recovery never reached sibling adoption: {result:?}"),
+        () = tokio::time::sleep(Duration::from_secs(5)) => panic!("sibling adoption did not start"),
+    }
+    // The journal checkpoint precedes this adoption. Capture that same state
+    // with production recovery suspended before transaction disposition.
+    let checkpoint = recovery_state.checkpoint().unwrap();
+    let restored_pool = Arc::new(HeldPool::new());
+    let restored_ledger = Arc::new(OptimisticallyIncluded::new());
+    let restored_flight = Arc::new(InFlightBatches::new());
+    crate::recovery::RecoveryState::new(std::collections::BTreeMap::from([(
+        1,
+        (
+            restored_pool.clone(),
+            restored_ledger.clone(),
+            restored_flight,
+        ),
+    )]))
+    .restore(&checkpoint)
+    .unwrap();
+    assert_eq!(
+        restored_ledger.failed_for_recovery(0).unwrap().txs[0].hash,
+        tx.hash
+    );
+    assert!(restored_pool.holds(&tx.hash));
+    fixture.resume_adoption.notify_one();
+    assert!(matches!(recovery.await, Some(RecoveryOutcome::HeadMoved)));
+    assert!(rollup.optimistic.failed_for_recovery(0).is_none());
+    assert_eq!(fixture.pool.pop_all()[0].hash, tx.hash);
+    server.stop().unwrap();
+    server.stopped().await;
 }
 
 /// The cursor releases a settled batch and the partial sweep a spent tx, but

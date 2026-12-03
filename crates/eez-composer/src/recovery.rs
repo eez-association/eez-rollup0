@@ -122,7 +122,8 @@ mod tests {
         recovery.restore(&in_flight).unwrap();
         assert!(pool.is_empty());
         assert!(pool.holds(&tx.hash));
-        let failed = ledger.take_failed_for_recovery(0).unwrap();
+        let failed = ledger.failed_for_recovery(0).unwrap();
+        assert!(ledger.finish_failed_recovery(failed.sync_height, failed.post_batch_hash));
         crate::in_flight::dispose(
             1,
             &pool,
