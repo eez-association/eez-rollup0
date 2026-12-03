@@ -33,7 +33,9 @@ SIGNERS = [
 
 
 async def delayed(source, seconds):
-    queue = asyncio.Queue(64)
+    # Unbounded, so every frame in flight sees the same delay. A bounded queue
+    # would release a large window in waves, one per half round trip.
+    queue = asyncio.Queue()
 
     async def read():
         try:
@@ -59,9 +61,87 @@ async def delayed(source, seconds):
 
 
 @contextlib.asynccontextmanager
-async def relay(endpoint, rtt, wire=None, observed=None):
+async def tcp_relay(endpoint, rtt, connect):
+    """Delay every byte by half the RTT in each direction.
+
+    Unlike the gRPC relay below, this keeps one HTTP/2 connection end to end, so
+    the signer's flow-control windows apply across the delayed link. With
+    `connect`, data reaches the signer no earlier than one RTT after the client
+    connects, as if the TCP handshake crossed the link.
+    """
+    host, port = endpoint[7:].rsplit(":", 1)
+    half = rtt / 2000
+
+    async def pump(reader, writer, not_before):
+        queue = asyncio.Queue()
+
+        async def read():
+            try:
+                while True:
+                    data = await reader.read(1 << 16)
+                    if not data:
+                        break
+                    due = max(time.monotonic(), not_before) + half
+                    await queue.put((due, data))
+            except OSError:
+                pass
+            finally:
+                await queue.put((0, b""))
+
+        task = asyncio.create_task(read())
+        try:
+            while True:
+                due, data = await queue.get()
+                if not data:
+                    break
+                await asyncio.sleep(max(0, due - time.monotonic()))
+                writer.write(data)
+                await writer.drain()
+            if writer.can_write_eof():
+                writer.write_eof()
+        except OSError:
+            pass
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def handle(client_reader, client_writer):
+        accepted = time.monotonic()
+        try:
+            upstream_reader, upstream_writer = await asyncio.open_connection(
+                host, int(port)
+            )
+        except OSError:
+            client_writer.close()
+            return
+        writers = (client_writer, upstream_writer)
+        for writer in writers:
+            writer.get_extra_info("socket").setsockopt(
+                socket.IPPROTO_TCP, socket.TCP_NODELAY, 1
+            )
+        await asyncio.gather(
+            pump(client_reader, upstream_writer, accepted + rtt / 1000 * connect),
+            pump(upstream_reader, client_writer, 0),
+        )
+        for writer in writers:
+            writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    try:
+        yield f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    finally:
+        server.close()
+
+
+@contextlib.asynccontextmanager
+async def relay(endpoint, rtt, wire=None, observed=None, connect=False):
     if not rtt:
         yield endpoint
+        return
+    if not wire:
+        # Timing runs need no frame inspection.
+        async with tcp_relay(endpoint, rtt, connect) as url:
+            yield url
         return
     if not endpoint.startswith("http://"):
         raise ValueError("the optional delay relay requires a plaintext HTTP endpoint")
@@ -294,7 +374,7 @@ async def run(args):
                     observed = set()
                     traces[arm].append(observed)
                     endpoint = await stack.enter_async_context(
-                        relay(url, args.rtt_ms, wire, observed)
+                        relay(url, args.rtt_ms, wire, observed, args.connect_rtt)
                     )
                     participants[arm].append(",".join((endpoint, signer, system, vkey)))
             with args.output.open("x", newline="") as out:
@@ -396,6 +476,11 @@ def main():
     parser.add_argument("--threshold", type=int, default=2)
     parser.add_argument("--rtt-ms", type=float, default=20)
     parser.add_argument("--trials", type=int, default=12)
+    parser.add_argument(
+        "--connect-rtt",
+        action="store_true",
+        help="also charge one RTT for each new TCP connection to a signer",
+    )
     parser.add_argument("--timeout", type=float, default=120)
     parser.add_argument("--output", required=True, type=Path, help="new CSV file")
     parser.add_argument(
@@ -426,6 +511,8 @@ def main():
         parser.error("threshold exceeds member count or is zero")
     if args.check_rewind and (args.fixture or not args.rtt_ms or len(args.arm) != 1):
         parser.error("--check-rewind requires one local arm and a positive added RTT")
+    if args.connect_rtt and (args.check_rewind or not args.rtt_ms):
+        parser.error("--connect-rtt requires a positive added RTT and no --check-rewind")
 
     async def entry():
         task = asyncio.current_task()
