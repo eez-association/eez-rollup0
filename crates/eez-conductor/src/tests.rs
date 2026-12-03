@@ -860,6 +860,22 @@ async fn process_failover() {
         .status(),
         401
     );
+    // Authentication must run before JSON extraction: malformed bodies are
+    // still unauthorized, rather than reaching the parser and returning 400.
+    assert_eq!(
+        reqwest::Client::new()
+            .post(format!(
+                "{}/rpc/vote",
+                cluster.configs[next].peers[&(next as u64 + 1)]
+            ))
+            .header("content-type", "application/json")
+            .body("{")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
     eprintln!(
         "three-process takeover: {takeover:?}; snapshot catch-up, restart, rewind, stale-term and quorum-loss checks passed"
     );

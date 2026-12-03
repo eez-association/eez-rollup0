@@ -1,8 +1,10 @@
 use crate::{Conductor, Config, TypeConfig};
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Path, Request, State},
     http::{HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use openraft::async_runtime::WatchReceiver;
@@ -163,15 +165,22 @@ fn authenticated(conductor: &Conductor, headers: &HeaderMap) -> bool {
             == Some(conductor.config.cluster.as_str())
 }
 
+async fn authenticate(
+    State(conductor): State<Conductor>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !authenticated(&conductor, request.headers()) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    next.run(request).await
+}
+
 async fn rpc(
     State(conductor): State<Conductor>,
     Path(method): Path<String>,
-    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<(HeaderMap, Json<Result<Value, String>>), StatusCode> {
-    if !authenticated(&conductor, &headers) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
     let result: eyre::Result<Value> = async {
         Ok(match method.as_str() {
             "append" => serde_json::to_value(
@@ -231,36 +240,20 @@ async fn rpc(
     Ok((response_headers, Json(result.map_err(|e| e.to_string()))))
 }
 
-async fn status(
-    State(conductor): State<Conductor>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, StatusCode> {
-    if !authenticated(&conductor, &headers) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
+async fn status(State(conductor): State<Conductor>) -> Result<Json<Value>, StatusCode> {
     Ok(Json(
         serde_json::json!({"metrics": *conductor.raft.metrics().borrow_watched(), "ready": conductor.is_ready(), "quarantined": conductor.is_quarantined(), "state": conductor.state()}),
     ))
 }
 
-async fn ready(State(conductor): State<Conductor>, headers: HeaderMap) -> StatusCode {
-    if !authenticated(&conductor, &headers) {
-        return StatusCode::UNAUTHORIZED;
-    }
+async fn ready(State(conductor): State<Conductor>) -> StatusCode {
     match conductor.session().await {
         Ok(_) => StatusCode::OK,
         Err(_) => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
 
-async fn transfer(
-    State(conductor): State<Conductor>,
-    Path(target): Path<u64>,
-    headers: HeaderMap,
-) -> StatusCode {
-    if !authenticated(&conductor, &headers) {
-        return StatusCode::UNAUTHORIZED;
-    }
+async fn transfer(State(conductor): State<Conductor>, Path(target): Path<u64>) -> StatusCode {
     match conductor.transfer(target).await {
         Ok(()) => StatusCode::ACCEPTED,
         Err(_) => StatusCode::BAD_REQUEST,
@@ -275,6 +268,10 @@ pub(crate) fn serve(listener: tokio::net::TcpListener, conductor: Conductor) {
         .route("/ready", get(ready))
         .route("/admin/transfer/{target}", post(transfer))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(
+            conductor.clone(),
+            authenticate,
+        ))
         .with_state(conductor.clone());
     tokio::spawn(async move {
         let result = axum::serve(listener, app)
