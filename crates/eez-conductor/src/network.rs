@@ -30,6 +30,8 @@ impl Network {
     pub fn new(config: &Config) -> eyre::Result<Self> {
         Ok(Self {
             client: reqwest::Client::builder()
+                // Peer credentials and replicated state stay on the configured peer route.
+                .no_proxy()
                 .connect_timeout(Duration::from_millis(config.rpc_timeout_ms))
                 .build()?,
             token: config.token.clone(),
