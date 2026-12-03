@@ -609,7 +609,13 @@ impl Inner {
                 Ok(None) => {
                     let verdict = match pin_timestamp {
                         Some(pin_ts) => {
-                            pinned_slot_check(&target_provider, target_block, tx_hash, pin_ts).await
+                            target_block_check(
+                                &target_provider,
+                                target_block,
+                                tx_hash,
+                                Some(pin_ts),
+                            )
+                            .await
                         }
                         None => PinnedVerdict::Pending,
                     };
@@ -625,7 +631,24 @@ impl Inner {
                         PinnedVerdict::Included => {}
                         PinnedVerdict::Pending => match target_provider.get_block_number().await {
                             Ok(head) if head > target_block => {
-                                return dropped(tx_hash, target_block, DropReason::TargetPassed);
+                                // The receipt may lag a block that landed between
+                                // these reads. Only a readable target without us
+                                // proves exclusion; unread blocks stay pending.
+                                if target_block_check(
+                                    &target_provider,
+                                    target_block,
+                                    tx_hash,
+                                    pin_timestamp,
+                                )
+                                .await
+                                    == PinnedVerdict::Excluded
+                                {
+                                    return dropped(
+                                        tx_hash,
+                                        target_block,
+                                        DropReason::TargetPassed,
+                                    );
+                                }
                             }
                             Ok(_) => {}
                             Err(err) => event!(
@@ -800,26 +823,30 @@ fn pinned_verdict(block: Option<(u64, bool)>, pin_ts: u64) -> PinnedVerdict {
 
 /// Read the canonical block at the pinned height (hashes only) and apply
 /// [`pinned_verdict`]. RPC failures yield `Pending`, never a verdict.
-async fn pinned_slot_check<P: Provider>(
+async fn target_block_check<P: Provider>(
     provider: &P,
     target_block: u64,
     tx_hash: TxHash,
-    pin_ts: u64,
+    pin_ts: Option<u64>,
 ) -> PinnedVerdict {
     match provider
         .get_block_by_number(BlockNumberOrTag::Number(target_block))
         .hashes()
         .await
     {
-        Ok(block) => pinned_verdict(
-            block.map(|b| {
-                (
-                    b.header.timestamp,
-                    b.transactions.hashes().any(|h| h == tx_hash),
-                )
-            }),
-            pin_ts,
-        ),
+        Ok(block) => {
+            // Without a pin, the target's own timestamp cannot skip the slot.
+            let pin_ts = pin_ts.unwrap_or_else(|| block.as_ref().map_or(0, |b| b.header.timestamp));
+            pinned_verdict(
+                block.map(|b| {
+                    (
+                        b.header.timestamp,
+                        b.transactions.hashes().any(|h| h == tx_hash),
+                    )
+                }),
+                pin_ts,
+            )
+        }
         Err(err) => {
             event!(
                 name: "eez.submitter.observe.pinned_block_read_failed",
@@ -914,7 +941,7 @@ mod tests {
             atomic::{AtomicBool, AtomicUsize, Ordering},
         };
 
-        for fail_tip_read in [false, true] {
+        for (fail_tip_read, lagging_receipt) in [(false, false), (true, false), (false, true)] {
             let landed = Arc::new(AtomicBool::new(false));
             let reads = Arc::new(AtomicUsize::new(0));
             let sends = Arc::new(AtomicUsize::new(0));
@@ -934,10 +961,22 @@ mod tests {
                         None::<()>,
                     ))
                 } else {
-                    Ok("0x0")
+                    Ok(if lagging_receipt && !first {
+                        "0x2"
+                    } else {
+                        "0x0"
+                    })
                 }
             })
             .unwrap();
+            let mut block = serde_json::to_value(alloy_rpc_types_eth::Block::<
+                alloy_rpc_types_eth::Transaction,
+            >::default())
+            .unwrap();
+            block["number"] = serde_json::json!("0x1");
+            block["transactions"] = serde_json::json!([hash]);
+            rpc.register_method("eth_getBlockByNumber", move |_, _, _| block.clone())
+                .unwrap();
             let count = sends.clone();
             rpc.register_method("eth_sendBundle", move |_, _, _| {
                 count.fetch_add(1, Ordering::Relaxed);

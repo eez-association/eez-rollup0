@@ -2272,6 +2272,18 @@ mod tests {
         module
             .register_method("eth_blockNumber", |_, _, _| "0xa")
             .unwrap();
+        module
+            .register_method("eth_getBlockByNumber", |_, _, _| {
+                let header = alloy_rpc_types_eth::Header::new(alloy_consensus::Header {
+                    number: 9,
+                    ..Default::default()
+                });
+                serde_json::to_value(
+                    alloy_rpc_types_eth::Block::<alloy_rpc_types_eth::Transaction>::empty(header),
+                )
+                .unwrap()
+            })
+            .unwrap();
         let server = jsonrpsee::server::ServerBuilder::default()
             .build("127.0.0.1:0")
             .await
@@ -2280,10 +2292,14 @@ mod tests {
         let _server = server.start(module);
 
         let bundle = [signed_user_tx(21_000), signed_user_tx(30_000)];
-        let outcome = submitter_at(&url)
-            .send_bundle(&bundle, BundleTarget::ExactBlock { block: 9 }, || {})
-            .await
-            .unwrap();
+        let submitter = submitter_at(&url);
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            submitter.send_bundle(&bundle, BundleTarget::ExactBlock { block: 9 }, || {}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(*sent.lock().unwrap(), bundle[..1]);
         assert_eq!(
             bundle_verdict(&outcome, B256::ZERO, false),
