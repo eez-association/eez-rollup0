@@ -1057,6 +1057,7 @@ where
                 Some(super::recovery::DeliveryAuthority {
                     conductor: conductor.clone(),
                     session,
+                    generation: conductor.generation(),
                     id: id.clone(),
                 })
             } else {

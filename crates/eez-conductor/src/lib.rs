@@ -15,7 +15,10 @@ use std::{
     collections::BTreeMap,
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, OnceLock, RwLock},
+    sync::{
+        Arc, OnceLock, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::{Mutex, watch};
@@ -115,6 +118,7 @@ pub struct Conductor {
     store: storage::Store,
     config: Arc<Config>,
     ready: Arc<RwLock<Option<Session>>>,
+    generation: Arc<AtomicU64>,
     quarantined: Arc<RwLock<Option<tokio::time::Instant>>>,
     pub operations: Arc<Mutex<()>>,
     progress: Arc<Mutex<tokio::time::Instant>>,
@@ -172,6 +176,7 @@ impl Conductor {
             store,
             config: Arc::new(config),
             ready: Arc::new(RwLock::new(None)),
+            generation: Arc::new(AtomicU64::new(0)),
             quarantined: Arc::new(RwLock::new(None)),
             operations: Arc::new(Mutex::new(())),
             progress: Arc::new(Mutex::new(tokio::time::Instant::now())),
@@ -236,6 +241,14 @@ impl Conductor {
     }
     pub fn pause(&self) {
         *self.ready.write().unwrap() = None;
+        // A same-term restoration must not revive pre-pause background work.
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Local application generation, captured while holding `operations`.
+    /// Unlike the Raft term, this changes on a same-leader pause/restoration.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     /// Keep voting and replicating, but relinquish production until recovery.

@@ -825,7 +825,7 @@ pub(super) async fn observe_bundle_outcome(
     let tip_deadline =
         tokio::time::Instant::now() + tip_budget.min(std::time::Duration::from_millis(100));
     if let Some(a) = &authority
-        && a.conductor.confirm(a.session).await.is_err()
+        && (!a.is_current() || a.conductor.confirm(a.session).await.is_err())
     {
         return;
     }
@@ -916,7 +916,7 @@ pub(super) async fn watch_unresolved(
     authority: Option<&DeliveryAuthority>,
 ) {
     while optimistic.is_pending(sync_height, post_batch_hash) {
-        if authority.is_some_and(|a| !a.conductor.is_current(a.session)) {
+        if authority.is_some_and(|a| !a.is_current()) {
             return;
         }
         let failed = match submitter.receipt_status(post_batch_hash).await {
@@ -1026,7 +1026,14 @@ fn log_bundle_verdict(rollup_id: u64, sync_height: u64, sent: &SentBundle, verdi
 pub(super) struct DeliveryAuthority {
     pub(super) conductor: eez_conductor::Conductor,
     pub(super) session: eez_conductor::state::Session,
+    pub(super) generation: u64,
     pub(super) id: String,
+}
+
+impl DeliveryAuthority {
+    fn is_current(&self) -> bool {
+        self.conductor.generation() == self.generation && self.conductor.is_current(self.session)
+    }
 }
 
 pub(super) async fn record_verdict(
@@ -1042,8 +1049,7 @@ pub(super) async fn record_verdict(
         None
     };
     if let Some(a) = authority
-        && (!a.conductor.is_current(a.session)
-            || !a.conductor.state().deliveries.contains_key(&a.id))
+        && (!a.is_current() || !a.conductor.state().deliveries.contains_key(&a.id))
     {
         return;
     }
@@ -1064,6 +1070,11 @@ pub(super) async fn record_verdict(
     } else {
         verdict
     };
+    // A watcher can finish before a restore/reorg makes the delivery Pending
+    // again. An empty verdict is not authority to discard that recovery work.
+    if verdict.is_none() && optimistic.is_pending(height, post) {
+        return;
+    }
     match verdict {
         Some(BundleVerdict::Settled) => optimistic.mark_settled(height, post),
         Some(BundleVerdict::SettledPartial) => optimistic.mark_settled_partial(height, post),

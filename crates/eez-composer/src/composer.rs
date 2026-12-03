@@ -438,6 +438,7 @@ where
                 Some(recovery::DeliveryAuthority {
                     conductor: conductor.clone(),
                     session: conductor.candidate().ok_or("leader changed")?,
+                    generation: conductor.generation(),
                     id,
                 }),
             );

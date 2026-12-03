@@ -753,6 +753,7 @@ async fn observer_cannot_retire_settlement_before_canonical_reconciliation() {
         let authority = DeliveryAuthority {
             conductor: conductor.clone(),
             session,
+            generation: conductor.generation(),
             id: "batch".into(),
         };
         conductor
@@ -786,6 +787,78 @@ async fn observer_cannot_retire_settlement_before_canonical_reconciliation() {
         );
         assert!(!conductor.state().deliveries.contains_key("batch"));
     }
+    for node in nodes {
+        node.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn pre_pause_observer_cannot_retire_or_fail_a_restored_delivery() {
+    let ledger = Arc::new(OptimisticallyIncluded::new());
+    let (nodes, leader, _dir) = observer_cluster(ledger.clone()).await;
+    let conductor = &nodes[leader];
+    let session = conductor.session().await.unwrap();
+    let _ = ledger.begin(10, BATCH, header(9), header(10).hash(), vec![]);
+    let old = DeliveryAuthority {
+        conductor: conductor.clone(),
+        session,
+        generation: conductor.generation(),
+        id: "batch".into(),
+    };
+    conductor
+        .write(
+            session,
+            eez_conductor::state::Change::Delivery {
+                id: old.id.clone(),
+                data: vec![1],
+                checkpoint: ledger.checkpoint().unwrap(),
+                branch: None,
+                expected: None,
+            },
+        )
+        .await
+        .unwrap();
+    ledger.resolve_below_cursor(10);
+    let operation = conductor.operations.lock().await;
+    let observer = record_verdict(&ledger, 10, BATCH, None, Some(&old));
+    tokio::pin!(observer);
+    assert!(futures_util::poll!(&mut observer).is_pending());
+    conductor.pause();
+    ledger.restore(&conductor.state().checkpoint).unwrap();
+    conductor
+        .activate(session, 2, conductor.state().revision)
+        .await
+        .unwrap();
+    assert!(
+        conductor.is_current(session),
+        "the Raft term alone would accept the old task"
+    );
+    drop(operation);
+    observer.await;
+    record_verdict(
+        &ledger,
+        10,
+        BATCH,
+        Some(BundleVerdict::Failed {
+            charge_attempt: false,
+        }),
+        Some(&old),
+    )
+    .await;
+    assert!(ledger.is_pending(10, BATCH));
+    assert!(conductor.state().deliveries.contains_key("batch"));
+    let current = DeliveryAuthority {
+        generation: conductor.generation(),
+        conductor: conductor.clone(),
+        session,
+        id: old.id.clone(),
+    };
+    // Also guard a same-activation empty verdict, independently of generation.
+    record_verdict(&ledger, 10, BATCH, None, Some(&current)).await;
+    assert!(conductor.state().deliveries.contains_key("batch"));
+    ledger.resolve_below_cursor(10);
+    record_verdict(&ledger, 10, BATCH, None, Some(&current)).await;
+    assert!(!conductor.state().deliveries.contains_key("batch"));
     for node in nodes {
         node.shutdown().await.unwrap();
     }
