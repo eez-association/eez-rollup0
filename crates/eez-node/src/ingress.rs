@@ -55,7 +55,15 @@ pub enum Admission {
     Held(B256),
     /// Rejected at the door (loud — invariant 7); carries the reason.
     Rejected(String),
+    /// Held locally, but quorum acknowledgment failed after its write may have
+    /// committed: the restored checkpoint can still include the tx. Clients must
+    /// not treat this as a rejection and resubmit a different tx at its nonce.
+    Unknown { hash: B256, reason: String },
 }
+
+/// JSON-RPC error code for [`Admission::Unknown`], distinct from rejections and
+/// from EIP-1474's `-32001` ("resource not found"), which invites a resubmit.
+const OUTCOME_UNKNOWN_CODE: i64 = -32050;
 
 /// Checks the target's code, the nonce and the balance on the SOURCE chain
 /// (`validation_provider`), then holds the tx under `direction`.
@@ -192,9 +200,12 @@ async fn gate_and_hold(
         && let Err(error) = c.save_checkpoint(session).await
     {
         c.pause();
-        return Admission::Rejected(format!(
-            "admission outcome unknown; transaction {hash} may still be included: {error}"
-        ));
+        return Admission::Unknown {
+            hash,
+            reason: format!(
+                "admission outcome unknown; transaction {hash} may still be included: {error}"
+            ),
+        };
     }
     event!(
         name: "eez.ingress.cross_chain.push",
@@ -636,6 +647,21 @@ async fn intercept_send_raw(
             );
             serde_json::json!({ "jsonrpc": "2.0", "error": { "code": -32000, "message": msg }, "id": id })
         }
+        Admission::Unknown { hash, reason } => {
+            event!(
+                name: "eez.xchain_front.outcome_unknown",
+                Level::ERROR,
+                tx_hash = %hash,
+                reason = %reason,
+                direction = ?ctx.direction,
+                "cross-chain tx held but its quorum acknowledgment is unknown",
+            );
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "error": { "code": OUTCOME_UNKNOWN_CODE, "message": reason, "data": { "txHash": hash } },
+                "id": id,
+            })
+        }
     };
     Some(json_response(resp_body.to_string()))
 }
@@ -974,6 +1000,7 @@ mod tests {
         match admission {
             Admission::Rejected(msg) => msg,
             Admission::Held(hash) => panic!("expected rejection, got held tx {hash}"),
+            Admission::Unknown { reason, .. } => panic!("expected rejection, got {reason}"),
         }
     }
 

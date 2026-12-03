@@ -99,6 +99,10 @@ to another member. Ordinary Reth RPC reads remain available on replicas.
    production until the committed checkpoint is restored, including failure to
    resolve an exact target. A fallback block cannot preserve an orphaned batch.
 4. Cross-chain admission commits the checkpoint before returning success.
+   If that write fails after it may have committed, the front returns JSON-RPC
+   error `-32050` with the transaction hash in `data.txHash`: the outcome is
+   unknown and the transaction may still be included, so clients should poll
+   for it rather than resubmit a different transaction at the same nonce.
    The shared operation lock serializes admissions, composition, restoration,
    and observer/finality-audit mutations. Admission validation and finality
    receipt reads run outside it and recheck leadership or the audited batch's
