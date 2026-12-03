@@ -33,9 +33,14 @@ alloy-sol-types.workspace = true
 anyhow = "1"
 eez-control-rpc.workspace = true
 eez-deriver.workspace = true
+eez-payload-codec.workspace = true
 eez-protocol.workspace = true
+eez-prover.workspace = true
+eez-prover-client.workspace = true
 eez-testkit.workspace = true
+prost.workspace = true
 reth-chainspec.workspace = true
+serde = { workspace = true, features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 tokio.workspace = true

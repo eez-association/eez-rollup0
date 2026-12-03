@@ -125,3 +125,12 @@ anchor/history seeded separately. This suite does not cover nonempty Sync
 effects, actionable candidate-eviction details, L1 recovery, blob/RollupX positive
 conformance, or stress/deadline guarantees. Timing-dependent in-flight cancellation and
 backpressure belong in runtime tests, not schedule-dependent wire vectors.
+
+The recorded devnet windows in
+[`eez-node-e2e/tests/fixtures/proof-vectors`](../../eez-node-e2e/tests/fixtures/proof-vectors)
+fill part of that gap. They are proven end to end through `RemoteProver`, so they
+cover blocks with transactions, multi-window sessions, prevalidation, rewinds,
+positive blob settlement and tampered-input refusal against the live signatures.
+They include Sync blocks with inbound, outbound and mixed cross-chain effects,
+deposits and withdrawals, partial consumption, live posting contexts and a
+two-attester quorum.
