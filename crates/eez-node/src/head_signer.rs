@@ -70,6 +70,7 @@ pub(crate) async fn run_coordinated_head_signer<P>(
         }
         let Ok(session) = conductor.session().await else {
             store.send_replace(None);
+            last_signed = None;
             continue;
         };
         let state = conductor.state();
