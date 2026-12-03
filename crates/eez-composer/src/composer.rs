@@ -3722,7 +3722,10 @@ where
                     &proving_ctx,
                     self.inner.emission.timing,
                     bundle_target,
-                    &pending,
+                    eez_prover::WindowPreparation {
+                        witnesses: &pending,
+                        blob_hashes: pending_sidecar.as_ref().map(|s| &s.hashes),
+                    },
                 )
                 .await
                 .map_err(|error| attestation_error(rollup_id, error, &batch, sync_block))?;
@@ -5001,6 +5004,7 @@ async fn sign_post_batch_tx(
     });
 
     if let Some(BlobCarrier {
+        hashes,
         sidecar,
         max_fee_per_blob_gas,
     }) = blob
@@ -5014,7 +5018,7 @@ async fn sign_post_batch_tx(
             to: eez_address,
             value: U256::ZERO,
             access_list: alloy_eips::eip2930::AccessList::default(),
-            blob_versioned_hashes: sidecar.versioned_hashes().collect(),
+            blob_versioned_hashes: hashes.to_vec(),
             max_fee_per_blob_gas,
             input: calldata.into(),
         };
@@ -5090,6 +5094,7 @@ mod tests {
                 1,
                 DEFAULT_MAX_POSTBATCH_GAS,
                 Some(BlobCarrier {
+                    hashes: eez_blob::versioned_hashes(&blobs).unwrap().into(),
                     sidecar: eez_blob::prepare_blob_sidecar(&blobs, encoding).unwrap(),
                     max_fee_per_blob_gas: 1,
                 }),

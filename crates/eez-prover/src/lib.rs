@@ -186,6 +186,18 @@ impl PendingWitness {
     }
 }
 
+/// Versioned hashes derived from the local posting sidecar's commitments.
+pub type PendingBlobHashes = tokio::sync::watch::Receiver<Option<std::sync::Arc<[B256]>>>;
+
+/// Inputs prepared once for a settlement candidate, shared across quorum members and retries.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WindowPreparation<'a> {
+    /// Ordered blocks currently being prepared. Empty when the context already has its blocks.
+    pub witnesses: &'a [PendingWitness],
+    /// Available once the Composer has committed the physical blobs to KZG.
+    pub blob_hashes: Option<&'a PendingBlobHashes>,
+}
+
 /// Exact L1-posted L2 block from which a proving session starts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ProvingAnchor {
@@ -261,8 +273,12 @@ pub trait Prover: Send + Sync + std::fmt::Debug {
     async fn prove_preparing(
         &self,
         mut ctx: ProvingContext,
-        pending: &[PendingWitness],
+        preparation: WindowPreparation<'_>,
     ) -> ProverResult<Bytes> {
+        let pending = preparation.witnesses;
+        if pending.is_empty() {
+            return self.prove(ctx).await;
+        }
         ctx.blocks.clear();
         ctx.blocks.reserve(pending.len());
         for block in pending {

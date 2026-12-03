@@ -183,7 +183,7 @@ pub(crate) async fn prove_with_retry(
     ctx: ProvingContext,
     timing: RollupTiming,
     target: BundleTarget,
-    pending: &[eez_prover::PendingWitness],
+    pending: eez_prover::WindowPreparation<'_>,
 ) -> Result<Bytes, ProverError> {
     prove_with_retry_at(prover, ctx, timing, target, pending, unix_time_millis()).await
 }
@@ -193,19 +193,13 @@ async fn prove_with_retry_at(
     ctx: ProvingContext,
     timing: RollupTiming,
     target: BundleTarget,
-    pending: &[eez_prover::PendingWitness],
+    pending: eez_prover::WindowPreparation<'_>,
     now_ms: u64,
 ) -> Result<Bytes, ProverError> {
     let started = Instant::now();
-    let prove = || {
-        if pending.is_empty() {
-            prover.prove(ctx.clone())
-        } else {
-            prover.prove_preparing(ctx.clone(), pending)
-        }
-    };
+    let prove = || prover.prove_preparing(ctx.clone(), pending);
     let mut early = prove();
-    let prepared_result = if let Some(last) = pending.last() {
+    let prepared_result = if let Some(last) = pending.witnesses.last() {
         retry_budget(timing, target, now_ms)?;
         // Upload while local witnesses build. Once the last witness is ready the
         // normal proof budget starts, subject to the original live-slot cutoff.
@@ -607,7 +601,10 @@ mod tests {
                 ProvingContext::default(),
                 test_timing(),
                 target,
-                &pending,
+                eez_prover::WindowPreparation {
+                    witnesses: &pending,
+                    ..Default::default()
+                },
                 TEST_NOW_MS,
             );
             let ((), result) = tokio::join!(produce, prove);
@@ -635,7 +632,7 @@ mod tests {
             ProvingContext::default(),
             test_timing(),
             BundleTarget::NextBlock,
-            &[],
+            Default::default(),
             TEST_NOW_MS,
         )
         .await
@@ -656,7 +653,7 @@ mod tests {
             ProvingContext::default(),
             test_timing(),
             BundleTarget::NextBlock,
-            &[],
+            Default::default(),
             TEST_NOW_MS,
         )
         .await
@@ -682,7 +679,7 @@ mod tests {
             ProvingContext::default(),
             test_timing(),
             BundleTarget::NextBlock,
-            &[],
+            Default::default(),
             TEST_NOW_MS,
         )
         .await
@@ -704,7 +701,7 @@ mod tests {
                 block: 1,
                 timestamp: 1,
             },
-            &[],
+            Default::default(),
             TEST_NOW_MS,
         )
         .await
@@ -726,7 +723,7 @@ mod tests {
             ProvingContext::default(),
             test_timing(),
             BundleTarget::NextBlock,
-            &[],
+            Default::default(),
             TEST_NOW_MS,
         )
         .await
@@ -750,7 +747,7 @@ mod tests {
             ProvingContext::default(),
             timing,
             BundleTarget::NextBlock,
-            &[],
+            Default::default(),
             TEST_NOW_MS,
         )
         .await
@@ -775,7 +772,7 @@ mod tests {
             ProvingContext::default(),
             timing,
             BundleTarget::NextBlock,
-            &[],
+            Default::default(),
             TEST_NOW_MS,
         )
         .await

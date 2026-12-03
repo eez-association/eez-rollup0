@@ -429,19 +429,14 @@ impl AttestationRound<'_> {
         ctx: &ProvingContext,
         timing: RollupTiming,
         target: BundleTarget,
-        pending_witnesses: &[eez_prover::PendingWitness],
+        preparation: eez_prover::WindowPreparation<'_>,
     ) -> Result<Vec<Attestation>, ProverError> {
         match self {
             Self::Alone(member) => {
                 let request = single_attester_context(ctx, member.proof_system);
-                let proof = prove_with_retry(
-                    member.prover.as_ref(),
-                    request,
-                    timing,
-                    target,
-                    pending_witnesses,
-                )
-                .await?;
+                let proof =
+                    prove_with_retry(member.prover.as_ref(), request, timing, target, preparation)
+                        .await?;
                 Ok(vec![Attestation {
                     proof_system: member.proof_system,
                     proof,
@@ -452,7 +447,7 @@ impl AttestationRound<'_> {
                 registration,
             } => {
                 quorum
-                    .collect_proofs(ctx, registration, timing, target, pending_witnesses)
+                    .collect_proofs(ctx, registration, timing, target, preparation)
                     .await
             }
         }
@@ -466,7 +461,7 @@ impl AttestationQuorum {
         registration: &QuorumRegistration,
         timing: RollupTiming,
         target: BundleTarget,
-        pending_witnesses: &[eez_prover::PendingWitness],
+        preparation: eez_prover::WindowPreparation<'_>,
     ) -> Result<Vec<Attestation>, ProverError> {
         let threshold = registration.threshold;
         let usable = registration.usable();
@@ -484,7 +479,7 @@ impl AttestationQuorum {
                     request,
                     timing,
                     target,
-                    pending_witnesses,
+                    preparation,
                 ))
                 .catch_unwind()
                 .await

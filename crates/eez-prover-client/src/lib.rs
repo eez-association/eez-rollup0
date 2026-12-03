@@ -455,7 +455,12 @@ impl RemoteProver {
         Ok((ready, sent))
     }
 
-    async fn prove_window(&self, ctx: &ProvingContext, blocks: Upload<'_>) -> ProverResult<Bytes> {
+    async fn prove_window(
+        &self,
+        ctx: &ProvingContext,
+        blocks: Upload<'_>,
+        shared: Option<&eez_prover::PendingBlobHashes>,
+    ) -> ProverResult<Bytes> {
         self.inner.proving.send_modify(|count| *count += 1);
         let _priority = ProofPriority(&self.inner.proving);
         let abi_calldata = eez_protocol::abi::postAndVerifyBatchCall {
@@ -475,7 +480,7 @@ impl RemoteProver {
                 }),
         };
         // Computing KZG commitments only needs the locally supplied blobs.
-        let hashes = (!ctx.blobs.is_empty()).then(|| {
+        let hashes = (shared.is_none() && !ctx.blobs.is_empty()).then(|| {
             let blobs = ctx.blobs.clone();
             tokio::task::spawn_blocking(move || eez_blob::versioned_hashes(&blobs))
         });
@@ -489,6 +494,17 @@ impl RemoteProver {
             .await
         {
             Ok(Some((hash, proof))) => {
+                if let Some(mut ready) = shared.cloned() {
+                    let hashes = ready.wait_for(Option::is_some).await.map_err(|_| {
+                        ProverError::Backend("local blob commitment task stopped".into())
+                    })?;
+                    return self.verify_proof(
+                        ctx,
+                        hash,
+                        proof,
+                        hashes.as_deref().expect("commitments ready"),
+                    );
+                }
                 let hashes = match hashes {
                     Some(task) => task
                         .await
@@ -854,15 +870,22 @@ impl Prover for RemoteProver {
     }
 
     async fn prove(&self, ctx: ProvingContext) -> ProverResult<Bytes> {
-        self.prove_window(&ctx, Upload::Ready(&ctx.blocks)).await
+        self.prove_window(&ctx, Upload::Ready(&ctx.blocks), None)
+            .await
     }
 
     async fn prove_preparing(
         &self,
         ctx: ProvingContext,
-        pending: &[eez_prover::PendingWitness],
+        preparation: eez_prover::WindowPreparation<'_>,
     ) -> ProverResult<Bytes> {
-        self.prove_window(&ctx, Upload::Preparing(pending)).await
+        let blocks = if preparation.witnesses.is_empty() {
+            Upload::Ready(&ctx.blocks)
+        } else {
+            Upload::Preparing(preparation.witnesses)
+        };
+        self.prove_window(&ctx, blocks, preparation.blob_hashes)
+            .await
     }
 
     fn vkey(&self) -> B256 {
@@ -2217,7 +2240,17 @@ mod tests {
             let (two, second_slot) = eez_prover::PendingWitness::channel(second.identity());
             one.send_replace(Some(Arc::new(first)));
             let pending = [first_slot, second_slot];
-            let proof = async { prover.prove_preparing(ctx, &pending).await };
+            let proof = async {
+                prover
+                    .prove_preparing(
+                        ctx,
+                        eez_prover::WindowPreparation {
+                            witnesses: &pending,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+            };
             let result = tokio::time::timeout(Duration::from_secs(1), async {
                 if reject {
                     return proof.await;
