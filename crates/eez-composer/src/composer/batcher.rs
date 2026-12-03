@@ -1030,6 +1030,9 @@ where
             let id = format!("{rollup_id}:{post_batch_hash}");
             let authority = if let Some(journal) = &journal {
                 let conductor = journal.conductor();
+                // Before the session: a pause from outside `operations` landing
+                // later must fence this task even after a same-term reactivation.
+                let generation = conductor.generation();
                 let session = conductor.session().await.map_err(|e| e.to_string())?;
                 let _reconcile = self.inner.committer.begin_reconcile().await;
                 if let Some(block) = block {
@@ -1057,7 +1060,7 @@ where
                 Some(super::recovery::DeliveryAuthority {
                     conductor: conductor.clone(),
                     session,
-                    generation: conductor.generation(),
+                    generation,
                     id: id.clone(),
                 })
             } else {

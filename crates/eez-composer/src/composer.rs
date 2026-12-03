@@ -419,6 +419,9 @@ where
 
     /// Resume exact, already-authorized submissions after application replay.
     pub fn resume_deliveries(&self, conductor: &eez_conductor::Conductor) -> Result<(), String> {
+        // Read before readiness: a pause landing in between must fence these
+        // observers even after a same-term reactivation.
+        let generation = conductor.generation();
         if !conductor.is_ready() {
             return Ok(());
         }
@@ -438,7 +441,7 @@ where
                 Some(recovery::DeliveryAuthority {
                     conductor: conductor.clone(),
                     session: conductor.candidate().ok_or("leader changed")?,
-                    generation: conductor.generation(),
+                    generation,
                     id,
                 }),
             );
