@@ -65,8 +65,10 @@ impl PoolRefusals {
         self
     }
 
+    /// The held set is read first: recovery refuses a tx before it releases
+    /// it, so a tx released between the two reads is still found refused.
     fn refuses(&self, hash: &TxHash) -> bool {
-        self.refused.refuses(hash) || self.held.as_ref().is_some_and(|held| held(hash))
+        self.held.as_ref().is_some_and(|held| held(hash)) || self.refused.refuses(hash)
     }
 }
 
@@ -130,6 +132,24 @@ where
             .then_some(Refused::CrossChain)
     }
 
+    /// Turns away a tx the inner validator found valid if it is refused by
+    /// now. A node refuses a tx before it drops the tx's block, and the inner
+    /// validator finds it valid only after the drop, so this read sees every
+    /// refusal the first one was too early for.
+    fn recheck_refusal(
+        &self,
+        outcome: TransactionValidationOutcome<V::Transaction>,
+    ) -> TransactionValidationOutcome<V::Transaction> {
+        match outcome {
+            TransactionValidationOutcome::Valid { transaction, .. }
+                if self.refusals.refuses(transaction.hash()) =>
+            {
+                Self::reject(transaction.into_transaction(), Refused::CrossChain)
+            }
+            outcome => outcome,
+        }
+    }
+
     fn reject(
         tx: V::Transaction,
         refusal: Refused,
@@ -162,7 +182,8 @@ where
         if let Some(refusal) = self.refusal(&transaction) {
             return Self::reject(transaction, refusal);
         }
-        self.inner.validate_transaction(origin, transaction).await
+        let outcome = self.inner.validate_transaction(origin, transaction).await;
+        self.recheck_refusal(outcome)
     }
 
     /// Preserve input order after filtering: callers associate each outcome
@@ -186,7 +207,8 @@ where
             .inner
             .validate_transactions(forwarded)
             .await
-            .into_iter();
+            .into_iter()
+            .map(|outcome| self.recheck_refusal(outcome));
         // A short inner result would silently drop a transaction's outcome.
         slots
             .into_iter()
@@ -376,6 +398,43 @@ mod tests {
             .validate_transaction(TransactionOrigin::External, tx)
             .await;
         assert!(out.is_valid());
+    }
+
+    /// Refuses the tx it validates before it finds it valid, as a block drop
+    /// that lands during validation does.
+    #[derive(Debug)]
+    struct RefusedDuringValidation(RefusedTxs);
+
+    impl TransactionValidator for RefusedDuringValidation {
+        type Transaction = EthPooledTransaction;
+        type Block = reth_ethereum_primitives::Block;
+
+        fn validate_transaction(
+            &self,
+            origin: TransactionOrigin,
+            transaction: Self::Transaction,
+        ) -> impl Future<Output = TransactionValidationOutcome<Self::Transaction>> + Send {
+            self.0.refuse([*transaction.hash()], 10);
+            AcceptAll.validate_transaction(origin, transaction)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tx_refused_during_its_validation_is_turned_away() {
+        let refused = RefusedTxs::default();
+        let gate = SystemAddressGate::new(
+            RefusedDuringValidation(refused.clone()),
+            SYSTEM,
+            PoolRefusals::new(refused),
+        );
+
+        let out = gate
+            .validate_transaction(TransactionOrigin::External, pooled_tx(USER, 0))
+            .await;
+        assert!(out.is_invalid());
+
+        let batch = vec![(TransactionOrigin::External, pooled_tx(USER, 1))];
+        assert!(gate.validate_transactions(batch).await[0].is_invalid());
     }
 
     #[tokio::test]
