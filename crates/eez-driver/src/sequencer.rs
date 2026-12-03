@@ -199,9 +199,13 @@ where
             return Ok(());
         }
         let _operation = conductor.operations.lock().await;
-        let Ok(session) = conductor.session().await else {
-            conductor.pause();
-            return Ok(());
+        let session = match conductor.session().await {
+            Ok(session) => session,
+            Err(error) => {
+                tracing::warn!(%error, "sequencer session check failed; pausing for reconciliation");
+                conductor.pause();
+                return Ok(());
+            }
         };
         conductor
             .scope(
