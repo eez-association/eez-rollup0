@@ -863,3 +863,75 @@ async fn pre_pause_observer_cannot_retire_or_fail_a_restored_delivery() {
         node.shutdown().await.unwrap();
     }
 }
+
+#[test]
+fn only_committed_settlements_wait_for_the_cursor() {
+    let mut settlement = eez_l1::scan::Settlement::default();
+    settlement.final_state = Some(B256::repeat_byte(7));
+    let included = SendOutcome::Included {
+        tx_hash: BATCH,
+        l1_block: 42,
+        settlement,
+    };
+    for verdict in [BundleVerdict::Settled, BundleVerdict::SettledPartial] {
+        assert_eq!(awaits_cursor(verdict, &included, true), Some(42));
+        assert_eq!(awaits_cursor(verdict, &included, false), None);
+    }
+    let unresolved = BundleVerdict::Unresolved { l1_block: 9 };
+    assert_eq!(awaits_cursor(unresolved, &included, false), Some(9));
+    let failed = BundleVerdict::Failed {
+        charge_attempt: false,
+    };
+    assert_eq!(awaits_cursor(failed, &included, true), None);
+}
+
+/// A committed settlement observer must stay registered until the cursor
+/// resolves its entry: if it returned, takeover replay would respawn an
+/// observer for the retained delivery on every controller tick.
+#[tokio::test]
+async fn committed_settlement_observer_holds_until_the_cursor_resolves() {
+    let fixture = Fixture::new(ProviderBuilder::default().connect_mocked_client(Asserter::new()));
+    let ledger = Arc::new(OptimisticallyIncluded::new());
+    let (nodes, leader, _dir) = observer_cluster(ledger.clone()).await;
+    let conductor = &nodes[leader];
+    let session = conductor.session().await.unwrap();
+    let _ = ledger.begin(10, BATCH, header(9), header(10).hash(), vec![]);
+    let authority = DeliveryAuthority {
+        conductor: conductor.clone(),
+        session,
+        generation: conductor.generation(),
+        id: "batch".into(),
+    };
+    conductor
+        .write(
+            session,
+            eez_conductor::state::Change::Delivery {
+                id: authority.id.clone(),
+                data: vec![1],
+                checkpoint: ledger.checkpoint().unwrap(),
+                branch: None,
+                expected: None,
+            },
+        )
+        .await
+        .unwrap();
+    let submitter = fixture.batcher.inner.submitter.clone();
+    let watcher = watch_unresolved(1, 10, BATCH, 100, &ledger, &submitter, Some(&authority));
+    tokio::pin!(watcher);
+    assert!(
+        tokio::time::timeout(UNRESOLVED_POLL_INTERVAL * 3, &mut watcher)
+            .await
+            .is_err(),
+        "the observer must keep running while the entry is pending"
+    );
+    assert!(conductor.state().deliveries.contains_key("batch"));
+    ledger.resolve_below_cursor(10);
+    tokio::time::timeout(Duration::from_secs(5), watcher)
+        .await
+        .expect("the cursor resolution ends the observer");
+    assert!(!conductor.state().deliveries.contains_key("batch"));
+    assert!(ledger.partial_to_dispose(10).is_some());
+    for node in nodes {
+        node.shutdown().await.unwrap();
+    }
+}

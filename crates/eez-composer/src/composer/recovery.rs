@@ -876,7 +876,7 @@ pub(super) async fn observe_bundle_outcome(
         verdict = bundle_verdict(&sent, expected_final_root, true);
     }
     log_bundle_verdict(rollup_id, sync_height, &sent, verdict);
-    if let BundleVerdict::Unresolved { l1_block } = verdict {
+    if let Some(l1_block) = awaits_cursor(verdict, &sent.outcome, authority.is_some()) {
         watch_unresolved(
             rollup_id,
             sync_height,
@@ -896,6 +896,22 @@ pub(super) async fn observe_bundle_outcome(
             authority.as_ref(),
         )
         .await;
+    }
+}
+
+/// The L1 block to watch from while the cursor decides the batch, or `None`
+/// when the verdict can be recorded now. A committed delivery's settlement
+/// read is only a hint ([`record_verdict`]), so its observer keeps running
+/// until the cursor resolves the entry. Returning instead would leave the
+/// delivery for takeover replay to re-observe on every controller tick.
+fn awaits_cursor(verdict: BundleVerdict, outcome: &SendOutcome, committed: bool) -> Option<u64> {
+    match (verdict, outcome) {
+        (BundleVerdict::Unresolved { l1_block }, _) => Some(l1_block),
+        (
+            BundleVerdict::Settled | BundleVerdict::SettledPartial,
+            SendOutcome::Included { l1_block, .. },
+        ) if committed => Some(*l1_block),
+        _ => None,
     }
 }
 
@@ -1057,7 +1073,9 @@ pub(super) async fn record_verdict(
     // can replace their block (even re-include the same post with another result)
     // while this observer waits for the lock. Keep the delivery replayable until
     // the Deriver's cursor has resolved the ledger and nonce disposition decides
-    // which transactions ran. Replays re-observe L1 outside this lock.
+    // which transactions ran. Committed observers wait for that in
+    // `watch_unresolved` ([`awaits_cursor`]) and never pass a settlement here;
+    // the guard keeps any future caller from applying one early.
     let verdict = if authority.is_some()
         && matches!(
             verdict,
