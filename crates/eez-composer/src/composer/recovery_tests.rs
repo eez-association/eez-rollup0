@@ -647,6 +647,70 @@ async fn sibling_commit_keeps_failed_transactions_in_the_checkpoint() {
     server.stopped().await;
 }
 
+/// A successor restores the sibling checkpoint: the entry is still Failed but
+/// the sibling already holds its height. Recovery must only dispose of the
+/// transactions, once, without building another sibling.
+#[tokio::test]
+async fn restored_sibling_checkpoint_only_disposes_the_failed_batch() {
+    let mut rpc = jsonrpsee::RpcModule::new(());
+    rpc.register_method("eth_getTransactionReceipt", |_, _, _| {
+        serde_json::Value::Null
+    })
+    .unwrap();
+    let server = jsonrpsee::server::ServerBuilder::default()
+        .build("127.0.0.1:0")
+        .await
+        .unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let server = server.start(rpc);
+    let fixture = Fixture::with_reader_rpc(
+        ProviderBuilder::default().connect_mocked_client(Asserter::new()),
+        &url,
+    );
+    let rollup = fixture.rollup();
+    let tx = held(SENDER, Direction::Outbound, 0, 1);
+    fixture.pool.push_contiguous(tx.clone(), 0).unwrap();
+    fixture.in_flight.begin(BATCH, fixture.pool.pop_all());
+    // The committer's head, header(10), is the sibling; the failed block differs.
+    let sibling = header(10);
+    rollup
+        .l2_provider
+        .add_header(sibling.hash(), sibling.header().clone());
+    let failed_block = B256::repeat_byte(0xfb);
+    let _ = rollup
+        .optimistic
+        .begin(10, BATCH, header(9), failed_block, vec![(&tx).into()]);
+    rollup.optimistic.mark_failed(10, BATCH, true);
+    // Any sibling build would adopt through a forkchoice update and stall here.
+    fixture
+        .hold_adoption
+        .store(true, std::sync::atomic::Ordering::Release);
+
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture.batcher.recover_batches(1, rollup, 0),
+    )
+    .await
+    .expect("recovery must not build another sibling");
+    assert!(matches!(outcome, Some(RecoveryOutcome::HeadUnchanged)));
+    assert_eq!(
+        fixture.batcher.inner.committer.last_header().hash(),
+        sibling.hash()
+    );
+    assert!(rollup.optimistic.failed_for_recovery(0).is_none());
+    assert!(
+        fixture
+            .batcher
+            .recover_batches(1, rollup, 0)
+            .await
+            .is_none(),
+        "a second pass finds nothing left to recover"
+    );
+    fixture.assert_requeued(&[tx]);
+    server.stop().unwrap();
+    server.stopped().await;
+}
+
 /// The cursor releases a settled batch and the partial sweep a spent tx, but
 /// the ledger keeps both until L1 finality: a reorg that rolls them out must
 /// still find their bodies and re-queue them.

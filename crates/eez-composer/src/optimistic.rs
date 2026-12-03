@@ -55,7 +55,7 @@ pub struct FailedBatch {
     /// L2 height of the optimistically-committed Sync block.
     pub sync_height: u64,
     /// Hash of the batch's postBatch L1 tx (keccak of the raw
-    /// EIP-2718 envelope) — preserved across reinsert so the finality
+    /// EIP-2718 envelope) — preserved across recovery retries so the finality
     /// audit can still locate the receipt.
     pub post_batch_hash: TxHash,
     /// The Sync block's parent, which its empty sibling builds on.
