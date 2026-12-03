@@ -330,17 +330,112 @@ impl RaftSnapshotBuilder<TypeConfig> for Store {
             last_membership: applied.membership.clone(),
         };
         let data = encode(&applied)?;
-        self.put(
-            "snapshot",
-            &SavedSnapshot {
-                meta: meta.clone(),
-                data: data.clone(),
-            },
-        )
+        self.save_built_snapshot(SavedSnapshot {
+            meta: meta.clone(),
+            data: data.clone(),
+        })
         .await?;
         Ok(SnapshotOf::<TypeConfig, Vec<u8>> {
             meta,
             snapshot: data,
         })
+    }
+}
+
+impl Store {
+    async fn save_built_snapshot(&self, snapshot: SavedSnapshot) -> io::Result<()> {
+        self.blocking(move |db| {
+            let tx = db.begin_write().map_err(io_error)?;
+            {
+                let mut table = tx.open_table(META).map_err(io_error)?;
+                let current: Option<SavedSnapshot> = table
+                    .get("snapshot")
+                    .map_err(io_error)?
+                    .map(|value| decode(value.value()))
+                    .transpose()?;
+                // A concurrent install may have advanced both the snapshot and
+                // purged log prefix after this builder read its applied state.
+                if current
+                    .is_some_and(|current| current.meta.last_log_id > snapshot.meta.last_log_id)
+                {
+                    return Ok(());
+                }
+                table
+                    .insert("snapshot", encode(&snapshot)?.as_slice())
+                    .map_err(io_error)?;
+            }
+            tx.commit().map_err(io_error)
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openraft::vote::RaftLeaderId;
+
+    #[tokio::test]
+    async fn stale_build_cannot_replace_an_installed_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("raft.db"), "snapshot-race".into())
+            .await
+            .unwrap();
+        // Force the ordering: builder reads old state, a new snapshot installs,
+        // then the old builder finishes its write.
+        let old = SavedSnapshot {
+            meta: SnapshotMetaOf::<TypeConfig>::default(),
+            data: encode(&Applied::default()).unwrap(),
+        };
+        let applied = Applied {
+            last: Some(openraft::LogId::new(
+                openraft::type_config::alias::CommittedLeaderIdOf::<TypeConfig>::new(1, 1),
+                400,
+            )),
+            ..Default::default()
+        };
+        let meta = SnapshotMetaOf::<TypeConfig> {
+            last_log_id: applied.last,
+            last_membership: applied.membership.clone(),
+        };
+        store
+            .install_snapshot(&meta, encode(&applied).unwrap())
+            .await
+            .unwrap();
+        store.save_built_snapshot(old).await.unwrap();
+        assert_eq!(
+            store
+                .get_current_snapshot()
+                .await
+                .unwrap()
+                .unwrap()
+                .meta
+                .last_log_id,
+            applied.last
+        );
+        assert_eq!(
+            store.get::<Applied>("applied").await.unwrap().unwrap().last,
+            applied.last
+        );
+        // An ordinary later build still replaces the stored snapshot.
+        let later = Applied {
+            last: Some(openraft::LogId::new(
+                openraft::type_config::alias::CommittedLeaderIdOf::<TypeConfig>::new(1, 1),
+                401,
+            )),
+            ..applied
+        };
+        store.put("applied", &later).await.unwrap();
+        store.build_snapshot().await.unwrap();
+        assert_eq!(
+            store
+                .get_current_snapshot()
+                .await
+                .unwrap()
+                .unwrap()
+                .meta
+                .last_log_id,
+            later.last
+        );
     }
 }
