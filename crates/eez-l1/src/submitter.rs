@@ -651,6 +651,9 @@ impl Inner {
                                 // The receipt may lag a block that landed between
                                 // these reads. Only a readable target without us
                                 // proves exclusion; unread blocks stay pending.
+                                // An unpinned post (mempool fallback) can also land
+                                // after the target, so read its receipt again
+                                // before calling it dropped.
                                 if target_block_check(
                                     &target_provider,
                                     target_block,
@@ -659,6 +662,10 @@ impl Inner {
                                 )
                                 .await
                                     == PinnedVerdict::Excluded
+                                    && matches!(
+                                        target_provider.get_transaction_receipt(tx_hash).await,
+                                        Ok(None)
+                                    )
                                 {
                                     return dropped(
                                         tx_hash,
@@ -950,6 +957,80 @@ mod tests {
     use crate::error::L1Error;
     use crate::scan::{Post, PostId, Settlement};
     use alloy_primitives::{Address, B256, TxHash};
+
+    /// A post that misses its target can still land later through the mempool:
+    /// a receipt that appears after the exclusion check is not a drop.
+    #[tokio::test]
+    async fn a_post_landing_after_the_target_is_not_reported_dropped() {
+        use super::Submitter;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let hash = B256::repeat_byte(0x5a);
+        let mut rpc = jsonrpsee::RpcModule::new(());
+        rpc.register_method("eth_blockNumber", |_, _, _| "0x2")
+            .unwrap();
+        // The target block, readable and without the post.
+        let mut block = serde_json::to_value(alloy_rpc_types_eth::Block::<
+            alloy_rpc_types_eth::Transaction,
+        >::default())
+        .unwrap();
+        block["number"] = serde_json::json!("0x1");
+        block["transactions"] = serde_json::json!([]);
+        rpc.register_method("eth_getBlockByNumber", move |_, _, _| block.clone())
+            .unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = reads.clone();
+        rpc.register_method("eth_getTransactionReceipt", move |_, _, _| {
+            // Absent on the first read, landed in block 2 by the second.
+            if count.fetch_add(1, Ordering::Relaxed) == 0 {
+                return serde_json::Value::Null;
+            }
+            serde_json::json!({
+                "transactionHash": hash, "transactionIndex": "0x0", "blockHash": B256::repeat_byte(2),
+                "blockNumber": "0x2", "from": Address::ZERO, "to": Address::ZERO,
+                "cumulativeGasUsed": "0x5208", "gasUsed": "0x5208", "effectiveGasPrice": "0x1",
+                "status": "0x1", "type": "0x0", "logs": [], "logsBloom": format!("0x{}", "00".repeat(256))
+            })
+        })
+        .unwrap();
+        rpc.register_method("eth_getLogs", |_, _, _| serde_json::json!([]))
+            .unwrap();
+        let server = jsonrpsee::server::ServerBuilder::default()
+            .build("127.0.0.1:0")
+            .await
+            .unwrap();
+        let url: url::Url = format!("http://{}", server.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let server = server.start(rpc);
+        let submitter = Submitter::new(crate::SubmitterConfig {
+            reader: crate::L1ReaderConfig {
+                rpc_url: url.clone(),
+                trace_rpc_url: url.clone(),
+                eez: Address::ZERO,
+                rollup_id: 1,
+                deploy_block: 0,
+                beacon_url: None,
+            },
+            builder_rpc_url: url,
+            target_rpc_url: None,
+            poster: alloy_signer_local::PrivateKeySigner::random(),
+        });
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            submitter.inner.observe(hash, 1, None),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome, SendOutcome::Included { l1_block: 2, .. }),
+            "{outcome:?}"
+        );
+        server.stop().unwrap();
+        server.stopped().await;
+    }
 
     #[tokio::test]
     async fn committed_bundle_errors_wait_for_the_original_submission_to_land() {
