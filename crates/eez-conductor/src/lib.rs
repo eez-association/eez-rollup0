@@ -402,6 +402,10 @@ impl Conductor {
         if !self.config.peers.contains_key(&target) || target == self.config.id {
             bail!("invalid transfer target");
         }
+        if self.is_quarantined() {
+            // A quarantined leader already stops heartbeats so another member is elected.
+            bail!("member is quarantined; transfer refused");
+        }
         if self.candidate().is_none() {
             bail!("only the current Raft leader can transfer leadership");
         }
