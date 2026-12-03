@@ -691,3 +691,102 @@ async fn txs_released_before_finality_return_on_an_l1_reorg() {
         vec![settled.hash, spent.hash],
     );
 }
+
+/// Real Raft replication with an in-memory application checkpoint; no L1 mining.
+async fn observer_cluster(
+    ledger: Arc<OptimisticallyIncluded>,
+) -> (Vec<eez_conductor::Conductor>, usize, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let listeners: Vec<_> = (0..3)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let addresses: Vec<_> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+    let peers: std::collections::BTreeMap<_, _> = addresses
+        .iter()
+        .enumerate()
+        .map(|(i, a)| ((i + 1).to_string(), format!("http://{a}")))
+        .collect();
+    drop(listeners);
+    let mut nodes = Vec::new();
+    for (i, address) in addresses.iter().enumerate() {
+        let config = serde_json::from_value(serde_json::json!({
+            "id": i + 1, "cluster": "observer-regression", "listen": address,
+            "peers": peers, "storage": dir.path().join(format!("{i}.db")),
+            "token": "observer-regression-private-test-token", "bootstrap": i == 0
+        }))
+        .unwrap();
+        nodes.push(eez_conductor::Conductor::start(config).await.unwrap());
+    }
+    let leader = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            for (i, node) in nodes.iter().enumerate() {
+                if let Some(session) = node.candidate()
+                    && node.confirm(session).await.is_ok()
+                {
+                    node.install_checkpoint(Arc::new({
+                        let ledger = ledger.clone();
+                        move || ledger.checkpoint()
+                    }))
+                    .unwrap();
+                    node.activate(session, 1, node.state().revision)
+                        .await
+                        .unwrap();
+                    return i;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    (nodes, leader, dir)
+}
+
+#[tokio::test]
+async fn observer_cannot_retire_settlement_before_canonical_reconciliation() {
+    let ledger = Arc::new(OptimisticallyIncluded::new());
+    let (nodes, leader, _dir) = observer_cluster(ledger.clone()).await;
+    let conductor = &nodes[leader];
+    let session = conductor.session().await.unwrap();
+    for verdict in [BundleVerdict::Settled, BundleVerdict::SettledPartial] {
+        let _ = ledger.begin(10, BATCH, header(9), header(10).hash(), vec![]);
+        let authority = DeliveryAuthority {
+            conductor: conductor.clone(),
+            session,
+            id: "batch".into(),
+        };
+        conductor
+            .write(
+                session,
+                eez_conductor::state::Change::Delivery {
+                    id: authority.id.clone(),
+                    data: vec![1],
+                    checkpoint: ledger.checkpoint().unwrap(),
+                    branch: None,
+                    expected: None,
+                },
+            )
+            .await
+            .unwrap();
+        let operation = conductor.operations.lock().await;
+        let observer = record_verdict(&ledger, 10, BATCH, Some(verdict), Some(&authority));
+        tokio::pin!(observer);
+        assert!(futures_util::poll!(&mut observer).is_pending());
+        // A reorg leaves this entry Pending while the old RPC verdict waits.
+        drop(operation);
+        observer.await;
+        assert!(ledger.is_pending(10, BATCH));
+        assert!(conductor.state().deliveries.contains_key("batch"));
+        // The canonical result may differ from the old full-settle RPC result.
+        ledger.resolve_below_cursor(10);
+        record_verdict(&ledger, 10, BATCH, Some(verdict), Some(&authority)).await;
+        assert!(
+            ledger.partial_to_dispose(10).is_some(),
+            "canonical nonce disposition must not be overwritten by the old verdict"
+        );
+        assert!(!conductor.state().deliveries.contains_key("batch"));
+    }
+    for node in nodes {
+        node.shutdown().await.unwrap();
+    }
+}

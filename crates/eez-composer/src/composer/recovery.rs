@@ -1047,6 +1047,23 @@ pub(super) async fn record_verdict(
     {
         return;
     }
+    // RPC settlement reads are hints, not canonical application state. A reorg
+    // can replace their block (even re-include the same post with another result)
+    // while this observer waits for the lock. Keep the delivery replayable until
+    // the Deriver's cursor has resolved the ledger and nonce disposition decides
+    // which transactions ran. Replays re-observe L1 outside this lock.
+    let verdict = if authority.is_some()
+        && matches!(
+            verdict,
+            Some(BundleVerdict::Settled | BundleVerdict::SettledPartial)
+        ) {
+        if optimistic.is_pending(height, post) {
+            return;
+        }
+        None
+    } else {
+        verdict
+    };
     match verdict {
         Some(BundleVerdict::Settled) => optimistic.mark_settled(height, post),
         Some(BundleVerdict::SettledPartial) => optimistic.mark_settled_partial(height, post),
