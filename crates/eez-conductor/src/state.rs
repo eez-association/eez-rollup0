@@ -101,11 +101,21 @@ impl State {
         log_term: u64,
         log_node: u64,
     ) -> Result<(), String> {
+        // These commands can only remove payload or change fixed-width integer
+        // metadata. Its JSON representation grows by a bounded number of digits,
+        // even across repeated activations. Let a full state activate and prune;
+        // payload-bearing commands must still fit the admission limit.
+        let maintenance = matches!(
+            command.change,
+            Change::Activate { .. } | Change::Prune { .. }
+        );
         let mut next = self.clone();
         next.apply_inner(command, log_term, log_node)?;
         // Bound the snapshot as well as individual RPCs. An oversized state
         // must not commit successfully and then strand recovering replicas.
-        if serde_json::to_vec(&next).map_err(|e| e.to_string())?.len() > 16 * 1024 * 1024 {
+        if !maintenance
+            && serde_json::to_vec(&next).map_err(|e| e.to_string())?.len() > 16 * 1024 * 1024
+        {
             return Err(
                 "conductor application state exceeds 16 MiB; advance finality or reduce backlog"
                     .into(),

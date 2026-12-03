@@ -191,6 +191,96 @@ fn state_fences_terms_and_preserves_replacements() {
     assert_eq!(state.epoch_ms, 10);
 }
 
+#[test]
+fn full_state_can_activate_and_prune_without_admitting_more_payload() {
+    let mut state = State::default();
+    let old = Session { term: 9, node: 1 };
+    state
+        .apply(
+            Command {
+                session: old,
+                change: Change::Activate {
+                    epoch_ms: 9,
+                    expected_revision: 0,
+                },
+            },
+            9,
+            1,
+        )
+        .unwrap();
+    let limit = 16 * 1024 * 1024;
+    let mut projected = state.clone();
+    projected.revision += 1;
+    projected.checkpoint = vec![0];
+    let overhead = serde_json::to_vec(&projected).unwrap().len() - 1;
+    projected.checkpoint = vec![0; (limit - overhead).div_ceil(2)];
+    if serde_json::to_vec(&projected).unwrap().len() < limit {
+        projected.checkpoint[0] = 10;
+    }
+    assert_eq!(serde_json::to_vec(&projected).unwrap().len(), limit);
+    state
+        .apply(
+            Command {
+                session: old,
+                change: Change::Checkpoint {
+                    data: projected.checkpoint,
+                },
+            },
+            9,
+            1,
+        )
+        .unwrap();
+    for (term, node, epoch_ms, finalized) in
+        [(10, 2, 10, 10), (u64::MAX, u64::MAX, u64::MAX, u64::MAX)]
+    {
+        let session = Session { term, node };
+        state
+            .apply(
+                Command {
+                    session,
+                    change: Change::Activate {
+                        epoch_ms,
+                        expected_revision: state.revision,
+                    },
+                },
+                term,
+                node,
+            )
+            .unwrap();
+        state
+            .apply(
+                Command {
+                    session,
+                    change: Change::Prune { finalized },
+                },
+                term,
+                node,
+            )
+            .unwrap();
+        assert!(serde_json::to_vec(&state).unwrap().len() <= limit + 128);
+        let before = state.clone();
+        assert!(
+            state
+                .apply(
+                    Command {
+                        session,
+                        change: Change::Checkpoint {
+                            data: state.checkpoint.clone(),
+                        }
+                    },
+                    term,
+                    node
+                )
+                .is_err()
+        );
+        assert_eq!(
+            serde_json::to_vec(&state).unwrap(),
+            serde_json::to_vec(&before).unwrap(),
+            "a payload proposal must still respect the cap"
+        );
+    }
+}
+
 fn branch(head: Head) -> Branch {
     Branch {
         settled: (head.number - 1, head.parent.clone()),
