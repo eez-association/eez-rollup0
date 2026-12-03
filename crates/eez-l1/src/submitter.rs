@@ -230,6 +230,8 @@ impl Submitter {
         &self,
         raw_txs: &[alloy_primitives::Bytes],
         target: BundleTarget,
+        tip_budget: Duration,
+        on_dispatch: impl FnOnce(),
     ) -> L1Result<SentBundle> {
         let (block, timestamp) = match target {
             BundleTarget::Exact { block, timestamp } => (block, Some(timestamp)),
@@ -245,11 +247,18 @@ impl Submitter {
             .ok_or_else(|| L1Error::Submission("empty committed bundle".into()))?;
         let hash =
             eez_blob::post_batch_tx_hash(raw).map_err(|e| L1Error::Submission(e.to_string()))?;
-        let tip = self.inner.build_target_provider().get_block_number().await;
+        let provider = self.inner.build_target_provider();
+        // Discovery is only an optimization: a slow RPC must not consume the
+        // slot while the fixed-target relay could still accept the bundle.
+        let tip = tokio::time::timeout(
+            tip_budget.min(Duration::from_millis(100)),
+            provider.get_block_number(),
+        )
+        .await;
         let mut reply = RelayReply::Unanswered("replaying an earlier authorization".into());
         // An unavailable tip is not evidence that the target has expired. The
         // exact-target relay enforces expiry, including for a first dispatch.
-        if !tip.is_ok_and(|tip| tip >= block) {
+        if !matches!(tip, Ok(Ok(tip)) if tip >= block) {
             let hexes: Vec<_> = raw_txs
                 .iter()
                 .map(|t| hex::encode_prefixed(t.as_ref()))
@@ -261,6 +270,7 @@ impl Submitter {
                 &refs,
                 block,
                 timestamp,
+                on_dispatch,
             )
             .await
             {
@@ -331,14 +341,19 @@ impl Submitter {
             tx_count = raw_txs.len(),
             "dispatching bundle to builder",
         );
-        on_dispatch();
         // One bundle, one target block. Atomic bundle semantics:
         // rbuilder either includes the whole bundle in `target_block`
         // in the specified order, or drops it. A relay without a bundle API
         // gets only the postBatch, through the mempool, inside
         // `dispatch_and_observe`.
         self.inner
-            .dispatch_and_observe(raw_txs, post_batch_hash, target_block, pin_timestamp)
+            .dispatch_and_observe(
+                raw_txs,
+                post_batch_hash,
+                target_block,
+                pin_timestamp,
+                on_dispatch,
+            )
             .await
     }
 
@@ -439,6 +454,7 @@ impl Inner {
         post_batch_hash: TxHash,
         target_block: u64,
         pin_timestamp: Option<u64>,
+        on_dispatch: impl FnOnce(),
     ) -> L1Result<SentBundle> {
         let hexes: Vec<String> = raw_txs
             .iter()
@@ -451,6 +467,7 @@ impl Inner {
             &hex_refs,
             target_block,
             pin_timestamp,
+            on_dispatch,
         )
         .await
         {
@@ -732,6 +749,7 @@ async fn post_bundle(
     raw_tx_hexes: &[&str],
     target_block: u64,
     pin_timestamp: Option<u64>,
+    on_dispatch: impl FnOnce(),
 ) -> PostReply {
     // Any revert OUTSIDE `revertingTxHashes` fails the bundle; whitelisting the
     // user_txs lets one revert while the postBatch lands, so L1 settles partially.
@@ -755,7 +773,9 @@ async fn post_bundle(
         "jsonrpc": "2.0", "id": 1, "method": "eth_sendBundle",
         "params": [bundle_params],
     });
-    let reply = match http.post(builder_rpc_url).json(&body).send().await {
+    let request = http.post(builder_rpc_url).json(&body);
+    on_dispatch();
+    let reply = match request.send().await {
         Ok(reply) => reply,
         Err(e) => {
             return PostReply::Relay(RelayReply::Unanswered(format!("eth_sendBundle POST: {e}")));
@@ -941,7 +961,12 @@ mod tests {
             atomic::{AtomicBool, AtomicUsize, Ordering},
         };
 
-        for (fail_tip_read, lagging_receipt) in [(false, false), (true, false), (false, true)] {
+        for (fail_tip_read, lagging_receipt, slow_tip) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
             let landed = Arc::new(AtomicBool::new(false));
             let reads = Arc::new(AtomicUsize::new(0));
             let sends = Arc::new(AtomicUsize::new(0));
@@ -951,21 +976,29 @@ mod tests {
             let raw = alloy_primitives::Bytes::from(tx.encoded_2718());
             let hash = eez_blob::post_batch_tx_hash(&raw).unwrap();
             let mut rpc = jsonrpsee::RpcModule::new(());
-            let tip_reads = AtomicUsize::new(0);
-            rpc.register_method("eth_blockNumber", move |_, _, _| {
+            let tip_reads = Arc::new(AtomicUsize::new(0));
+            let tip_release = Arc::new(tokio::sync::Notify::new());
+            let release = tip_release.clone();
+            rpc.register_async_method("eth_blockNumber", move |_, _, _| {
                 let first = tip_reads.fetch_add(1, Ordering::Relaxed) == 0;
-                if fail_tip_read && first {
-                    Err(jsonrpsee::types::ErrorObjectOwned::owned(
-                        -32000,
-                        "temporary RPC failure",
-                        None::<()>,
-                    ))
-                } else {
-                    Ok(if lagging_receipt && !first {
-                        "0x2"
+                let release = release.clone();
+                async move {
+                    if slow_tip && first {
+                        release.notified().await;
+                    }
+                    if fail_tip_read && first {
+                        Err(jsonrpsee::types::ErrorObjectOwned::owned(
+                            -32000,
+                            "temporary RPC failure",
+                            None::<()>,
+                        ))
                     } else {
-                        "0x0"
-                    })
+                        Ok(if lagging_receipt && !first {
+                            "0x2"
+                        } else {
+                            "0x0"
+                        })
+                    }
                 }
             })
             .unwrap();
@@ -1024,7 +1057,12 @@ mod tests {
             });
             let task = tokio::spawn(async move {
                 submitter
-                    .send_committed_bundle(&[raw], BundleTarget::ExactBlock { block: 1 })
+                    .send_committed_bundle(
+                        &[raw],
+                        BundleTarget::ExactBlock { block: 1 },
+                        std::time::Duration::from_millis(100),
+                        || {},
+                    )
                     .await
             });
             tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -1038,6 +1076,12 @@ mod tests {
                 !task.is_finished(),
                 "transport failure must leave the delivery unresolved"
             );
+            assert_eq!(
+                sends.load(Ordering::Relaxed),
+                1,
+                "relay dispatch must not wait for the blocked tip read"
+            );
+            tip_release.notify_one();
             landed.store(true, Ordering::Relaxed);
             let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), task)
                 .await
@@ -1125,7 +1169,12 @@ mod tests {
             let raw = alloy_primitives::Bytes::from(tx.encoded_2718());
             assert!(matches!(
                 submitter
-                    .send_committed_bundle(std::slice::from_ref(&raw), BundleTarget::NextBlock)
+                    .send_committed_bundle(
+                        std::slice::from_ref(&raw),
+                        BundleTarget::NextBlock,
+                        std::time::Duration::from_millis(100),
+                        || {}
+                    )
                     .await,
                 Err(L1Error::Submission(_))
             ));
@@ -1136,6 +1185,8 @@ mod tests {
                         block: 1,
                         timestamp: 1,
                     },
+                    std::time::Duration::from_millis(100),
+                    || {},
                 )
                 .await;
             assert!(matches!(
@@ -1284,7 +1335,7 @@ mod tests {
             ("closed unanswered", relay(None).await, "Unanswered"),
             ("refused", refused, "Unanswered"),
         ] {
-            let got = match post_bundle(&http, &url, &["0xaa"], 7, None).await {
+            let got = match post_bundle(&http, &url, &["0xaa"], 7, None, || {}).await {
                 PostReply::Relay(RelayReply::Accepted) => "Accepted",
                 PostReply::Relay(RelayReply::Rejected(_)) => "Rejected",
                 PostReply::Relay(RelayReply::Unanswered(_)) => "Unanswered",

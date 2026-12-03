@@ -1725,6 +1725,10 @@ async fn send_after_commit(
             );
         }
     };
+    // Reserve most of the remaining submission margin for the relay itself.
+    let tip_budget = std::time::Duration::from_millis(deadlines.map_or(100, |(margin_ms, _)| {
+        margin_ms.saturating_sub(clock.now_unix_ms()) / 4
+    }));
     observe_bundle_outcome(
         rollup_id,
         sync_height,
@@ -1736,6 +1740,7 @@ async fn send_after_commit(
         target,
         on_dispatch,
         sent_late,
+        tip_budget,
         authority,
     )
     .await;

@@ -817,16 +817,25 @@ pub(super) async fn observe_bundle_outcome(
     target: BundleTarget,
     on_dispatch: impl FnOnce(),
     sent_late: bool,
+    tip_budget: std::time::Duration,
     authority: Option<DeliveryAuthority>,
 ) {
+    let tip_deadline =
+        tokio::time::Instant::now() + tip_budget.min(std::time::Duration::from_millis(100));
     if let Some(a) = &authority
         && a.conductor.confirm(a.session).await.is_err()
     {
         return;
     }
     let outcome = if authority.is_some() {
-        on_dispatch();
-        submitter.send_committed_bundle(&bundle, target).await
+        submitter
+            .send_committed_bundle(
+                &bundle,
+                target,
+                tip_deadline.saturating_duration_since(tokio::time::Instant::now()),
+                on_dispatch,
+            )
+            .await
     } else {
         submitter.send_bundle(&bundle, target, on_dispatch).await
     };
