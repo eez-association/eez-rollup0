@@ -62,9 +62,12 @@ pub fn cross_chain_user_txs<P: BlockReader>(
 }
 
 /// The cross-chain user txs of the Sync blocks this node dropped, each until
-/// its head passes the last dropped block by [`REFUSED_BLOCKS`]. Every head
-/// notification up to that reorg's is at or below that block, so the refusal
-/// holds when reth re-adds the txs, however late its pool hears of the heads.
+/// its pool hears of a head past the last dropped block by [`REFUSED_BLOCKS`].
+/// The heads the pool has yet to hear of are at or below that block, so the
+/// refusal holds when reth re-adds the txs, however late the pool hears of
+/// them. The exception is a head more than [`REFUSED_BLOCKS`] above that
+/// block, which the node retreated from and its pool has not heard of yet:
+/// that notification ends the refusal early.
 /// Its L2 pool turns them away, so it does not mine them as plain L2 calls.
 /// Held in memory: a restart forgets them. Clones share one set.
 #[derive(Debug, Clone, Default)]
