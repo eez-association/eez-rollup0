@@ -144,6 +144,8 @@ enum Answering {
     /// Its answer arrived in time and is being checked.
     Checking,
     Recorded,
+    /// Its session ended during the checks of its answer: it gives none.
+    SessionEnded,
 }
 
 /// An answer whose arrival [`RemoteComposers::arrive`] took, to be checked.
@@ -378,6 +380,9 @@ impl RemoteComposers {
                 Answering::Checking => {
                     "its answer was still being checked at the deadline".to_owned()
                 }
+                Answering::SessionEnded => {
+                    "its session ended while its answer was checked".to_owned()
+                }
                 Answering::Awaited => {
                     let unqueued = target.unqueued.is_some();
                     let reason = match target.unqueued {
@@ -557,7 +562,7 @@ impl RemoteComposers {
     /// `Submit`. An answer whose ticket closed before it or during its checks
     /// is not taken: refused `LATE` if it passed them. One whose composer's
     /// session ended, or gave way to a new one, during its checks is refused
-    /// `UNKNOWN_SESSION`, as if it never arrived.
+    /// `UNKNOWN_SESSION`, and the ticket no longer waits for that composer.
     pub(crate) fn record(
         &self,
         arrived: Arrived,
@@ -582,7 +587,8 @@ impl RemoteComposers {
             .as_mut()
             .filter(|open| closed.is_none() && open.ticket.id == id);
         // An answer counts for the session it arrived in, the only one its
-        // outcome reaches; with that session gone, it never arrived.
+        // outcome reaches. With that session gone the composer gives this
+        // ticket no answer: a new session never got the ticket.
         let session_held = state
             .sessions
             .get(composer)
@@ -590,7 +596,7 @@ impl RemoteComposers {
         if !session_held {
             if let Some(open) = open {
                 if let Some(target) = open.targets.iter_mut().find(|t| t.composer == composer) {
-                    target.answering = Answering::Awaited;
+                    target.answering = Answering::SessionEnded;
                 }
                 open.notify.notify_one();
             }
