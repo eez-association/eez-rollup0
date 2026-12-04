@@ -6,7 +6,9 @@
 use std::{task::Poll, time::Duration};
 
 use alloy_primitives::B128;
-use eez_control_rpc::compose::v1::{Answer, SubmitRefusal, answer, compose_client::ComposeClient};
+use eez_control_rpc::compose::v1::{
+    Answer, Dispose, SubmitRefusal, answer, compose_client::ComposeClient, frame,
+};
 use eez_driver::SlotKind;
 use eez_primitives::Block;
 use reth_primitives_traits::SealedBlock;
@@ -208,8 +210,35 @@ async fn an_answer_is_taken_though_its_submit_is_dropped_during_its_checks() {
     assert_eq!(ended(build).await.unwrap().header.hash(), blocks[2].hash());
 }
 
+/// An answer whose composer's session ends during its checks is refused, and
+/// its block is not taken: its composer could hear no outcome. The ticket
+/// stops waiting for that composer, long before its deadline.
+#[tokio::test]
+async fn an_answer_whose_session_ended_during_its_checks_is_refused() {
+    let (sequencer, mut composers, blocks) = several(10 * WAIT, &[0xa]).await;
+    let build = sequencer.build(SlotKind::Live, &blocks[1]);
+    let ticket = next_ticket(&mut composers).await;
+    let answer = Answer {
+        ticket_id: Some(ticket.id),
+        kind: Some(answer::Kind::Block(alloy_rlp::encode(
+            blocks[2].clone().into_block(),
+        ))),
+        sequencer_instance: composers[0].sequencer.to_vec(),
+        secret: composers[0].secret.to_vec(),
+    };
+    let (arrived, kind) = sequencer.composer.arrive(answer).unwrap();
+    let (reply, checked) = sequencer.composer.check(kind, &arrived.ticket);
+    let instance = composers[0].secret.instance();
+    sequencer.composer.lock().sessions.remove(instance);
+    let (reply, _) = sequencer.composer.record(arrived, reply, checked);
+    assert_eq!(refusal(&reply), SubmitRefusal::UnknownSession, "{reply:?}");
+    unavailable(ended(build).await);
+}
+
 /// With every session connected a ninth composer is refused as the table is
-/// full; once one disconnects, the ninth takes its session's place.
+/// full; once one disconnects, the ninth takes its session's place. Back, the
+/// third gets a session with a new numbering, which no frame of its old one
+/// reaches.
 #[tokio::test]
 async fn a_ninth_composer_is_refused_or_takes_the_place_of_a_disconnected_one() {
     let sequencer = Sequencer::start(WAIT).await;
@@ -226,16 +255,29 @@ async fn a_ninth_composer_is_refused_or_takes_the_place_of_a_disconnected_one() 
         .unwrap_err();
     assert_eq!(status.code(), Code::ResourceExhausted, "{status:?}");
 
-    drop(composers.remove(2));
-    eventually("the third disconnects", || {
-        sequencer.composer.connected().len() == MAX_COMPOSERS - 1
-    })
-    .await;
-    sequencer.subscribe_as(ninth).await;
-    let state = sequencer.composer.lock();
-    assert!(state.sessions.get(ninth.instance()).is_some());
-    assert!(
-        state.sessions.get(secret(3).instance()).is_none(),
-        "the ninth took the third's place"
-    );
+    let all_but_one = || sequencer.composer.connected().len() == MAX_COMPOSERS - 1;
+    let old = composers.remove(2).numbering;
+    eventually("the third disconnects", all_but_one).await;
+    let _ninth = sequencer.subscribe_as(ninth).await;
+    {
+        let state = sequencer.composer.lock();
+        assert!(state.sessions.get(ninth.instance()).is_some());
+        assert!(
+            state.sessions.get(secret(3).instance()).is_none(),
+            "the ninth took the third's place"
+        );
+    }
+
+    drop(composers.remove(0));
+    eventually("the first disconnects", all_but_one).await;
+    let third = sequencer.subscribe_as(secret(3)).await;
+    assert_ne!(third.numbering, old);
+    let push = |numbering| {
+        let dispose = frame::Kind::Dispose(Dispose::default());
+        sequencer
+            .composer
+            .push_frame(secret(3).instance(), numbering, dispose)
+    };
+    assert_eq!(push(old), None, "a frame of the old session is dropped");
+    assert_eq!(push(third.numbering), Some(1));
 }

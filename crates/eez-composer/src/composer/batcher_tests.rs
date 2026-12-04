@@ -79,7 +79,7 @@ struct FakeComposer {
 
 #[async_trait]
 impl Composer for FakeComposer {
-    async fn compose_sync(&self, _: SyncTicket) -> Result<SyncDrain, String> {
+    async fn compose_sync(&self, _ticket: SyncTicket) -> Result<SyncDrain, String> {
         self.reply
             .lock()
             .unwrap()
@@ -299,7 +299,6 @@ impl Fixture {
             B256::repeat_byte(0xa0)
         };
         RichSyncBlock {
-            built,
             candidates: SyncCandidates { anchor, per_effect },
             compositions,
             outbound_entries: Vec::new(),
@@ -325,6 +324,9 @@ impl Fixture {
                 .collect(),
             evicted_poison: 0,
             evicted_stale: 0,
+            payload: built.payload,
+            header: built.header,
+            block: built.block,
         }
     }
 
@@ -426,7 +428,7 @@ async fn a_proven_rich_block_is_staged_under_its_post_batch() {
         txs: txs.clone(),
         ..rich
     };
-    let hash = rich.built.header.hash();
+    let hash = rich.header.hash();
     fixture.reply(Ok(SyncDrain {
         drained: 1,
         block: Some(rich),
@@ -459,8 +461,9 @@ async fn an_unstaged_rich_block_tells_the_composer_whether_to_charge() {
         (Some(unavailable), 1, |_| CandidateOutcome::ProverFailed {
             charge_attempt: false,
         }),
-        (Some(invalid), 1, |_| CandidateOutcome::ProverFailed {
-            charge_attempt: true,
+        (Some(invalid), 1, |budget| CandidateOutcome::Rejected {
+            culprit: None,
+            budget,
         }),
         (Some(rejects_anchor), 1, |budget| {
             CandidateOutcome::Rejected {
@@ -500,7 +503,7 @@ async fn a_rejection_naming_a_held_tx_prepares_the_recomposed_block() {
         block: Some(fixture.rich(&[HELD, other], 1)),
     }));
     let recomposed = fixture.rich(&[other], 1);
-    let recomposed_hash = recomposed.built.header.hash();
+    let recomposed_hash = recomposed.header.hash();
     let survivors = recomposed.txs.clone();
     *fixture.composer.recomposed.lock().unwrap() = Some(recomposed);
 

@@ -34,6 +34,8 @@ pub const MAX_BUNDLE_ATTEMPTS: u32 = 3;
 pub(crate) enum SettlementFailureSource {
     Prover,
     Relay,
+    /// The sequencer's reth refused the block.
+    Reth,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -11,14 +11,19 @@ alloy-consensus.workspace         = true
 alloy-eips.workspace              = true
 alloy-primitives                  = { workspace = true, features = ["getrandom"] }
 alloy-rlp.workspace               = true
+alloy-sol-types.workspace         = true
 async-trait.workspace             = true
+eez-composer.workspace            = true
 eez-control-rpc.workspace         = true
 eez-driver.workspace              = true
 eez-engine.workspace              = true
+eez-l1.workspace                  = true
 eez-p2p.workspace                 = true
 eez-primitives.workspace          = true
+eez-protocol.workspace            = true
 eez-seq-sig.workspace             = true
 eez-timing.workspace              = true
+prost.workspace                   = true
 reth-chainspec.workspace          = true
 reth-payload-primitives.workspace = true
 reth-primitives-traits.workspace  = true
@@ -31,6 +36,7 @@ tracing.workspace                 = true
 alloy-rpc-types-engine.workspace = true
 reth-engine-primitives.workspace = true
 reth-payload-builder.workspace = true
+alloy-network.workspace       = true
 alloy-signer-local.workspace  = true
 
 [lints]
