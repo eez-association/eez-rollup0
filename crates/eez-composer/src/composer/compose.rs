@@ -114,6 +114,13 @@ where
         self.settle_candidate(rollup_id, outcome).await
     }
 
+    fn discard_candidates(&self) {
+        self.candidates
+            .lock()
+            .expect("candidates mutex poisoned")
+            .clear();
+    }
+
     fn dispose(&self, rollup_id: u64, dispositions: Vec<BatchDisposition>) {
         match self.rollups.get(&rollup_id) {
             Some(rollup) => dispose(

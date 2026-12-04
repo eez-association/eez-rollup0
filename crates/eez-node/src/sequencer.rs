@@ -291,7 +291,8 @@ impl Settings {
 /// The sequencer side, built and waiting to be spawned once boot is done.
 pub(crate) struct SequencerSide<P: BlockReader> {
     sequencer: Sequencer<EezEngineTypes>,
-    batcher: Batcher<P>,
+    pub(crate) batcher: Batcher<P>,
+    pub(crate) recovery: eez_composer::recovery::RecoveryState,
     pub(crate) deriver: Deriver<P>,
     pub(crate) submitter: Submitter,
     l1_watcher: L1Watcher,
@@ -345,6 +346,8 @@ where
             l1_watcher_config,
         } = settings;
         let ComposerHandles {
+            held_pool,
+            in_flight,
             composer,
             block_builder,
         } = handles;
@@ -389,6 +392,11 @@ where
             optimistic: Arc::new(eez_composer::OptimisticallyIncluded::new()),
             committed_da: Default::default(),
         };
+        let recovery =
+            eez_composer::recovery::RecoveryState::new(std::collections::BTreeMap::from([(
+                rollup_id,
+                (held_pool, rollup_state.optimistic.clone(), in_flight),
+            )]));
         let mut rollups = HashMap::with_capacity(1);
         rollups.insert(rollup_id, rollup_state);
 
@@ -541,6 +549,7 @@ where
         Ok(Self {
             sequencer,
             batcher,
+            recovery,
             deriver,
             submitter,
             l1_watcher,
@@ -565,6 +574,7 @@ where
         (l1_seed_number, l1_seed_hash): (u64, B256),
     ) -> eyre::Result<()> {
         let Self {
+            recovery: _,
             sequencer,
             batcher,
             deriver,
@@ -611,20 +621,34 @@ where
                     overlay.run(Some(head_store.subscribe()), None),
                 );
             }
-            let now_ms = u64::try_from(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)?
-                    .as_millis(),
-            )?;
-            task_executor.spawn_critical_task(
-                "eez-head-signer",
-                head_signer::run_head_signer(
-                    block_committer.subscribe_head(),
-                    shared.provider.clone(),
-                    eez_seq_sig::HeadSigner::new(key, domain, now_ms),
-                    head_store,
-                ),
-            );
+            if let Some(journal) = block_committer.journal() {
+                task_executor.spawn_critical_task(
+                    "eez-head-signer",
+                    head_signer::run_coordinated_head_signer(
+                        block_committer.subscribe_head(),
+                        shared.provider.clone(),
+                        key,
+                        domain,
+                        head_store,
+                        journal.conductor().clone(),
+                    ),
+                );
+            } else {
+                let now_ms = u64::try_from(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)?
+                        .as_millis(),
+                )?;
+                task_executor.spawn_critical_task(
+                    "eez-head-signer",
+                    head_signer::run_head_signer(
+                        block_committer.subscribe_head(),
+                        shared.provider.clone(),
+                        eez_seq_sig::HeadSigner::new(key, domain, now_ms),
+                        head_store,
+                    ),
+                );
+            }
         }
 
         event!(name: "eez.node.sequencer.spawned", Level::INFO, mode = "composer", "spawning eez sequencer (L1-anchored)");

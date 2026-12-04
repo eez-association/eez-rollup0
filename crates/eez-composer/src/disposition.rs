@@ -11,7 +11,7 @@ use crate::ingress::Direction;
 
 /// A batch's transaction as the ledger keeps it: everything recovery decides
 /// on, without the body.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BatchTx {
     /// Hash of the signed envelope.
     pub hash: TxHash,

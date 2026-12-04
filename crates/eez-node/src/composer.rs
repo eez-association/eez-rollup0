@@ -67,6 +67,8 @@ fn optional_address_from_env(name: &str) -> eyre::Result<Option<Address>> {
 
 /// What the composer side gives the sequencer side.
 pub(crate) struct ComposerHandles {
+    pub(crate) held_pool: Arc<HeldPool>,
+    pub(crate) in_flight: Arc<eez_composer::InFlightBatches>,
     /// Composes rich Sync blocks and carries out recovery's pool decisions.
     pub(crate) composer: Arc<dyn Composer>,
     /// Builds the Live, Future and plain Sync blocks.
@@ -105,6 +107,7 @@ impl ComposerSide {
         l1_rollup_id: RollupId,
         l1_entry_client: Arc<LocalChainClient>,
         front_composer_info: Arc<serde_json::Value>,
+        conductor: Option<Arc<std::sync::OnceLock<eez_conductor::Conductor>>>,
     ) -> eyre::Result<Self>
     where
         P: StateProviderFactory
@@ -142,6 +145,7 @@ impl ComposerSide {
             let tx_gas_limit_cap: ingress::TxGasLimitCapResolver =
                 Arc::new(move || cap_source.current_declared_tx_gas_limit_cap());
             let front_info = Arc::clone(&front_composer_info);
+            let conductor = conductor.clone();
             shared
                 .task_executor
                 .spawn_critical_task(spec.task, async move {
@@ -155,6 +159,7 @@ impl ComposerSide {
                         tx_gas_limit_cap,
                         ready,
                         front_info,
+                        conductor,
                     )
                     .await
                     .unwrap_or_else(|e| panic!("configured cross-chain front exited: {e:#}"));
@@ -200,11 +205,12 @@ impl ComposerSide {
         let eez_registry = shared.eez_registry;
         let eezl2_address = shared.eezl2_address;
 
+        let in_flight = Arc::new(eez_composer::InFlightBatches::new());
         let rollup_pool = RollupPool {
             config: shared.rollup_config.clone(),
             l2_provider: Arc::new(shared.provider.clone()),
             held_pool: Arc::clone(&self.held_pool),
-            in_flight: Arc::new(eez_composer::InFlightBatches::new()),
+            in_flight: in_flight.clone(),
         };
         let mut pools = HashMap::with_capacity(1);
         pools.insert(rollup_id, rollup_pool);
@@ -310,6 +316,8 @@ impl ComposerSide {
         }
 
         Ok(ComposerHandles {
+            held_pool: self.held_pool.clone(),
+            in_flight,
             composer,
             block_builder,
         })

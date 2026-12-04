@@ -368,3 +368,30 @@ async fn a_recomposed_candidate_is_staged_with_only_its_survivors() {
     );
     assert_eq!(fixture.queued(), vec![(survivor.hash, 0)]);
 }
+
+/// An interrupted proof can leave a local candidate while another leader
+/// settles its txs. Restoring a checkpoint must not let the next hold requeue it.
+#[tokio::test]
+async fn checkpoint_restore_discards_an_unfinished_candidate() {
+    let fixture = Fixture::new();
+    let recovery = crate::recovery::RecoveryState::single(
+        fixture.pool.clone(),
+        Arc::new(crate::OptimisticallyIncluded::new()),
+        fixture.composer.rollups[&1].in_flight.clone(),
+    );
+    let restored = recovery.checkpoint().unwrap();
+    let stale = held(A, Direction::Inbound, 0, 1);
+    fixture.pending(&[&stale], &[]);
+    assert!(fixture.composer.candidates.lock().unwrap().contains_key(&1));
+    fixture.composer.discard_candidates();
+    recovery.restore(&restored).unwrap();
+    let next = held(B, Direction::Outbound, 0, 2);
+    fixture.pending(&[&next], &[]);
+    assert!(
+        fixture.queued().is_empty(),
+        "stale candidate must not be requeued"
+    );
+    fixture.outcome(CandidateOutcome::NotPosted).await.unwrap();
+    assert_eq!(fixture.queued(), vec![(next.hash, 0)]);
+    assert!(!fixture.pool.holds(&stale.hash));
+}

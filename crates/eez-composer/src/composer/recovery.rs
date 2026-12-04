@@ -225,6 +225,7 @@ where
 
     /// Finality audit: check each rollup's settled batches at or below the
     /// finalized L1 block before they are discarded.
+    /// An inconclusive receipt lookup keeps the entry for the next audit instead of releasing it unaudited.
     fn audit_finalized_batches(&self, block_number: u64) {
         // Settled batches at or below L1 finality can never be
         // rolled out — but "Settled" is the observer's/cursor's
@@ -238,62 +239,70 @@ where
             let Some(fin_l2) = rollup.l1_head.highest_l2_at_or_below_l1(block_number) else {
                 continue;
             };
-            let finalized = rollup.optimistic.take_finalized(fin_l2);
-            if finalized.is_empty() {
-                continue;
-            }
             let rollup_id = *rollup_id;
             let submitter = self.submitter.clone();
-            let composer = Arc::clone(&self.composer);
+            let composer = self.composer.clone();
+            let optimistic = rollup.optimistic.clone();
+            let conductor = self.committer.journal().map(|j| j.conductor().clone());
             tokio::spawn(async move {
-                for (sync_height, post_batch_hash, txs) in finalized {
-                    // The ledger drops the batch here, so its bodies go too.
-                    let all = |fate| vec![whole_batch(post_batch_hash, &txs, fate, false)];
-                    match submitter.receipt_exists(post_batch_hash).await {
-                        Ok(true) => {
-                            composer.dispose(rollup_id, all(TxDisposition::Release));
-                            event!(
-                                name: "eez.composer.finality_audit.ok",
-                                Level::DEBUG,
-                                rollup_id,
-                                sync_height,
-                                post_batch_hash = %post_batch_hash,
-                                "finalized batch audited: postBatch receipt present; ledger entry dropped",
-                            );
-                        }
-                        Ok(false) => {
-                            // Detection + tx recovery only —
-                            // repairing the L2 history is the
-                            // Deriver's job.
-                            event!(
-                                name: "eez.composer.finality_audit.rolled_out",
-                                Level::ERROR,
-                                rollup_id,
-                                sync_height,
-                                post_batch_hash = %post_batch_hash,
-                                tx_count = txs.len(),
-                                "finalized batch has NO postBatch receipt on L1 — reorg rolled it out unobserved; re-queueing its user_txs (front)",
-                            );
-                            composer.dispose(rollup_id, all(TxDisposition::Requeue));
-                        }
-                        Err(err) => {
-                            // Inconclusive: re-queueing txs that
-                            // actually landed would burn nonces
-                            // and poison the next bundle's simulation,
-                            // so an inconclusive audit does not recover
-                            // transactions speculatively.
-                            event!(
-                                name: "eez.composer.finality_audit.check_failed",
-                                Level::ERROR,
-                                rollup_id,
-                                sync_height,
-                                post_batch_hash = %post_batch_hash,
-                                error = %err,
-                                "finality-audit receipt lookup failed; ledger entry dropped UNAUDITED",
-                            );
-                            composer.dispose(rollup_id, all(TxDisposition::Release));
+                let session = if let Some(c) = &conductor {
+                    match c.session().await {
+                        Ok(s) => Some(s),
+                        Err(_) => return,
+                    }
+                } else {
+                    None
+                };
+                let mut audited = Vec::new();
+                for (height, post) in optimistic.finalized_batches(fin_l2) {
+                    let budget = conductor.as_ref().map_or(
+                        std::time::Duration::from_secs(30),
+                        eez_conductor::Conductor::timeout,
+                    );
+                    match tokio::time::timeout(budget, submitter.receipt_exists(post)).await {
+                        Ok(Ok(included)) => audited.push((height, post, included)),
+                        error => {
+                            tracing::warn!(?error, %post, "finality audit inconclusive; retaining ledger entry")
                         }
                     }
+                }
+                let _operation = if let Some(c) = &conductor {
+                    Some(c.operations.lock().await)
+                } else {
+                    None
+                };
+                if let (Some(c), Some(session)) = (&conductor, session)
+                    && !c.is_current(session)
+                {
+                    return;
+                }
+                let mut changed = false;
+                for (height, post, included) in audited {
+                    let Some(txs) = optimistic.take_finalized(height, post) else {
+                        continue;
+                    };
+                    changed = true;
+                    if included {
+                        composer.dispose(
+                            rollup_id,
+                            vec![whole_batch(post, &txs, TxDisposition::Release, false)],
+                        );
+                    } else {
+                        tracing::error!(rollup_id, height, %post, "finalized batch has no L1 receipt; re-queueing transactions");
+                        composer.dispose(
+                            rollup_id,
+                            vec![whole_batch(post, &txs, TxDisposition::Requeue, false)],
+                        );
+                    }
+                }
+                if !changed {
+                    return;
+                }
+                if let (Some(c), Some(session)) = (&conductor, session)
+                    && let Err(error) = c.save_checkpoint(session).await
+                {
+                    c.pause();
+                    tracing::warn!(%error, "could not commit finality audit");
                 }
             });
         }
@@ -353,7 +362,7 @@ where
             // nothing beyond the tx disposition and the slot proceeds normally.
             self.recover_partial_batch(rollup_id, rollup, partial).await;
         }
-        let failed = rollup.optimistic.take_failed_for_recovery(cursor)?;
+        let failed = rollup.optimistic.failed_for_recovery(cursor)?;
         Some(self.recover_failed_batch(rollup_id, rollup, failed).await)
     }
 
@@ -558,7 +567,6 @@ where
                     error = %err,
                     "user receipt lookup failed; retaining failed batch for retry",
                 );
-                rollup.optimistic.reinsert_failed(failed);
                 return RecoveryOutcome::HeadUnchanged;
             }
         };
@@ -580,7 +588,6 @@ where
                 // The cursor proves the height settled, not that these txs ran: a
                 // rival or partial batch may have settled it. Back in the ledger
                 // below the cursor, the entry goes to nonce disposition.
-                rollup.optimistic.reinsert_failed(failed);
                 event!(
                     name: "eez.composer.recovery.stale_verdict",
                     Level::WARN,
@@ -598,7 +605,6 @@ where
                 && match rollup.l2_provider.block_hash(sync_height) {
                     Ok(hash) => hash == Some(failed.block),
                     Err(_) => {
-                        rollup.optimistic.reinsert_failed(failed);
                         return RecoveryOutcome::HeadUnchanged;
                     }
                 };
@@ -623,9 +629,14 @@ where
             // The failed block stays canonical until a sibling replaces it, so keep
             // the entry Failed for the next slot. A rewind would lose the pure L2 txs.
             if replaces && matches!(outcome, RecoveryOutcome::HeadUnchanged) {
-                rollup.optimistic.reinsert_failed(failed);
                 return RecoveryOutcome::HeadUnchanged;
             }
+        }
+        if !rollup
+            .optimistic
+            .finish_failed_recovery(sync_height, failed.post_batch_hash)
+        {
+            return outcome;
         }
         let disposition = recovered_disposition(
             failed.post_batch_hash,
@@ -640,6 +651,105 @@ where
         );
         self.inner.composer.dispose(rollup_id, vec![disposition]);
         outcome
+    }
+
+    /// Drop the local blocks above `safe` the way the Deriver retreats from an
+    /// L1 reorg: commit an empty block in their place while they are still
+    /// canonical. That is a reth reorg, so the L2 pool takes back their pure L2
+    /// txs; a rewind would lose them. User txs of dropped Sync blocks are
+    /// cross-chain, so they are refused rather than mined again as L2 calls.
+    /// Rewinds only when nothing above `safe` can be replaced.
+    pub async fn retreat_to(
+        &self,
+        safe: reth_primitives_traits::SealedHeader<alloy_consensus::Header>,
+    ) -> Result<(), String> {
+        let committer = &self.inner.committer;
+        let head = committer.last_header();
+        let [(&rollup_id, rollup)] = self.inner.rollups.iter().collect::<Vec<_>>()[..] else {
+            return Err("a retreat drives exactly one rollup".into());
+        };
+        if head.number() > safe.number() {
+            match self
+                .replace_above(rollup_id, rollup, &safe, head.number())
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(error) => event!(
+                    name: "eez.composer.retreat.replace_failed",
+                    Level::WARN,
+                    rollup_id,
+                    safe = safe.number(),
+                    error = %error,
+                    "empty-block retreat failed; rewinding instead",
+                ),
+            }
+        }
+        if committer.last_header().hash() != safe.hash() {
+            committer.reorg_to(safe).await.map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// The Deriver's `replace_above`: an existing empty child stays, since
+    /// committing it again would unwind to it silently instead of reorging.
+    async fn replace_above(
+        &self,
+        rollup_id: u64,
+        rollup: &RollupState<L2>,
+        safe: &reth_primitives_traits::SealedHeader<alloy_consensus::Header>,
+        head: u64,
+    ) -> Result<(), String> {
+        let l2 = rollup.l2_provider.as_ref();
+        let block_time = self.inner.emission.timing.l2_block_time().as_secs();
+        for number in safe.number()..head {
+            let parent = if number == safe.number() {
+                safe.clone()
+            } else {
+                l2.sealed_header(number)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("no local L2 header {number}"))?
+            };
+            let built = build_sync_block(
+                l2,
+                &self.inner.evm_config,
+                &parent,
+                parent.timestamp().saturating_add(block_time),
+                safe.beneficiary(),
+                &[],
+            )
+            .map_err(|e| e.to_string())?;
+            if l2.block_hash(number + 1).map_err(|e| e.to_string())? == Some(built.header.hash()) {
+                continue;
+            }
+            let mut refused = Vec::new();
+            for dropped in number + 1..=head {
+                let txs = l2
+                    .transactions_by_block(dropped.into())
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("no local L2 block {dropped}"))?;
+                let encoded: Vec<_> = txs.iter().map(Encodable2718::encoded_2718).collect();
+                if encoded
+                    .iter()
+                    .any(|tx| tx.first() == Some(&eez_primitives::SYSTEM_TX_TYPE))
+                {
+                    refused.extend(
+                        encoded
+                            .iter()
+                            .filter(|tx| tx.first() != Some(&eez_primitives::SYSTEM_TX_TYPE))
+                            .map(alloy_primitives::keccak256),
+                    );
+                }
+            }
+            self.inner.composer.refuse(rollup_id, refused, head);
+            // feed_witness=true: a produced block, posted with the next batch.
+            self.inner
+                .committer
+                .commit_derived(built.payload, built.header, true)
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        Ok(())
     }
 
     /// Commit an empty sibling in place of the failed Sync block.
@@ -666,10 +776,7 @@ where
         ) {
             // feed_witness=true: a PRODUCED block — later historical
             // chunks need its witness in the store.
-            Ok(built) => match committer
-                .commit_derived(built.payload, built.header, true)
-                .await
-            {
+            Ok(built) => match committer.commit_produced(built.payload, built.header).await {
                 Ok(_) => {
                     event!(
                         name: "eez.composer.recovery.substituted",
@@ -812,8 +919,35 @@ pub(super) async fn observe_bundle_outcome(
     target: BundleTarget,
     on_dispatch: impl FnOnce(),
     sent_late: bool,
+    tip_budget: std::time::Duration,
+    authority: Option<DeliveryAuthority>,
 ) {
-    let sent = match submitter.send_bundle(&bundle, target, on_dispatch).await {
+    let tip_deadline =
+        tokio::time::Instant::now() + tip_budget.min(std::time::Duration::from_millis(100));
+    if let Some(a) = &authority
+        && (!a.is_current() || a.conductor.confirm(a.session).await.is_err())
+    {
+        return;
+    }
+    let outcome = if authority.is_some() {
+        submitter
+            .send_committed_bundle(
+                &bundle,
+                target,
+                tip_deadline.saturating_duration_since(tokio::time::Instant::now()),
+                on_dispatch,
+            )
+            .await
+    } else {
+        submitter.send_bundle(&bundle, target, on_dispatch).await
+    };
+    if authority.is_some()
+        && let Err(error) = &outcome
+    {
+        tracing::warn!(%error, "committed delivery unresolved; retaining for observation");
+        return;
+    }
+    let sent = match outcome {
         Ok(sent) => sent,
         Err(err) => {
             // Nothing reached the relay, so it says nothing about the txs.
@@ -842,30 +976,42 @@ pub(super) async fn observe_bundle_outcome(
         verdict = bundle_verdict(&sent, expected_final_root, true);
     }
     log_bundle_verdict(rollup_id, sync_height, &sent, verdict);
-    match verdict {
-        BundleVerdict::Settled => optimistic.mark_settled(sync_height, post_batch_hash),
-        // L1 kept part of the batch, so this height stays canonical and
-        // recovery owes only the tail disposition — no rollback.
-        BundleVerdict::SettledPartial => {
-            optimistic.mark_settled_partial(sync_height, post_batch_hash)
-        }
-        // L1 ran nothing of this batch, so the height is unratified and the
-        // reorg path is correct.
-        BundleVerdict::Failed { charge_attempt } => {
-            optimistic.mark_failed(sync_height, post_batch_hash, !charge_attempt)
-        }
-        // The post landed, so the cursor resolves it unless it reverted or an L1 reorg drops it.
-        BundleVerdict::Unresolved { l1_block } => {
-            watch_unresolved(
-                rollup_id,
-                sync_height,
-                post_batch_hash,
-                l1_block,
-                &optimistic,
-                &submitter,
-            )
-            .await;
-        }
+    if let Some(l1_block) = awaits_cursor(verdict, &sent.outcome, authority.is_some()) {
+        watch_unresolved(
+            rollup_id,
+            sync_height,
+            post_batch_hash,
+            l1_block,
+            &optimistic,
+            &submitter,
+            authority.as_ref(),
+        )
+        .await;
+    } else {
+        record_verdict(
+            &optimistic,
+            sync_height,
+            post_batch_hash,
+            Some(verdict),
+            authority.as_ref(),
+        )
+        .await;
+    }
+}
+
+/// The L1 block to watch from while the cursor decides the batch, or `None`
+/// when the verdict can be recorded now. A committed delivery's settlement
+/// read is only a hint ([`record_verdict`]), so its observer keeps running
+/// until the cursor resolves the entry. Returning instead would leave the
+/// delivery for takeover replay to re-observe on every controller tick.
+fn awaits_cursor(verdict: BundleVerdict, outcome: &SendOutcome, committed: bool) -> Option<u64> {
+    match (verdict, outcome) {
+        (BundleVerdict::Unresolved { l1_block }, _) => Some(l1_block),
+        (
+            BundleVerdict::Settled | BundleVerdict::SettledPartial,
+            SendOutcome::Included { l1_block, .. },
+        ) if committed => Some(*l1_block),
+        _ => None,
     }
 }
 
@@ -883,8 +1029,12 @@ pub(super) async fn watch_unresolved(
     l1_block: u64,
     optimistic: &OptimisticallyIncluded,
     submitter: &Submitter,
+    authority: Option<&DeliveryAuthority>,
 ) {
     while optimistic.is_pending(sync_height, post_batch_hash) {
+        if authority.is_some_and(|a| !a.is_current()) {
+            return;
+        }
         let failed = match submitter.receipt_status(post_batch_hash).await {
             // Back from the mempool after a reorg, it can land again and revert.
             Ok(Some(false)) => Some("the postBatch reverted on L1"),
@@ -906,11 +1056,21 @@ pub(super) async fn watch_unresolved(
                 reason,
                 "unresolved postBatch applied nothing on L1; failing the batch without charging an attempt",
             );
-            optimistic.mark_failed(sync_height, post_batch_hash, true);
+            record_verdict(
+                optimistic,
+                sync_height,
+                post_batch_hash,
+                Some(BundleVerdict::Failed {
+                    charge_attempt: false,
+                }),
+                authority,
+            )
+            .await;
             return;
         }
         tokio::time::sleep(UNRESOLVED_POLL_INTERVAL).await;
     }
+    record_verdict(optimistic, sync_height, post_batch_hash, None, authority).await;
 }
 
 fn log_bundle_verdict(rollup_id: u64, sync_height: u64, sent: &SentBundle, verdict: BundleVerdict) {
@@ -974,6 +1134,93 @@ fn log_bundle_verdict(rollup_id: u64, sync_height: u64, sent: &SentBundle, verdi
             relay_reply = ?reply,
             "bundle outcome observed",
         ),
+    }
+}
+
+/// The term that authorized the exact bytes; an old task may not record a
+/// verdict after reconciliation has installed another term's checkpoint.
+pub(super) struct DeliveryAuthority {
+    pub(super) conductor: eez_conductor::Conductor,
+    pub(super) session: eez_conductor::state::Session,
+    pub(super) generation: u64,
+    pub(super) id: String,
+}
+
+impl DeliveryAuthority {
+    fn is_current(&self) -> bool {
+        self.conductor.generation() == self.generation && self.conductor.is_current(self.session)
+    }
+}
+
+pub(super) async fn record_verdict(
+    optimistic: &OptimisticallyIncluded,
+    height: u64,
+    post: B256,
+    verdict: Option<BundleVerdict>,
+    authority: Option<&DeliveryAuthority>,
+) {
+    let _operation = if let Some(a) = authority {
+        Some(a.conductor.operations.lock().await)
+    } else {
+        None
+    };
+    if let Some(a) = authority
+        && (!a.is_current() || !a.conductor.state().deliveries.contains_key(&a.id))
+    {
+        return;
+    }
+    // RPC settlement reads are hints, not canonical application state. A reorg
+    // can replace their block (even re-include the same post with another result)
+    // while this observer waits for the lock. Keep the delivery replayable until
+    // the Deriver's cursor has resolved the ledger and nonce disposition decides
+    // which transactions ran. Committed observers wait for that in
+    // `watch_unresolved` ([`awaits_cursor`]) and never pass a settlement here;
+    // the guard keeps any future caller from applying one early.
+    let verdict = if authority.is_some()
+        && matches!(
+            verdict,
+            Some(BundleVerdict::Settled | BundleVerdict::SettledPartial)
+        ) {
+        if optimistic.is_pending(height, post) {
+            return;
+        }
+        None
+    } else {
+        verdict
+    };
+    // A watcher can finish before a restore/reorg makes the delivery Pending
+    // again. An empty verdict is not authority to discard that recovery work.
+    if verdict.is_none() && optimistic.is_pending(height, post) {
+        return;
+    }
+    match verdict {
+        Some(BundleVerdict::Settled) => optimistic.mark_settled(height, post),
+        Some(BundleVerdict::SettledPartial) => optimistic.mark_settled_partial(height, post),
+        Some(BundleVerdict::Failed { charge_attempt }) => {
+            optimistic.mark_failed(height, post, !charge_attempt)
+        }
+        None => {}
+        Some(BundleVerdict::Unresolved { .. }) => {
+            unreachable!("unresolved verdict is still being observed")
+        }
+    }
+    if let Some(a) = authority {
+        let result = async {
+            a.conductor
+                .write(
+                    a.session,
+                    eez_conductor::state::Change::RetireDelivery {
+                        id: a.id.clone(),
+                        checkpoint: a.conductor.checkpoint_data()?,
+                    },
+                )
+                .await
+        }
+        .await;
+        if let Err(error) = result {
+            a.conductor.pause();
+            tracing::warn!(%error, "could not commit delivery outcome");
+        }
     }
 }
 

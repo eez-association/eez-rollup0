@@ -43,6 +43,76 @@ pub(crate) async fn run_head_signer<P>(
     }
 }
 
+/// Use the replicated activation epoch, never a standby process's boot time.
+/// Only a committed, current head is eligible for signed publication.
+pub(crate) async fn run_coordinated_head_signer<P>(
+    mut heads: watch::Receiver<SealedHeader<Header>>,
+    blocks: P,
+    key: alloy_signer_local::PrivateKeySigner,
+    domain: eez_seq_sig::HeadDomain,
+    store: SignedHeadStore,
+    conductor: eez_conductor::Conductor,
+) where
+    P: BlockReader<Block = eez_primitives::Block>,
+{
+    let mut signer = None;
+    let mut last_signed = None;
+    let mut ticks = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        tokio::select! {
+            _ = ticks.tick() => {},
+            changed = heads.changed() => { if changed.is_err() { return; } },
+        }
+        if !conductor.is_ready() {
+            store.send_replace(None);
+            last_signed = None;
+            continue;
+        }
+        let Ok(session) = conductor.session().await else {
+            store.send_replace(None);
+            last_signed = None;
+            continue;
+        };
+        let state = conductor.state();
+        let header = heads.borrow_and_update().clone();
+        if state
+            .head
+            .as_ref()
+            .is_none_or(|h| h.hash != header.hash().to_string())
+        {
+            continue;
+        }
+        if signer
+            .as_ref()
+            .is_some_and(|(previous, _)| *previous != session)
+        {
+            signer = None;
+            last_signed = None;
+        }
+        let (_, active_signer) = signer.get_or_insert_with(|| {
+            (
+                session,
+                HeadSigner::new(key.clone(), domain, state.epoch_ms),
+            )
+        });
+        if last_signed == Some(header.hash()) {
+            continue;
+        }
+        if let Some(envelope) = sign_head(&blocks, &heads, active_signer, &header).await
+            && conductor.session().await.ok() == Some(session)
+            && conductor
+                .state()
+                .head
+                .as_ref()
+                .is_some_and(|head| head.hash == header.hash().to_string())
+            && heads.borrow().hash() == header.hash()
+        {
+            last_signed = Some(header.hash());
+            store.send_replace(Some(envelope));
+        }
+    }
+}
+
 async fn sign_head<P>(
     blocks: &P,
     heads: &watch::Receiver<SealedHeader<Header>>,

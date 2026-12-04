@@ -10,6 +10,9 @@ pub type DriverResult<T> = Result<T, DriverError>;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum DriverError {
+    /// HA quorum, authority, or durable handover failed.
+    #[error("sequencer coordination: {0}")]
+    Coordination(String),
     /// Underlying provider returned an error during a state lookup.
     #[error("provider error: {0}")]
     Provider(String),

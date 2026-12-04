@@ -231,7 +231,10 @@ pub fn build_chiado_node_config(cfg: &EmbeddedL1Config) -> Result<NodeConfig<Gno
 
 /// Build a private L1 driven by an external consensus client.
 pub fn build_devnet_node_config(cfg: &EmbeddedL1Config) -> Result<NodeConfig<ChainSpec>> {
-    let (network_args, mut rpc_args) = build_network_rpc_args(cfg)?;
+    let (mut network_args, mut rpc_args) = build_network_rpc_args(cfg)?;
+    // A private chain uses its configured peers, not public DNS discovery.
+    // Avoid initializing a system DNS resolver for this unused service.
+    network_args.discovery.disable_dns_discovery = true;
     rpc_args.auth_addr = "0.0.0.0".parse().expect("static addr");
     rpc_args.auth_jwtsecret = cfg.jwtsecret.clone();
     let mut node_cfg = NodeConfig::new(cfg.dev_chain_spec.clone())

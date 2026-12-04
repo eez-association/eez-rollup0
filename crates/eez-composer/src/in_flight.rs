@@ -158,6 +158,18 @@ pub struct InFlightBatches {
 }
 
 impl InFlightBatches {
+    pub(crate) fn checkpoint(&self) -> Result<Vec<u8>, String> {
+        // Stable order is required for the conductor's unchanged-state comparison.
+        let batches = self.by_batch.lock().unwrap();
+        let ordered: std::collections::BTreeMap<_, _> = batches.iter().collect();
+        serde_json::to_vec(&ordered).map_err(|e| e.to_string())
+    }
+    pub(crate) fn restore(&self, bytes: &[u8]) -> Result<(), String> {
+        *self.by_batch.lock().unwrap() =
+            serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     /// Empty table.
     #[must_use]
     pub fn new() -> Self {
@@ -536,5 +548,20 @@ mod tests {
             vec![opposite_direction.hash, independent.hash]
         );
         pool.release_in_flight_batch(&remaining);
+    }
+
+    /// The conductor compares checkpoint bytes, so they must not depend on
+    /// insertion order or the map's per-instance hash seed.
+    #[test]
+    fn checkpoint_bytes_are_independent_of_insertion_order() {
+        let (forward, reverse) = (InFlightBatches::new(), InFlightBatches::new());
+        for tag in 1..=16u8 {
+            let tx = held(Address::repeat_byte(tag), Direction::Inbound, 0, tag);
+            forward.begin(B256::repeat_byte(tag), vec![tx]);
+            let tag = 17 - tag;
+            let tx = held(Address::repeat_byte(tag), Direction::Inbound, 0, tag);
+            reverse.begin(B256::repeat_byte(tag), vec![tx]);
+        }
+        assert_eq!(forward.checkpoint().unwrap(), reverse.checkpoint().unwrap());
     }
 }

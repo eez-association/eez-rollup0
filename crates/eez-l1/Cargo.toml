@@ -7,6 +7,7 @@ rust-version.workspace = true
 description            = "L1 RPC client + Submitter task that posts L2 batches to BatchPoster.sol."
 
 [dependencies]
+serde.workspace = true
 eez-blob.workspace          = true
 eez-protocol.workspace      = true
 
@@ -32,6 +33,7 @@ tracing.workspace     = true
 url.workspace         = true
 
 [dev-dependencies]
+jsonrpsee.workspace = true
 alloy-json-rpc  = { version = "2", default-features = false }
 alloy-transport = { version = "2", default-features = false }
 

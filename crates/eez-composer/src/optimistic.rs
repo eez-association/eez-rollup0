@@ -17,7 +17,7 @@
 //!   ([`OptimisticallyIncluded::mark_failed`]); recovery (commit an empty
 //!   sibling over the block, re-push unburned txs) runs at the next slot
 //!   event, serialized against the Sequencer and Deriver to close the TOCTOU
-//!   ([`OptimisticallyIncluded::take_failed_for_recovery`]).
+//!   ([`OptimisticallyIncluded::failed_for_recovery`]).
 //! - **Cursor-confirmed**: the Deriver's cursor passing the Sync height
 //!   proves settlement independently of the observer
 //!   ([`OptimisticallyIncluded::resolve_below_cursor`]); the
@@ -27,6 +27,7 @@
 //! Keyed by L2 heights; the L1⇄L2 map is the Deriver-owned
 //! `L1CanonicalHead` batch index.
 
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
@@ -54,7 +55,7 @@ pub struct FailedBatch {
     /// L2 height of the optimistically-committed Sync block.
     pub sync_height: u64,
     /// Hash of the batch's postBatch L1 tx (keccak of the raw
-    /// EIP-2718 envelope) — preserved across reinsert so the finality
+    /// EIP-2718 envelope) — preserved across recovery retries so the finality
     /// audit can still locate the receipt.
     pub post_batch_hash: TxHash,
     /// The Sync block's parent, which its empty sibling builds on.
@@ -69,7 +70,7 @@ pub struct FailedBatch {
 }
 
 /// Resolution state of one optimistically-committed Sync block's batch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Resolution {
     /// Bundle submitted; outcome not yet known.
     Pending,
@@ -78,7 +79,7 @@ enum Resolution {
     Settled,
     /// Observer verdict: L1 kept nothing of the batch. Awaiting slot-context
     /// recovery (reorg + re-push) via
-    /// [`OptimisticallyIncluded::take_failed_for_recovery`]. The
+    /// [`OptimisticallyIncluded::failed_for_recovery`]. The
     /// Deriver's cursor reaching this height overrides to Settled — the
     /// cursor is the stronger oracle.
     Failed,
@@ -88,7 +89,7 @@ enum Resolution {
     SettledPartial,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 struct InFlight {
     txs: Vec<BatchTx>,
     /// Hash of the bundle's postBatch L1 tx — the finality audit
@@ -114,6 +115,15 @@ pub struct OptimisticallyIncluded {
 }
 
 impl OptimisticallyIncluded {
+    pub(crate) fn checkpoint(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(&*self.by_sync_height.lock().unwrap()).map_err(|e| e.to_string())
+    }
+    pub(crate) fn restore(&self, bytes: &[u8]) -> Result<(), String> {
+        let state = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        *self.by_sync_height.lock().unwrap() = state;
+        Ok(())
+    }
+
     /// Empty ledger.
     #[must_use]
     pub fn new() -> Self {
@@ -157,7 +167,7 @@ impl OptimisticallyIncluded {
     /// entries: an observer settle-verdict is NOT enough to re-open
     /// the gate — only the Deriver's cursor passing the height proves
     /// the next bundle would read a fresh `posted` cursor. (Failed
-    /// entries are extracted by `take_failed_for_recovery` before this
+    /// entries are removed by `finish_failed_recovery` before this
     /// check; one still present means recovery didn't complete — stay
     /// blocked.) Call after [`Self::resolve_below_cursor`].
     #[must_use]
@@ -269,7 +279,7 @@ impl OptimisticallyIncluded {
     /// Observer verdict: L1 kept nothing of the batch, or it was never sent.
     /// Marks the entry Failed;
     /// the actual recovery (L2 reorg + re-push) happens in slot
-    /// context via [`Self::take_failed_for_recovery`] — the observer
+    /// context via [`Self::failed_for_recovery`] — the observer
     /// task never mutates chain state. No-op if the entry is already
     /// Settled (cursor confirmation wins) or gone. See
     /// [`FailedBatch::slot_skipped`] for the flag.
@@ -293,45 +303,36 @@ impl OptimisticallyIncluded {
         })
     }
 
-    /// Extract the Failed entry above `cursor`, if any, for slot-
-    /// context recovery (at most one can exist — the gate blocks new
-    /// emission while any entry is unresolved). The caller performs
-    /// the reorg + re-push; on a recovery error it re-inserts via
-    /// [`Self::reinsert_failed`] so the gate stays closed and the next
-    /// slot retries.
+    /// Read the Failed entry above `cursor` without removing its recovery
+    /// obligation. A sibling's checkpoint must retain this entry until the
+    /// transactions are disposed, so a crash can resume recovery.
     #[must_use]
-    pub fn take_failed_for_recovery(&self, cursor: u64) -> Option<FailedBatch> {
-        let mut map = self.by_sync_height.lock().unwrap();
-        let h = map
+    pub fn failed_for_recovery(&self, cursor: u64) -> Option<FailedBatch> {
+        let map = self.by_sync_height.lock().unwrap();
+        let (&h, entry) = map
             .range(cursor + 1..)
-            .find(|(_, e)| e.resolution == Resolution::Failed)
-            .map(|(h, _)| *h)?;
-        let entry = map.remove(&h)?;
+            .find(|(_, e)| e.resolution == Resolution::Failed)?;
         Some(FailedBatch {
             sync_height: h,
             post_batch_hash: entry.post_batch_hash,
-            parent: entry.parent,
+            parent: entry.parent.clone(),
             block: entry.block,
-            txs: entry.txs,
+            txs: entry.txs.clone(),
             slot_skipped: entry.slot_skipped,
         })
     }
 
-    /// Put a failed entry back after an unsuccessful recovery attempt.
-    pub fn reinsert_failed(&self, batch: FailedBatch) {
+    /// Remove exactly the recovered failure, in the same protected step as
+    /// transaction disposition. No checkpoint may intervene between the two.
+    pub fn finish_failed_recovery(&self, height: u64, post: TxHash) -> bool {
         let mut map = self.by_sync_height.lock().unwrap();
-        map.insert(
-            batch.sync_height,
-            InFlight {
-                txs: batch.txs,
-                post_batch_hash: batch.post_batch_hash,
-                parent: batch.parent,
-                block: batch.block,
-                resolution: Resolution::Failed,
-                cursor_confirmed: false,
-                slot_skipped: batch.slot_skipped,
-            },
-        );
+        if !map.get(&height).is_some_and(|entry| {
+            entry.post_batch_hash == post && entry.resolution == Resolution::Failed
+        }) {
+            return false;
+        }
+        map.remove(&height);
+        true
     }
 
     /// L1 reorg rolled out every SETTLED batch above `new_l2_cursor`
@@ -362,26 +363,60 @@ impl OptimisticallyIncluded {
             .collect()
     }
 
-    /// L1 finality reached `finalized_l2`: extract the Settled entries
-    /// at or below it as `(sync_height, post_batch_hash, txs)` for the
-    /// caller's finality audit. The entries are removed — but NOT
-    /// dropped blind: the caller verifies each postBatch receipt still
-    /// exists on L1 before discarding, catching the
-    /// L1Watcher-missed-a-reorg case where a rolled-out batch would
-    /// otherwise leave phantom effects on L2. Pending and Failed
-    /// entries stay (their own resolution paths own them).
+    /// Read-only candidates: retain transaction obligations while receipts
+    /// are audited without holding the application mutation lock.
     #[must_use]
-    pub fn take_finalized(&self, finalized_l2: u64) -> Vec<(u64, TxHash, Vec<BatchTx>)> {
-        let mut map = self.by_sync_height.lock().unwrap();
-        let heights: Vec<u64> = map
+    pub fn finalized_batches(&self, finalized_l2: u64) -> Vec<(u64, TxHash)> {
+        self.by_sync_height
+            .lock()
+            .unwrap()
             .range(..=finalized_l2)
             .filter(|(_, e)| e.resolution == Resolution::Settled)
-            .map(|(h, _)| *h)
-            .collect();
-        heights
-            .into_iter()
-            .filter_map(|h| map.remove(&h).map(|e| (h, e.post_batch_hash, e.txs)))
+            .map(|(height, e)| (*height, e.post_batch_hash))
             .collect()
+    }
+    /// Settled entries above `cursor`. A restored checkpoint can predate an L1
+    /// reorg that already retreated the cursor, so each needs canonical evidence.
+    #[must_use]
+    pub fn settled_above(&self, cursor: u64) -> Vec<(u64, TxHash)> {
+        self.by_sync_height
+            .lock()
+            .unwrap()
+            .range(cursor + 1..)
+            .filter(|(_, e)| {
+                matches!(
+                    e.resolution,
+                    Resolution::Settled | Resolution::SettledPartial
+                )
+            })
+            .map(|(height, e)| (*height, e.post_batch_hash))
+            .collect()
+    }
+    /// Remove a settled entry L1 no longer holds, if it is still that batch.
+    pub fn take_settled(&self, height: u64, post: TxHash) -> Option<Vec<BatchTx>> {
+        let mut map = self.by_sync_height.lock().unwrap();
+        if !map.get(&height).is_some_and(|e| {
+            e.post_batch_hash == post
+                && matches!(
+                    e.resolution,
+                    Resolution::Settled | Resolution::SettledPartial
+                )
+        }) {
+            return None;
+        }
+        map.remove(&height).map(|e| e.txs)
+    }
+    /// Claim exactly the audited batch. A replacement or reorg during the
+    /// receipt lookup must leave the new entry untouched.
+    pub fn take_finalized(&self, height: u64, post: TxHash) -> Option<Vec<BatchTx>> {
+        let mut map = self.by_sync_height.lock().unwrap();
+        if !map
+            .get(&height)
+            .is_some_and(|e| e.post_batch_hash == post && e.resolution == Resolution::Settled)
+        {
+            return None;
+        }
+        map.remove(&height).map(|e| e.txs)
     }
 }
 
@@ -563,16 +598,14 @@ mod tests {
                         }
                     }
                     4 => {
-                        if let Some(failed) = ledger.take_failed_for_recovery(cursor) {
-                            if flag {
-                                ledger.reinsert_failed(failed);
-                            } else {
-                                explicit_rollbacks += 1;
-                            }
+                        if let Some(failed) = ledger.failed_for_recovery(cursor)
+                            && !flag {
+                            assert!(ledger.finish_failed_recovery(failed.sync_height, failed.post_batch_hash));
+                            explicit_rollbacks += 1;
                         }
                     }
                     5 => {
-                        let _ = ledger.take_finalized(cursor);
+                        for (height, post) in ledger.finalized_batches(cursor) { let _ = ledger.take_finalized(height, post); }
                     }
                     _ => {
                         let rolled_back = rolled_out_txs(&ledger, cursor);
@@ -646,7 +679,7 @@ mod tests {
         let _ = pool.begin(10, pb_hash(0xa), hdr(), B256::ZERO, vec![tx(1)]);
         pool.mark_settled_partial(10, pb_hash(0xa));
         assert!(
-            pool.take_failed_for_recovery(0).is_none(),
+            pool.failed_for_recovery(0).is_none(),
             "a canonical height must not be reorged out",
         );
     }
@@ -695,13 +728,13 @@ mod tests {
         pool.mark_failed(10, pb_hash(0xa), false);
         pool.mark_settled(10, pb_hash(0xa));
         pool.mark_settled_partial(10, pb_hash(0xa));
-        assert!(pool.take_failed_for_recovery(0).is_none());
+        assert!(pool.failed_for_recovery(0).is_none());
         assert!(pool.partial_to_dispose(10).is_none());
 
         // Still Pending, so the new bundle's own verdict applies.
         pool.mark_failed(10, pb_hash(0xb), false);
         let failed = pool
-            .take_failed_for_recovery(0)
+            .failed_for_recovery(0)
             .expect("the new batch's verdict");
         assert_eq!(failed.post_batch_hash, pb_hash(0xb));
     }
@@ -724,25 +757,28 @@ mod tests {
     }
 
     #[test]
-    fn failed_recovery_extracts_once_and_unblocks() {
+    fn failed_recovery_stays_in_checkpoints_until_disposition() {
         let pool = OptimisticallyIncluded::new();
         let _ = pool.begin(10, pb_hash(0xa), hdr(), B256::ZERO, vec![tx(1), tx(2)]);
         pool.mark_failed(10, pb_hash(0xa), false);
         // Failed entry still blocks until recovered.
         assert_eq!(pool.blocking_height(0), Some(10));
-        let batch = pool.take_failed_for_recovery(0).expect("failed entry");
+        let batch = pool.failed_for_recovery(0).expect("failed entry");
         assert_eq!(batch.sync_height, 10);
         assert_eq!(batch.post_batch_hash, pb_hash(0xa));
         assert_eq!(batch.txs.len(), 2);
-        assert!(pool.take_failed_for_recovery(0).is_none());
-        assert_eq!(pool.blocking_height(0), None);
-        // Recovery error path: reinsert keeps the gate closed.
-        pool.reinsert_failed(batch);
+        let restored = OptimisticallyIncluded::new();
+        restored.restore(&pool.checkpoint().unwrap()).unwrap();
+        assert_eq!(restored.failed_for_recovery(0).unwrap().txs.len(), 2);
+        assert!(!pool.finish_failed_recovery(10, pb_hash(0xb)));
         assert_eq!(pool.blocking_height(0), Some(10));
+        assert!(pool.finish_failed_recovery(batch.sync_height, batch.post_batch_hash));
+        assert!(pool.failed_for_recovery(0).is_none());
+        assert_eq!(pool.blocking_height(0), None);
     }
 
     #[test]
-    fn reinserted_failure_preserves_nonce_reservations() {
+    fn failed_recovery_preserves_nonce_reservations() {
         let held_pool = crate::HeldPool::new();
         let original = crate::composer::tests::held(
             alloy_primitives::Address::repeat_byte(1),
@@ -762,8 +798,7 @@ mod tests {
             reserved.iter().map(BatchTx::from).collect(),
         );
         optimistic.mark_failed(10, pb_hash(0xa), false);
-        let failed = optimistic.take_failed_for_recovery(0).unwrap();
-        optimistic.reinsert_failed(failed);
+        let _failed = optimistic.failed_for_recovery(0).unwrap();
 
         let mut replacement = original;
         replacement.hash = TxHash::repeat_byte(0xff);
@@ -791,7 +826,7 @@ mod tests {
         // A skipped-slot drop isn't the tx's fault; the flag must reach
         // recovery so the caller requeues without poison-eviction.
         pool.mark_failed(10, pb_hash(0xa), true);
-        let batch = pool.take_failed_for_recovery(0).expect("failed entry");
+        let batch = pool.failed_for_recovery(0).expect("failed entry");
         assert!(batch.slot_skipped);
         assert_eq!(batch.txs.len(), 2);
     }
@@ -804,7 +839,7 @@ mod tests {
         // Deriver confirmed the batch — the false-negative verdict is overridden,
         // and nonces, not the verdict, decide what happens to its txs.
         assert!(pool.resolve_below_cursor(10).is_empty());
-        assert!(pool.take_failed_for_recovery(0).is_none());
+        assert!(pool.failed_for_recovery(0).is_none());
         assert!(pool.partial_to_dispose(10).is_some());
         assert_eq!(pool.blocking_height(10), None);
     }
@@ -839,16 +874,17 @@ mod tests {
         let _ = pool.begin(10, pb_hash(0xa), hdr(), B256::ZERO, vec![tx(1)]);
         pool.mark_settled(10, pb_hash(0xa));
         let _ = pool.begin(15, pb_hash(0xb), hdr(), B256::ZERO, vec![tx(2)]); // Pending — stays
-        let finalized = pool.take_finalized(12);
-        // The settled entry is returned with its postBatch hash so the
-        // caller can audit the receipt; the pending entry stays.
-        assert_eq!(finalized.len(), 1);
-        let (height, post_batch_hash, txs) = &finalized[0];
-        assert_eq!(*height, 10);
-        assert_eq!(*post_batch_hash, pb_hash(0xa));
-        assert_eq!(txs.len(), 1);
-        assert!(pool.take_finalized(12).is_empty());
-        assert!(rolled_out_txs(&pool, 0).is_empty());
+        let finalized = pool.finalized_batches(12);
+        assert_eq!(finalized, vec![(10, pb_hash(0xa))]);
+        assert_eq!(
+            pool.finalized_batches(12),
+            finalized,
+            "reading must not remove obligations"
+        );
+        assert!(pool.take_finalized(10, pb_hash(0xc)).is_none());
+        assert_eq!(pool.take_finalized(10, pb_hash(0xa)).unwrap().len(), 1);
+        assert!(pool.finalized_batches(12).is_empty());
+        assert!(pool.take_rolled_out(0).is_empty());
         assert_eq!(pool.blocking_height(12), Some(15));
     }
 }

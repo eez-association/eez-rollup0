@@ -35,7 +35,7 @@ const TARGET_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const NEXT_BLOCK_SLACK: u64 = 2;
 
 /// Which L1 block the bundle should land in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BundleTarget {
     /// Resolved to `latest + NEXT_BLOCK_SLACK` at send time. Unpinned —
     /// used for off-cadence catch-up.
@@ -205,6 +205,85 @@ impl Submitter {
         self.inner.config.poster.address()
     }
 
+    /// Freeze next-available targeting before durable HA authorization.
+    pub async fn pin_target(&self, target: BundleTarget) -> L1Result<BundleTarget> {
+        if target != BundleTarget::NextBlock {
+            return Ok(target);
+        }
+        let block = self
+            .inner
+            .build_target_provider()
+            .get_block_number()
+            .await
+            .map_err(|e| L1Error::Provider(format!("get_block_number: {e}")))?;
+        Ok(BundleTarget::ExactBlock {
+            block: block
+                .checked_add(NEXT_BLOCK_SLACK)
+                .ok_or_else(|| L1Error::Submission("target block overflow".into()))?,
+        })
+    }
+
+    /// Replay a quorum-authorized bundle without changing its bytes or target.
+    /// HA requires an atomic relay: a mempool fallback could outlive the target
+    /// and compete with a replacement batch signed by the next leader.
+    pub async fn send_committed_bundle(
+        &self,
+        raw_txs: &[alloy_primitives::Bytes],
+        target: BundleTarget,
+        tip_budget: Duration,
+        on_dispatch: impl FnOnce(),
+    ) -> L1Result<SentBundle> {
+        let (block, timestamp) = match target {
+            BundleTarget::Exact { block, timestamp } => (block, Some(timestamp)),
+            BundleTarget::ExactBlock { block } => (block, None),
+            BundleTarget::NextBlock => {
+                return Err(L1Error::Submission(
+                    "committed bundle must have an exact target".into(),
+                ));
+            }
+        };
+        let raw = raw_txs
+            .first()
+            .ok_or_else(|| L1Error::Submission("empty committed bundle".into()))?;
+        let hash =
+            eez_blob::post_batch_tx_hash(raw).map_err(|e| L1Error::Submission(e.to_string()))?;
+        let provider = self.inner.build_target_provider();
+        // Discovery is only an optimization: a slow RPC must not consume the
+        // slot while the fixed-target relay could still accept the bundle.
+        let tip = tokio::time::timeout(
+            tip_budget.min(Duration::from_millis(100)),
+            provider.get_block_number(),
+        )
+        .await;
+        let mut reply = RelayReply::Unanswered("replaying an earlier authorization".into());
+        // An unavailable tip is not evidence that the target has expired. The
+        // exact-target relay enforces expiry, including for a first dispatch.
+        if !matches!(tip, Ok(Ok(tip)) if tip >= block) {
+            let hexes: Vec<_> = raw_txs
+                .iter()
+                .map(|t| hex::encode_prefixed(t.as_ref()))
+                .collect();
+            let refs: Vec<_> = hexes.iter().map(String::as_str).collect();
+            reply = match post_bundle(
+                &self.inner.http,
+                self.inner.config.builder_rpc_url.as_str(),
+                &refs,
+                block,
+                timestamp,
+                on_dispatch,
+            )
+            .await
+            {
+                PostReply::Relay(reply) => reply,
+                PostReply::Unsupported => {
+                    RelayReply::Rejected("HA requires an atomic bundle relay".into())
+                }
+            };
+        }
+        let outcome = self.inner.observe(hash, block, timestamp).await;
+        Ok(SentBundle { reply, outcome })
+    }
+
     /// Atomically bundle already-signed, 2718-encoded `raw_txs`
     /// (`[postBatch, user_tx_1, …]`, signed upstream) into one
     /// `eth_sendBundle` POST. Flashbots ordering: the bundle lands in
@@ -262,14 +341,19 @@ impl Submitter {
             tx_count = raw_txs.len(),
             "dispatching bundle to builder",
         );
-        on_dispatch();
         // One bundle, one target block. Atomic bundle semantics:
         // rbuilder either includes the whole bundle in `target_block`
         // in the specified order, or drops it. A relay without a bundle API
         // gets only the postBatch, through the mempool, inside
         // `dispatch_and_observe`.
         self.inner
-            .dispatch_and_observe(raw_txs, post_batch_hash, target_block, pin_timestamp)
+            .dispatch_and_observe(
+                raw_txs,
+                post_batch_hash,
+                target_block,
+                pin_timestamp,
+                on_dispatch,
+            )
             .await
     }
 
@@ -370,6 +454,7 @@ impl Inner {
         post_batch_hash: TxHash,
         target_block: u64,
         pin_timestamp: Option<u64>,
+        on_dispatch: impl FnOnce(),
     ) -> L1Result<SentBundle> {
         let hexes: Vec<String> = raw_txs
             .iter()
@@ -382,6 +467,7 @@ impl Inner {
             &hex_refs,
             target_block,
             pin_timestamp,
+            on_dispatch,
         )
         .await
         {
@@ -540,7 +626,13 @@ impl Inner {
                 Ok(None) => {
                     let verdict = match pin_timestamp {
                         Some(pin_ts) => {
-                            pinned_slot_check(&target_provider, target_block, tx_hash, pin_ts).await
+                            target_block_check(
+                                &target_provider,
+                                target_block,
+                                tx_hash,
+                                Some(pin_ts),
+                            )
+                            .await
                         }
                         None => PinnedVerdict::Pending,
                     };
@@ -556,7 +648,31 @@ impl Inner {
                         PinnedVerdict::Included => {}
                         PinnedVerdict::Pending => match target_provider.get_block_number().await {
                             Ok(head) if head > target_block => {
-                                return dropped(tx_hash, target_block, DropReason::TargetPassed);
+                                // The receipt may lag a block that landed between
+                                // these reads. Only a readable target without us
+                                // proves exclusion; unread blocks stay pending.
+                                // An unpinned post (mempool fallback) can also land
+                                // after the target, so read its receipt again
+                                // before calling it dropped.
+                                if target_block_check(
+                                    &target_provider,
+                                    target_block,
+                                    tx_hash,
+                                    pin_timestamp,
+                                )
+                                .await
+                                    == PinnedVerdict::Excluded
+                                    && matches!(
+                                        target_provider.get_transaction_receipt(tx_hash).await,
+                                        Ok(None)
+                                    )
+                                {
+                                    return dropped(
+                                        tx_hash,
+                                        target_block,
+                                        DropReason::TargetPassed,
+                                    );
+                                }
                             }
                             Ok(_) => {}
                             Err(err) => event!(
@@ -640,6 +756,7 @@ async fn post_bundle(
     raw_tx_hexes: &[&str],
     target_block: u64,
     pin_timestamp: Option<u64>,
+    on_dispatch: impl FnOnce(),
 ) -> PostReply {
     // Any revert OUTSIDE `revertingTxHashes` fails the bundle; whitelisting the
     // user_txs lets one revert while the postBatch lands, so L1 settles partially.
@@ -663,7 +780,9 @@ async fn post_bundle(
         "jsonrpc": "2.0", "id": 1, "method": "eth_sendBundle",
         "params": [bundle_params],
     });
-    let reply = match http.post(builder_rpc_url).json(&body).send().await {
+    let request = http.post(builder_rpc_url).json(&body);
+    on_dispatch();
+    let reply = match request.send().await {
         Ok(reply) => reply,
         Err(e) => {
             return PostReply::Relay(RelayReply::Unanswered(format!("eth_sendBundle POST: {e}")));
@@ -731,26 +850,30 @@ fn pinned_verdict(block: Option<(u64, bool)>, pin_ts: u64) -> PinnedVerdict {
 
 /// Read the canonical block at the pinned height (hashes only) and apply
 /// [`pinned_verdict`]. RPC failures yield `Pending`, never a verdict.
-async fn pinned_slot_check<P: Provider>(
+async fn target_block_check<P: Provider>(
     provider: &P,
     target_block: u64,
     tx_hash: TxHash,
-    pin_ts: u64,
+    pin_ts: Option<u64>,
 ) -> PinnedVerdict {
     match provider
         .get_block_by_number(BlockNumberOrTag::Number(target_block))
         .hashes()
         .await
     {
-        Ok(block) => pinned_verdict(
-            block.map(|b| {
-                (
-                    b.header.timestamp,
-                    b.transactions.hashes().any(|h| h == tx_hash),
-                )
-            }),
-            pin_ts,
-        ),
+        Ok(block) => {
+            // Without a pin, the target's own timestamp cannot skip the slot.
+            let pin_ts = pin_ts.unwrap_or_else(|| block.as_ref().map_or(0, |b| b.header.timestamp));
+            pinned_verdict(
+                block.map(|b| {
+                    (
+                        b.header.timestamp,
+                        b.transactions.hashes().any(|h| h == tx_hash),
+                    )
+                }),
+                pin_ts,
+            )
+        }
         Err(err) => {
             event!(
                 name: "eez.submitter.observe.pinned_block_read_failed",
@@ -828,12 +951,287 @@ fn settlement_of_our_post(
 #[cfg(test)]
 mod tests {
     use super::{
-        PinnedVerdict, PostReply, RelayReply, SendOutcome, included_outcome, pinned_verdict,
-        post_bundle, reverting_whitelist, settlement_of_our_post,
+        BundleTarget, PinnedVerdict, PostReply, RelayReply, SendOutcome, Submitter,
+        included_outcome, pinned_verdict, post_bundle, reverting_whitelist, settlement_of_our_post,
     };
     use crate::error::L1Error;
     use crate::scan::{Post, PostId, Settlement};
-    use alloy_primitives::{Address, B256, TxHash};
+    use alloy_primitives::{Address, B256, Bytes, TxHash};
+    use jsonrpsee::{RpcModule, server::ServerHandle, types::ErrorObjectOwned};
+    use serde_json::{Value, json};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+
+    /// Serves `rpc` as every L1 endpoint of a fresh submitter.
+    async fn mock_l1(rpc: RpcModule<()>) -> (Submitter, ServerHandle) {
+        let server = jsonrpsee::server::ServerBuilder::default()
+            .build("127.0.0.1:0")
+            .await
+            .unwrap();
+        let url: url::Url = format!("http://{}", server.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let submitter = Submitter::new(crate::SubmitterConfig {
+            reader: crate::L1ReaderConfig {
+                rpc_url: url.clone(),
+                trace_rpc_url: url.clone(),
+                eez: Address::ZERO,
+                rollup_id: 1,
+                deploy_block: 0,
+                beacon_url: None,
+            },
+            builder_rpc_url: url,
+            target_rpc_url: None,
+            poster: alloy_signer_local::PrivateKeySigner::random(),
+        });
+        (submitter, server.start(rpc))
+    }
+
+    async fn stop(server: ServerHandle) {
+        server.stop().unwrap();
+        server.stopped().await;
+    }
+
+    /// A successful receipt for `hash` in block `block_hex`.
+    fn receipt_json(hash: B256, block_hex: &str) -> Value {
+        json!({
+            "transactionHash": hash, "transactionIndex": "0x0", "blockHash": B256::repeat_byte(1),
+            "blockNumber": block_hex, "from": Address::ZERO, "to": Address::ZERO,
+            "cumulativeGasUsed": "0x5208", "gasUsed": "0x5208", "effectiveGasPrice": "0x1",
+            "status": "0x1", "type": "0x0", "logs": [], "logsBloom": format!("0x{}", "00".repeat(256))
+        })
+    }
+
+    /// A default block at `number_hex` carrying the transaction hashes `txs`.
+    fn block_json(number_hex: &str, txs: Value) -> Value {
+        let mut block = serde_json::to_value(alloy_rpc_types_eth::Block::<
+            alloy_rpc_types_eth::Transaction,
+        >::default())
+        .unwrap();
+        block["number"] = json!(number_hex);
+        block["transactions"] = txs;
+        block
+    }
+
+    /// A signed legacy post and its hash.
+    fn legacy_post() -> (Bytes, TxHash) {
+        use alloy_consensus::{SignableTransaction, TxEnvelope, TxLegacy};
+        use alloy_eips::eip2718::Encodable2718;
+        let tx = TxEnvelope::Legacy(
+            TxLegacy::default().into_signed(alloy_primitives::Signature::test_signature()),
+        );
+        let raw = Bytes::from(tx.encoded_2718());
+        let hash = eez_blob::post_batch_tx_hash(&raw).unwrap();
+        (raw, hash)
+    }
+
+    fn rpc_error(code: i32, message: &'static str) -> ErrorObjectOwned {
+        ErrorObjectOwned::owned(code, message, None::<()>)
+    }
+
+    /// A post that misses its target can still land later through the mempool:
+    /// a receipt that appears after the exclusion check is not a drop.
+    #[tokio::test]
+    async fn a_post_landing_after_the_target_is_not_reported_dropped() {
+        let hash = B256::repeat_byte(0x5a);
+        let mut rpc = RpcModule::new(());
+        rpc.register_method("eth_blockNumber", |_, _, _| "0x2")
+            .unwrap();
+        // The target block, readable and without the post.
+        let block = block_json("0x1", json!([]));
+        rpc.register_method("eth_getBlockByNumber", move |_, _, _| block.clone())
+            .unwrap();
+        let reads = AtomicUsize::new(0);
+        rpc.register_method("eth_getTransactionReceipt", move |_, _, _| {
+            // Absent on the first read, landed in block 2 by the second.
+            match reads.fetch_add(1, Ordering::Relaxed) {
+                0 => Value::Null,
+                _ => receipt_json(hash, "0x2"),
+            }
+        })
+        .unwrap();
+        rpc.register_method("eth_getLogs", |_, _, _| json!([]))
+            .unwrap();
+        let (submitter, server) = mock_l1(rpc).await;
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            submitter.inner.observe(hash, 1, None),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome, SendOutcome::Included { l1_block: 2, .. }),
+            "{outcome:?}"
+        );
+        stop(server).await;
+    }
+
+    #[tokio::test]
+    async fn committed_bundle_errors_wait_for_the_original_submission_to_land() {
+        for (fail_tip_read, lagging_receipt, slow_tip) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let landed = Arc::new(AtomicBool::new(false));
+            let reads = Arc::new(AtomicUsize::new(0));
+            let sends = Arc::new(AtomicUsize::new(0));
+            let (raw, hash) = legacy_post();
+            let mut rpc = RpcModule::new(());
+            let tip_reads = Arc::new(AtomicUsize::new(0));
+            let tip_release = Arc::new(tokio::sync::Notify::new());
+            let release = tip_release.clone();
+            rpc.register_async_method("eth_blockNumber", move |_, _, _| {
+                let first = tip_reads.fetch_add(1, Ordering::Relaxed) == 0;
+                let release = release.clone();
+                async move {
+                    if slow_tip && first {
+                        release.notified().await;
+                    }
+                    if fail_tip_read && first {
+                        Err(rpc_error(-32000, "temporary RPC failure"))
+                    } else {
+                        Ok(if lagging_receipt && !first {
+                            "0x2"
+                        } else {
+                            "0x0"
+                        })
+                    }
+                }
+            })
+            .unwrap();
+            let block = block_json("0x1", json!([hash]));
+            rpc.register_method("eth_getBlockByNumber", move |_, _, _| block.clone())
+                .unwrap();
+            let count = sends.clone();
+            rpc.register_method("eth_sendBundle", move |_, _, _| {
+                count.fetch_add(1, Ordering::Relaxed);
+                Err::<(), _>(rpc_error(-32000, "duplicate bundle"))
+            })
+            .unwrap();
+            let (visible, count) = (landed.clone(), reads.clone());
+            rpc.register_method("eth_getTransactionReceipt", move |_, _, _| {
+                count.fetch_add(1, Ordering::Relaxed);
+                if visible.load(Ordering::Relaxed) {
+                    receipt_json(hash, "0x1")
+                } else {
+                    Value::Null
+                }
+            })
+            .unwrap();
+            rpc.register_method("eth_getLogs", |_, _, _| json!([]))
+                .unwrap();
+            let (submitter, server) = mock_l1(rpc).await;
+            let task = tokio::spawn(async move {
+                submitter
+                    .send_committed_bundle(
+                        &[raw],
+                        BundleTarget::ExactBlock { block: 1 },
+                        Duration::from_millis(100),
+                        || {},
+                    )
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while reads.load(Ordering::Relaxed) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(
+                !task.is_finished(),
+                "transport failure must leave the delivery unresolved"
+            );
+            assert_eq!(
+                sends.load(Ordering::Relaxed),
+                1,
+                "relay dispatch must not wait for the blocked tip read"
+            );
+            tip_release.notify_one();
+            landed.store(true, Ordering::Relaxed);
+            let outcome = tokio::time::timeout(Duration::from_secs(3), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(outcome.outcome, SendOutcome::Included { tx_hash, l1_block: 1, .. } if tx_hash == hash)
+            );
+            assert_eq!(sends.load(Ordering::Relaxed), 1);
+            stop(server).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn committed_bundles_never_fall_back_or_resubmit_expired_targets() {
+        for expired in [false, true] {
+            let bundle_count = Arc::new(AtomicUsize::new(0));
+            let mempool_count = Arc::new(AtomicUsize::new(0));
+            let mut rpc = RpcModule::new(());
+            rpc.register_method(
+                "eth_blockNumber",
+                move |_, _, _| if expired { "0x2" } else { "0x0" },
+            )
+            .unwrap();
+            let count = bundle_count.clone();
+            rpc.register_method("eth_sendBundle", move |_, _, _| {
+                count.fetch_add(1, Ordering::Relaxed);
+                Err::<Value, _>(rpc_error(-32601, "unsupported"))
+            })
+            .unwrap();
+            let count = mempool_count.clone();
+            rpc.register_method("eth_sendRawTransaction", move |_, _, _| {
+                count.fetch_add(1, Ordering::Relaxed);
+                json!(B256::ZERO)
+            })
+            .unwrap();
+            rpc.register_method("eth_getTransactionReceipt", |_, _, _| Value::Null)
+                .unwrap();
+            let mut block = block_json("0x1", json!([]));
+            block["timestamp"] = json!("0x2");
+            rpc.register_method("eth_getBlockByNumber", move |_, _, _| block.clone())
+                .unwrap();
+            let (submitter, server) = mock_l1(rpc).await;
+            let (raw, _) = legacy_post();
+            assert!(matches!(
+                submitter
+                    .send_committed_bundle(
+                        std::slice::from_ref(&raw),
+                        BundleTarget::NextBlock,
+                        Duration::from_millis(100),
+                        || {}
+                    )
+                    .await,
+                Err(L1Error::Submission(_))
+            ));
+            let outcome = submitter
+                .send_committed_bundle(
+                    &[raw],
+                    BundleTarget::Exact {
+                        block: 1,
+                        timestamp: 1,
+                    },
+                    Duration::from_millis(100),
+                    || {},
+                )
+                .await;
+            assert!(matches!(
+                outcome,
+                Ok(super::SentBundle {
+                    outcome: SendOutcome::Dropped { .. },
+                    ..
+                })
+            ));
+            assert_eq!(bundle_count.load(Ordering::Relaxed), usize::from(!expired));
+            assert_eq!(mempool_count.load(Ordering::Relaxed), 0);
+            stop(server).await;
+        }
+    }
 
     const PIN: u64 = 1_700_000_012;
 
@@ -967,7 +1365,7 @@ mod tests {
             ("closed unanswered", relay(None).await, "Unanswered"),
             ("refused", refused, "Unanswered"),
         ] {
-            let got = match post_bundle(&http, &url, &["0xaa"], 7, None).await {
+            let got = match post_bundle(&http, &url, &["0xaa"], 7, None, || {}).await {
                 PostReply::Relay(RelayReply::Accepted) => "Accepted",
                 PostReply::Relay(RelayReply::Rejected(_)) => "Rejected",
                 PostReply::Relay(RelayReply::Unanswered(_)) => "Unanswered",

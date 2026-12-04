@@ -585,7 +585,9 @@ where
                     evicted_stale: rich.evicted_stale,
                 },
             }),
-        );
+            Some(&rich.built),
+        )
+        .await?;
         Ok(Some(SyncSlotBlock {
             payload: rich.built.payload,
             header: rich.built.header,
@@ -773,7 +775,9 @@ where
                 released,
                 dispatched: Dispatched::Minimal,
             }),
-        );
+            Some(&empty_built),
+        )
+        .await?;
         Ok(Some(SyncSlotBlock {
             payload: empty_built.payload,
             header: empty_built.header,
@@ -889,7 +893,9 @@ where
                 Arc::clone(&rollup.optimistic),
                 historical_target,
                 None,
-            );
+                None,
+            )
+            .await?;
             return Ok(());
         }
         Err(format!(
@@ -990,7 +996,7 @@ where
     /// the Batcher nor the block committer, so chain recovery stays in slot
     /// context through `recover_failed_batch`. A `staged` bundle is sent only
     /// once its Sync block commits.
-    pub(super) fn spawn_bundle_observer(
+    pub(super) async fn spawn_bundle_observer(
         &self,
         ctx: &L1Posting,
         rollup_id: u64,
@@ -1001,28 +1007,79 @@ where
         optimistic: Arc<OptimisticallyIncluded>,
         target: BundleTarget,
         staged: Option<Staged>,
-    ) {
-        let deadlines = match target {
-            BundleTarget::Exact { timestamp, .. } => Some(send_deadlines_ms(
-                timestamp,
-                self.inner.emission.timing.submission_slack(),
-            )),
-            BundleTarget::NextBlock | BundleTarget::ExactBlock { .. } => None,
-        };
-        tokio::spawn(send_after_commit(
-            rollup_id,
-            sync_height,
-            bundle,
-            post_batch_hash,
-            expected_final_root,
-            optimistic,
-            ctx.submitter.clone(),
-            target,
-            staged,
-            tokio::time::Instant::now(),
-            deadlines,
-            Arc::clone(&self.inner.clock),
-        ));
+        block: Option<&crate::BuiltSyncBlock>,
+    ) -> Result<(), String> {
+        let journal = self.inner.committer.journal();
+        let result = async {
+            let target = if journal.is_some() {
+                ctx.submitter
+                    .pin_target(target)
+                    .await
+                    .map_err(|e| e.to_string())?
+            } else {
+                target
+            };
+            let delivery = crate::recovery::Delivery {
+                rollup_id,
+                sync_height,
+                bundle,
+                post_batch_hash,
+                expected_final_root,
+                target,
+            };
+            let id = format!("{rollup_id}:{post_batch_hash}");
+            let authority = if let Some(journal) = &journal {
+                let conductor = journal.conductor();
+                // Before the session: a pause from outside `operations` landing
+                // later must fence this task even after a same-term reactivation.
+                let generation = conductor.generation();
+                // The delivery write below is the fence; no quorum read first.
+                let session = conductor.local_session().map_err(|e| e.to_string())?;
+                let _reconcile = self.inner.committer.begin_reconcile().await;
+                if let Some(block) = block {
+                    if block.header.parent_hash != self.inner.committer.last_header().hash() {
+                        return Err("Sync parent changed before delivery authorization".into());
+                    }
+                    self.inner
+                        .committer
+                        .validate_payload(block.payload.clone())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                let bytes = serde_json::to_vec(&delivery).map_err(|e| e.to_string())?;
+                if let Err(error) = journal
+                    .delivery(
+                        session,
+                        id.clone(),
+                        bytes,
+                        block.map(|b| (&b.payload, &b.header)),
+                    )
+                    .await
+                {
+                    return Err(error.to_string());
+                }
+                Some(super::recovery::DeliveryAuthority {
+                    conductor: conductor.clone(),
+                    session,
+                    generation,
+                    id: id.clone(),
+                })
+            } else {
+                None
+            };
+            self.start_observer(id, delivery, optimistic, staged, authority);
+            Ok(())
+        }
+        .await;
+        // Every caller has staged pool/ledger mutations already. Any failure
+        // before durable authorization must restore those mutations before a
+        // fallback block can checkpoint an orphaned Pending batch.
+        if result.is_err()
+            && let Some(journal) = journal
+        {
+            journal.conductor().pause();
+        }
+        result
     }
 
     /// The limits a Sync block's drain charges against: the emission caps, and
@@ -1139,6 +1196,7 @@ where
         let mut cursor_number = parent_header.number();
         while cursor_number >= from {
             // Read by hash, wherever reth holds the block (`BlockSource::Any`).
+
             #[cfg(test)]
             rollup
                 .committed_da
@@ -1595,8 +1653,11 @@ async fn send_after_commit(
     staged_at: tokio::time::Instant,
     deadlines: Option<(u64, u64)>,
     clock: SharedClock,
+    authority: Option<super::recovery::DeliveryAuthority>,
 ) {
-    let mut sent_late = false;
+    // Takeover also preserves the node-lateness waiver when resuming an
+    // authorized delivery without a local release channel.
+    let mut sent_late = deadlines.is_some_and(|(margin_ms, _)| clock.now_unix_ms() > margin_ms);
     let dispatched = match staged {
         Some(Staged {
             released,
@@ -1605,7 +1666,14 @@ async fn send_after_commit(
             if let Err(charge_attempt) =
                 await_commit(rollup_id, sync_height, expected_final_root, released).await
             {
-                optimistic.mark_failed(sync_height, post_batch_hash, !charge_attempt);
+                super::recovery::record_verdict(
+                    &optimistic,
+                    sync_height,
+                    post_batch_hash,
+                    Some(super::recovery::BundleVerdict::Failed { charge_attempt }),
+                    authority.as_ref(),
+                )
+                .await;
                 return;
             }
             let now_ms = clock.now_unix_ms();
@@ -1621,7 +1689,16 @@ async fn send_after_commit(
                     slot_start_ms,
                     "Sync block committed after its target L1 slot started; withholding its bundle",
                 );
-                optimistic.mark_failed(sync_height, post_batch_hash, true);
+                super::recovery::record_verdict(
+                    &optimistic,
+                    sync_height,
+                    post_batch_hash,
+                    Some(super::recovery::BundleVerdict::Failed {
+                        charge_attempt: false,
+                    }),
+                    authority.as_ref(),
+                )
+                .await;
                 return;
             }
             // Past the node's own margin the bundle still goes out; the lateness is the node's.
@@ -1653,6 +1730,10 @@ async fn send_after_commit(
             );
         }
     };
+    // Reserve most of the remaining submission margin for the relay itself.
+    let tip_budget = std::time::Duration::from_millis(deadlines.map_or(100, |(margin_ms, _)| {
+        margin_ms.saturating_sub(clock.now_unix_ms()) / 4
+    }));
     observe_bundle_outcome(
         rollup_id,
         sync_height,
@@ -1664,6 +1745,8 @@ async fn send_after_commit(
         target,
         on_dispatch,
         sent_late,
+        tip_budget,
+        authority,
     )
     .await;
 }
@@ -1897,6 +1980,57 @@ async fn sign_post_batch_tx(
     })
 }
 
+impl<L2> Batcher<L2>
+where
+    L2: BlockReader<Header = alloy_consensus::Header> + Send + Sync + 'static,
+    <L2 as TransactionsProvider>::Transaction: Encodable2718,
+{
+    pub(super) fn start_observer(
+        &self,
+        id: String,
+        delivery: crate::recovery::Delivery,
+        optimistic: Arc<OptimisticallyIncluded>,
+        staged: Option<Staged>,
+        authority: Option<super::recovery::DeliveryAuthority>,
+    ) {
+        let tracked = authority.is_some();
+        if tracked && !self.inner.observers.lock().unwrap().insert(id.clone()) {
+            return;
+        }
+        let observers = self.inner.observers.clone();
+        let submitter = self.inner.submitter.clone();
+        let deadlines = match delivery.target {
+            BundleTarget::Exact { timestamp, .. } => Some(send_deadlines_ms(
+                timestamp,
+                self.inner.emission.timing.submission_slack(),
+            )),
+            _ => None,
+        };
+        let clock = self.inner.clock.clone();
+        tokio::spawn(async move {
+            send_after_commit(
+                delivery.rollup_id,
+                delivery.sync_height,
+                delivery.bundle,
+                delivery.post_batch_hash,
+                delivery.expected_final_root,
+                optimistic,
+                submitter,
+                delivery.target,
+                staged,
+                tokio::time::Instant::now(),
+                deadlines,
+                clock,
+                authority,
+            )
+            .await;
+            if tracked {
+                observers.lock().unwrap().remove(&id);
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 #[path = "batcher_tests.rs"]
 mod batcher_tests;
@@ -2003,13 +2137,14 @@ mod tests {
             tokio::time::Instant::now(),
             None,
             Arc::new(eez_timing::SystemClock),
+            None,
         );
         tokio::time::timeout(std::time::Duration::from_secs(5), observer)
             .await
             .expect("a withheld bundle must not wait on L1");
 
         assert_eq!(connections.load(Ordering::SeqCst), 0);
-        let failed = optimistic.take_failed_for_recovery(0).unwrap();
+        let failed = optimistic.failed_for_recovery(0).unwrap();
         assert!(failed.slot_skipped);
 
         // A block reth rejected charges its txs.
@@ -2075,11 +2210,12 @@ mod tests {
             tokio::time::Instant::now(),
             Some(send_deadlines_ms(1, std::time::Duration::from_millis(100))),
             Arc::new(eez_timing::TokioClock::starting_at(now_ms)),
+            None,
         );
         tokio::time::timeout(std::time::Duration::from_secs(5), observer)
             .await
             .unwrap();
-        optimistic.take_failed_for_recovery(0).unwrap()
+        optimistic.failed_for_recovery(0).unwrap()
     }
 
     /// A landed post whose settlement was unread and that L1 then applied
@@ -2114,7 +2250,7 @@ mod tests {
         let parent =
             reth_primitives_traits::SealedHeader::seal_slow(alloy_consensus::Header::default());
         let _ = optimistic.begin(6, post_batch, parent, B256::ZERO, Vec::new());
-        let watch = watch_unresolved(1, 6, post_batch, l1_block, &optimistic, submitter);
+        let watch = watch_unresolved(1, 6, post_batch, l1_block, &optimistic, submitter, None);
         if tokio::time::timeout(std::time::Duration::from_secs(1), watch)
             .await
             .is_err()
@@ -2122,7 +2258,7 @@ mod tests {
             return false;
         }
         optimistic
-            .take_failed_for_recovery(0)
+            .failed_for_recovery(0)
             .is_some_and(|failed| failed.slot_skipped)
     }
 
@@ -2146,6 +2282,18 @@ mod tests {
         module
             .register_method("eth_blockNumber", |_, _, _| "0xa")
             .unwrap();
+        module
+            .register_method("eth_getBlockByNumber", |_, _, _| {
+                let header = alloy_rpc_types_eth::Header::new(alloy_consensus::Header {
+                    number: 9,
+                    ..Default::default()
+                });
+                serde_json::to_value(
+                    alloy_rpc_types_eth::Block::<alloy_rpc_types_eth::Transaction>::empty(header),
+                )
+                .unwrap()
+            })
+            .unwrap();
         let server = jsonrpsee::server::ServerBuilder::default()
             .build("127.0.0.1:0")
             .await
@@ -2154,10 +2302,14 @@ mod tests {
         let _server = server.start(module);
 
         let bundle = [signed_user_tx(21_000), signed_user_tx(30_000)];
-        let outcome = submitter_at(&url)
-            .send_bundle(&bundle, BundleTarget::ExactBlock { block: 9 }, || {})
-            .await
-            .unwrap();
+        let submitter = submitter_at(&url);
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            submitter.send_bundle(&bundle, BundleTarget::ExactBlock { block: 9 }, || {}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(*sent.lock().unwrap(), bundle[..1]);
         assert_eq!(
             bundle_verdict(&outcome, B256::ZERO, false),

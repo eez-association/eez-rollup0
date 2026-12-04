@@ -14,6 +14,7 @@
 mod bundle_rpc;
 mod composer;
 mod composer_rpc;
+mod conductor;
 mod head_signer;
 mod ingress;
 mod l1_embedded;
@@ -128,6 +129,13 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
     // the L1 outlives the node.
     let embedded_l1: EmbeddedL1<_, _> = {
         let l1_cfg = build_embedded_l1_config()?;
+        if env::var_os("EEZ_CONDUCTOR_CONFIG").is_some()
+            && matches!(l1_cfg.kind, l1_embedded::L1ChainKind::Testing)
+        {
+            eyre::bail!(
+                "HA requires a shared L1 and a target-enforcing bundle relay; the embedded testing chain's mempool bundle shim is unsupported"
+            );
+        }
         match l1_cfg.kind {
             l1_embedded::L1ChainKind::Devnet => {
                 let node_cfg = l1_embedded::build_devnet_node_config(&l1_cfg)?;
@@ -250,6 +258,25 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
         rollup_config.rollup_id,
         sequencer_key.is_some(),
     )?;
+    let conductor_config = match env::var("EEZ_CONDUCTOR_CONFIG") {
+        Ok(path) => {
+            let mut config: eez_conductor::Config = serde_json::from_slice(&std::fs::read(path)?)?;
+            // Peers from another chain/domain must never exchange votes or state.
+            config.cluster = format!(
+                "{}:{l2_chain_id}:{eez_registry}:{}:{}",
+                config.cluster,
+                rollup_config.rollup_id,
+                builder.config().chain.genesis_hash()
+            );
+            config.validate()?;
+            Some(config)
+        }
+        Err(env::VarError::NotPresent) => None,
+        Err(error) => return Err(error.into()),
+    };
+    let conductor_slot = conductor_config
+        .as_ref()
+        .map(|_| Arc::new(std::sync::OnceLock::new()));
     // Before launch: the L2 pool refuses the cross-chain txs this pool holds.
     let held_pool = Arc::new(HeldPool::new());
     let handle = builder
@@ -349,6 +376,7 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
         l1_rollup_id,
         l1_entry_client,
         front_composer_info,
+        conductor_slot.clone(),
     )?;
 
     // The committer reads reth's head, which a resumed backfill is still moving.
@@ -398,10 +426,49 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
     )
     .await?;
 
+    // A process still booting/catching up must not become Raft leader and hold
+    // up already-healthy replicas. Join only once the engine and L1 are ready.
+    let conductor = if let Some(config) = conductor_config {
+        let conductor = eez_conductor::Conductor::start(config).await?;
+        let recovery = sequencer_side.recovery.clone();
+        conductor.install_checkpoint(Arc::new(move || recovery.checkpoint()))?;
+        block_committer.install_journal(Arc::new(conductor::Journal(
+            conductor.clone(),
+            sequencer_side.l1_head.clone(),
+            shared.provider.clone(),
+        )))?;
+        conductor_slot
+            .as_ref()
+            .expect("HA slot configured")
+            .set(conductor.clone())
+            .map_err(|_| eyre::eyre!("conductor initialized twice"))?;
+        Some(conductor)
+    } else {
+        None
+    };
+
+    if let Some(c) = &conductor {
+        shared.task_executor.spawn_critical_task(
+            "eez-conductor",
+            conductor::run(
+                c.clone(),
+                block_committer.clone(),
+                shared.provider.clone(),
+                sequencer_side.batcher.clone(),
+                sequencer_side.recovery.clone(),
+                sequencer_side.l1_head.clone(),
+                l1_reader.clone(),
+            ),
+        );
+    }
     sequencer_side.spawn(&shared, &block_committer, network, l1_seed)?;
     composer_side.open_fronts();
 
-    handle.wait_for_node_exit().await
+    let result = handle.wait_for_node_exit().await;
+    if let Some(conductor) = conductor {
+        conductor.shutdown().await?;
+    }
+    result
 }
 
 /// Build the `EmbeddedL1Config` from env; all vars optional, with testing

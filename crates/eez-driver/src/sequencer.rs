@@ -166,7 +166,7 @@ where
                         );
                         break;
                     };
-                    if let Err(err) = self.advance(event).await {
+                    if let Err(err) = self.advance_coordinated(event).await {
                         event!(
                             name: "eez.sequencer.advance.failed",
                             Level::ERROR,
@@ -187,6 +187,62 @@ where
                 }
             }
         }
+    }
+
+    async fn advance_coordinated(&mut self, event: SlotEvent) -> DriverResult<()> {
+        let Some(journal) = self.committer.journal() else {
+            return Box::pin(self.advance(event)).await;
+        };
+        let conductor = journal.conductor().clone();
+        // Skip standby ticks instead of accumulating a stale schedule backlog.
+        if !conductor.is_ready() {
+            return Ok(());
+        }
+        let _operation = conductor.operations.lock().await;
+        // Local check only: every durable effect of this tick goes through a
+        // term-fenced Raft write before it is published.
+        let session = match conductor.local_session() {
+            Ok(session) => session,
+            Err(error) => {
+                tracing::warn!(%error, "sequencer session check failed; pausing for reconciliation");
+                conductor.pause();
+                return Ok(());
+            }
+        };
+        conductor
+            .scope(
+                session,
+                self.timing.l1_block_time() + conductor.health_timeout(),
+                async {
+                    let result = Box::pin(self.advance(event)).await;
+                    if let Err(error) = &result {
+                        // Retry unchanged application state without restoring or
+                        // reactivating. Uncertain coordination and partial
+                        // mutations still fail closed.
+                        let state = conductor.state();
+                        if matches!(error, DriverError::Coordination(_))
+                            || state.head.as_ref().is_none_or(|head| {
+                                head.hash != self.committer.last_header().hash().to_string()
+                            })
+                            || conductor.checkpoint_data().ok() != Some(state.checkpoint)
+                        {
+                            conductor.pause();
+                        }
+                        return result;
+                    }
+                    // A produced block's Head write already carried the
+                    // checkpoint; write again only if this tick changed it since.
+                    if conductor.checkpoint_data().ok() != Some(conductor.state().checkpoint)
+                        && let Err(error) = journal.checkpoint(session).await
+                    {
+                        conductor.pause();
+                        return Err(error);
+                    }
+                    conductor.progress().await;
+                    result
+                },
+            )
+            .await
     }
 
     /// Dispatch on slot event variant.
@@ -564,12 +620,8 @@ where
         let block_number = header.number();
         let block_hash = header.hash();
         let block_timestamp = header.timestamp();
-        let outcome = self
-            .committer
-            // feed_witness=true: this is a PRODUCED block — emit it to the
-            // prover witness-capture feed (the follower/deriver passes false).
-            .commit_derived(payload, header, true)
-            .await;
+        // Keep the payload-bearing production future out of each slot's stack.
+        let outcome = Box::pin(self.committer.commit_produced(payload, header)).await;
         match (&outcome, release) {
             (Ok(imported), Some(release)) => release.committed(imported.block_hash),
             // Reth rejected the block; any other error drops the release.

@@ -19,7 +19,7 @@
 //! dedupe, and in-flight nonce reservations atomic. Held-pool operations
 //! are infrequent (per sync slot, per L1 event) and never hot-path.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Mutex;
 
 use alloy_primitives::{Address, Bytes, TxHash};
@@ -30,7 +30,7 @@ use crate::ingress::Direction;
 
 /// A cross-chain transaction held between submission and Sync-slot
 /// composition.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct HeldTx {
     /// RLP-encoded source transaction (signed envelope). Handed to
     /// the composer's chained simulation verbatim.
@@ -109,12 +109,12 @@ const REFUSED_BLOCKS: u64 = 64;
 
 /// All pool state under one lock, so queue membership, hash dedupe and
 /// nonce reservations can never disagree with each other.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct PoolState {
     /// Queued txs awaiting the next Sync-slot drain, in FIFO order.
     txs: VecDeque<HeldTx>,
-    /// Hashes of the queued txs — O(1) duplicate-submission check.
-    by_hash: HashSet<TxHash>,
+    /// Ordered indexes keep checkpoints byte-stable across restores.
+    by_hash: BTreeSet<TxHash>,
     /// Txs drained into a bundle whose outcome is not yet known
     /// (`hash → (sender, direction, nonce)`). The nonce stays reserved —
     /// still counted by admission, not replaceable — until the bundle
@@ -122,9 +122,9 @@ struct PoolState {
     /// Invariant: every drained tx must eventually be released, re-queued,
     /// or evicted by its caller; a forgotten reservation bricks its nonce
     /// slot (admission forever expects past it).
-    in_flight: HashMap<TxHash, (Address, Direction, u64)>,
+    in_flight: BTreeMap<TxHash, (Address, Direction, u64)>,
     /// Txs a reorg drops, held until this L2 height.
-    refused: HashMap<TxHash, u64>,
+    refused: BTreeMap<TxHash, u64>,
 }
 
 impl PoolState {
@@ -190,6 +190,24 @@ pub struct HeldPool {
 }
 
 impl HeldPool {
+    pub(crate) fn checkpoint(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(&*self.state.lock().unwrap()).map_err(|e| e.to_string())
+    }
+    pub(crate) fn restore(&self, bytes: &[u8]) -> Result<(), String> {
+        let mut restored: PoolState = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let mut state = self.state.lock().unwrap();
+        // L1-driven reorgs also run on standbys, outside Raft authority. Their
+        // local refusal obligations must survive restoring an older leader's
+        // checkpoint; otherwise reth can reinsert those cross-chain txs into
+        // ordinary L2 blocks. This merge changes no queued/in-flight ownership.
+        for (hash, until) in &state.refused {
+            let restored_until = restored.refused.entry(*hash).or_default();
+            *restored_until = (*restored_until).max(*until);
+        }
+        *state = restored;
+        Ok(())
+    }
+
     /// Empty pool — no held txs.
     #[must_use]
     pub fn new() -> Self {
@@ -429,6 +447,8 @@ impl HeldPool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
     use alloy_primitives::B256;
     use proptest::prelude::*;
@@ -452,6 +472,37 @@ mod tests {
             nonce: u64::from(byte),
             direction,
         }
+    }
+
+    #[test]
+    fn checkpoint_bytes_survive_restore_with_all_indexes_populated() {
+        let pool = HeldPool::new();
+        for byte in 1..=32 {
+            insert(&pool, tx(byte), u64::from(byte));
+        }
+        pool.pop_n(16);
+        pool.refuse((33..=64).map(B256::repeat_byte), 100);
+        let checkpoint = pool.checkpoint().unwrap();
+        for _ in 0..10 {
+            let restored = HeldPool::new();
+            restored.restore(&checkpoint).unwrap();
+            assert_eq!(checkpoint, restored.checkpoint().unwrap());
+        }
+    }
+
+    #[test]
+    fn restore_preserves_locally_derived_refusals_until_their_expiry() {
+        let pool = HeldPool::new();
+        let old_checkpoint = pool.checkpoint().unwrap();
+        let hash = B256::repeat_byte(42);
+        pool.refuse([hash], 100);
+        pool.restore(&old_checkpoint).unwrap();
+        assert!(pool.holds(&hash));
+        let successor = HeldPool::new();
+        successor.restore(&pool.checkpoint().unwrap()).unwrap();
+        assert!(successor.holds(&hash));
+        successor.refuse([], 100 + REFUSED_BLOCKS);
+        assert!(!successor.holds(&hash));
     }
 
     proptest! {

@@ -55,7 +55,15 @@ pub enum Admission {
     Held(B256),
     /// Rejected at the door (loud — invariant 7); carries the reason.
     Rejected(String),
+    /// Held locally, but quorum acknowledgment failed after its write may have
+    /// committed: the restored checkpoint can still include the tx. Clients must
+    /// not treat this as a rejection and resubmit a different tx at its nonce.
+    Unknown { hash: B256, reason: String },
 }
+
+/// JSON-RPC error code for [`Admission::Unknown`], distinct from rejections and
+/// from EIP-1474's `-32001` ("resource not found"), which invites a resubmit.
+const OUTCOME_UNKNOWN_CODE: i64 = -32050;
 
 /// Checks the target's code, the nonce and the balance on the SOURCE chain
 /// (`validation_provider`), then holds the tx under `direction`.
@@ -64,6 +72,7 @@ pub enum Admission {
 /// nonce for this direction. An existing queued nonce may be replaced in
 /// place. A gapped held tx would poison the all-or-nothing bundle and break
 /// bundle-mates' chains.
+#[allow(clippy::too_many_arguments)]
 async fn gate_and_hold(
     envelope: &TxEnvelope,
     raw_tx: &Bytes,
@@ -72,7 +81,20 @@ async fn gate_and_hold(
     expected_source_chain_id: u64,
     tx_gas_limit_cap: Option<u64>,
     validation_provider: &RootProvider,
+    conductor: Option<&eez_conductor::Conductor>,
 ) -> Admission {
+    let authority = if let Some(c) = conductor {
+        match c.session().await {
+            Ok(session) => Some(session),
+            Err(_) => {
+                return Admission::Rejected(
+                    "sequencer standby or quorum unavailable; retry the active endpoint".into(),
+                );
+            }
+        }
+    } else {
+        None
+    };
     if let Err(msg) = validate_front_envelope(
         envelope,
         direction,
@@ -146,6 +168,19 @@ async fn gate_and_hold(
         Ok(n) => n,
         Err(e) => return Admission::Rejected(format!("source-chain nonce lookup failed: {e}")),
     };
+    // Source-chain reads and quorum checks happen before the mutation lock.
+    // Fence leadership changes. Unrelated Raft writes do not invalidate source
+    // reads; push_contiguous checks current nonce reservations atomically.
+    let _operation = if let Some(c) = conductor {
+        Some(c.operations.lock().await)
+    } else {
+        None
+    };
+    if let (Some(c), Some(session)) = (conductor, authority)
+        && !c.is_current(session)
+    {
+        return Admission::Rejected("sequencer state changed during admission; retry".into());
+    }
     if let Err(err) = held_pool.push_contiguous(tx, on_chain) {
         return Admission::Rejected(match err {
             AdmissionError::Nonce { expected, on_chain } => format!(
@@ -160,6 +195,26 @@ async fn gate_and_hold(
                 "replacement underpriced for {sender} nonce {nonce}: max_fee_per_gas {offered_max_fee} (need {required_max_fee}), priority fee {offered_priority_fee} (need {required_priority_fee})"
             ),
         });
+    }
+    if let (Some(c), Some(session)) = (conductor, authority)
+        && let Err(error) = c.save_checkpoint(session).await
+    {
+        // Restore drops the tx unless the write committed.
+        c.pause();
+        if error
+            .downcast_ref::<eez_conductor::UncertainWrite>()
+            .is_none()
+        {
+            return Admission::Rejected(format!(
+                "transaction {hash} was not admitted; retry the active endpoint: {error}"
+            ));
+        }
+        return Admission::Unknown {
+            hash,
+            reason: format!(
+                "admission outcome unknown; transaction {hash} may still be included: {error}"
+            ),
+        };
     }
     event!(
         name: "eez.ingress.cross_chain.push",
@@ -233,6 +288,7 @@ pub const STARTING_UP_MSG: &str =
 /// Shared, cheaply-clonable per-connection context.
 #[derive(Clone)]
 struct Ctx {
+    conductor: Option<Arc<std::sync::OnceLock<eez_conductor::Conductor>>>,
     /// False until the deriver has reconciled with L1. Submissions are refused
     /// until then rather than queued into a pool nothing is draining yet.
     ready: Arc<std::sync::atomic::AtomicBool>,
@@ -284,6 +340,7 @@ pub async fn run_cross_chain_front(
     tx_gas_limit_cap: TxGasLimitCapResolver,
     ready: Arc<std::sync::atomic::AtomicBool>,
     composer_info: Arc<Value>,
+    conductor: Option<Arc<std::sync::OnceLock<eez_conductor::Conductor>>>,
 ) -> eyre::Result<()> {
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let listener = TcpListener::bind(addr).await?;
@@ -300,6 +357,7 @@ pub async fn run_cross_chain_front(
         "cross-chain front listening (forward eth_* to source chain; intercept sendRawTransaction)",
     );
     let ctx = Ctx {
+        conductor,
         ready,
         client,
         upstream_rpc_url,
@@ -548,6 +606,14 @@ async fn intercept_send_raw(
         return None;
     }
     let id = json.get("id").cloned().unwrap_or(Value::Null);
+    let conductor = ctx.conductor.as_ref().and_then(|slot| slot.get());
+    if ctx.conductor.is_some() && conductor.is_none() {
+        return Some(rpc_error(
+            id,
+            -32000,
+            "sequencer coordinator is initializing",
+        ));
+    }
     let tx_gas_limit_cap = match (ctx.tx_gas_limit_cap)() {
         Ok(cap) => cap,
         Err(error) => {
@@ -573,10 +639,13 @@ async fn intercept_send_raw(
         ctx.expected_source_chain_id,
         tx_gas_limit_cap,
         &ctx.validation_provider,
+        conductor,
     )
     .await
     {
-        Admission::Held(hash) => serde_json::json!({ "jsonrpc": "2.0", "result": hash, "id": id }),
+        Admission::Held(hash) => {
+            serde_json::json!({ "jsonrpc": "2.0", "result": hash, "id": id })
+        }
         Admission::Rejected(msg) => {
             event!(
                 name: "eez.xchain_front.rejected",
@@ -586,6 +655,21 @@ async fn intercept_send_raw(
                 "cross-chain tx rejected at front",
             );
             serde_json::json!({ "jsonrpc": "2.0", "error": { "code": -32000, "message": msg }, "id": id })
+        }
+        Admission::Unknown { hash, reason } => {
+            event!(
+                name: "eez.xchain_front.outcome_unknown",
+                Level::ERROR,
+                tx_hash = %hash,
+                reason = %reason,
+                direction = ?ctx.direction,
+                "cross-chain tx held but its quorum acknowledgment is unknown",
+            );
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "error": { "code": OUTCOME_UNKNOWN_CODE, "message": reason, "data": { "txHash": hash } },
+                "id": id,
+            })
         }
     };
     Some(json_response(resp_body.to_string()))
@@ -653,6 +737,7 @@ mod tests {
             expected_source_chain_id,
             Some(EIP_7825_TX_GAS_LIMIT),
             validation_provider,
+            None,
         )
         .await
     }
@@ -677,12 +762,138 @@ mod tests {
             cap,
             ready,
             Arc::new(test_composer_info()),
+            None,
         )
         .await
     }
 
     fn test_composer_info() -> Value {
         serde_json::json!({"version": "front-test"})
+    }
+
+    /// An always-ready HA inbound front on `url`, with `conductor` installed if given.
+    fn ha_ctx(conductor: Option<eez_conductor::Conductor>, url: &str, pool: &Arc<HeldPool>) -> Ctx {
+        Ctx {
+            conductor: Some(Arc::new(
+                conductor.map_or_else(std::sync::OnceLock::new, std::sync::OnceLock::from),
+            )),
+            ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            client: reqwest::Client::new(),
+            upstream_rpc_url: url.into(),
+            direction: Direction::Inbound,
+            held_pool: pool.clone(),
+            validation_provider: RootProvider::new_http(url.parse().unwrap()),
+            expected_source_chain_id: 1,
+            tx_gas_limit_cap: Arc::new(|| Ok(None)),
+            composer_info: Arc::new(test_composer_info()),
+        }
+    }
+
+    /// Submits a signed transfer through `ctx`'s front; returns the JSON-RPC response.
+    async fn admit(ctx: &Ctx) -> Value {
+        let (_, _, raw) = signed_eip1559(1, U256::ZERO, 21000, 1);
+        let response = intercept_send_raw(ctx, &raw.to_string(), &json!({"id": 1}))
+            .await
+            .unwrap();
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn slow_admission_allows_unrelated_writes_but_rejects_demotion() {
+        for demote in [false, true] {
+            let cluster = eez_conductor::testing::leader_cluster("admission-lock").await;
+            let conductor = cluster.leader.clone();
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let mut rpc = jsonrpsee::RpcModule::new((entered.clone(), release.clone()));
+            rpc.register_async_method("eth_getCode", |_, ctx, _| async move {
+                ctx.0.notify_one();
+                ctx.1.notified().await;
+                "0x00"
+            })
+            .unwrap();
+            rpc.register_method("eth_getBalance", |_, _, _| "0xffff")
+                .unwrap();
+            rpc.register_method("eth_getTransactionCount", |_, _, _| "0x0")
+                .unwrap();
+            let server = jsonrpsee::server::ServerBuilder::default()
+                .build("127.0.0.1:0")
+                .await
+                .unwrap();
+            let url = format!("http://{}", server.local_addr().unwrap());
+            let server = server.start(rpc);
+            let pool = Arc::new(HeldPool::new());
+            let recovery =
+                eez_composer::recovery::RecoveryState::new(std::collections::BTreeMap::from([(
+                    1,
+                    (
+                        pool.clone(),
+                        Arc::new(eez_composer::OptimisticallyIncluded::new()),
+                        Arc::new(eez_composer::InFlightBatches::new()),
+                    ),
+                )]));
+            conductor
+                .install_checkpoint(Arc::new(move || recovery.checkpoint()))
+                .unwrap();
+            let context = ha_ctx(Some(conductor.clone()), &url, &pool);
+            let work = admit(&context);
+            tokio::pin!(work);
+            tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::select! { _ = entered.notified() => {}, _ = &mut work => panic!("admission should wait for the RPC") }
+            })
+            .await
+            .unwrap();
+            {
+                let _guard =
+                    tokio::time::timeout(Duration::from_millis(250), conductor.operations.lock())
+                        .await
+                        .expect("slow RPC held the sequencing lock");
+                conductor
+                    .write(
+                        cluster.session,
+                        eez_conductor::state::Change::Checkpoint { data: vec![1] },
+                    )
+                    .await
+                    .unwrap();
+            }
+            if demote {
+                conductor.pause();
+            }
+            release.notify_one();
+            let body = tokio::time::timeout(Duration::from_secs(3), work)
+                .await
+                .unwrap();
+            if demote {
+                assert!(
+                    body["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("state changed during admission")
+                );
+                assert!(pool.is_empty());
+            } else {
+                assert!(body.get("error").is_none(), "{body}");
+                assert_eq!(pool.len(), 1);
+                assert_eq!(
+                    conductor.state().checkpoint,
+                    conductor.checkpoint_data().unwrap()
+                );
+            }
+            server.stop().unwrap();
+            server.stopped().await;
+            cluster.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn ha_front_rejects_until_conductor_is_installed() {
+        let pool = Arc::new(HeldPool::new());
+        let response = admit(&ha_ctx(None, "http://127.0.0.1:1", &pool)).await;
+        assert_eq!(
+            response["error"]["message"],
+            "sequencer coordinator is initializing"
+        );
+        assert!(pool.is_empty());
     }
 
     fn test_signer() -> PrivateKeySigner {
@@ -758,6 +969,7 @@ mod tests {
         match admission {
             Admission::Rejected(msg) => msg,
             Admission::Held(hash) => panic!("expected rejection, got held tx {hash}"),
+            Admission::Unknown { reason, .. } => panic!("expected rejection, got {reason}"),
         }
     }
 
