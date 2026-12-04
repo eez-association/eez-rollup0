@@ -129,6 +129,19 @@ pub struct Conductor {
     checkpoint: Arc<OnceLock<Arc<dyn Fn() -> Result<Vec<u8>, String> + Send + Sync>>>,
 }
 
+/// A write that was not acknowledged but may still commit. Every other write
+/// error is definite: the proposal was refused, or applied as a rejection.
+#[derive(Debug)]
+pub struct UncertainWrite(String);
+
+impl std::fmt::Display for UncertainWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "outcome unknown: {}", self.0)
+    }
+}
+
+impl std::error::Error for UncertainWrite {}
+
 impl std::fmt::Debug for Conductor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Conductor")
@@ -364,8 +377,15 @@ impl Conductor {
         if self.candidate() != Some(command.session) {
             bail!("stale proposal term");
         }
+        // Past this point the entry may be in the log: a timeout or a Raft
+        // error (e.g. a leader change) does not prove it will not commit.
         let response =
-            tokio::time::timeout(self.timeout(), self.raft.client_write(command)).await??;
+            match tokio::time::timeout(self.timeout(), self.raft.client_write(command)).await {
+                Ok(Ok(response)) => response,
+                Ok(Err(error)) => return Err(UncertainWrite(error.to_string()).into()),
+                Err(_) => return Err(UncertainWrite("conductor write timed out".into()).into()),
+            };
+        // Applied as a rejection: committed, but it changed nothing.
         response.data.map_err(|message| eyre!(message))
     }
 

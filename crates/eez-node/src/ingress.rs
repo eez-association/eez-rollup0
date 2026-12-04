@@ -199,7 +199,16 @@ async fn gate_and_hold(
     if let (Some(c), Some(session)) = (conductor, authority)
         && let Err(error) = c.save_checkpoint(session).await
     {
+        // Restore drops the tx unless the write committed.
         c.pause();
+        if error
+            .downcast_ref::<eez_conductor::UncertainWrite>()
+            .is_none()
+        {
+            return Admission::Rejected(format!(
+                "transaction {hash} was not admitted; retry the active endpoint: {error}"
+            ));
+        }
         return Admission::Unknown {
             hash,
             reason: format!(

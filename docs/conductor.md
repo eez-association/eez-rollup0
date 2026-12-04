@@ -105,7 +105,8 @@ to another member. Ordinary Reth RPC reads remain available on replicas.
    If that write fails after it may have committed, the front returns JSON-RPC
    error `-32050` with the transaction hash in `data.txHash`: the outcome is
    unknown and the transaction may still be included, so clients should poll
-   for it rather than resubmit a different transaction at the same nonce.
+   for it rather than resubmit a different transaction at the same nonce. A write
+   refused before proposal, or applied as a rejection, is an ordinary `-32000` rejection.
    The shared operation lock serializes admissions, composition, restoration,
    and observer/finality-audit mutations. Admission validation and finality
    receipt reads run outside it and recheck leadership or the audited batch's
