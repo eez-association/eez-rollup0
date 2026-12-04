@@ -39,6 +39,10 @@ pub const FOLLOWER_HEAD_ADVANCED: &str = "eez.node.follower.head.advanced";
 pub const FOLLOWER_HEAD_REJECTED: &str = "eez.node.follower.head.rejected";
 pub const P2P_MESSAGE_REJECTS: &str = "eez.p2p.message.rejects";
 pub const L1_REORG_DETECTED: &str = "eez.l1_watcher.reorg.detected";
+/// Where an L1-only boot seeded its index; `case` names which seed.
+pub const DERIVER_L1_ONLY_SEED: &str = "eez.deriver.l1_only.seed";
+/// The L1 watcher holds its seed block and polls; boot is done.
+pub const L1_WATCHER_STARTED: &str = "eez.l1_watcher.started";
 pub const TX_NONCE_CHAIN_EVICTED: &str = "eez.composer.recovery.nonce_chain_evicted";
 /// L1 kept only some of a batch's entries — the composer's partial verdict.
 pub const COMPOSER_SETTLED_PARTIAL: &str = "eez.composer.recovery.settled_partial";

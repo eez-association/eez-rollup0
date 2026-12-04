@@ -125,15 +125,29 @@ Peers mode follows the spec's joining procedure. Code is in
   5. Reconcile `F` to L1 head from L1.
 
   Peers mode neither reads nor writes the boot checkpoint.
-- **L1-only mode:** derives from the boot checkpoint, or else from the deploy
-  block.
-  - It fails with "L1 history incomplete" when L1 no longer serves a block it
-    needs.
-  - Once its scan passes `F`, the local chain must hold `H_F`. If the first
-    read of `F` fails transiently, boot logs
-    `eez.node.sync.history_check_skipped` and skips this check.
-  - A restart from the checkpoint keeps reth's finalized block, capped at the
-    checkpoint's L2 block.
+- **L1-only mode:** seeds as peers mode does where it can, and never syncs
+  from peers. The choice is `choose_l1_only_seed` in `eez-deriver`.
+  1. If a boot checkpoint names an L1 block, wait up to a minute for L1's head
+     to reach it, so an L1 restarting with the node is not read behind the
+     node's own history.
+  2. Read `F` and `H_F`, before the scan. If L1 knows the rollup neither at
+     `F` (or has no `F`) nor at its head while the local chain has history,
+     boot retries while L1 reports syncing or its head is below the
+     checkpoint's block; otherwise it fails: the rollup id or registry is
+     wrong, or the datadir belongs to another deployment or a reset L1.
+  3. If `H_F` is local (block 0 when the rollup is not registered at `F`), seed
+     there as in peers mode, with safe and finalized at `H_F`.
+  4. Else, for a node behind finality, seed at the boot checkpoint once L1 has
+     finalized it. Safe moves to its block; finalized stays at reth's own,
+     capped below that block, which a later post can still resume. Finalized
+     can step back here; the boot raises it to `H_F` after the scan.
+  5. Else scan from the deploy block.
+
+  The scan then passes `F`: the local chain must hold `H_F`, and finalized
+  rises to it.
+
+  A seed is a floor, as in peers mode. Boot fails with "L1 history incomplete"
+  when L1 no longer serves a block it needs.
 - **Composers then drop their unsettled tail** (`drop_unsettled_tail`):
   - The composer rewinds to L1 safe before the sequencer starts.
   - Transactions in the dropped blocks are lost and logged by hash. The held
@@ -160,7 +174,11 @@ Peers mode follows the spec's joining procedure. Code is in
 ## Known limits
 
 - **A resume of `H_F`'s block that lands after `F` stops a booting node**
-  (`FinalizedResume` in peers mode, "L1 history incomplete" in L1-only).
+  (`FinalizedResume` when boot seeds at `H_F`, in either mode; after an L1-only
+  scan from a checkpoint or the deploy block, the check that the local chain
+  holds `H_F`). An L1-only boot from a checkpoint keeps finalized below the
+  checkpoint's block, so a resume of that block at or before `F` does not stop
+  it; one after `F` replaces `H_F` itself and does.
   Finalizing `H_F`'s parent instead would close it; that waits on what
   `finalized` must mean for bridges.
 - **Blob DA**, when it comes, needs a beacon endpoint for the window.
