@@ -48,6 +48,19 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
     serde_json::from_slice(bytes).map_err(io_error)
 }
 
+/// The identity is `<format>:<cluster>:<member>`. Name a format change apart
+/// from a wrong cluster or member, which an operator fixes differently.
+fn identity_mismatch(previous: &[u8], identity: &str) -> String {
+    let previous = String::from_utf8_lossy(previous);
+    match (previous.split_once(':'), identity.split_once(':')) {
+        (Some((old, rest)), Some((new, current))) if old != new && rest == current => format!(
+            "conductor storage uses format {old}; this build requires {new}. \
+             Start this member from an empty database"
+        ),
+        _ => "conductor storage belongs to another cluster/member".into(),
+    }
+}
+
 impl Store {
     pub async fn open(path: std::path::PathBuf, identity: String) -> io::Result<Self> {
         let db = tokio::task::spawn_blocking(move || -> io::Result<_> {
@@ -64,9 +77,7 @@ impl Store {
                     .map(|v| v.value().to_vec());
                 if let Some(previous) = previous {
                     if previous != identity.as_bytes() {
-                        return Err(io_error(
-                            "conductor storage belongs to another cluster/member",
-                        ));
+                        return Err(io_error(identity_mismatch(&previous, &identity)));
                     }
                 } else {
                     meta.insert("identity", identity.as_bytes())

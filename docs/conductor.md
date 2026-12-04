@@ -189,6 +189,6 @@ L1-driven refusal obligations also arise on standbys. Restore preserves those
 local obligations alongside the committed refusals, while replacing queued and
 in-flight ownership with the committed checkpoint.
 
-The Raft log/checkpoint format in this initial implementation is not versioned.
-All voters must run the same build; rolling upgrades from earlier draft formats
-are unsupported.
+The database records its storage format (currently `v2`) with the cluster identity,
+and a member refuses a database written in another format. All voters must run the
+same build; rolling upgrades from earlier draft formats are unsupported.
