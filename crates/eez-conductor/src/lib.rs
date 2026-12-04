@@ -329,7 +329,10 @@ impl Conductor {
         Ok(())
     }
 
-    pub async fn session(&self) -> Result<Session> {
+    /// The ready session, checked locally. Enough before work that ends in a
+    /// Raft write: the write itself is the fence, since the state machine
+    /// applies it only if no newer leader has activated.
+    pub fn local_session(&self) -> Result<Session> {
         let session = WORK_SESSION
             .try_with(|s| *s)
             .ok()
@@ -338,6 +341,13 @@ impl Conductor {
         if *self.ready.read().unwrap() != Some(session) {
             bail!("sequencer is not ready in this term");
         }
+        Ok(session)
+    }
+
+    /// The ready session, confirmed by a quorum read. Needed before an external
+    /// effect that no Raft write precedes, such as sending or signing.
+    pub async fn session(&self) -> Result<Session> {
+        let session = self.local_session()?;
         self.confirm(session).await?;
         Ok(session)
     }

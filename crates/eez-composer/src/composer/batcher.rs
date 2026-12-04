@@ -1033,7 +1033,8 @@ where
                 // Before the session: a pause from outside `operations` landing
                 // later must fence this task even after a same-term reactivation.
                 let generation = conductor.generation();
-                let session = conductor.session().await.map_err(|e| e.to_string())?;
+                // The delivery write below is the fence; no quorum read first.
+                let session = conductor.local_session().map_err(|e| e.to_string())?;
                 let _reconcile = self.inner.committer.begin_reconcile().await;
                 if let Some(block) = block {
                     if block.header.parent_hash != self.inner.committer.last_header().hash() {

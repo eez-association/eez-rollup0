@@ -536,12 +536,12 @@ where
             .map_err(|_| DriverError::CommitterClosed)?
     }
 
-    async fn production_session(&self) -> DriverResult<Option<Session>> {
+    fn production_session(&self) -> DriverResult<Option<Session>> {
         match self.journal.get() {
+            // The journal write before adoption fences this session.
             Some(journal) => journal
                 .conductor()
-                .session()
-                .await
+                .local_session()
                 .map(Some)
                 .map_err(|e| DriverError::Coordination(e.to_string())),
             None => Ok(None),
@@ -586,7 +586,7 @@ where
         payload: <T as PayloadTypes>::ExecutionData,
         header: SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>,
     ) -> DriverResult<DeriveOutcome> {
-        self.send_derived(payload, header, true, self.production_session().await?)
+        self.send_derived(payload, header, true, self.production_session()?)
             .await
     }
 
@@ -877,14 +877,18 @@ where
         feed_witness: bool,
         session: Option<Session>,
     ) -> DriverResult<DeriveOutcome> {
-        if let Some(session) = session {
-            self.journal
+        // Fail fast without a quorum read: `Journal::commit` below is the fence.
+        if let Some(session) = session
+            && !self
+                .journal
                 .get()
                 .expect("journal required for session")
                 .conductor()
-                .confirm(session)
-                .await
-                .map_err(|e| DriverError::Coordination(e.to_string()))?;
+                .is_current(session)
+        {
+            return Err(DriverError::Coordination(
+                "production session is no longer current".into(),
+            ));
         }
         let block_hash = payload.block_hash();
         let block_number = payload.block_number();

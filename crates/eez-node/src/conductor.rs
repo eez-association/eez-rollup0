@@ -126,8 +126,8 @@ where
         payload: &ExecutionData,
         header: &SealedHeader<Header>,
     ) -> DriverResult<()> {
+        // No quorum read first: the term-fenced write below is the fence.
         let result = async {
-            self.0.confirm(session).await?;
             let previous = self.0.state().head.map(|h| h.hash);
             if previous.as_deref() == Some(header.hash().to_string().as_str()) {
                 return Ok(());

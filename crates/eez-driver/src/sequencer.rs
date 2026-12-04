@@ -199,7 +199,9 @@ where
             return Ok(());
         }
         let _operation = conductor.operations.lock().await;
-        let session = match conductor.session().await {
+        // Local check only: every durable effect of this tick goes through a
+        // term-fenced Raft write before it is published.
+        let session = match conductor.local_session() {
             Ok(session) => session,
             Err(error) => {
                 tracing::warn!(%error, "sequencer session check failed; pausing for reconciliation");
@@ -228,7 +230,11 @@ where
                         }
                         return result;
                     }
-                    if let Err(error) = journal.checkpoint(session).await {
+                    // A produced block's Head write already carried the
+                    // checkpoint; write again only if this tick changed it since.
+                    if conductor.checkpoint_data().ok() != Some(conductor.state().checkpoint)
+                        && let Err(error) = journal.checkpoint(session).await
+                    {
                         conductor.pause();
                         return Err(error);
                     }
