@@ -361,7 +361,8 @@ enum SubmitRefusal {
   SUBMIT_REFUSAL_MALFORMED = 4;
   // The answer is for a ticket of another sequencer process.
   SUBMIT_REFUSAL_WRONG_SEQUENCER = 5;
-  // No session of this sequencer process belongs to the secret.
+  // No session of this sequencer process belongs to the secret, or the
+  // session the answer arrived in ended while the answer was checked.
   SUBMIT_REFUSAL_UNKNOWN_SESSION = 6;
   // The answer fails a check against its ticket, which the detail names: its
   // kind, a header field the header rule fixes, a system tx, the txs of a

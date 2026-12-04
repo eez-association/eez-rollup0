@@ -211,10 +211,11 @@ async fn an_answer_is_taken_though_its_submit_is_dropped_during_its_checks() {
 }
 
 /// An answer whose composer's session ends during its checks is refused, and
-/// its block is not taken: its composer could hear no outcome.
+/// its block is not taken: its composer could hear no outcome. The ticket
+/// stops waiting for that composer, long before its deadline.
 #[tokio::test]
 async fn an_answer_whose_session_ended_during_its_checks_is_refused() {
-    let (sequencer, mut composers, blocks) = several(Duration::from_millis(300), &[0xa]).await;
+    let (sequencer, mut composers, blocks) = several(10 * WAIT, &[0xa]).await;
     let build = sequencer.build(SlotKind::Live, &blocks[1]);
     let ticket = next_ticket(&mut composers).await;
     let answer = Answer {
