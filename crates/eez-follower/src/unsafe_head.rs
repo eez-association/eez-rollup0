@@ -419,11 +419,24 @@ where
     /// Returns whether the head moved.
     async fn import(&self, missing: Missing) -> Result<bool, FollowerError> {
         let driver = |e: eez_driver::DriverError| FollowerError::Driver(e.to_string());
-        // The fork point is canonical (the provider reads canonical blocks
-        // only), so a move onto it drops exactly the blocks above it.
-        let head = self.committer.last_header().number;
-        if missing.fork_point.number < head {
-            self.refuse_dropped(missing.fork_point.number + 1..=head)?;
+        let fork_point = &missing.fork_point;
+        let head = self.committer.last_header();
+        // The fork point was read before the reconcile lock. A move onto one
+        // that has left the canonical chain would drop blocks no refusal covers.
+        if !self.is_canonical(fork_point, &head)? {
+            event!(
+                name: "eez.node.follower.head.fork_point_not_canonical",
+                Level::INFO,
+                event_name = "eez.node.follower.head.fork_point_not_canonical",
+                block.number = fork_point.number,
+                block.hash = %fork_point.hash(),
+                "the fork point left the canonical chain; retrying",
+            );
+            return Ok(false);
+        }
+        // A move onto a canonical block drops exactly the blocks above it.
+        if fork_point.number < head.number {
+            self.refuse_dropped(fork_point.number + 1..=head.number)?;
         }
         if missing.blocks.is_empty() {
             if missing.fork_point.hash() == self.committer.last_header().hash() {
@@ -443,6 +456,23 @@ where
                 .map_err(driver)?;
         }
         Ok(true)
+    }
+
+    /// Whether `block` is on the canonical chain, which ends at `head`. Read
+    /// by number: by hash, and by a number above the head, reth still serves a
+    /// header it reorged out until it has removed it from disk.
+    fn is_canonical(
+        &self,
+        block: &SealedHeader,
+        head: &SealedHeader,
+    ) -> Result<bool, FollowerError> {
+        if block.number >= head.number {
+            return Ok(block.hash() == head.hash());
+        }
+        let canonical = self.local.sealed_header(block.number).map_err(|e| {
+            FollowerError::Provider(format!("sealed_header({}): {e}", block.number))
+        })?;
+        Ok(canonical.is_some_and(|canonical| canonical.hash() == block.hash()))
     }
 
     /// Hands the cross-chain user txs of `blocks`, which the next head move
@@ -1055,16 +1085,16 @@ mod tests {
         assert_eq!(err.to_string(), "peer error: no connected devp2p peers");
     }
 
-    /// A head move onto a fork point below the head refuses the cross-chain
-    /// user txs of the blocks it drops, up to the head, before the engine sees
-    /// the new block.
-    #[tokio::test]
-    async fn a_head_move_refuses_the_dropped_sync_block_user_txs_first() {
-        use eez_driver::refused::test_chain::{Chain, recording_hook};
-        use reth_provider::test_utils::MockEthProvider;
-
-        let chain = Chain::default();
-        let local = MockEthProvider::<EezPrimitives>::new();
+    /// A follower whose local chain is the test chain's genesis, Sync block
+    /// and Live block, with the refusal its hook records.
+    fn follower_on(
+        chain: &eez_driver::refused::test_chain::Chain,
+    ) -> (
+        UnsafeHeadFollower<reth_provider::test_utils::MockEthProvider<EezPrimitives>, MapSource>,
+        Arc<std::sync::Mutex<Option<eez_driver::refused::test_chain::Refusal>>>,
+    ) {
+        let local = reth_provider::test_utils::MockEthProvider::<EezPrimitives>::new();
+        local.add_header(chain.genesis.hash(), chain.genesis.header().clone());
         for block in [&chain.sync, &chain.live] {
             local.add_block(block.hash(), block.clone().into_block());
         }
@@ -1077,7 +1107,7 @@ mod tests {
             reth_payload_builder::PayloadBuilderHandle::new(mpsc::unbounded_channel().0),
             None,
         );
-        let (refuse, refusal) = recording_hook(engine_calls);
+        let (refuse, refusal) = eez_driver::refused::test_chain::recording_hook(engine_calls);
         let follower = UnsafeHeadFollower::new(
             committer,
             mpsc::channel(1).1,
@@ -1087,6 +1117,16 @@ mod tests {
             Duration::from_secs(60),
             refuse,
         );
+        (follower, refusal)
+    }
+
+    /// A head move onto a fork point below the head refuses the cross-chain
+    /// user txs of the blocks it drops, up to the head, before the engine sees
+    /// the new block.
+    #[tokio::test]
+    async fn a_head_move_refuses_the_dropped_sync_block_user_txs_first() {
+        let chain = eez_driver::refused::test_chain::Chain::default();
+        let (follower, refusal) = follower_on(&chain);
         let missing = Missing {
             fork_point: chain.genesis.clone(),
             blocks: vec![chain.replacement],
@@ -1097,5 +1137,23 @@ mod tests {
             refusal.lock().unwrap().take(),
             Some((vec![chain.cross_chain], chain.live.number, false))
         );
+    }
+
+    /// A fork point that has left the canonical chain moves nothing: the move
+    /// would drop the Sync block, which the refusal above the fork point's
+    /// height does not cover.
+    #[tokio::test]
+    async fn a_fork_point_off_the_canonical_chain_moves_nothing() {
+        let chain = eez_driver::refused::test_chain::Chain::default();
+        let (follower, refusal) = follower_on(&chain);
+        let missing = Missing {
+            fork_point: chain.replacement.clone_sealed_header(),
+            blocks: Vec::new(),
+        };
+        // Bounded: without the check, the import waits on the engine.
+        let moved =
+            tokio::time::timeout(Duration::from_millis(100), follower.import(missing)).await;
+        assert!(matches!(moved, Ok(Ok(false))), "{moved:?}");
+        assert_eq!(refusal.lock().unwrap().take(), None);
     }
 }
