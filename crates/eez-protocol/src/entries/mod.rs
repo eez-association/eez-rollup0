@@ -168,11 +168,45 @@ pub(crate) fn build_l1_postbatch(
 ///
 /// Returns an error when any entry is incomplete or outside that profile.
 pub fn finalize_l1_rolling_hashes(batch: &mut EvmBatch) -> ProtocolResult<()> {
+    let call_results = batch
+        .entries
+        .iter()
+        .map(|entry| {
+            entry
+                .l2ToL1Calls
+                .first()
+                .map(|_| vec![entry.returnData.clone()])
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>();
+    finalize_l1_rolling_hashes_with_results(batch, &call_results)
+}
+
+/// As [`finalize_l1_rolling_hashes`], with each entry's call results supplied
+/// rather than read from its `returnData`: `call_results[i]` holds one result
+/// per flat call of entry `i`, in call order. An outbound entry settling
+/// sibling calls folds each call's begin and its own result in that order.
+///
+/// # Errors
+///
+/// Returns an error when any entry is incomplete or outside that profile, or
+/// when the results do not match the entries' calls one for one.
+pub fn finalize_l1_rolling_hashes_with_results(
+    batch: &mut EvmBatch,
+    call_results: &[Vec<Bytes>],
+) -> ProtocolResult<()> {
     if !batch.staticEntries.is_empty() {
         return Err(crate::ProtocolError::Unsupported(STATIC_CALL));
     }
+    if call_results.len() != batch.entries.len() {
+        return Err(crate::ProtocolError::InvalidEncoding(format!(
+            "{} call result lists for {} L1 entries",
+            call_results.len(),
+            batch.entries.len(),
+        )));
+    }
 
-    for (entry_index, entry) in batch.entries.iter_mut().enumerate() {
+    for (entry_index, (entry, results)) in batch.entries.iter_mut().zip(call_results).enumerate() {
         if entry.rollupUpdates.is_empty() {
             return Err(crate::ProtocolError::InvalidEncoding(format!(
                 "L1 entry {entry_index} has no RollupUpdates"
@@ -184,9 +218,9 @@ pub fn finalize_l1_rolling_hashes(batch: &mut EvmBatch) -> ProtocolResult<()> {
         if !entry.expectedL1ToL2Calls.is_empty() {
             return Err(crate::ProtocolError::Unsupported(NESTED_CALL));
         }
-        if entry.l2ToL1Calls.len() > 1 {
+        if results.len() != entry.l2ToL1Calls.len() {
             return Err(crate::ProtocolError::Unsupported(
-                "multiple flat calls in one L1 entry are not supported",
+                "each flat call in an L1 entry needs exactly one result",
             ));
         }
 
@@ -198,7 +232,7 @@ pub fn finalize_l1_rolling_hashes(batch: &mut EvmBatch) -> ProtocolResult<()> {
             entry.proxyEntryHash,
         );
 
-        if let Some(call) = entry.l2ToL1Calls.first() {
+        for (call, result) in entry.l2ToL1Calls.iter().zip(results) {
             ensure_supported_flat_call(call)?;
             let call_hash = common_cross_chain_call_hash(CallHashInput {
                 call_mode: CallMode::Mutable,
@@ -210,7 +244,7 @@ pub fn finalize_l1_rolling_hashes(batch: &mut EvmBatch) -> ProtocolResult<()> {
                 data: &call.data,
             });
             rolling_hash.call_begin(call_hash);
-            rolling_hash.call_end(entry.success, &entry.returnData);
+            rolling_hash.call_end(entry.success, result);
         }
 
         entry.rollingHash = rolling_hash.current();
@@ -224,23 +258,21 @@ pub fn finalize_l1_rolling_hashes(batch: &mut EvmBatch) -> ProtocolResult<()> {
 
 /// Return the ETH released by the supported flat L1 entry shape.
 ///
-/// Empty entries release zero. A single successful call releases its value; a
-/// single unsuccessful call releases zero. More than one flat call or any
-/// nested expected call returns `None` so callers cannot undercount effects.
+/// Empty entries release zero. A successful entry releases the sum of its
+/// calls' values; an unsuccessful one releases zero. Any nested expected call,
+/// or a sum that overflows, returns `None` so callers cannot undercount effects.
 #[must_use]
 pub fn outbound_ether_out(entry: &ExecutionEntrySol) -> Option<U256> {
     if !entry.expectedL1ToL2Calls.is_empty() {
         return None;
     }
-    match entry.l2ToL1Calls.as_slice() {
-        [] => Some(U256::ZERO),
-        [call] => Some(if entry.success {
-            call.value
-        } else {
-            U256::ZERO
-        }),
-        _ => None,
+    if !entry.success {
+        return Some(U256::ZERO);
     }
+    entry
+        .l2ToL1Calls
+        .iter()
+        .try_fold(U256::ZERO, |total, call| total.checked_add(call.value))
 }
 
 /// Inputs for one incoming L2 execution entry.
@@ -1001,6 +1033,55 @@ mod tests {
         assert!(entry.returnData.is_empty());
     }
 
+    /// Sibling calls fold in order, each with its own result: the pinned
+    /// `multi-call-twiceL2` shape, the same call twice returning 1 then 2.
+    #[test]
+    fn l1_finalizer_folds_sibling_calls_with_their_own_results() {
+        let action = record(RollupId::MAINNET, RollupId(7));
+        let mut batch = build_l1_postbatch(&[action], RollupId(7)).unwrap();
+        let call = batch.entries[0].l2ToL1Calls[0].clone();
+        batch.entries[0].l2ToL1Calls.push(call.clone());
+        batch.entries[0].returnData = Bytes::new();
+        batch.entries[0]
+            .rollupUpdates
+            .push(state_update(7, B256::with_last_byte(0x11)));
+        let results = vec![
+            Bytes::from(U256::from(1).abi_encode()),
+            Bytes::from(U256::from(2).abi_encode()),
+        ];
+        let mut swapped = batch.clone();
+
+        finalize_l1_rolling_hashes_with_results(&mut batch, std::slice::from_ref(&results))
+            .unwrap();
+
+        let call_hash = common_cross_chain_call_hash(CallHashInput {
+            call_mode: CallMode::Mutable,
+            source_address: call.sourceAddress,
+            source_rollup_id: RollupId(call.sourceRollupId),
+            target_address: call.targetAddress,
+            target_rollup_id: RollupId::MAINNET,
+            value: call.value,
+            data: &call.data,
+        });
+        let mut expected =
+            EntryRollingHash::seed_for_l1([(7, B256::with_last_byte(0x11))], B256::ZERO);
+        for result in &results {
+            expected.call_begin(call_hash);
+            expected.call_end(true, result);
+        }
+        assert_eq!(batch.entries[0].rollingHash, expected.current());
+        assert!(batch.entries[0].returnData.is_empty());
+
+        let reversed = results.iter().rev().cloned().collect::<Vec<_>>();
+        finalize_l1_rolling_hashes_with_results(&mut swapped, &[reversed]).unwrap();
+        assert_ne!(swapped.entries[0].rollingHash, expected.current());
+        assert!(
+            finalize_l1_rolling_hashes_with_results(&mut batch.clone(), &[results[..1].to_vec()])
+                .is_err(),
+            "every sibling call needs its own result",
+        );
+    }
+
     #[test]
     fn l1_finalizer_rejects_incomplete_or_complex_entries() {
         let action = record(RollupId::MAINNET, RollupId(7));
@@ -1018,7 +1099,7 @@ mod tests {
     }
 
     #[test]
-    fn outbound_ether_uses_explicit_success_and_rejects_multicall() {
+    fn outbound_ether_uses_explicit_success_and_sums_sibling_calls() {
         let call = L2ToL1CallSol {
             revertNextNCalls: 0,
             isStatic: false,
@@ -1039,7 +1120,14 @@ mod tests {
         entry.success = false;
         assert_eq!(outbound_ether_out(&entry), Some(U256::ZERO));
 
-        entry.l2ToL1Calls.push(call);
+        entry.success = true;
+        entry.l2ToL1Calls.push(call.clone());
+        assert_eq!(outbound_ether_out(&entry), Some(U256::from(18)));
+
+        entry.l2ToL1Calls.push(L2ToL1CallSol {
+            value: U256::MAX,
+            ..call
+        });
         assert_eq!(outbound_ether_out(&entry), None);
     }
 

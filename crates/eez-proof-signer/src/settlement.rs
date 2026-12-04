@@ -35,8 +35,8 @@ pub(crate) use blocks::{
 pub(crate) use da::{DaPayloadError, verify_da_payload};
 #[cfg(test)]
 pub(crate) use da::{
-    VerifiedDa, encode_blob_da_payload, encode_da_payload, encode_da_payload_for,
-    verify_da_payload_for_test,
+    VerifiedDa, encode_blob_da_payload, encode_da_brackets, encode_da_payload,
+    encode_da_payload_for, verify_da_payload_for_test,
 };
 #[cfg(test)]
 pub(crate) use effect_binding::{BoundEffectSequence, ClaimedEntryShape, ObservedEffectKind};

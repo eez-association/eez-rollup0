@@ -12,12 +12,12 @@ RESULT_DIR="${EEZ_CI_RESULT_DIR:-$REPO/artifacts/kurtosis-e2e}/protocol-e2e"
 SUPPORTED_TARGETS=(
     one_way                           # bridge, counter, and counterL2
     multi_tx                          # chained state across separate txs
+    multi_call                        # flat sibling calls in a single tx
 )
 
-# One cross-chain call per transaction is the supported shape; several in one
-# transaction is not. These must be rejected without stalling the network.
+# Nested, reentrant and reverting calls are not supported. These must be
+# rejected without stalling the network.
 UNSUPPORTED_TARGETS=(
-    multi_call   # >1 cross-chain call in a single tx
     nested       # nested replay
     reentrant    # reentrancy
     revert       # forced revert

@@ -1890,7 +1890,7 @@ where
         &self,
         from_block: u64,
         decoded: &eez_payload_codec::DecodedSpan,
-        actions: &[eez_payload_codec::Action],
+        actions: &[Vec<eez_payload_codec::Action>],
         l1_block_number: u64,
         tx_hash: B256,
         settlement: &eez_l1::Settlement,
@@ -1934,43 +1934,48 @@ where
                 // The DA publishes actions, not entries: an inbound entry's
                 // on-chain form binds its call only via `proxyEntryHash`, so
                 // this is the only published copy of what to deliver.
-                let mut entries = actions
+                let groups = actions
                     .iter()
                     .enumerate()
-                    .map(|(i, action)| {
-                        eez_protocol::entries::manifest::entry_from_action(
-                            action,
-                            eez_protocol::RollupId(cfg.this_rollup_id),
-                        )
-                        .map_err(|e| {
-                            DeriverError::L2Provider(format!(
-                                "rebuild entry from DA action[{i}] for tx {tx_hash}: {e}"
-                            ))
-                        })
+                    .map(|(i, bracket)| {
+                        bracket
+                            .iter()
+                            .map(|action| {
+                                eez_protocol::entries::manifest::entry_from_action(
+                                    action,
+                                    eez_protocol::RollupId(cfg.this_rollup_id),
+                                )
+                                .map_err(|e| {
+                                    DeriverError::L2Provider(format!(
+                                        "rebuild entry from DA action[{i}] for tx {tx_hash}: {e}"
+                                    ))
+                                })
+                            })
+                            .collect::<DeriverResult<Vec<_>>>()
                     })
                     .collect::<DeriverResult<Vec<_>>>()?;
                 event!(
                     name: "eez.deriver.reconcile.actions",
                     Level::INFO,
                     tx_hash = %tx_hash,
-                    actions = entries.len(),
+                    actions = groups.iter().map(Vec::len).sum::<usize>(),
                     "rebuilt execution entries from the DA action manifest",
                 );
-                // Drop non-producing entries (the anchor immediate signs no system
-                // tx), then split by direction: `proxyEntryHash == 0` = outbound
+                // Split by direction: `proxyEntryHash == 0` = outbound
                 // settlement, `!= 0` = inbound delivery. `partition` keeps each
                 // side's order, preserving `[outbound…, inbound…]`.
-                entries.retain(|e| !e.l2ToL1Calls.is_empty());
-                let (outbound, inbound): (Vec<_>, Vec<_>) = entries
-                    .into_iter()
-                    .partition(|e| e.proxyEntryHash == alloy_primitives::B256::ZERO);
+                let (outbound, inbound) =
+                    split_da_groups(groups).map_err(|detail| DeriverError::LocalDiverged {
+                        l2_block: from_block,
+                        detail: Some(detail),
+                    })?;
                 // Every claimed entry, applied or not, has its DA slot; the
                 // applied subset is selected below.
                 let original_outbound_len = outbound.len();
                 let original_inbound_len = inbound.len();
 
                 // The Sync block is the LAST block of the range; its user txs are
-                // the tail of `decoded.transactions`. Pair the i-th outbound entry
+                // the tail of `decoded.transactions`. Pair the i-th outbound group
                 // with the i-th of those (composer drain == splice == DA order).
                 let last_count = decoded
                     .block_tx_counts
@@ -2023,7 +2028,10 @@ where
 
                 // Stash for the post-replay gate — it needs the
                 // `CrossChainCallExecuted` events, observable only after replay.
-                gate_outbound = outbound_paired.iter().map(|(e, _)| e.clone()).collect();
+                gate_outbound = outbound_paired
+                    .iter()
+                    .flat_map(|(group, _)| group.iter().cloned())
+                    .collect();
 
                 let mut pairs = Vec::new();
                 if !settlement.applied().is_empty()
@@ -2747,9 +2755,42 @@ fn resume_replay_txs(
     Some(txs)
 }
 
+/// Split rebuilt DA brackets by direction: `proxyEntryHash == 0` groups are
+/// outbound settlements, the rest inbound deliveries. A delivery is one call,
+/// so an inbound bracket carrying more is divergence.
+fn split_da_groups(
+    groups: Vec<Vec<eez_protocol::abi::ExecutionEntrySol>>,
+) -> Result<
+    (
+        Vec<Vec<eez_protocol::abi::ExecutionEntrySol>>,
+        Vec<eez_protocol::abi::ExecutionEntrySol>,
+    ),
+    String,
+> {
+    let (outbound, inbound): (Vec<_>, Vec<_>) = groups.into_iter().partition(|group| {
+        group
+            .iter()
+            .all(|e| e.proxyEntryHash == alloy_primitives::B256::ZERO)
+    });
+    let inbound = inbound
+        .into_iter()
+        .map(|group| {
+            <[_; 1]>::try_from(group)
+                .map(|[entry]| entry)
+                .map_err(|group| {
+                    format!(
+                        "inbound DA bracket carries {} calls; a delivery is one call",
+                        group.len(),
+                    )
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((outbound, inbound))
+}
+
 fn build_applied_sync_pairs(
     settlement: &eez_l1::Settlement,
-    outbound: &[eez_protocol::abi::ExecutionEntrySol],
+    outbound: &[Vec<eez_protocol::abi::ExecutionEntrySol>],
     inbound: &[eez_protocol::abi::ExecutionEntrySol],
     users: &[Bytes],
     cfg: &eez_protocol::system_tx::SystemTxContext,
@@ -2759,7 +2800,7 @@ fn build_applied_sync_pairs(
     for applied in settlement.applied() {
         let selected = match applied.role {
             eez_l1::EntryRole::Outbound { ordinal } => {
-                let (entry, user) =
+                let (group, user) =
                     outbound
                         .get(ordinal)
                         .zip(users.get(ordinal))
@@ -2767,7 +2808,7 @@ fn build_applied_sync_pairs(
                             format!("applied outbound ordinal {ordinal} is outside the candidate")
                         })?;
                 eez_protocol::system_tx::build_outbound_pair(
-                    entry,
+                    group,
                     user,
                     cfg,
                     source.with_index(ordinal as u64),
@@ -2795,9 +2836,9 @@ fn build_applied_sync_pairs(
 /// The DA slots L1 actually applied, addressed by role rather than by offset.
 #[derive(Debug, Default)]
 struct AppliedSlots {
-    /// Applied outbound entries, each with the Sync-block user tx at its own
+    /// Applied outbound groups, each with the Sync-block user tx at its own
     /// ordinal.
-    outbound_paired: Vec<(eez_protocol::abi::ExecutionEntrySol, Bytes)>,
+    outbound_paired: Vec<(Vec<eez_protocol::abi::ExecutionEntrySol>, Bytes)>,
     /// Applied inbound delivery entries, in application order.
     inbound: Vec<eez_protocol::abi::ExecutionEntrySol>,
 }
@@ -2809,7 +2850,7 @@ struct AppliedSlots {
 /// A role naming a slot the DA does not carry — divergence, so it is loud.
 fn select_applied_slots(
     settlement: &eez_l1::Settlement,
-    outbound: &[eez_protocol::abi::ExecutionEntrySol],
+    outbound: &[Vec<eez_protocol::abi::ExecutionEntrySol>],
     inbound: &[eez_protocol::abi::ExecutionEntrySol],
     sync_user_txs: &[Bytes],
 ) -> Result<AppliedSlots, String> {
@@ -3055,7 +3096,7 @@ mod applied_selection_tests {
         .clone();
         let mut bad = good.clone();
         bad.l2ToL1Calls[0].gas = 1;
-        let outbound = vec![bad.clone()];
+        let outbound = vec![vec![bad.clone()]];
         let inbound = vec![bad.clone(), good, bad];
         let selected = Settlement::new(
             vec![AppliedEntry {
@@ -3119,7 +3160,7 @@ mod applied_selection_tests {
             with_anchor in any::<bool>(),
         ) {
             let outbound: Vec<_> = (0..outbound_len)
-                .map(|i| producing_entry(u8::try_from(i).unwrap()))
+                .map(|i| vec![producing_entry(u8::try_from(i).unwrap())])
                 .collect();
             let inbound: Vec<_> = (0..inbound_len)
                 .map(|i| producing_entry(0x80 | u8::try_from(i).unwrap()))
@@ -3196,7 +3237,7 @@ mod applied_selection_tests {
     }
 
     fn slots(applied: &[(usize, EntryRole)]) -> AppliedSlots {
-        let outbound = vec![producing_entry(0x01), producing_entry(0x02)];
+        let outbound = vec![vec![producing_entry(0x01)], vec![producing_entry(0x02)]];
         let inbound = vec![producing_entry(0xB1), producing_entry(0xB2)];
         let txs = vec![user_tx(0xA), user_tx(0xB)];
         select_applied_slots(&settlement_of(applied), &outbound, &inbound, &txs)
@@ -3257,11 +3298,48 @@ mod applied_selection_tests {
         );
     }
 
+    /// An outbound bracket keeps its sibling calls together; an inbound bracket
+    /// with more than one call is divergence, not two deliveries.
+    #[test]
+    fn da_brackets_split_into_outbound_groups_and_single_deliveries() {
+        let outbound_call = |tag: u8| {
+            let mut entry = producing_entry(tag);
+            entry.proxyEntryHash = B256::ZERO;
+            entry.returnData = Bytes::from(vec![tag]);
+            entry
+        };
+        let (outbound, inbound) = super::split_da_groups(vec![
+            vec![outbound_call(0x01), outbound_call(0x02)],
+            vec![producing_entry(0xB1)],
+        ])
+        .unwrap();
+        assert_eq!(
+            outbound
+                .iter()
+                .map(|group| group
+                    .iter()
+                    .map(|e| e.returnData.clone())
+                    .collect::<Vec<_>>())
+                .collect::<Vec<_>>(),
+            [vec![Bytes::from(vec![0x01]), Bytes::from(vec![0x02])]],
+        );
+        assert_eq!(inbound.len(), 1);
+        assert_eq!(inbound[0].proxyEntryHash, B256::repeat_byte(0xB1));
+
+        let error =
+            super::split_da_groups(vec![vec![producing_entry(0xB1), producing_entry(0xB2)]])
+                .unwrap_err();
+        assert!(error.contains("carries 2 calls"), "{error}");
+        let error = super::split_da_groups(vec![vec![outbound_call(0x01), producing_entry(0xB1)]])
+            .unwrap_err();
+        assert!(error.contains("carries 2 calls"), "mixed bracket: {error}");
+    }
+
     /// A role naming a slot the DA lacks means the readings disagree — loud,
     /// because rebuilding a different block than L1 settled is divergence.
     #[test]
     fn a_role_beyond_the_da_is_loud() {
-        let outbound = vec![producing_entry(0x01)];
+        let outbound = vec![vec![producing_entry(0x01)]];
         let txs = vec![user_tx(0xA)];
         let error = select_applied_slots(
             &settlement_of(&[(1, EntryRole::Outbound { ordinal: 5 })]),
