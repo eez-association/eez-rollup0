@@ -239,6 +239,22 @@ pub(crate) async fn run<P>(
                 tracing::info!("application reconciled; sequencer eligible for leadership again");
             }
             if let Some(session) = candidate {
+                // The checkpoint can predate an L1 reorg this node already consumed.
+                // Re-queued settlements leave a restored block L1 no longer backs:
+                // retreat to the cursor as the Deriver did, then journal that head.
+                let rolled_out = composer
+                    .reconcile_restored_settlements(conductor.timeout())
+                    .await
+                    .map_err(eyre::Report::msg)?;
+                if rolled_out {
+                    let safe = provider
+                        .sealed_header(l1_head.cursor())?
+                        .ok_or_else(|| eyre!("L1-confirmed local header unavailable"))?;
+                    if committer.last_header().hash() != safe.hash() {
+                        committer.reorg_to(safe).await?;
+                    }
+                }
+                let superseded = superseded || rolled_out;
                 conductor.activate(session, u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?, expected_revision).await?;
                 if superseded || conductor.state().head.is_none() {
                     commit_local_head(&conductor, session, &committer, &provider, &l1_head).await?;

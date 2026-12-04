@@ -890,3 +890,95 @@ async fn committed_settlement_observer_holds_until_the_cursor_resolves() {
     }
     cluster.shutdown().await;
 }
+
+/// A successor restores a checkpoint taken before an L1 reorg it already
+/// consumed: a settlement above its retreated cursor would block emission with
+/// no observer left. Before activation, the ones L1 dropped or reverted
+/// re-queue; the one L1 still holds stays for the lagging index to confirm, and
+/// nothing at or below the cursor is touched.
+#[tokio::test]
+async fn takeover_requeues_restored_settlements_l1_no_longer_holds() {
+    let (at_cursor, reverted, kept) = (
+        B256::repeat_byte(0xa0),
+        B256::repeat_byte(0xa4),
+        B256::repeat_byte(0xa3),
+    );
+    let mut rpc = jsonrpsee::RpcModule::new(());
+    rpc.register_method("eth_getTransactionReceipt", move |params, _, _| {
+        let (hash,): (B256,) = params.parse().unwrap();
+        let status = match hash {
+            h if h == kept => "0x1",
+            h if h == reverted => "0x0",
+            _ => return serde_json::Value::Null,
+        };
+        serde_json::json!({
+            "transactionHash": hash, "transactionIndex": "0x0", "blockHash": B256::repeat_byte(1),
+            "blockNumber": "0x65", "from": Address::ZERO, "to": Address::ZERO,
+            "cumulativeGasUsed": "0x5208", "gasUsed": "0x5208", "effectiveGasPrice": "0x1",
+            "status": status, "type": "0x0", "logs": [], "logsBloom": format!("0x{}", "00".repeat(256))
+        })
+    })
+    .unwrap();
+    let server = jsonrpsee::server::ServerBuilder::default()
+        .build("127.0.0.1:0")
+        .await
+        .unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let server = server.start(rpc);
+    let fixture = Fixture::with_reader_rpc(
+        ProviderBuilder::default().connect_mocked_client(Asserter::new()),
+        &url,
+    );
+    let rollup = fixture.rollup();
+    let txs: Vec<_> = (1..=4)
+        .map(|i| held(Address::repeat_byte(0x20 + i), Direction::Outbound, 0, i))
+        .collect();
+    let entries = [(9, at_cursor), (10, BATCH), (11, reverted), (12, kept)];
+    for ((height, post), tx) in entries.into_iter().zip(&txs) {
+        fixture.pool.push_contiguous(tx.clone(), 0).unwrap();
+        fixture.in_flight.begin(post, fixture.pool.pop_n(1));
+        let _ = rollup.optimistic.begin(
+            height,
+            post,
+            header(height - 1),
+            header(height).hash(),
+            vec![tx.into()],
+        );
+        if post == reverted {
+            rollup.optimistic.mark_settled_partial(height, post);
+        } else {
+            rollup.optimistic.mark_settled(height, post);
+        }
+    }
+    // The reorg already retreated this node's cursor to 9.
+    rollup
+        .l1_head
+        .append(record(100, 9, B256::repeat_byte(0x90)));
+    assert_eq!(rollup.optimistic.blocking_height(9), Some(10));
+
+    let batcher = &fixture.batcher;
+    let budget = Duration::from_secs(5);
+    assert!(
+        batcher
+            .reconcile_restored_settlements(budget)
+            .await
+            .unwrap()
+    );
+    assert_eq!(rollup.optimistic.settled_above(9), vec![(12, kept)]);
+    assert_eq!(rollup.optimistic.blocking_height(9), Some(12));
+    let mut requeued: Vec<_> = fixture.pool.pop_all().iter().map(|tx| tx.hash).collect();
+    requeued.sort();
+    let mut expected = vec![txs[1].hash, txs[2].hash];
+    expected.sort();
+    assert_eq!(requeued, expected, "only the dropped and reverted batches");
+    assert!(fixture.pool.holds(&txs[0].hash) && fixture.pool.holds(&txs[3].hash));
+    // Nothing left to roll out: the caller need not retreat again.
+    assert!(
+        !batcher
+            .reconcile_restored_settlements(budget)
+            .await
+            .unwrap()
+    );
+    server.stop().unwrap();
+    server.stopped().await;
+}

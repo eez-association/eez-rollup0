@@ -449,6 +449,56 @@ where
         Ok(())
     }
 
+    /// Requeue restored settlements L1 no longer holds, before activation.
+    ///
+    /// A successor restores the last committed checkpoint, which can predate an
+    /// L1 reorg this node already consumed. Nothing else revisits a settled
+    /// entry above the cursor, so it would block emission forever. A post that
+    /// still has a successful receipt stays: this node's L1 index may just lag.
+    ///
+    /// `true` when anything was re-queued: the restored L2 branch then carries a
+    /// block L1 no longer backs, so the caller must retreat to the cursor.
+    pub async fn reconcile_restored_settlements(
+        &self,
+        budget: std::time::Duration,
+    ) -> Result<bool, String> {
+        let mut rolled_out = false;
+        for (rollup_id, rollup) in &self.inner.rollups {
+            for (height, post) in rollup.optimistic.settled_above(rollup.l1_head.cursor()) {
+                let receipt =
+                    tokio::time::timeout(budget, self.inner.submitter.receipt_status(post))
+                        .await
+                        .map_err(|_| format!("receipt lookup for restored batch {post} timed out"))?
+                        .map_err(|e| e.to_string())?;
+                if receipt == Some(true) {
+                    continue;
+                }
+                let Some(txs) = rollup.optimistic.take_settled(height, post) else {
+                    continue;
+                };
+                rolled_out = true;
+                event!(
+                    name: "eez.composer.optimistic.restored_rollout",
+                    Level::WARN,
+                    rollup_id,
+                    sync_height = height,
+                    post_batch_hash = %post,
+                    "restored settlement is no longer on L1; re-queueing its user_txs",
+                );
+                self.inner.composer.dispose(
+                    *rollup_id,
+                    vec![recovery::whole_batch(
+                        post,
+                        &txs,
+                        crate::disposition::TxDisposition::Requeue,
+                        false,
+                    )],
+                );
+            }
+        }
+        Ok(rolled_out)
+    }
+
     /// Run loop. Drains `l1_events` (subscribed by the caller before
     /// the `L1Watcher` starts): logs own/external
     /// `BatchPosted` attribution and drives optimistic recovery on

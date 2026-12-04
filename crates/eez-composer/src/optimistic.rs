@@ -375,6 +375,37 @@ impl OptimisticallyIncluded {
             .map(|(height, e)| (*height, e.post_batch_hash))
             .collect()
     }
+    /// Settled entries above `cursor`. A restored checkpoint can predate an L1
+    /// reorg that already retreated the cursor, so each needs canonical evidence.
+    #[must_use]
+    pub fn settled_above(&self, cursor: u64) -> Vec<(u64, TxHash)> {
+        self.by_sync_height
+            .lock()
+            .unwrap()
+            .range(cursor + 1..)
+            .filter(|(_, e)| {
+                matches!(
+                    e.resolution,
+                    Resolution::Settled | Resolution::SettledPartial
+                )
+            })
+            .map(|(height, e)| (*height, e.post_batch_hash))
+            .collect()
+    }
+    /// Remove a settled entry L1 no longer holds, if it is still that batch.
+    pub fn take_settled(&self, height: u64, post: TxHash) -> Option<Vec<BatchTx>> {
+        let mut map = self.by_sync_height.lock().unwrap();
+        if !map.get(&height).is_some_and(|e| {
+            e.post_batch_hash == post
+                && matches!(
+                    e.resolution,
+                    Resolution::Settled | Resolution::SettledPartial
+                )
+        }) {
+            return None;
+        }
+        map.remove(&height).map(|e| e.txs)
+    }
     /// Claim exactly the audited batch. A replacement or reorg during the
     /// receipt lookup must leave the new entry untouched.
     pub fn take_finalized(&self, height: u64, post: TxHash) -> Option<Vec<BatchTx>> {
