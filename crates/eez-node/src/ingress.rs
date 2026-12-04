@@ -762,41 +762,38 @@ mod tests {
         serde_json::json!({"version": "front-test"})
     }
 
+    /// An always-ready HA inbound front on `url`, with `conductor` installed if given.
+    fn ha_ctx(conductor: Option<eez_conductor::Conductor>, url: &str, pool: &Arc<HeldPool>) -> Ctx {
+        Ctx {
+            conductor: Some(Arc::new(
+                conductor.map_or_else(std::sync::OnceLock::new, std::sync::OnceLock::from),
+            )),
+            ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            client: reqwest::Client::new(),
+            upstream_rpc_url: url.into(),
+            direction: Direction::Inbound,
+            held_pool: pool.clone(),
+            validation_provider: RootProvider::new_http(url.parse().unwrap()),
+            expected_source_chain_id: 1,
+            tx_gas_limit_cap: Arc::new(|| Ok(None)),
+            composer_info: Arc::new(test_composer_info()),
+        }
+    }
+
+    /// Submits a signed transfer through `ctx`'s front; returns the JSON-RPC response.
+    async fn admit(ctx: &Ctx) -> Value {
+        let (_, _, raw) = signed_eip1559(1, U256::ZERO, 21000, 1);
+        let response = intercept_send_raw(ctx, &raw.to_string(), &json!({"id": 1}))
+            .await
+            .unwrap();
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
+    }
+
     #[tokio::test]
     async fn slow_admission_allows_unrelated_writes_but_rejects_demotion() {
         for demote in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let sockets: Vec<_> = (0..3)
-                .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
-                .collect();
-            let addresses: Vec<_> = sockets.iter().map(|s| s.local_addr().unwrap()).collect();
-            let peers: std::collections::BTreeMap<_, _> = addresses
-                .iter()
-                .enumerate()
-                .map(|(i, a)| ((i + 1) as u64, format!("http://{a}")))
-                .collect();
-            drop(sockets);
-            let mut members = Vec::new();
-            for (i, address) in addresses.iter().enumerate() {
-                members.push(eez_conductor::Conductor::start(serde_json::from_value(serde_json::json!({
-                "id": i + 1, "cluster": "admission-lock", "listen": address, "peers": peers,
-                "storage": dir.path().join(format!("{i}.db")), "token": "trusted-test-cluster-secret-token", "bootstrap": i == 0
-            })).unwrap()).await.unwrap());
-            }
-            let (conductor, session) = tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    for c in &members {
-                        if let Some(session) = c.candidate()
-                            && c.activate(session, 1, c.state().revision).await.is_ok()
-                        {
-                            return (c.clone(), session);
-                        }
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .unwrap();
+            let cluster = eez_conductor::testing::leader_cluster("admission-lock").await;
+            let conductor = cluster.leader.clone();
             let entered = Arc::new(tokio::sync::Notify::new());
             let release = Arc::new(tokio::sync::Notify::new());
             let mut rpc = jsonrpsee::RpcModule::new((entered.clone(), release.clone()));
@@ -829,28 +826,14 @@ mod tests {
             conductor
                 .install_checkpoint(Arc::new(move || recovery.checkpoint()))
                 .unwrap();
-            let slot = Arc::new(std::sync::OnceLock::new());
-            slot.set(conductor.clone()).unwrap();
-            let context = Ctx {
-                conductor: Some(slot),
-                ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-                client: reqwest::Client::new(),
-                upstream_rpc_url: url.clone(),
-                direction: Direction::Inbound,
-                held_pool: pool.clone(),
-                validation_provider: RootProvider::new_http(url.parse().unwrap()),
-                expected_source_chain_id: 1,
-                tx_gas_limit_cap: Arc::new(|| Ok(None)),
-                composer_info: Arc::new(test_composer_info()),
-            };
-            let (_, _, raw) = signed_eip1559(1, U256::ZERO, 21000, 1);
-            let raw = raw.to_string();
-            let request = serde_json::json!({"id": 1});
-            let work = intercept_send_raw(&context, &raw, &request);
+            let context = ha_ctx(Some(conductor.clone()), &url, &pool);
+            let work = admit(&context);
             tokio::pin!(work);
             tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::select! { _ = entered.notified() => {}, _ = &mut work => panic!("admission should wait for the RPC") }
-        }).await.unwrap();
+                tokio::select! { _ = entered.notified() => {}, _ = &mut work => panic!("admission should wait for the RPC") }
+            })
+            .await
+            .unwrap();
             {
                 let _guard =
                     tokio::time::timeout(Duration::from_millis(250), conductor.operations.lock())
@@ -858,7 +841,7 @@ mod tests {
                         .expect("slow RPC held the sequencing lock");
                 conductor
                     .write(
-                        session,
+                        cluster.session,
                         eez_conductor::state::Change::Checkpoint { data: vec![1] },
                     )
                     .await
@@ -868,12 +851,9 @@ mod tests {
                 conductor.pause();
             }
             release.notify_one();
-            let response = tokio::time::timeout(Duration::from_secs(3), work)
+            let body = tokio::time::timeout(Duration::from_secs(3), work)
                 .await
-                .unwrap()
                 .unwrap();
-            let body = response.into_body().collect().await.unwrap().to_bytes();
-            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
             if demote {
                 assert!(
                     body["error"]["message"]
@@ -892,34 +872,14 @@ mod tests {
             }
             server.stop().unwrap();
             server.stopped().await;
-            for c in members {
-                c.shutdown().await.unwrap();
-            }
+            cluster.shutdown().await;
         }
     }
 
     #[tokio::test]
     async fn ha_front_rejects_until_conductor_is_installed() {
         let pool = Arc::new(HeldPool::new());
-        let context = Ctx {
-            conductor: Some(Arc::new(std::sync::OnceLock::new())),
-            ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            client: reqwest::Client::new(),
-            upstream_rpc_url: "http://127.0.0.1:1".into(),
-            direction: Direction::Inbound,
-            held_pool: pool.clone(),
-            validation_provider: RootProvider::new_http("http://127.0.0.1:1".parse().unwrap()),
-            expected_source_chain_id: 1,
-            tx_gas_limit_cap: Arc::new(|| Ok(None)),
-            composer_info: Arc::new(test_composer_info()),
-        };
-        let (_, _, raw) = signed_eip1559(1, U256::ZERO, 21000, 1);
-        let response =
-            intercept_send_raw(&context, &raw.to_string(), &serde_json::json!({"id": 1}))
-                .await
-                .unwrap();
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        let response: Value = serde_json::from_slice(&body).unwrap();
+        let response = admit(&ha_ctx(None, "http://127.0.0.1:1", &pool)).await;
         assert_eq!(
             response["error"]["message"],
             "sequencer coordinator is initializing"

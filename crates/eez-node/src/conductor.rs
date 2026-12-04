@@ -383,11 +383,7 @@ mod tests {
     #[tokio::test]
     async fn first_child_journals_unpublished_deriver_ancestors() {
         let dir = tempfile::tempdir().unwrap();
-        let conductor = Conductor::start(serde_json::from_value(serde_json::json!({
-            "id": 1, "cluster": "deriver-ancestry", "listen": "127.0.0.1:0",
-            "peers": {"1": "http://127.0.0.1:1", "2": "http://127.0.0.1:2", "3": "http://127.0.0.1:3"},
-            "storage": dir.path().join("raft.db"), "token": "trusted-test-cluster-secret-token"
-        })).unwrap()).await.unwrap();
+        let conductor = eez_conductor::testing::standby("deriver-ancestry", dir.path()).await;
         let provider = MockEthProvider::<eez_primitives::EezPrimitives>::new();
         let safe = SealedHeader::seal_slow(Header::default());
         provider.add_header(safe.hash(), safe.header().clone());
