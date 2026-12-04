@@ -210,14 +210,15 @@ pub(crate) fn describe(mut reasons: Vec<(String, String)>) -> String {
 
 impl RemoteComposers {
     /// Asks every connected composer for the `kind` child of `parent` at
-    /// `timestamp` and collects the answers for `allowed`, or until
-    /// [`Open::awaits`] no more. Returns the ticket with what came of it, or
-    /// why it went to no one.
+    /// `timestamp` and collects the answers until `allowed` after `asked`,
+    /// the ticket's deadline, or until [`Open::awaits`] no more. Returns the
+    /// ticket with what came of it, or why it went to no one.
     pub(crate) async fn collect(
         &self,
         kind: TicketKind,
         parent: BlockNumHash,
         timestamp: u64,
+        asked: Instant,
         allowed: Duration,
     ) -> (Ticket, Result<Collected, String>) {
         let mut ticket = Ticket {
@@ -227,7 +228,7 @@ impl RemoteComposers {
             parent,
             timestamp,
         };
-        match self.issue(&mut ticket, allowed) {
+        match self.issue(&mut ticket, asked, allowed) {
             Ok(pending) => {
                 let collected = self.gather(pending).await;
                 (ticket, Ok(collected))
@@ -243,9 +244,14 @@ impl RemoteComposers {
     }
 
     /// Queues `ticket` for every connected composer and opens it under the
-    /// next id.
-    fn issue(&self, ticket: &mut Ticket, allowed: Duration) -> Result<Pending, String> {
-        let deadline = Instant::now() + allowed;
+    /// next id, until `allowed` after `asked`.
+    fn issue(
+        &self,
+        ticket: &mut Ticket,
+        asked: Instant,
+        allowed: Duration,
+    ) -> Result<Pending, String> {
+        let deadline = asked + allowed;
         let mut state = self.lock();
         let mut issued = ticket.clone();
         issued.id = state.last_ticket + 1;

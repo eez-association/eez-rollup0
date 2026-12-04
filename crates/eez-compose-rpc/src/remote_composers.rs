@@ -585,7 +585,7 @@ impl BlockBuilder<EezEngineTypes> for RemoteComposers {
         let parent = parent.num_hash();
         let kind = TicketKind::Block(kind);
         let (ticket, collected) = self
-            .collect(kind, parent, timestamp, self.inner.timeout)
+            .collect(kind, parent, timestamp, started, self.inner.timeout)
             .await;
         let stale = |head| DriverError::StaleParent {
             expected: parent.hash,

@@ -325,7 +325,7 @@ impl Composer for RemoteComposers {
                 block: None,
             });
         };
-        let (ticket, collected) = self.collect(kind, parent, timestamp, left).await;
+        let (ticket, collected) = self.collect(kind, parent, timestamp, asked, left).await;
         match collected {
             Ok(collected) => {
                 self.take_sync_answers(ticket, asked + left, asked, collected)
