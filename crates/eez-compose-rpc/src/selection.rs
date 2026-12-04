@@ -381,7 +381,7 @@ impl RemoteComposers {
             .into_iter()
             .filter(|_| !rich)
             .filter_map(|(composer, reason)| {
-                let name = state.sessions.fell_behind(composer)?;
+                let name = state.sessions.fell_behind(composer, id)?;
                 Some((composer, name, reason))
             })
             .collect();
@@ -559,14 +559,14 @@ impl RemoteComposers {
         let state = &mut *guard;
         // A usable answer in time catches its composer up; any other puts it
         // behind, except on a rich Sync ticket, whose deadline is the proof
-        // cutoff's.
+        // cutoff's. Neither counts once a newer ticket set its pace.
         let fell = if checked.is_usable() {
-            state.sessions.kept_up(composer);
+            state.sessions.kept_up(composer, id);
             None
         } else if rich {
             None
         } else {
-            state.sessions.fell_behind(composer)
+            state.sessions.fell_behind(composer, id)
         };
         let open = state
             .open
