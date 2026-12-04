@@ -12,9 +12,9 @@ use std::{env, str::FromStr, sync::Arc, time::Duration};
 
 use alloy_primitives::{Address, B256};
 use eez_deriver::Deriver;
-use eez_driver::{BlockCommitterHandle, RollupTiming};
+use eez_driver::{BlockCommitterHandle, RefuseTxs, RefusedTxs, RollupTiming};
 use eez_l1::{L1CanonicalHead, L1Reader, L1ReaderConfig, L1Watcher, L1WatcherConfig};
-use eez_node_common::EezNode;
+use eez_node_common::{EezNode, PoolRefusals};
 use eez_node_common::{
     L2NodeBuilder, boot, node_cli, sync_mode_from_env, wait_for_idle_engine, wait_for_l1_ready,
     warn_on_deprecated_env,
@@ -176,6 +176,7 @@ struct UnsafeHeadParts {
     >,
     l1_head: Arc<L1CanonicalHead>,
     retry_interval: Duration,
+    refuse_txs: RefuseTxs,
     task_executor: reth_tasks::TaskExecutor,
 }
 
@@ -192,6 +193,7 @@ impl UnsafeHeadParts {
             self.provider,
             self.l1_head,
             self.retry_interval,
+            self.refuse_txs,
         );
         self.task_executor
             .spawn_critical_task("eez-node-follower-unsafe-head", follower.run());
@@ -224,8 +226,12 @@ async fn launch(
     let eezl2_address = system_config.eezl2_address;
     let system_address = eez_primitives::SYSTEM_ADDRESS;
 
+    // The pool turns away the cross-chain user txs of the blocks the Deriver
+    // and the unsafe-head follower drop.
+    let refused = RefusedTxs::default();
+    let refuse_txs = refused.hook();
     let handle = builder
-        .node(EezNode::default())
+        .node(EezNode::new(PoolRefusals::new(refused)))
         .launch_with_debug_capabilities()
         .await?;
 
@@ -277,7 +283,7 @@ async fn launch(
         Arc::clone(&l1_head),
         Some(system_tx_cfg),
         sync_mode.deriver_boot(),
-        None,
+        Some(Arc::clone(&refuse_txs)),
     );
 
     let probe = sync_mode.readiness_probe(deploy_block);
@@ -317,6 +323,7 @@ async fn launch(
         provider,
         l1_head,
         retry_interval: timing.l2_block_time(),
+        refuse_txs,
         task_executor: task_executor.clone(),
     };
     if let Some(start) = caller_feed {

@@ -13,9 +13,7 @@ use reth_storage_api::{BlockReader, StateProviderFactory, TransactionsProvider};
 use tokio::sync::broadcast;
 use tracing::{Level, event};
 
-use super::nonces::{
-    inbound_source_nonces_for_drain, outbound_source_nonces_for_drain, partition_stale,
-};
+use super::nonces::{inbound_source_nonces_for_recovery, partition_stale, source_nonces_in_state};
 use super::{Batcher, Inner};
 use crate::disposition::{BatchDisposition, BatchTx, TxDisposition};
 use crate::ingress::Direction;
@@ -507,7 +505,9 @@ where
         head: B256,
     ) -> Option<HashMap<(Address, Direction), u64>> {
         let mut nonces = match rollup.l2_provider.state_by_block_hash(head) {
-            Ok(state) => outbound_source_nonces_for_drain(state.as_ref(), rollup_id, txs),
+            Ok(state) => {
+                source_nonces_in_state(state.as_ref(), rollup_id, txs, Direction::Outbound)
+            }
             Err(error) => {
                 event!(
                     name: "eez.composer.recovery.l2_head_unreadable",
@@ -521,7 +521,7 @@ where
             }
         };
         nonces.extend(
-            inbound_source_nonces_for_drain(
+            inbound_source_nonces_for_recovery(
                 &self.inner.posting.l1_provider,
                 rollup_id,
                 txs,
@@ -614,7 +614,23 @@ where
             }
             // Still under the reconcile guard. Committed while the failed branch is
             // canonical, the sibling is a reorg, so reth's pool takes back its pure
-            // L2 txs. Head elsewhere → nothing to substitute.
+            // L2 txs; its cross-chain ones are refused first, so the pool keeps
+            // them out until the head passes the last dropped block by the
+            // window. Those are the batch's outbound txs: every user tx of the
+            // failed block follows a table load and is in the ledger, and no
+            // block above it holds a table load, since the gate let no rich Sync
+            // block past it. Head elsewhere → nothing to substitute.
+            if replaces {
+                let outbound = failed
+                    .txs
+                    .iter()
+                    .filter(|tx| tx.direction == Direction::Outbound)
+                    .map(|tx| tx.hash)
+                    .collect();
+                self.inner
+                    .composer
+                    .refuse(rollup_id, outbound, head.number());
+            }
             if replaces || head.hash() == failed.parent.hash() {
                 outcome = self
                     .replace_failed_sync_block(rollup_id, rollup, &failed, &guard)
@@ -1246,7 +1262,7 @@ mod tests {
         dispose_recovered(&pool, drained, &[], true);
         assert_eq!(pool.len(), 0, "at MAX_BUNDLE_ATTEMPTS the tx is evicted");
         assert!(
-            pool.holds(&TxHash::repeat_byte(0xD1)),
+            pool.refused().refuses(&TxHash::repeat_byte(0xD1)),
             "an evicted tx stays refused, so reth cannot re-add it from the dropped block",
         );
     }

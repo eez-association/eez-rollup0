@@ -40,5 +40,11 @@ thiserror.workspace = true
 tokio.workspace     = true
 tracing.workspace   = true
 
+[dev-dependencies]
+eez-driver                       = { workspace = true, features = ["test-utils"] }
+reth-engine-primitives.workspace = true
+reth-payload-builder.workspace   = true
+reth-provider                    = { workspace = true, features = ["test-utils"] }
+
 [lints]
 workspace = true

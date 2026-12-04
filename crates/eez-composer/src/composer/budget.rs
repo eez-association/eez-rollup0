@@ -312,9 +312,8 @@ impl TryFrom<BatchBudget> for PostBatchGasBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::composer::tests::signed_user_tx;
+    use crate::composer::tests::{BLOCK_GAS_LIMIT, signed_user_tx};
     use alloy_primitives::{Address, U256};
-    use eez_driver::BUILDER_GAS_LIMIT;
 
     #[test]
     fn eip7623_floor_matches_hand_computed_vector() {
@@ -660,39 +659,36 @@ mod tests {
         let pair = USER_DECLARED;
 
         // Pair 1 fits an empty block.
-        assert_eq!(
-            block_gas_fit(0, pair, BUILDER_GAS_LIMIT),
-            BlockGasFit::Accept
-        );
+        assert_eq!(block_gas_fit(0, pair, BLOCK_GAS_LIMIT), BlockGasFit::Accept);
         // Pair 2 sees the burn of pair 1 and does not.
         let after_one = LOAD_BURNED + USER_BURNED;
         assert_eq!(
-            block_gas_fit(after_one, pair, BUILDER_GAS_LIMIT),
+            block_gas_fit(after_one, pair, BLOCK_GAS_LIMIT),
             BlockGasFit::Defer,
             "the second fat pair must be deferred, not built",
         );
         // Ground truth for the deferral: the builder itself would refuse pair 2's
         // user tx, since its declared limit exceeds what the block has left.
-        assert!(USER_DECLARED > BUILDER_GAS_LIMIT - after_one - LOAD_BURNED);
+        assert!(USER_DECLARED > BLOCK_GAS_LIMIT - after_one - LOAD_BURNED);
 
         // Exact boundary: equal fits, one over defers.
         assert_eq!(
-            block_gas_fit(BUILDER_GAS_LIMIT - pair, pair, BUILDER_GAS_LIMIT),
+            block_gas_fit(BLOCK_GAS_LIMIT - pair, pair, BLOCK_GAS_LIMIT),
             BlockGasFit::Accept,
         );
         assert_eq!(
-            block_gas_fit(BUILDER_GAS_LIMIT - pair + 1, pair, BUILDER_GAS_LIMIT),
+            block_gas_fit(BLOCK_GAS_LIMIT - pair + 1, pair, BLOCK_GAS_LIMIT),
             BlockGasFit::Defer,
         );
 
         // Head of line: a pair over the whole block is unfittable at any prefix,
         // so it is evicted rather than deferred forever.
         assert_eq!(
-            block_gas_fit(0, BUILDER_GAS_LIMIT + 1, BUILDER_GAS_LIMIT),
+            block_gas_fit(0, BLOCK_GAS_LIMIT + 1, BLOCK_GAS_LIMIT),
             BlockGasFit::Unfittable,
         );
         assert_eq!(
-            block_gas_fit(after_one, BUILDER_GAS_LIMIT + 1, BUILDER_GAS_LIMIT),
+            block_gas_fit(after_one, BLOCK_GAS_LIMIT + 1, BLOCK_GAS_LIMIT),
             BlockGasFit::Unfittable,
         );
         // An undecodable tx counts as the whole block, so it can never be
@@ -702,7 +698,7 @@ mod tests {
             u64::MAX
         );
         assert_eq!(
-            block_gas_fit(0, u64::MAX, BUILDER_GAS_LIMIT),
+            block_gas_fit(0, u64::MAX, BLOCK_GAS_LIMIT),
             BlockGasFit::Unfittable,
         );
     }
@@ -715,12 +711,12 @@ mod tests {
         let pair_limit = invalid_user_limit;
 
         assert_eq!(
-            block_gas_fit(0, pair_limit, BUILDER_GAS_LIMIT),
+            block_gas_fit(0, pair_limit, BLOCK_GAS_LIMIT),
             BlockGasFit::Accept,
             "block capacity alone must not be treated as user-transaction validity",
         );
         assert!(invalid_user_limit > EIP_7825_TX_GAS_LIMIT);
-        assert!(pair_limit < BUILDER_GAS_LIMIT);
+        assert!(pair_limit < BLOCK_GAS_LIMIT);
     }
 
     #[test]
