@@ -375,6 +375,21 @@ mod tests {
     use super::*;
     use openraft::vote::RaftLeaderId;
 
+    fn log_id(index: u64) -> LogIdOf<TypeConfig> {
+        let leader = openraft::type_config::alias::CommittedLeaderIdOf::<TypeConfig>::new(1, 1);
+        openraft::LogId::new(leader, index)
+    }
+
+    async fn snapshot_last(store: &mut Store) -> Option<LogIdOf<TypeConfig>> {
+        store
+            .get_current_snapshot()
+            .await
+            .unwrap()
+            .unwrap()
+            .meta
+            .last_log_id
+    }
+
     #[tokio::test]
     async fn stale_build_cannot_replace_an_installed_snapshot() {
         let dir = tempfile::tempdir().unwrap();
@@ -388,10 +403,7 @@ mod tests {
             data: encode(&Applied::default()).unwrap(),
         };
         let applied = Applied {
-            last: Some(openraft::LogId::new(
-                openraft::type_config::alias::CommittedLeaderIdOf::<TypeConfig>::new(1, 1),
-                400,
-            )),
+            last: Some(log_id(400)),
             ..Default::default()
         };
         let meta = SnapshotMetaOf::<TypeConfig> {
@@ -403,39 +415,18 @@ mod tests {
             .await
             .unwrap();
         store.save_built_snapshot(old).await.unwrap();
-        assert_eq!(
-            store
-                .get_current_snapshot()
-                .await
-                .unwrap()
-                .unwrap()
-                .meta
-                .last_log_id,
-            applied.last
-        );
+        assert_eq!(snapshot_last(&mut store).await, applied.last);
         assert_eq!(
             store.get::<Applied>("applied").await.unwrap().unwrap().last,
             applied.last
         );
         // An ordinary later build still replaces the stored snapshot.
         let later = Applied {
-            last: Some(openraft::LogId::new(
-                openraft::type_config::alias::CommittedLeaderIdOf::<TypeConfig>::new(1, 1),
-                401,
-            )),
+            last: Some(log_id(401)),
             ..applied
         };
         store.put("applied", &later).await.unwrap();
         store.build_snapshot().await.unwrap();
-        assert_eq!(
-            store
-                .get_current_snapshot()
-                .await
-                .unwrap()
-                .unwrap()
-                .meta
-                .last_log_id,
-            later.last
-        );
+        assert_eq!(snapshot_last(&mut store).await, later.last);
     }
 }
