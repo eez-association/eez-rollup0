@@ -277,8 +277,13 @@ async fn resumed_batch_settles_only_its_new_suffix() {
     // between the first catch-up start and the first catch-up completion.
     let start = "eez.deriver.catch_up.start";
     let done = "catch-up replay complete";
-    let lines =
-        follower.log_lines_matching(&[start, "eez.deriver.resumed.placement", done], usize::MAX);
+    let lines = wait_for(TIMEOUT, || async {
+        let lines = follower
+            .log_lines_matching(&[start, "eez.deriver.resumed.placement", done], usize::MAX);
+        Ok(lines.contains(done).then_some(lines))
+    })
+    .await
+    .unwrap_or_else(|e| panic!("the follower's boot catch-up never completed: {e:#}"));
     let first = |needle: &str| lines.lines().position(|l| l.contains(needle));
     assert!(
         matches!((first(start), first("eez.deriver.resumed.placement"), first(done)), (Some(s), Some(r), Some(d)) if s < r && r < d),

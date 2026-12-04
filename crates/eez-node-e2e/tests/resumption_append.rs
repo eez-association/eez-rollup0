@@ -308,8 +308,13 @@ async fn a_resumed_batch_appends_the_l2_content_of_the_entries_it_settled() {
     // between the first catch-up start and the first catch-up completion.
     let start = "eez.deriver.catch_up.start";
     let done = "catch-up replay complete";
-    let lines =
-        follower.log_lines_matching(&[start, "eez.deriver.resumed.appended", done], usize::MAX);
+    let lines = eez_testkit::wait_for(TIMEOUT, || async {
+        let lines =
+            follower.log_lines_matching(&[start, "eez.deriver.resumed.appended", done], usize::MAX);
+        Ok(lines.contains(done).then_some(lines))
+    })
+    .await
+    .unwrap_or_else(|e| panic!("the follower's boot catch-up never completed: {e:#}"));
     let first = |needle: &str| lines.lines().position(|l| l.contains(needle));
     assert!(
         matches!((first(start), first("eez.deriver.resumed.appended"), first(done)), (Some(s), Some(r), Some(d)) if s < r && r < d),
