@@ -1,0 +1,583 @@
+//! The batcher driven through a fake [`Composer`]: what it does with each
+//! `compose_sync` reply and what it tells the composer about each candidate.
+//! Prepare, prove and sign run for real over a mock L2, a scripted prover and
+//! a mocked L1 RPC.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use alloy_consensus::Header;
+use alloy_primitives::{TxHash, U64};
+use alloy_provider::{ProviderBuilder, mock::Asserter};
+use alloy_sol_types::SolValue as _;
+use async_trait::async_trait;
+use eez_driver::{BUILDER_GAS_LIMIT, BlockCommitterHandle, ParentContext, SyncSlotBatcher as _};
+use eez_engine::EezEngineTypes;
+use eez_evm::EezEvmConfig;
+use eez_l1::{L1CanonicalHead, L1ReaderConfig, SubmitterConfig};
+use eez_prover::RetryableProverError;
+use reth_chainspec::ChainSpecBuilder;
+use reth_engine_primitives::{BeaconEngineMessage, ConsensusEngineHandle};
+use reth_payload_builder::PayloadBuilderHandle;
+use reth_primitives_traits::SealedHeader;
+use reth_provider::test_utils::MockEthProvider;
+use tokio::sync::mpsc;
+
+use super::*;
+use crate::attestation_quorum::{AttestationQuorum, QuorumMember};
+use crate::composer::Composer;
+use crate::disposition::BatchDisposition;
+use crate::ingress::Direction;
+use crate::rollup::RollupConfig;
+
+const SLOT_TIMESTAMP: u64 = 1001;
+const TIMING: RollupTiming = RollupTiming::new(5000, 1000, 1000, 100);
+/// The L1 block every slot's bundle targets.
+const L1_TARGET: u64 = 42;
+/// One proof time before the slot's proof-start cutoff.
+const START_MS: u64 = SLOT_TIMESTAMP * 1000 - 100 - 2 * 1000;
+
+/// The prover's answer to a batch with effects; anchor-only batches prove.
+type RichAnswer = fn(&ProvingContext) -> Result<Bytes, ProverError>;
+
+#[derive(Debug)]
+struct ScriptedProver {
+    /// `None` proves every batch.
+    rich: Option<RichAnswer>,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl eez_prover::Prover for ScriptedProver {
+    async fn prove(&self, ctx: ProvingContext) -> Result<Bytes, ProverError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        match self.rich {
+            Some(answer) if ctx.batch.entries.len() > 1 => answer(&ctx),
+            _ => Ok(Bytes::from(vec![0; 65])),
+        }
+    }
+
+    fn vkey(&self) -> B256 {
+        B256::ZERO
+    }
+}
+
+/// Answers `compose_sync` once and records every outcome it hears.
+#[derive(Default)]
+struct FakeComposer {
+    reply: Mutex<Option<Result<SyncDrain, String>>>,
+    recomposed: Mutex<Option<RichSyncBlock>>,
+    outcomes: Mutex<Vec<CandidateOutcome>>,
+}
+
+#[async_trait]
+impl Composer for FakeComposer {
+    async fn compose_sync(&self, _: SyncTicket) -> Result<SyncDrain, String> {
+        self.reply
+            .lock()
+            .unwrap()
+            .take()
+            .expect("one compose per slot")
+    }
+
+    async fn candidate_outcome(
+        &self,
+        rollup_id: u64,
+        outcome: CandidateOutcome,
+    ) -> Result<Option<RichSyncBlock>, String> {
+        assert_eq!(rollup_id, 1);
+        let recompose = matches!(
+            outcome,
+            CandidateOutcome::Rejected {
+                culprit: Some(_),
+                ..
+            }
+        );
+        self.outcomes.lock().unwrap().push(outcome);
+        Ok(recompose
+            .then(|| self.recomposed.lock().unwrap().take())
+            .flatten())
+    }
+
+    fn dispose(&self, _: u64, _: Vec<BatchDisposition>) {
+        panic!("a Sync slot with an empty ledger disposes of nothing")
+    }
+
+    fn refuse(&self, _: u64, _: Vec<TxHash>, _: u64) {
+        panic!("a Sync slot refuses nothing")
+    }
+}
+
+struct Fixture {
+    batcher: Batcher<MockEthProvider>,
+    composer: Arc<FakeComposer>,
+    prover: Arc<ScriptedProver>,
+    l2: Arc<MockEthProvider>,
+    evm_config: EezEvmConfig,
+    parent: SealedHeader<Header>,
+    optimistic: Arc<OptimisticallyIncluded>,
+    /// Keeps the committer's engine channel open.
+    _engine: mpsc::UnboundedReceiver<BeaconEngineMessage<EezEngineTypes>>,
+}
+
+impl Fixture {
+    /// A batcher whose L1 RPC answers `signs` postBatch signings.
+    fn new(rich: Option<RichAnswer>, signs: usize) -> Self {
+        Self::posting(rich, signs, None)
+    }
+
+    /// As [`Self::new`], posting blobs under `blob_posting`.
+    fn posting(
+        rich: Option<RichAnswer>,
+        signs: usize,
+        blob_posting: Option<crate::BlobPostingConfig>,
+    ) -> Self {
+        let parent = SealedHeader::seal_slow(Header {
+            number: 0,
+            timestamp: SLOT_TIMESTAMP - 1,
+            gas_limit: BUILDER_GAS_LIMIT,
+            base_fee_per_gas: Some(0),
+            excess_blob_gas: Some(0),
+            blob_gas_used: Some(0),
+            ..Default::default()
+        });
+        let l2 = Arc::new(MockEthProvider::new());
+        l2.add_header(parent.hash(), parent.header().clone());
+        let evm_config = EezEvmConfig::new(Arc::new(
+            ChainSpecBuilder::mainnet().cancun_activated().build(),
+        ))
+        .unwrap();
+        let rpc = Asserter::new();
+        for _ in 0..signs {
+            if blob_posting.is_some() {
+                // The slot's fee gate, then the sidecar, read the blob base fee.
+                rpc.push_success(&U64::from(1));
+                rpc.push_success(&U64::from(1));
+            }
+            rpc.push_success(&U64::from(7));
+            rpc.push_success(&alloy_rpc_types_eth::Block::<
+                alloy_rpc_types_eth::Transaction,
+            >::default());
+            rpc.push_success(&U256::MAX);
+        }
+        let signer = alloy_signer_local::PrivateKeySigner::random();
+        let reader = L1ReaderConfig {
+            rpc_url: "http://127.0.0.1:1".parse().unwrap(),
+            trace_rpc_url: "http://127.0.0.1:1".parse().unwrap(),
+            eez: Address::ZERO,
+            rollup_id: 1,
+            deploy_block: 0,
+            beacon_url: None,
+        };
+        let submitter = Submitter::new(SubmitterConfig {
+            builder_rpc_url: reader.rpc_url.clone(),
+            reader,
+            target_rpc_url: None,
+            poster: signer.clone(),
+        });
+        let prover = Arc::new(ScriptedProver {
+            rich,
+            calls: AtomicUsize::new(0),
+        });
+        let quorum = AttestationQuorum::new(
+            vec![QuorumMember {
+                proof_system: Address::repeat_byte(1),
+                attester: Address::repeat_byte(2),
+                prover: Arc::clone(&prover) as Arc<dyn eez_prover::Prover>,
+            }],
+            Duration::ZERO,
+        )
+        .unwrap();
+        let (engine_tx, engine) = mpsc::unbounded_channel();
+        let committer = BlockCommitterHandle::spawn(
+            parent.clone(),
+            parent.clone(),
+            B256::ZERO,
+            ConsensusEngineHandle::new(engine_tx),
+            PayloadBuilderHandle::new(mpsc::unbounded_channel().0),
+            None,
+        );
+        let optimistic = Arc::new(OptimisticallyIncluded::new());
+        let composer = Arc::new(FakeComposer::default());
+        let batcher = Batcher::new(
+            HashMap::from([(
+                1,
+                RollupState {
+                    config: RollupConfig {
+                        rollup_id: 1,
+                        expect_external_batches: false,
+                        fee_recipient: Address::ZERO,
+                    },
+                    l2_provider: Arc::clone(&l2),
+                    l1_head: Arc::new(L1CanonicalHead::default()),
+                    optimistic: Arc::clone(&optimistic),
+                    committed_da: Default::default(),
+                },
+            )]),
+            quorum,
+            evm_config.clone(),
+            L1Posting {
+                l1_provider: ProviderBuilder::default().connect_mocked_client(rpc),
+                submitter,
+                l1_poster_signer: signer,
+                l1_chain_id: 1,
+                l1_post_batch_priority_fee: 1,
+                eez_registry: Address::repeat_byte(0xee),
+                blob_posting,
+            },
+            Arc::clone(&composer) as Arc<dyn Composer>,
+            committer,
+            None,
+            TIMING,
+            Arc::new(eez_timing::TokioClock::starting_at(START_MS)),
+        )
+        .unwrap();
+        Self {
+            batcher,
+            composer,
+            prover,
+            l2,
+            evm_config,
+            parent,
+            optimistic,
+            _engine: engine,
+        }
+    }
+
+    /// A rich Sync block carrying `held` inbound txs, one entry each, the
+    /// first addressed to `destination`.
+    fn rich(&self, held: &[TxHash], destination: u64) -> RichSyncBlock {
+        let built = build_sync_block(
+            self.l2.as_ref(),
+            &self.evm_config,
+            &self.parent,
+            SLOT_TIMESTAMP,
+            // Blocks with different numbers of txs differ by hash.
+            Address::with_last_byte(held.len() as u8),
+            &[],
+        )
+        .unwrap();
+        let compositions: Vec<_> = held
+            .iter()
+            .enumerate()
+            .map(|(i, hash)| {
+                let entry = eez_protocol::abi::ExecutionEntrySol {
+                    proxyEntryHash: B256::repeat_byte(0x10 + i as u8),
+                    destinationRollupId: if i == 0 { destination } else { 1 },
+                    success: true,
+                    ..Default::default()
+                };
+                let composition = eez_protocol::Composition {
+                    source: eez_protocol::SourceComposition {
+                        rollup_id: eez_protocol::RollupId(1),
+                        batch: eez_protocol::EvmBatch {
+                            entries: vec![entry],
+                            ..Default::default()
+                        },
+                    },
+                    targets: Vec::new(),
+                };
+                (composition, *hash)
+            })
+            .collect();
+        let per_effect = if held.is_empty() {
+            Vec::new()
+        } else {
+            let mut roots: Vec<_> = (1..held.len())
+                .map(|i| B256::repeat_byte(0xc0 + i as u8))
+                .collect();
+            roots.push(built.header.hash());
+            roots
+        };
+        let anchor = if held.is_empty() {
+            built.header.hash()
+        } else {
+            B256::repeat_byte(0xa0)
+        };
+        RichSyncBlock {
+            built,
+            candidates: SyncCandidates { anchor, per_effect },
+            compositions,
+            outbound_entries: Vec::new(),
+            outbound_user_txs: Vec::new(),
+            outbound_target_gas: 0,
+            inbound_l1_txs: held
+                .iter()
+                .map(|hash| Bytes::copy_from_slice(&hash[..]))
+                .collect(),
+            l1_context: eez_protocol::l1_context::LiveSettlementContext {
+                parent_hash: B256::repeat_byte(0x41),
+                timestamp: SLOT_TIMESTAMP,
+            },
+            txs: held
+                .iter()
+                .enumerate()
+                .map(|(i, hash)| BatchTx {
+                    hash: *hash,
+                    sender: Address::repeat_byte(0x50 + i as u8),
+                    direction: Direction::Inbound,
+                    nonce: 0,
+                })
+                .collect(),
+            evicted_poison: 0,
+            evicted_stale: 0,
+        }
+    }
+
+    fn reply(&self, reply: Result<SyncDrain, String>) {
+        *self.composer.reply.lock().unwrap() = Some(reply);
+    }
+
+    /// A steady slot whose bundle is pinned to [`L1_TARGET`].
+    async fn steady_slot(&self) -> Option<SyncSlotBlock> {
+        self.batcher
+            .prepare_sync_slot(
+                1,
+                ParentContext {
+                    header: self.parent.clone(),
+                },
+                SLOT_TIMESTAMP,
+                Some(L1_TARGET),
+                SyncSlotMode::Steady,
+            )
+            .await
+    }
+
+    fn outcomes(&self) -> Vec<CandidateOutcome> {
+        self.composer.outcomes.lock().unwrap().clone()
+    }
+
+    fn proofs(&self) -> usize {
+        self.prover.calls.load(Ordering::SeqCst)
+    }
+
+    /// The ledger's batch at the Sync height, as `(batch id, txs)`.
+    fn ledger(&self) -> Option<(TxHash, Vec<BatchTx>)> {
+        // A cursor covering the height hands the batch to nonce disposition.
+        let _ = self.optimistic.resolve_below_cursor(1);
+        let batch = self.optimistic.partial_to_dispose(1)?;
+        Some((batch.post_batch_hash, batch.txs))
+    }
+}
+
+fn unavailable(_: &ProvingContext) -> Result<Bytes, ProverError> {
+    Err(ProverError::Retryable {
+        kind: RetryableProverError::Unavailable,
+        message: "connection refused".to_owned(),
+    })
+}
+
+fn invalid(_: &ProvingContext) -> Result<Bytes, ProverError> {
+    Err(ProverError::Backend("invalid proof".to_owned()))
+}
+
+/// Rejects the entry at `entry_index`, naming it exactly as the request has it.
+fn rejects_entry(ctx: &ProvingContext, entry_index: usize) -> Result<Bytes, ProverError> {
+    Err(ProverError::Actionable {
+        failure: ActionableProverFailure::Inbound {
+            entry_index,
+            entry_hash: alloy_primitives::keccak256(ctx.batch.entries[entry_index].abi_encode()),
+        },
+        message: "rejected".to_owned(),
+    })
+}
+
+/// Rejects the first inbound entry of a batch that carries two.
+fn rejects_first_of_two_inbound(ctx: &ProvingContext) -> Result<Bytes, ProverError> {
+    if ctx.batch.entries.len() == 3 {
+        rejects_entry(ctx, 1)
+    } else {
+        Ok(Bytes::from(vec![0; 65]))
+    }
+}
+
+fn rejects_anchor(ctx: &ProvingContext) -> Result<Bytes, ProverError> {
+    rejects_entry(ctx, 0)
+}
+
+const HELD: TxHash = TxHash::repeat_byte(0x77);
+
+#[tokio::test]
+async fn a_compose_error_commits_a_plain_block_with_no_post() {
+    let fixture = Fixture::new(None, 0);
+    fixture.reply(Err("state unavailable".to_owned()));
+
+    assert!(fixture.steady_slot().await.is_none());
+    assert!(fixture.outcomes().is_empty());
+    assert_eq!(fixture.proofs(), 0);
+    assert!(fixture.ledger().is_none());
+}
+
+#[tokio::test]
+async fn a_proven_rich_block_is_staged_under_its_post_batch() {
+    let fixture = Fixture::new(None, 1);
+    let rich = fixture.rich(&[], 1);
+    let txs = vec![BatchTx {
+        hash: HELD,
+        sender: Address::repeat_byte(0x50),
+        direction: Direction::Outbound,
+        nonce: 0,
+    }];
+    let rich = RichSyncBlock {
+        txs: txs.clone(),
+        ..rich
+    };
+    let hash = rich.built.header.hash();
+    fixture.reply(Ok(SyncDrain {
+        drained: 1,
+        block: Some(rich),
+    }));
+
+    let block = fixture.steady_slot().await.unwrap();
+    assert_eq!(
+        block.header.hash(),
+        hash,
+        "the composer's block is committed"
+    );
+    assert!(block.release.is_some());
+    let (batch_id, ledger) = fixture.ledger().unwrap();
+    assert_eq!(
+        fixture.outcomes(),
+        vec![CandidateOutcome::Staged { batch_id }]
+    );
+    assert_eq!(ledger, txs, "the ledger keeps the block's txs");
+}
+
+/// A rich block whose postBatch is not staged gives way to a minimal postBatch,
+/// and the composer hears whether its txs are charged: not for a batch that
+/// cannot be built or a prover that is unavailable.
+#[tokio::test(start_paused = true)]
+async fn an_unstaged_rich_block_tells_the_composer_whether_to_charge() {
+    type Expected = fn(BatchBudget) -> CandidateOutcome;
+    let rows: [(Option<RichAnswer>, u64, Expected); 4] = [
+        // The entry names another rollup, so the settlement batch is refused.
+        (None, 2, |_| CandidateOutcome::NotPosted),
+        (Some(unavailable), 1, |_| CandidateOutcome::ProverFailed {
+            charge_attempt: false,
+        }),
+        (Some(invalid), 1, |_| CandidateOutcome::ProverFailed {
+            charge_attempt: true,
+        }),
+        (Some(rejects_anchor), 1, |budget| {
+            CandidateOutcome::Rejected {
+                culprit: None,
+                budget,
+            }
+        }),
+    ];
+    for (answer, destination, expected) in rows {
+        let fixture = Fixture::new(answer, 1);
+        fixture.reply(Ok(SyncDrain {
+            drained: 1,
+            block: Some(fixture.rich(&[HELD], destination)),
+        }));
+
+        let block = fixture.steady_slot().await.unwrap();
+        let emission = fixture.batcher.inner.emission;
+        let budget = BatchBudget {
+            max_user_txs: emission.max_user_txs,
+            max_gas: emission.max_gas,
+            attesters: 1,
+            blob: Ok(None),
+        };
+        let expected = expected(budget);
+        assert_eq!(fixture.outcomes(), vec![expected.clone()]);
+        assert!(block.release.is_some(), "{expected:?}: a minimal postBatch");
+        assert!(fixture.ledger().unwrap().1.is_empty(), "{expected:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_rejection_naming_a_held_tx_prepares_the_recomposed_block() {
+    let fixture = Fixture::new(Some(rejects_first_of_two_inbound), 1);
+    let other = TxHash::repeat_byte(0x78);
+    fixture.reply(Ok(SyncDrain {
+        drained: 2,
+        block: Some(fixture.rich(&[HELD, other], 1)),
+    }));
+    let recomposed = fixture.rich(&[other], 1);
+    let recomposed_hash = recomposed.built.header.hash();
+    let survivors = recomposed.txs.clone();
+    *fixture.composer.recomposed.lock().unwrap() = Some(recomposed);
+
+    let block = fixture.steady_slot().await.unwrap();
+    let outcomes = fixture.outcomes();
+    assert_eq!(outcomes.len(), 2, "{outcomes:?}");
+    let CandidateOutcome::Rejected { culprit, budget } = &outcomes[0] else {
+        panic!("first outcome {:?}", outcomes[0]);
+    };
+    assert_eq!(*culprit, Some(HELD));
+    assert_eq!(budget.blob, Ok(None));
+    let (batch_id, ledger) = fixture.ledger().unwrap();
+    assert_eq!(outcomes[1], CandidateOutcome::Staged { batch_id });
+    assert_eq!(fixture.proofs(), 2, "the rejected and the recomposed block");
+    assert_eq!(block.header.hash(), recomposed_hash);
+    assert_eq!(ledger, survivors, "the ledger keeps only the surviving tx");
+}
+
+/// With nothing composed, the blob budget and the minimal post read the
+/// committed range once between them; a parent that has left the canonical
+/// chain is read afresh.
+#[tokio::test]
+async fn an_empty_slot_reads_its_committed_range_once() {
+    let fixture = Fixture::posting(
+        None,
+        1,
+        Some(crate::BlobPostingConfig {
+            chain_spec: Arc::new(ChainSpecBuilder::mainnet().cancun_activated().build()),
+            max_fee_per_blob_gas: 1_000_000_000,
+        }),
+    );
+    let committed = SealedHeader::seal_slow(Header {
+        number: 1,
+        parent_hash: fixture.parent.hash(),
+        ..fixture.parent.header().clone()
+    });
+    fixture.l2.add_block(
+        committed.hash(),
+        reth_ethereum_primitives::Block::new(committed.header().clone(), Default::default()),
+    );
+    fixture.reply(Ok(SyncDrain {
+        drained: 0,
+        block: None,
+    }));
+    let rollup = &fixture.batcher.inner.rollups[&1];
+    let reads = || rollup.committed_da.reads.load(Ordering::SeqCst);
+
+    let block = fixture
+        .batcher
+        .prepare_sync_slot(
+            1,
+            ParentContext {
+                header: committed.clone(),
+            },
+            SLOT_TIMESTAMP,
+            Some(L1_TARGET),
+            SyncSlotMode::Steady,
+        )
+        .await
+        .unwrap();
+    assert!(block.release.is_some(), "the minimal postBatch is staged");
+    assert_eq!(reads(), 1, "the budget and the post read the block once");
+
+    // Another block becomes canonical at the parent's height.
+    let other = SealedHeader::seal_slow(Header {
+        extra_data: Bytes::from_static(b"other"),
+        ..committed.header().clone()
+    });
+    let mut headers = fixture.l2.headers.lock();
+    headers.remove(&committed.hash());
+    headers.insert(other.hash(), other.header().clone());
+    drop(headers);
+    fixture
+        .batcher
+        .committed_da_blocks(rollup, &committed, 1)
+        .unwrap();
+    assert_eq!(
+        reads(),
+        2,
+        "a parent off the canonical chain is read afresh"
+    );
+}

@@ -14,7 +14,9 @@ use reth_primitives_traits::SignedTransaction;
 use tokio::time::{Instant, sleep_until, timeout};
 use tracing::{Level, event};
 
-use crate::{Direction, HeldTx};
+use crate::Direction;
+use crate::composer::nonces::SenderNonce;
+use crate::disposition::BatchTx;
 
 const INITIAL_PROVER_RETRY_BACKOFF_MS: u64 = 100;
 const MAX_PROVER_RETRY_BACKOFF_MS: u64 = 1_000;
@@ -23,10 +25,10 @@ const MAX_PROVER_RETRY_BACKOFF_MS: u64 = 1_000;
 /// produced it.
 pub(crate) fn actionable_held_tx<'a>(
     failure: ActionableProverFailure,
-    survivors: &'a [HeldTx],
+    survivors: &'a [BatchTx],
     outbound_entry_count: usize,
     inbound_compositions: &[(eez_protocol::Composition, B256)],
-) -> Option<&'a HeldTx> {
+) -> Option<&'a BatchTx> {
     let (direction, held_hash) = match failure {
         ActionableProverFailure::Outbound {
             transaction_hash, ..
@@ -51,13 +53,21 @@ pub(crate) fn actionable_held_tx<'a>(
         .find(|tx| tx.direction == direction && tx.hash == held_hash)
 }
 
-pub(crate) fn partition_retryable(
-    survivors: Vec<HeldTx>,
-    poison: &HeldTx,
-) -> (Vec<HeldTx>, Vec<HeldTx>) {
+pub(crate) fn partition_retryable<T: SenderNonce>(
+    survivors: Vec<T>,
+    poison: &impl SenderNonce,
+) -> (Vec<T>, Vec<T>) {
     survivors.into_iter().partition(|tx| {
-        tx.sender != poison.sender || tx.direction != poison.direction || tx.nonce < poison.nonce
+        tx.sender() != poison.sender()
+            || tx.direction() != poison.direction()
+            || tx.nonce() < poison.nonce()
     })
+}
+
+/// Whether a failed proof counts an attempt against its candidates. An
+/// unavailable backend has not rejected them.
+pub(crate) fn charges_attempt(error: &ProverError) -> bool {
+    error.retryable_kind() != Some(RetryableProverError::Unavailable)
 }
 
 /// Verify both references in an actionable failure against the exact request
@@ -259,6 +269,7 @@ mod tests {
     use eez_timing::TokioClock;
 
     use super::*;
+    use crate::HeldTx;
 
     fn held(sender: Address, direction: Direction, nonce: u64, hash_byte: u8) -> HeldTx {
         HeldTx {
@@ -293,7 +304,11 @@ mod tests {
         let outbound = held(sender, Direction::Outbound, 1, 1);
         let inbound = held(sender, Direction::Inbound, 1, 2);
         let second_inbound = held(Address::repeat_byte(0xd), Direction::Inbound, 0, 3);
-        let survivors = vec![outbound.clone(), inbound.clone(), second_inbound.clone()];
+        let survivors = vec![
+            BatchTx::from(&outbound),
+            BatchTx::from(&inbound),
+            BatchTx::from(&second_inbound),
+        ];
         let inbound_compositions = vec![
             (composition(2), inbound.hash),
             (composition(1), second_inbound.hash),

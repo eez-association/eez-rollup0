@@ -2579,6 +2579,16 @@ impl<'a> Chain<'a> {
         rollup_commitment(self.rpc_url, self.eez_address, self.rollup_id).await
     }
 
+    /// L1's finalized block and the [`Self::commitment`] its state stores.
+    pub async fn finalized_commitment(&self) -> Result<(u64, B256)> {
+        let (block, _) = block_number_and_hash_at(self.rpc_url, BlockNumberOrTag::Finalized)
+            .await?
+            .context("L1 has no finalized block")?;
+        let root =
+            rollup_root_at(self.rpc_url, self.eez_address, self.rollup_id, Some(block)).await?;
+        Ok((block, root))
+    }
+
     /// Pin related reads to one L1 block so a batch landing between RPC calls
     /// cannot manufacture a lockstep failure.
     pub async fn snapshot(&self) -> Result<ChainSnapshot> {
@@ -2634,6 +2644,22 @@ impl<'a> Chain<'a> {
             self.deploy_block,
         )
         .await
+    }
+
+    /// The last L1 tx whose `L2ExecutionPerformed` stored `root`.
+    pub async fn settling_tx(&self, root: B256) -> Result<Option<B256>> {
+        let events = all_l2_execution_events(
+            self.rpc_url,
+            self.eez_address,
+            self.rollup_id,
+            self.deploy_block,
+        )
+        .await?;
+        Ok(events
+            .into_iter()
+            .rev()
+            .find(|event| event.root == root)
+            .map(|event| event.transaction_hash))
     }
 
     pub async fn block_number(&self) -> Result<u64> {

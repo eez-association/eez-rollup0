@@ -1,4 +1,4 @@
-//! The L1-anchored spawner and the Sync-slot composer hook.
+//! The L1-anchored spawner and the Sync-slot batcher hook.
 //!
 //! [`SlotEvent`] (in `eez-timing`) is the trigger event sent into the
 //! Sequencer's `mpsc::Receiver<SlotEvent>`. Two variants:
@@ -34,7 +34,7 @@ use tracing::{Level, event};
 
 use eez_timing::{RollupTiming, SharedClock, SlotEvent, SlotScheduler};
 
-/// Pre-built Sync block produced by a [`SyncSlotComposer`] — ready to
+/// Pre-built Sync block produced by a [`SyncSlotBatcher`] — ready to
 /// commit via [`BlockCommitterHandle::commit_derived`].
 ///
 /// [`BlockCommitterHandle::commit_derived`]: crate::block_committer::BlockCommitterHandle::commit_derived
@@ -75,7 +75,7 @@ impl BundleRelease {
     }
 }
 
-/// Parent context the Sequencer supplies to a [`SyncSlotComposer`].
+/// Parent context the Sequencer supplies to a [`SyncSlotBatcher`].
 ///
 /// The full `SealedHeader<Header>` from the Sequencer's synchronous
 /// `last_header` mirror — already reflects the just-committed parent,
@@ -105,24 +105,29 @@ pub enum SyncSlotMode {
     Empty,
 }
 
-/// Per-Sync-slot block producer for cross-chain content.
+/// Gives the Sequencer the block to commit for each Sync slot.
 ///
-/// Called by the Sequencer before each Sync block. The production impl
-/// (`eez-composer::Composer`) drains its `HeldPool`, resolves each held
-/// tx into system txs, builds the Sync block in-process, and returns it.
-/// `None` = no content → the Sequencer does a pool-driven Sync commit.
-/// `mode` gates the drain (see [`SyncSlotMode`]). Lives here, not in
-/// `eez-composer`, to avoid a dependency cycle.
+/// [`prepare_sync_slot`](Self::prepare_sync_slot) returns the block with its
+/// postBatch already staged behind it: the block's [`BundleRelease`] sends the
+/// postBatch once the block commits. A block without a release has no
+/// postBatch. `None` is no block, and the Sequencer builds a plain Sync block
+/// itself.
+///
+/// The production impl is `eez_composer::Batcher`. It decides what the slot
+/// emits, asks its composer for a rich Sync block or builds an empty one
+/// itself, and proves and stages the postBatch. `mode` gates the drain (see
+/// [`SyncSlotMode`]). The trait lives here, not in `eez-composer`, to avoid a
+/// dependency cycle.
 #[async_trait]
-pub trait SyncSlotComposer: Send + Sync + 'static {
-    /// Compose a Sync slot. `target_l1_block`: `Some(n)` supplies the exact L1
+pub trait SyncSlotBatcher: Send + Sync + 'static {
+    /// Prepare a Sync slot. `target_l1_block`: `Some(n)` supplies the exact L1
     /// target for cap-triggered historical chunks; steady mode also uses it
     /// for the regular postBatch and pins its timestamp. `None` leaves that
     /// historical emission aimed at the next available block. `mode` gates the
     /// drain: `Catchup` blocks are empty (cross-chain waits for the next
     /// `Steady` slot), and their regular minimal postBatch remains
     /// next-available.
-    async fn compose_sync_slot(
+    async fn prepare_sync_slot(
         &self,
         rollup_id: u64,
         parent: ParentContext,
@@ -138,8 +143,8 @@ pub trait SyncSlotComposer: Send + Sync + 'static {
     }
 }
 
-/// Cheap clone-able handle for a [`SyncSlotComposer`].
-pub type SyncSlotComposerHandle = Arc<dyn SyncSlotComposer>;
+/// Cheap clone-able handle for a [`SyncSlotBatcher`].
+pub type SyncSlotBatcherHandle = Arc<dyn SyncSlotBatcher>;
 
 /// Spawn the L1-anchored scheduler. Returns the receiver side of the
 /// channel.

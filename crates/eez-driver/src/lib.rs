@@ -12,9 +12,10 @@
 //!
 //! ## Surface (Stage 4)
 //!
-//! - [`slot`] — [`spawn_l1_anchored`] and the Sync-slot composer hook.
-//! - [`Sequencer`] consumes [`SlotEvent`]s, builds payload attributes,
-//!   drives reth's engine, tracks head.
+//! - [`slot`] — [`spawn_l1_anchored`] and the Sync-slot batcher hook.
+//! - [`Sequencer`] consumes [`SlotEvent`]s, asks a [`BlockBuilder`] for each
+//!   Live, Future and plain Sync block, and commits it through the
+//!   [`BlockCommitterHandle`].
 //! - [`RollupTiming`], [`SlotComposition`], [`SlotKind`], [`SlotEvent`] and
 //!   the injected [`Clock`] live in `eez-timing` and are re-exported here.
 //!
@@ -29,6 +30,7 @@
 pub const BUILDER_EXTRA_DATA: &[u8] = &[];
 pub const BUILDER_GAS_LIMIT: u64 = 30_000_000;
 
+pub mod block_builder;
 pub mod block_committer;
 pub mod error;
 pub mod sequencer;
@@ -39,7 +41,9 @@ mod test_engine;
 pub mod witness;
 
 #[doc(inline)]
-pub use block_committer::{BlockCommitterHandle, CommitOutcome, DeriveOutcome, ForkchoiceOutcome};
+pub use block_builder::{BlockBuilder, EthAttributesBuilder, LocalBlockBuilder};
+#[doc(inline)]
+pub use block_committer::{BlockCommitterHandle, BuiltBlock, DeriveOutcome, ForkchoiceOutcome};
 #[doc(inline)]
 pub use eez_timing::{
     Clock, MAX_BLOCKS_PER_BATCH, MAX_BLOCKS_PER_CATCHUP, RollupTiming, SharedClock,
@@ -48,9 +52,9 @@ pub use eez_timing::{
 #[doc(inline)]
 pub use error::{DriverError, DriverResult};
 #[doc(inline)]
-pub use sequencer::{DEFAULT_MAX_SPECULATIVE_DEPTH, EthAttributesBuilder, Sequencer};
+pub use sequencer::{DEFAULT_MAX_SPECULATIVE_DEPTH, Sequencer};
 #[doc(inline)]
 pub use slot::{
-    BundleRelease, ParentContext, SyncSlotBlock, SyncSlotComposer, SyncSlotComposerHandle,
+    BundleRelease, ParentContext, SyncSlotBatcher, SyncSlotBatcherHandle, SyncSlotBlock,
     SyncSlotMode, spawn_l1_anchored,
 };
