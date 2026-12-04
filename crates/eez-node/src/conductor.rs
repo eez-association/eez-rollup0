@@ -263,6 +263,17 @@ pub(crate) async fn run<P>(
                     commit_local_head(&conductor, session, &committer, &provider, &l1_head).await?;
                 }
                 conductor.write(session, Change::Prune { finalized: l1_head.finalized_l2() }).await?;
+                // Commit what restore produced (merged local refusals, reconciled
+                // settlements), so the first failed slot compares against it
+                // instead of pausing for a mismatch it did not cause. After Prune,
+                // which frees state, since a checkpoint must fit the state cap.
+                // Best effort: at the cap it can be refused, and promotion must
+                // still reach resume_deliveries, whose settlements let Prune free space.
+                if conductor.checkpoint_data().ok() != Some(conductor.state().checkpoint)
+                    && let Err(error) = conductor.save_checkpoint(session).await
+                {
+                    tracing::warn!(%error, "could not commit the restored checkpoint after activation");
+                }
                 composer.resume_deliveries(&conductor).map_err(eyre::Report::msg)?;
                 tracing::info!(?session, hash = %committer.last_header().hash(), "conductor sequencer ready");
             }
