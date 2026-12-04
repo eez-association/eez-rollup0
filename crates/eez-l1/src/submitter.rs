@@ -951,52 +951,22 @@ fn settlement_of_our_post(
 #[cfg(test)]
 mod tests {
     use super::{
-        PinnedVerdict, PostReply, RelayReply, SendOutcome, included_outcome, pinned_verdict,
-        post_bundle, reverting_whitelist, settlement_of_our_post,
+        BundleTarget, PinnedVerdict, PostReply, RelayReply, SendOutcome, Submitter,
+        included_outcome, pinned_verdict, post_bundle, reverting_whitelist, settlement_of_our_post,
     };
     use crate::error::L1Error;
     use crate::scan::{Post, PostId, Settlement};
-    use alloy_primitives::{Address, B256, TxHash};
+    use alloy_primitives::{Address, B256, Bytes, TxHash};
+    use jsonrpsee::{RpcModule, server::ServerHandle, types::ErrorObjectOwned};
+    use serde_json::{Value, json};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
 
-    /// A post that misses its target can still land later through the mempool:
-    /// a receipt that appears after the exclusion check is not a drop.
-    #[tokio::test]
-    async fn a_post_landing_after_the_target_is_not_reported_dropped() {
-        use super::Submitter;
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
-        let hash = B256::repeat_byte(0x5a);
-        let mut rpc = jsonrpsee::RpcModule::new(());
-        rpc.register_method("eth_blockNumber", |_, _, _| "0x2")
-            .unwrap();
-        // The target block, readable and without the post.
-        let mut block = serde_json::to_value(alloy_rpc_types_eth::Block::<
-            alloy_rpc_types_eth::Transaction,
-        >::default())
-        .unwrap();
-        block["number"] = serde_json::json!("0x1");
-        block["transactions"] = serde_json::json!([]);
-        rpc.register_method("eth_getBlockByNumber", move |_, _, _| block.clone())
-            .unwrap();
-        let reads = Arc::new(AtomicUsize::new(0));
-        let count = reads.clone();
-        rpc.register_method("eth_getTransactionReceipt", move |_, _, _| {
-            // Absent on the first read, landed in block 2 by the second.
-            if count.fetch_add(1, Ordering::Relaxed) == 0 {
-                return serde_json::Value::Null;
-            }
-            serde_json::json!({
-                "transactionHash": hash, "transactionIndex": "0x0", "blockHash": B256::repeat_byte(2),
-                "blockNumber": "0x2", "from": Address::ZERO, "to": Address::ZERO,
-                "cumulativeGasUsed": "0x5208", "gasUsed": "0x5208", "effectiveGasPrice": "0x1",
-                "status": "0x1", "type": "0x0", "logs": [], "logsBloom": format!("0x{}", "00".repeat(256))
-            })
-        })
-        .unwrap();
-        rpc.register_method("eth_getLogs", |_, _, _| serde_json::json!([]))
-            .unwrap();
+    /// Serves `rpc` as every L1 endpoint of a fresh submitter.
+    async fn mock_l1(rpc: RpcModule<()>) -> (Submitter, ServerHandle) {
         let server = jsonrpsee::server::ServerBuilder::default()
             .build("127.0.0.1:0")
             .await
@@ -1004,7 +974,6 @@ mod tests {
         let url: url::Url = format!("http://{}", server.local_addr().unwrap())
             .parse()
             .unwrap();
-        let server = server.start(rpc);
         let submitter = Submitter::new(crate::SubmitterConfig {
             reader: crate::L1ReaderConfig {
                 rpc_url: url.clone(),
@@ -1018,8 +987,77 @@ mod tests {
             target_rpc_url: None,
             poster: alloy_signer_local::PrivateKeySigner::random(),
         });
+        (submitter, server.start(rpc))
+    }
+
+    async fn stop(server: ServerHandle) {
+        server.stop().unwrap();
+        server.stopped().await;
+    }
+
+    /// A successful receipt for `hash` in block `block_hex`.
+    fn receipt_json(hash: B256, block_hex: &str) -> Value {
+        json!({
+            "transactionHash": hash, "transactionIndex": "0x0", "blockHash": B256::repeat_byte(1),
+            "blockNumber": block_hex, "from": Address::ZERO, "to": Address::ZERO,
+            "cumulativeGasUsed": "0x5208", "gasUsed": "0x5208", "effectiveGasPrice": "0x1",
+            "status": "0x1", "type": "0x0", "logs": [], "logsBloom": format!("0x{}", "00".repeat(256))
+        })
+    }
+
+    /// A default block at `number_hex` carrying the transaction hashes `txs`.
+    fn block_json(number_hex: &str, txs: Value) -> Value {
+        let mut block = serde_json::to_value(alloy_rpc_types_eth::Block::<
+            alloy_rpc_types_eth::Transaction,
+        >::default())
+        .unwrap();
+        block["number"] = json!(number_hex);
+        block["transactions"] = txs;
+        block
+    }
+
+    /// A signed legacy post and its hash.
+    fn legacy_post() -> (Bytes, TxHash) {
+        use alloy_consensus::{SignableTransaction, TxEnvelope, TxLegacy};
+        use alloy_eips::eip2718::Encodable2718;
+        let tx = TxEnvelope::Legacy(
+            TxLegacy::default().into_signed(alloy_primitives::Signature::test_signature()),
+        );
+        let raw = Bytes::from(tx.encoded_2718());
+        let hash = eez_blob::post_batch_tx_hash(&raw).unwrap();
+        (raw, hash)
+    }
+
+    fn rpc_error(code: i32, message: &'static str) -> ErrorObjectOwned {
+        ErrorObjectOwned::owned(code, message, None::<()>)
+    }
+
+    /// A post that misses its target can still land later through the mempool:
+    /// a receipt that appears after the exclusion check is not a drop.
+    #[tokio::test]
+    async fn a_post_landing_after_the_target_is_not_reported_dropped() {
+        let hash = B256::repeat_byte(0x5a);
+        let mut rpc = RpcModule::new(());
+        rpc.register_method("eth_blockNumber", |_, _, _| "0x2")
+            .unwrap();
+        // The target block, readable and without the post.
+        let block = block_json("0x1", json!([]));
+        rpc.register_method("eth_getBlockByNumber", move |_, _, _| block.clone())
+            .unwrap();
+        let reads = AtomicUsize::new(0);
+        rpc.register_method("eth_getTransactionReceipt", move |_, _, _| {
+            // Absent on the first read, landed in block 2 by the second.
+            match reads.fetch_add(1, Ordering::Relaxed) {
+                0 => Value::Null,
+                _ => receipt_json(hash, "0x2"),
+            }
+        })
+        .unwrap();
+        rpc.register_method("eth_getLogs", |_, _, _| json!([]))
+            .unwrap();
+        let (submitter, server) = mock_l1(rpc).await;
         let outcome = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            Duration::from_secs(5),
             submitter.inner.observe(hash, 1, None),
         )
         .await
@@ -1028,20 +1066,11 @@ mod tests {
             matches!(outcome, SendOutcome::Included { l1_block: 2, .. }),
             "{outcome:?}"
         );
-        server.stop().unwrap();
-        server.stopped().await;
+        stop(server).await;
     }
 
     #[tokio::test]
     async fn committed_bundle_errors_wait_for_the_original_submission_to_land() {
-        use super::{BundleTarget, SendOutcome, Submitter};
-        use alloy_consensus::{SignableTransaction, TxEnvelope, TxLegacy};
-        use alloy_eips::eip2718::Encodable2718;
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
-        };
-
         for (fail_tip_read, lagging_receipt, slow_tip) in [
             (false, false, false),
             (true, false, false),
@@ -1051,12 +1080,8 @@ mod tests {
             let landed = Arc::new(AtomicBool::new(false));
             let reads = Arc::new(AtomicUsize::new(0));
             let sends = Arc::new(AtomicUsize::new(0));
-            let tx = TxEnvelope::Legacy(
-                TxLegacy::default().into_signed(alloy_primitives::Signature::test_signature()),
-            );
-            let raw = alloy_primitives::Bytes::from(tx.encoded_2718());
-            let hash = eez_blob::post_batch_tx_hash(&raw).unwrap();
-            let mut rpc = jsonrpsee::RpcModule::new(());
+            let (raw, hash) = legacy_post();
+            let mut rpc = RpcModule::new(());
             let tip_reads = Arc::new(AtomicUsize::new(0));
             let tip_release = Arc::new(tokio::sync::Notify::new());
             let release = tip_release.clone();
@@ -1068,11 +1093,7 @@ mod tests {
                         release.notified().await;
                     }
                     if fail_tip_read && first {
-                        Err(jsonrpsee::types::ErrorObjectOwned::owned(
-                            -32000,
-                            "temporary RPC failure",
-                            None::<()>,
-                        ))
+                        Err(rpc_error(-32000, "temporary RPC failure"))
                     } else {
                         Ok(if lagging_receipt && !first {
                             "0x2"
@@ -1083,70 +1104,39 @@ mod tests {
                 }
             })
             .unwrap();
-            let mut block = serde_json::to_value(alloy_rpc_types_eth::Block::<
-                alloy_rpc_types_eth::Transaction,
-            >::default())
-            .unwrap();
-            block["number"] = serde_json::json!("0x1");
-            block["transactions"] = serde_json::json!([hash]);
+            let block = block_json("0x1", json!([hash]));
             rpc.register_method("eth_getBlockByNumber", move |_, _, _| block.clone())
                 .unwrap();
             let count = sends.clone();
             rpc.register_method("eth_sendBundle", move |_, _, _| {
                 count.fetch_add(1, Ordering::Relaxed);
-                Err::<(), _>(jsonrpsee::types::ErrorObjectOwned::owned(
-                    -32000,
-                    "duplicate bundle",
-                    None::<()>,
-                ))
+                Err::<(), _>(rpc_error(-32000, "duplicate bundle"))
             })
             .unwrap();
-            let visible = landed.clone();
-            let count = reads.clone();
+            let (visible, count) = (landed.clone(), reads.clone());
             rpc.register_method("eth_getTransactionReceipt", move |_, _, _| {
                 count.fetch_add(1, Ordering::Relaxed);
-                if !visible.load(Ordering::Relaxed) { return serde_json::Value::Null; }
-                serde_json::json!({
-                    "transactionHash": hash, "transactionIndex": "0x0", "blockHash": B256::repeat_byte(1),
-                    "blockNumber": "0x1", "from": Address::ZERO, "to": Address::ZERO,
-                    "cumulativeGasUsed": "0x5208", "gasUsed": "0x5208", "effectiveGasPrice": "0x1",
-                    "status": "0x1", "type": "0x0", "logs": [], "logsBloom": format!("0x{}", "00".repeat(256))
-                })
-            }).unwrap();
-            rpc.register_method("eth_getLogs", |_, _, _| serde_json::json!([]))
+                if visible.load(Ordering::Relaxed) {
+                    receipt_json(hash, "0x1")
+                } else {
+                    Value::Null
+                }
+            })
+            .unwrap();
+            rpc.register_method("eth_getLogs", |_, _, _| json!([]))
                 .unwrap();
-            let server = jsonrpsee::server::ServerBuilder::default()
-                .build("127.0.0.1:0")
-                .await
-                .unwrap();
-            let url: url::Url = format!("http://{}", server.local_addr().unwrap())
-                .parse()
-                .unwrap();
-            let server = server.start(rpc);
-            let submitter = Submitter::new(crate::SubmitterConfig {
-                reader: crate::L1ReaderConfig {
-                    rpc_url: url.clone(),
-                    trace_rpc_url: url.clone(),
-                    eez: Address::ZERO,
-                    rollup_id: 1,
-                    deploy_block: 0,
-                    beacon_url: None,
-                },
-                builder_rpc_url: url,
-                target_rpc_url: None,
-                poster: alloy_signer_local::PrivateKeySigner::random(),
-            });
+            let (submitter, server) = mock_l1(rpc).await;
             let task = tokio::spawn(async move {
                 submitter
                     .send_committed_bundle(
                         &[raw],
                         BundleTarget::ExactBlock { block: 1 },
-                        std::time::Duration::from_millis(100),
+                        Duration::from_millis(100),
                         || {},
                     )
                     .await
             });
-            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::time::timeout(Duration::from_secs(2), async {
                 while reads.load(Ordering::Relaxed) == 0 {
                     tokio::task::yield_now().await;
                 }
@@ -1164,7 +1154,7 @@ mod tests {
             );
             tip_release.notify_one();
             landed.store(true, Ordering::Relaxed);
-            let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), task)
+            let outcome = tokio::time::timeout(Duration::from_secs(3), task)
                 .await
                 .unwrap()
                 .unwrap()
@@ -1173,24 +1163,16 @@ mod tests {
                 matches!(outcome.outcome, SendOutcome::Included { tx_hash, l1_block: 1, .. } if tx_hash == hash)
             );
             assert_eq!(sends.load(Ordering::Relaxed), 1);
-            server.stop().unwrap();
-            server.stopped().await;
+            stop(server).await;
         }
     }
 
     #[tokio::test]
     async fn committed_bundles_never_fall_back_or_resubmit_expired_targets() {
-        use super::{BundleTarget, SendOutcome, Submitter};
-        use alloy_consensus::{SignableTransaction, TxEnvelope, TxLegacy};
-        use alloy_eips::eip2718::Encodable2718;
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
         for expired in [false, true] {
             let bundle_count = Arc::new(AtomicUsize::new(0));
             let mempool_count = Arc::new(AtomicUsize::new(0));
-            let mut rpc = jsonrpsee::RpcModule::new(());
+            let mut rpc = RpcModule::new(());
             rpc.register_method(
                 "eth_blockNumber",
                 move |_, _, _| if expired { "0x2" } else { "0x0" },
@@ -1199,61 +1181,29 @@ mod tests {
             let count = bundle_count.clone();
             rpc.register_method("eth_sendBundle", move |_, _, _| {
                 count.fetch_add(1, Ordering::Relaxed);
-                Err::<serde_json::Value, _>(jsonrpsee::types::ErrorObjectOwned::owned(
-                    -32601,
-                    "unsupported",
-                    None::<()>,
-                ))
+                Err::<Value, _>(rpc_error(-32601, "unsupported"))
             })
             .unwrap();
             let count = mempool_count.clone();
             rpc.register_method("eth_sendRawTransaction", move |_, _, _| {
                 count.fetch_add(1, Ordering::Relaxed);
-                serde_json::json!(B256::ZERO)
+                json!(B256::ZERO)
             })
             .unwrap();
-            rpc.register_method("eth_getTransactionReceipt", |_, _, _| {
-                serde_json::Value::Null
-            })
-            .unwrap();
-            rpc.register_method("eth_getBlockByNumber", |_, _, _| {
-                let mut block: alloy_rpc_types_eth::Block = Default::default();
-                block.header.inner.number = 1;
-                block.header.inner.timestamp = 2;
-                serde_json::to_value(block).unwrap()
-            })
-            .unwrap();
-            let server = jsonrpsee::server::ServerBuilder::default()
-                .build("127.0.0.1:0")
-                .await
+            rpc.register_method("eth_getTransactionReceipt", |_, _, _| Value::Null)
                 .unwrap();
-            let url: url::Url = format!("http://{}", server.local_addr().unwrap())
-                .parse()
+            let mut block = block_json("0x1", json!([]));
+            block["timestamp"] = json!("0x2");
+            rpc.register_method("eth_getBlockByNumber", move |_, _, _| block.clone())
                 .unwrap();
-            let server = server.start(rpc);
-            let submitter = Submitter::new(crate::SubmitterConfig {
-                reader: crate::L1ReaderConfig {
-                    rpc_url: url.clone(),
-                    trace_rpc_url: url.clone(),
-                    eez: Address::ZERO,
-                    rollup_id: 1,
-                    deploy_block: 0,
-                    beacon_url: None,
-                },
-                builder_rpc_url: url,
-                target_rpc_url: None,
-                poster: alloy_signer_local::PrivateKeySigner::random(),
-            });
-            let tx = TxEnvelope::Legacy(
-                TxLegacy::default().into_signed(alloy_primitives::Signature::test_signature()),
-            );
-            let raw = alloy_primitives::Bytes::from(tx.encoded_2718());
+            let (submitter, server) = mock_l1(rpc).await;
+            let (raw, _) = legacy_post();
             assert!(matches!(
                 submitter
                     .send_committed_bundle(
                         std::slice::from_ref(&raw),
                         BundleTarget::NextBlock,
-                        std::time::Duration::from_millis(100),
+                        Duration::from_millis(100),
                         || {}
                     )
                     .await,
@@ -1266,7 +1216,7 @@ mod tests {
                         block: 1,
                         timestamp: 1,
                     },
-                    std::time::Duration::from_millis(100),
+                    Duration::from_millis(100),
                     || {},
                 )
                 .await;
@@ -1279,8 +1229,7 @@ mod tests {
             ));
             assert_eq!(bundle_count.load(Ordering::Relaxed), usize::from(!expired));
             assert_eq!(mempool_count.load(Ordering::Relaxed), 0);
-            server.stop().unwrap();
-            server.stopped().await;
+            stop(server).await;
         }
     }
 
