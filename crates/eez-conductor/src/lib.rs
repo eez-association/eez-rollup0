@@ -52,14 +52,16 @@ pub struct Config {
     #[serde(default = "default_election_max")]
     pub election_max_ms: u64,
 }
+// Sized for members on different continents (100-300 ms RTT), as op-conductor
+// does: a LAN-sized timeout would let jitter depose a healthy leader.
 fn default_heartbeat() -> u64 {
-    100
+    300
 }
 fn default_election_min() -> u64 {
-    500
+    1500
 }
 fn default_election_max() -> u64 {
-    1000
+    3000
 }
 fn default_rpc_timeout() -> u64 {
     2000

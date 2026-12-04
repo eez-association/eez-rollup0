@@ -30,14 +30,19 @@ Example for member 1:
   "storage": "/var/lib/eez/conductor/member-1.redb",
   "token": "replace-with-a-random-shared-secret-of-at-least-32-bytes",
   "bootstrap": true,
-  "heartbeat_ms": 100,
-  "election_min_ms": 500,
-  "election_max_ms": 1000,
+  "heartbeat_ms": 300,
+  "election_min_ms": 1500,
+  "election_max_ms": 3000,
   "rpc_timeout_ms": 2000,
   "health_timeout_ms": 10000
 }
 ```
 
+The heartbeat and election timeouts are sized for members on different continents.
+`heartbeat_ms` must exceed the RTT from any leader to its nearest quorum (with five
+members, its second-nearest peer): OpenRaft bounds each heartbeat ack by it, and the
+quorum reads that gate signing and readiness need those acks. Keep the election
+timeout at 5-10x the heartbeat.
 `rpc_timeout_ms` also bounds each replicated entry and snapshot transfer; at the 2 s
 default a near-cap entry (~15 MiB) fails outright below roughly 60 Mbps, so leave headroom.
 
