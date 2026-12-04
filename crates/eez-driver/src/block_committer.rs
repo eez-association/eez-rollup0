@@ -1035,43 +1035,23 @@ mod tests {
     use reth_ethereum_engine_primitives::EthEngineTypes;
     use reth_ethereum_primitives::BlockBody;
     use reth_primitives_traits::SealedBlock;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
 
     use crate::test_engine::{self, EngineCall, MockEngine, MockStatus};
 
     #[tokio::test]
     async fn production_is_fenced_but_derived_witness_replay_is_allowed() {
         let dir = tempfile::tempdir().unwrap();
-        let config = serde_json::json!({
-            "id": 1, "cluster": "gate-test", "listen": "127.0.0.1:0",
-            "peers": {"1": "http://127.0.0.1:1", "2": "http://127.0.0.1:2", "3": "http://127.0.0.1:3"},
-            "storage": dir.path().join("raft.db"), "token": "trusted-test-cluster-secret-token"
-        });
-        let conductor = Conductor::start(serde_json::from_value(config).unwrap())
-            .await
-            .unwrap();
-        let (engine_tx, mut engine_rx) = mpsc::unbounded_channel();
-        let (witness_tx, mut witness_rx) = mpsc::unbounded_channel();
-        let handle = BlockCommitterHandle::<EthEngineTypes>::spawn(
-            sealed(0),
-            sealed(0),
-            B256::ZERO,
-            ConsensusEngineHandle::new(engine_tx),
-            PayloadBuilderHandle::new(mpsc::unbounded_channel().0),
-            Some(witness_tx),
-        );
+        let conductor = eez_conductor::testing::standby("gate-test", dir.path()).await;
+        let genesis = test_engine::genesis();
+        let (engine, handle, mut witness) = fed_committer(&genesis);
         handle
-            .install_journal(Arc::new(RejectJournal(conductor.clone())))
+            .install_journal(TestJournal::new(conductor.clone(), engine.clone(), true))
             .unwrap();
-        let block = reth_ethereum_primitives::Block {
-            header: Header {
-                number: 1,
-                ..Default::default()
-            },
-            body: BlockBody::default(),
-        };
-        let header = SealedHeader::seal_slow(block.header.clone());
-        let payload =
-            alloy_rpc_types_engine::ExecutionData::from_block_unchecked(header.hash(), &block);
+        let (header, payload) = child(&genesis);
         assert!(matches!(
             handle
                 .commit_produced(payload.clone(), header.clone())
@@ -1079,8 +1059,7 @@ mod tests {
             Err(DriverError::Coordination(_))
         ));
         // Work already queued before demotion must also fail at the actor's
-        // commit-before-engine boundary. The engine channel is real; its RPC
-        // responses are deliberately absent so an accidental send cannot pass.
+        // commit-before-engine boundary, before the engine sees any call.
         let (response, reply) = oneshot::channel();
         handle
             .sender
@@ -1098,28 +1077,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(result, Err(DriverError::Coordination(_))));
-        assert!(matches!(
-            engine_rx.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-        assert_eq!(handle.last_header().number, 0);
-        tokio::spawn(async move {
-            while let Some(msg) = engine_rx.recv().await {
-                let valid =
-                    alloy_rpc_types_engine::PayloadStatus::from_status(PayloadStatusEnum::Valid);
-                match msg {
-                    BeaconEngineMessage::NewPayload { tx, .. } => {
-                        let _ = tx.send(Ok(valid));
-                    }
-                    BeaconEngineMessage::ForkchoiceUpdated { tx, .. } => {
-                        let _ = tx.send(Ok(reth_engine_primitives::OnForkChoiceUpdated::valid(
-                            valid,
-                        )));
-                    }
-                    _ => {}
-                }
-            }
-        });
+        assert_eq!(engine.calls(), vec![]);
+        assert_eq!(handle.last_header().hash(), genesis.hash());
         // Model composition holding mutable pool/ledger state. A Deriver
         // replacement must neither wait for this lock nor snapshot that state.
         let _operation = conductor.operations.lock().await;
@@ -1130,7 +1089,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(witness_rx.recv().await, Some(header.hash()));
+        assert_eq!(fed(&mut witness), vec![header.hash()]);
         assert_eq!(handle.last_header().hash(), header.hash());
         assert_eq!(
             conductor.state().revision,
@@ -1142,148 +1101,24 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_or_unvalidated_payloads_never_enter_the_journal() {
-        use eez_conductor::state::{Branch, Change, Head};
-        use std::sync::{
-            Mutex,
-            atomic::{AtomicBool, Ordering},
+        let cluster = eez_conductor::testing::leader_cluster("validation-order").await;
+        let genesis = test_engine::genesis();
+        let (engine, handle) = MockEngine::committer(&genesis);
+        let journal = TestJournal::new(cluster.leader.clone(), engine.clone(), false);
+        handle.install_journal(journal.clone()).unwrap();
+        let (header, payload) = child(&genesis);
+        let published = |engine: &MockEngine| {
+            engine
+                .calls()
+                .iter()
+                .any(|c| matches!(c, EngineCall::Fcu { .. }))
         };
-        type Events = Arc<Mutex<Vec<&'static str>>>;
-        struct CheckedJournal {
-            conductor: Conductor,
-            events: Events,
-            reject: Arc<AtomicBool>,
-        }
-        #[async_trait::async_trait]
-        impl PayloadJournal<EthEngineTypes> for CheckedJournal {
-            fn conductor(&self) -> &Conductor {
-                &self.conductor
-            }
-            async fn commit(
-                &self,
-                session: Session,
-                payload: &alloy_rpc_types_engine::ExecutionData,
-                header: &SealedHeader,
-            ) -> DriverResult<()> {
-                self.events.lock().unwrap().push("journal");
-                if self.reject.load(Ordering::Relaxed) {
-                    return Err(DriverError::Coordination("injected write failure".into()));
-                }
-                self.conductor
-                    .write(
-                        session,
-                        Change::Head {
-                            expected: self.conductor.state().head.map(|h| h.hash),
-                            branch: Branch {
-                                settled: (header.number - 1, header.parent_hash.to_string()),
-                                blocks: vec![Head {
-                                    hash: header.hash().to_string(),
-                                    parent: header.parent_hash.to_string(),
-                                    number: header.number,
-                                    anchor: None,
-                                    payload: serde_json::to_vec(payload).unwrap(),
-                                    header: serde_json::to_vec(header.header()).unwrap(),
-                                }],
-                            },
-                            checkpoint: vec![],
-                        },
-                    )
-                    .await
-                    .map_err(|e| DriverError::Coordination(e.to_string()))
-            }
-            async fn checkpoint(&self, _: Session) -> DriverResult<()> {
-                unreachable!()
-            }
-            async fn delivery(
-                &self,
-                _: Session,
-                _: String,
-                _: Vec<u8>,
-                _: Option<(&alloy_rpc_types_engine::ExecutionData, &SealedHeader)>,
-            ) -> DriverResult<()> {
-                unreachable!()
-            }
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let sockets: Vec<_> = (0..3)
-            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
-            .collect();
-        let addresses: Vec<_> = sockets.iter().map(|s| s.local_addr().unwrap()).collect();
-        let peers: std::collections::BTreeMap<_, _> = addresses
-            .iter()
-            .enumerate()
-            .map(|(i, a)| ((i + 1) as u64, format!("http://{a}")))
-            .collect();
-        drop(sockets);
-        let mut members = Vec::new();
-        for (i, address) in addresses.iter().enumerate() {
-            members.push(Conductor::start(serde_json::from_value(serde_json::json!({
-                "id": i + 1, "cluster": "validation-order", "listen": address, "peers": peers,
-                "storage": dir.path().join(format!("{i}.db")), "token": "trusted-test-cluster-secret-token", "bootstrap": i == 0
-            })).unwrap()).await.unwrap());
-        }
-        let conductor = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                for c in &members {
-                    if let Some(session) = c.candidate()
-                        && c.activate(session, 1, c.state().revision).await.is_ok()
-                    {
-                        return c.clone();
-                    }
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
-        let events: Events = Arc::default();
-        let status = Arc::new(Mutex::new(PayloadStatusEnum::Valid));
-        let reject = Arc::new(AtomicBool::new(false));
-        let (engine_tx, mut engine_rx) = mpsc::unbounded_channel();
-        let rec = events.clone();
-        let response_status = status.clone();
-        tokio::spawn(async move {
-            while let Some(msg) = engine_rx.recv().await {
-                match msg {
-                    BeaconEngineMessage::NewPayload { tx, .. } => {
-                        rec.lock().unwrap().push("validate");
-                        let _ = tx.send(Ok(alloy_rpc_types_engine::PayloadStatus::from_status(
-                            response_status.lock().unwrap().clone(),
-                        )));
-                    }
-                    BeaconEngineMessage::ForkchoiceUpdated { tx, .. } => {
-                        rec.lock().unwrap().push("publish");
-                        let _ = tx.send(Ok(reth_engine_primitives::OnForkChoiceUpdated::valid(
-                            alloy_rpc_types_engine::PayloadStatus::from_status(
-                                PayloadStatusEnum::Valid,
-                            ),
-                        )));
-                    }
-                    _ => {}
-                }
-            }
-        });
-        let handle = spawn_committer(ConsensusEngineHandle::new(engine_tx), sealed(0));
-        handle
-            .install_journal(Arc::new(CheckedJournal {
-                conductor: conductor.clone(),
-                events: events.clone(),
-                reject: reject.clone(),
-            }))
-            .unwrap();
-        let header = sealed(1);
-        let payload = <EthEngineTypes as PayloadTypes>::block_to_payload(
-            SealedBlock::from_sealed_parts(header.clone(), BlockBody::default()),
-            None,
-        );
         for verdict in [
-            PayloadStatusEnum::Invalid {
-                validation_error: "bad state root".into(),
-            },
-            PayloadStatusEnum::Syncing,
-            PayloadStatusEnum::Accepted,
+            MockStatus::Invalid,
+            MockStatus::Syncing,
+            MockStatus::Accepted,
         ] {
-            *status.lock().unwrap() = verdict;
-            events.lock().unwrap().clear();
+            engine.queue_new_payload(verdict);
             let error = handle
                 .commit_produced(payload.clone(), header.clone())
                 .await
@@ -1292,56 +1127,86 @@ mod tests {
                 error,
                 DriverError::InvalidPayload(_) | DriverError::EngineNotReady(_)
             ));
-            assert_eq!(*events.lock().unwrap(), vec!["validate"]);
-            assert!(conductor.state().head.is_none());
             // The bundle prevalidation entry point rejects the same payload too.
+            engine.queue_new_payload(verdict);
             assert!(handle.validate_payload(payload.clone()).await.is_err());
-            assert_eq!(handle.last_header().number, 0);
+            assert!(journal.attempts().is_empty());
+            assert!(!published(&engine));
+            assert_eq!(handle.last_header().hash(), genesis.hash());
         }
-        *status.lock().unwrap() = PayloadStatusEnum::Valid;
-        reject.store(true, Ordering::Relaxed);
-        events.lock().unwrap().clear();
+        journal.reject.store(true, Ordering::Relaxed);
         assert!(
             handle
                 .commit_produced(payload.clone(), header.clone())
                 .await
                 .is_err()
         );
-        assert_eq!(*events.lock().unwrap(), vec!["validate", "journal"]);
-        assert!(conductor.state().head.is_none());
-        reject.store(false, Ordering::Relaxed);
-        events.lock().unwrap().clear();
+        assert_eq!(journal.attempts(), vec![header.hash()]);
+        assert!(!published(&engine));
+        journal.reject.store(false, Ordering::Relaxed);
         handle
             .commit_produced(payload, header.clone())
             .await
             .unwrap();
+        assert_eq!(journal.attempts(), vec![header.hash(); 2]);
         assert_eq!(
-            *events.lock().unwrap(),
-            vec!["validate", "journal", "publish"]
-        );
-        assert_eq!(
-            conductor.state().head.unwrap().hash,
-            header.hash().to_string()
+            engine.calls().last(),
+            Some(&EngineCall::Fcu {
+                head: header.hash(),
+                with_attrs: false
+            })
         );
         assert_eq!(handle.last_header().hash(), header.hash());
-        for c in members {
-            c.shutdown().await.unwrap();
+        cluster.shutdown().await;
+    }
+
+    /// Records every commit attempt, failing it while `reject` is set. Each
+    /// attempt asserts the engine has validated the block and not yet
+    /// published it: validate, then journal, then publish.
+    struct TestJournal {
+        conductor: Conductor,
+        engine: MockEngine,
+        attempts: Mutex<Vec<B256>>,
+        reject: AtomicBool,
+    }
+
+    impl TestJournal {
+        fn new(conductor: Conductor, engine: MockEngine, reject: bool) -> Arc<Self> {
+            Arc::new(Self {
+                conductor,
+                engine,
+                attempts: Mutex::default(),
+                reject: AtomicBool::new(reject),
+            })
+        }
+
+        fn attempts(&self) -> Vec<B256> {
+            self.attempts.lock().unwrap().clone()
         }
     }
 
-    struct RejectJournal(Conductor);
     #[async_trait::async_trait]
-    impl PayloadJournal<EthEngineTypes> for RejectJournal {
+    impl PayloadJournal<EthEngineTypes> for TestJournal {
         fn conductor(&self) -> &Conductor {
-            &self.0
+            &self.conductor
         }
         async fn commit(
             &self,
             _: Session,
             _: &alloy_rpc_types_engine::ExecutionData,
-            _: &SealedHeader,
+            header: &SealedHeader,
         ) -> DriverResult<()> {
-            Err(DriverError::Coordination("lost quorum".into()))
+            assert_eq!(
+                self.engine.calls().last(),
+                Some(&EngineCall::NewPayload {
+                    hash: header.hash()
+                })
+            );
+            self.attempts.lock().unwrap().push(header.hash());
+            if self.reject.load(Ordering::Relaxed) {
+                return Err(DriverError::Coordination("injected write failure".into()));
+            }
+            Ok(())
         }
         async fn checkpoint(&self, _: Session) -> DriverResult<()> {
             unreachable!()
