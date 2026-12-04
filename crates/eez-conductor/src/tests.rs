@@ -179,17 +179,24 @@ fn full_state_can_activate_and_prune_without_admitting_more_payload() {
     let old = Session { term: 9, node: 1 };
     activate(&mut state, old, 9).unwrap();
     let limit = 16 * 1024 * 1024;
+    let size = |state: &State| serde_json::to_vec(state).unwrap().len();
+    // Fill to exactly the cap: base64 grows in 4-char steps; a delivery id pads the rest.
     let mut projected = state.clone();
-    projected.revision += 1;
-    projected.checkpoint = vec![0];
-    let overhead = serde_json::to_vec(&projected).unwrap().len() - 1;
-    projected.checkpoint = vec![0; (limit - overhead).div_ceil(2)];
-    if serde_json::to_vec(&projected).unwrap().len() < limit {
-        projected.checkpoint[0] = 10;
-    }
-    assert_eq!(serde_json::to_vec(&projected).unwrap().len(), limit);
-    let data = projected.checkpoint;
+    projected.revision += 2;
+    projected.deliveries.insert("d".into(), vec![]);
+    let room = limit - size(&projected);
+    let id = "d".repeat(1 + room % 4);
+    let data = vec![0; room / 4 * 3];
+    let delivery = Change::Delivery {
+        id,
+        data: vec![],
+        checkpoint: vec![],
+        branch: None,
+        expected: None,
+    };
+    run(&mut state, old, delivery).unwrap();
     run(&mut state, old, Change::Checkpoint { data }).unwrap();
+    assert_eq!(size(&state), limit);
     for (term, node, epoch_ms, finalized) in
         [(10, 2, 10, 10), (u64::MAX, u64::MAX, u64::MAX, u64::MAX)]
     {
@@ -579,7 +586,7 @@ async fn quarantined_leader_yields_with_next_member_down() {
     cluster
         .until(leader, 5, |status| {
             assert_eq!(status["ready"], false);
-            status["state"]["checkpoint"] == serde_json::json!([42])
+            status["state"]["checkpoint"] == serde_json::json!("Kg==")
         })
         .await;
 
@@ -631,11 +638,11 @@ async fn process_restart_replays_large_checkpoints() {
     let leader = cluster.leader(None).await;
     let lagger = (leader + 1) % 3;
     cluster.stop(lagger);
-    // Each command fits the 16 MiB proposal limit, but batching these six
-    // JSON byte arrays exceeds the 64 MiB HTTP limit. Stay below the snapshot
-    // threshold so the restarted process must replay the actual log entries.
-    for value in 200..206 {
-        let data = vec![value; 3 * 1024 * 1024];
+    // Each command fits the 16 MiB proposal limit (11 MiB is ~14.7 MiB as
+    // base64), but batching these five exceeds the 64 MiB HTTP limit. Stay below
+    // the snapshot threshold so the restarted process must replay the log entries.
+    for value in 200..205 {
+        let data = vec![value; 11 * 1024 * 1024];
         cluster
             .write(leader, Change::Checkpoint { data })
             .await
@@ -648,7 +655,7 @@ async fn process_restart_replays_large_checkpoints() {
     cluster
         .until(lagger, 60, |s| {
             s["metrics"]["last_applied"] == expected
-                && s["state"]["checkpoint"] == serde_json::json!([42])
+                && s["state"]["checkpoint"] == serde_json::json!("Kg==")
                 && s["metrics"]["snapshot"].is_null()
         })
         .await;
@@ -692,16 +699,16 @@ async fn process_failover() {
     let next = cluster.leader(Some(first)).await;
     let state = &cluster.status(next).await.unwrap()["state"];
     assert_eq!(state["head"]["hash"], "h5");
-    assert_eq!(state["checkpoint"], serde_json::json!([30, 40]));
+    assert_eq!(state["checkpoint"], serde_json::json!("Hig="));
     let bundle = &state["deliveries"]["signed-bundle"];
-    assert_eq!(bundle, &serde_json::json!([10, 20]));
+    assert_eq!(bundle, &serde_json::json!("ChQ="));
     // The restarted old leader catches up on what it missed.
     let change = Change::Checkpoint { data: vec![50] };
     cluster.write(next, change).await.unwrap();
     cluster.start(first);
     cluster
         .until(first, 10, |s| {
-            s["state"]["checkpoint"] == serde_json::json!([50])
+            s["state"]["checkpoint"] == serde_json::json!("Mg==")
                 && s["state"]["head"]["hash"] == "h5"
         })
         .await;
@@ -713,7 +720,7 @@ async fn process_failover() {
     let change = Change::Checkpoint { data: vec![99] };
     assert!(cluster.write(next, change).await.is_err());
     let state = &cluster.status(next).await.unwrap()["state"];
-    assert_eq!(state["checkpoint"], serde_json::json!([50]));
+    assert_eq!(state["checkpoint"], serde_json::json!("Mg=="));
 
     let client = reqwest::Client::new();
     let url = cluster.url(next);
@@ -747,5 +754,5 @@ async fn paused_old_leader_cannot_publish_after_takeover() {
     let stale = Change::Checkpoint { data: vec![99] };
     assert!(cluster.write_as(first, old_session, stale).await.is_err());
     let state = &cluster.status(next).await.unwrap()["state"];
-    assert_eq!(state["checkpoint"], serde_json::json!([42]));
+    assert_eq!(state["checkpoint"], serde_json::json!("Kg=="));
 }

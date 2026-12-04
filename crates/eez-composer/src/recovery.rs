@@ -3,6 +3,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use alloy_primitives::{B256, Bytes};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
 use crate::{HeldPool, InFlightBatches, OptimisticallyIncluded};
 
@@ -33,7 +34,15 @@ impl RecoveryState {
     }
 
     /// The caller serializes mutations with the conductor's operations lock.
+    ///
+    /// Each store's JSON is embedded verbatim, not as bytes: serde_json writes
+    /// bytes as a number array, which multiplied the checkpoint's size. Raw,
+    /// not `Value`, which would turn `u128` fees above `u64::MAX` into floats.
     pub fn checkpoint(&self) -> Result<Vec<u8>, String> {
+        let json = |bytes: Vec<u8>| {
+            let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
+            RawValue::from_string(text).map_err(|e| e.to_string())
+        };
         let data = self
             .rollups
             .iter()
@@ -41,9 +50,9 @@ impl RecoveryState {
                 Ok((
                     *id,
                     (
-                        pool.checkpoint()?,
-                        ledger.checkpoint()?,
-                        in_flight.checkpoint()?,
+                        json(pool.checkpoint()?)?,
+                        json(ledger.checkpoint()?)?,
+                        json(in_flight.checkpoint()?)?,
                     ),
                 ))
             })
@@ -55,16 +64,17 @@ impl RecoveryState {
         if bytes.is_empty() {
             return Ok(());
         }
-        let data: BTreeMap<u64, (Vec<u8>, Vec<u8>, Vec<u8>)> =
+        type Stores = (Box<RawValue>, Box<RawValue>, Box<RawValue>);
+        let data: BTreeMap<u64, Stores> =
             serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         if !data.keys().eq(self.rollups.keys()) {
             return Err("checkpoint rollups do not match this node".into());
         }
-        for (id, (pool_bytes, ledger_bytes, flight_bytes)) in data {
+        for (id, (pool_json, ledger_json, flight_json)) in data {
             let (pool, ledger, in_flight) = &self.rollups[&id];
-            pool.restore(&pool_bytes)?;
-            ledger.restore(&ledger_bytes)?;
-            in_flight.restore(&flight_bytes)?;
+            pool.restore(pool_json.get().as_bytes())?;
+            ledger.restore(ledger_json.get().as_bytes())?;
+            in_flight.restore(flight_json.get().as_bytes())?;
         }
         Ok(())
     }
@@ -103,9 +113,11 @@ mod tests {
             sender: Address::repeat_byte(2),
             nonce: 7,
             direction: Direction::Inbound,
-            max_fee_per_gas: 10,
-            priority_fee_per_gas: 1,
+            // Above u64::MAX: lossy JSON handling would turn these into floats.
+            max_fee_per_gas: u128::MAX,
+            priority_fee_per_gas: u128::from(u64::MAX) + 1,
         };
+        let fees = |tx: &HeldTx| (tx.max_fee_per_gas, tx.priority_fee_per_gas);
         pool.push_contiguous(tx.clone(), 7).unwrap();
         let queued = recovery.checkpoint().unwrap();
         let drained = pool.pop_all();
@@ -126,6 +138,7 @@ mod tests {
         recovery.restore(&queued).unwrap();
         assert_eq!(pool.len(), 1);
         assert!(ledger.blocking_height(0).is_none());
+        assert_eq!(fees(&pool.pop_all()[0]), fees(&tx));
         recovery.restore(&in_flight).unwrap();
         assert!(pool.is_empty());
         assert!(pool.holds(&tx.hash));
@@ -145,6 +158,7 @@ mod tests {
         let restored = pool.pop_all();
         assert_eq!(restored[0].raw_tx, tx.raw_tx);
         assert_eq!(restored[0].attempts, 2);
+        assert_eq!(fees(&restored[0]), fees(&tx));
         assert!(failed.slot_skipped);
         assert!(
             RecoveryState::new(BTreeMap::new())

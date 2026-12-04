@@ -2,6 +2,49 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+/// Opaque payloads as base64 strings. serde_json writes a plain `Vec<u8>` as a
+/// number array (~3.6 chars per byte), and these fields nest JSON documents,
+/// which made the 16 MiB state cap hold a fraction of its size in real data.
+mod base64_bytes {
+    use std::collections::BTreeMap;
+
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub(super) fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&STANDARD.encode(bytes))
+    }
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        STANDARD
+            .decode(String::deserialize(d)?)
+            .map_err(D::Error::custom)
+    }
+
+    pub(super) mod map {
+        use super::{BTreeMap, Deserialize, Deserializer, Engine, Error, STANDARD, Serializer};
+        use serde::ser::SerializeMap;
+
+        pub(crate) fn serialize<S: Serializer>(
+            map: &BTreeMap<String, Vec<u8>>,
+            s: S,
+        ) -> Result<S::Ok, S::Error> {
+            let mut out = s.serialize_map(Some(map.len()))?;
+            for (key, bytes) in map {
+                out.serialize_entry(key, &STANDARD.encode(bytes))?;
+            }
+            out.end()
+        }
+        pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+            d: D,
+        ) -> Result<BTreeMap<String, Vec<u8>>, D::Error> {
+            BTreeMap::<String, String>::deserialize(d)?
+                .into_iter()
+                .map(|(key, text)| Ok((key, STANDARD.decode(text).map_err(D::Error::custom)?)))
+                .collect()
+        }
+    }
+}
+
 /// A complete payload, rather than just a hash: takeover cannot depend on the
 /// failed leader to serve the last block. Encoding belongs to the node adapter.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -11,7 +54,9 @@ pub struct Head {
     pub number: u64,
     /// Settlement-origin identity checked by the application before replay.
     pub anchor: Option<(u64, String)>,
+    #[serde(with = "base64_bytes")]
     pub payload: Vec<u8>,
+    #[serde(with = "base64_bytes")]
     pub header: Vec<u8>,
 }
 
@@ -58,22 +103,27 @@ pub enum Change {
     Head {
         expected: Option<String>,
         branch: Branch,
+        #[serde(with = "base64_bytes")]
         checkpoint: Vec<u8>,
     },
     Checkpoint {
+        #[serde(with = "base64_bytes")]
         data: Vec<u8>,
     },
     /// Durable authorization precedes dispatch. The value contains the exact
     /// signed transaction bytes and target, never instructions to sign again.
     Delivery {
         id: String,
+        #[serde(with = "base64_bytes")]
         data: Vec<u8>,
+        #[serde(with = "base64_bytes")]
         checkpoint: Vec<u8>,
         branch: Option<Branch>,
         expected: Option<String>,
     },
     RetireDelivery {
         id: String,
+        #[serde(with = "base64_bytes")]
         checkpoint: Vec<u8>,
     },
     Prune {
@@ -90,7 +140,9 @@ pub struct State {
     pub head: Option<Head>,
     /// Indexed by hash, so same-height replacements remain recoverable.
     pub blocks: BTreeMap<String, Head>,
+    #[serde(with = "base64_bytes")]
     pub checkpoint: Vec<u8>,
+    #[serde(with = "base64_bytes::map")]
     pub deliveries: BTreeMap<String, Vec<u8>>,
 }
 

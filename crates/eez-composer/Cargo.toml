@@ -8,7 +8,7 @@ description            = "Composer umbrella — owns per-rollup Sequencer/Schedu
 
 [dependencies]
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 eez-conductor.workspace = true
 eez-primitives.workspace = true
 eez-engine.workspace = true
