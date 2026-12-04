@@ -423,7 +423,7 @@ impl Subscriber {
             .ok()?
             .unwrap()
             .expect("the stream ended");
-        frame.kind
+        Some(frame.kind.expect("a frame without a kind"))
     }
 
     /// The block hash of the next frame, which must be a head.
