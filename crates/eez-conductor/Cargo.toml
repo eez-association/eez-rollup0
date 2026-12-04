@@ -18,6 +18,11 @@ futures-util.workspace = true
 eyre.workspace = true
 tracing.workspace = true
 subtle = "2.6"
+tempfile = { version = "3", optional = true }
+
+[features]
+# In-process cluster fixtures for crates that integrate the conductor.
+test-utils = ["dep:tempfile"]
 
 [dev-dependencies]
 tempfile = "3"

@@ -5,6 +5,8 @@
 mod network;
 pub mod state;
 mod storage;
+#[cfg(feature = "test-utils")]
+pub mod testing;
 
 use eyre::{Result, bail, eyre};
 use openraft::async_runtime::WatchReceiver;

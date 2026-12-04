@@ -80,6 +80,7 @@ tokio.workspace   = true
 tracing.workspace = true
 
 [dev-dependencies]
+eez-conductor = { workspace = true, features = ["test-utils"] }
 alloy-sol-types.workspace = true
 alloy-genesis = { version = "2", default-features = false }
 alloy-network.workspace = true
