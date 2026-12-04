@@ -555,7 +555,9 @@ impl RemoteComposers {
     /// Records the answer that `arrived`, checked into `reply` and `checked`,
     /// and what it says of its composer's pace; returns the reply for
     /// `Submit`. An answer whose ticket closed before it or during its checks
-    /// is not taken: refused `LATE` if it passed them.
+    /// is not taken: refused `LATE` if it passed them. One whose composer's
+    /// session ended, or gave way to a new one, during its checks is refused
+    /// `UNKNOWN_SESSION`, as if it never arrived.
     pub(crate) fn record(
         &self,
         arrived: Arrived,
@@ -575,6 +577,26 @@ impl RemoteComposers {
         let gas_used = checked.block().map_or(0, |(header, ..)| header.gas_used);
         let mut guard = self.lock();
         let state = &mut *guard;
+        let open = state
+            .open
+            .as_mut()
+            .filter(|open| closed.is_none() && open.ticket.id == id);
+        // An answer counts for the session it arrived in, the only one its
+        // outcome reaches; with that session gone, it never arrived.
+        let session_held = state
+            .sessions
+            .get(composer)
+            .is_some_and(|session| session.outbox.numbering() == numbering);
+        if !session_held {
+            if let Some(open) = open {
+                if let Some(target) = open.targets.iter_mut().find(|t| t.composer == composer) {
+                    target.answering = Answering::Awaited;
+                }
+                open.notify.notify_one();
+            }
+            let detail = "the composer's session ended while its answer was checked";
+            return (refused(SubmitRefusal::UnknownSession, detail), Some(id));
+        }
         // A usable answer in time catches its composer up; any other puts it
         // behind, except on a rich Sync ticket, whose deadline is the proof
         // cutoff's. Neither counts once a newer ticket set its pace.
@@ -586,10 +608,6 @@ impl RemoteComposers {
         } else {
             state.sessions.fell_behind(composer, id)
         };
-        let open = state
-            .open
-            .as_mut()
-            .filter(|open| closed.is_none() && open.ticket.id == id);
         let reply = match open {
             Some(open) => {
                 if let Some(target) = open.targets.iter_mut().find(|t| t.composer == composer) {
