@@ -12,6 +12,7 @@
 //!
 //! Commands:
 //! - `Build` — build on a caller-named head; imports and adopts nothing.
+//! - `Import` — `newPayload` only; no FCU, no cursor moves.
 //! - `RefreshForkchoice` — bare FCU to keep reth's view alive during quiet periods.
 //! - `AdvanceSafeFinalized` — Deriver pushes safe/finalized cursors forward.
 //! - `AdvanceHead` — the stateful prover selects a validated block reth already holds.
@@ -19,7 +20,9 @@
 //!
 //! `Build` can only build on the head: reth starts payload jobs on the FCU
 //! head. A block on any other parent comes from the EVM, as
-//! `eez_composer::local::build_sync_block` does.
+//! `eez_composer::local::build_sync_block` does, and needs parent state that
+//! reth can read: a canonical or persisted block, not one that was only
+//! imported.
 //!
 //! Until the Deriver speaks, `safe` and `finalized` stay at the boot anchors
 //! (reth's persisted safe/finalized, or genesis on a fresh chain).
@@ -81,6 +84,10 @@ enum CommitCommand<T: PayloadTypes> {
         parent_hash: B256,
         attrs: EthPayloadAttributes,
         response: oneshot::Sender<DriverResult<BuiltBlock<T>>>,
+    },
+    Import {
+        payload: <T as PayloadTypes>::ExecutionData,
+        response: oneshot::Sender<DriverResult<()>>,
     },
     RefreshForkchoice {
         response: oneshot::Sender<DriverResult<()>>,
@@ -334,6 +341,28 @@ where
             .map_err(|_| DriverError::CommitterClosed)?
     }
 
+    /// Hands `payload` to reth with `newPayload` and no forkchoice update.
+    /// No cursor moves and the witness feed stays quiet.
+    ///
+    /// # Errors
+    ///
+    /// - [`DriverError::EngineNotReady`] when reth answers SYNCING or ACCEPTED.
+    /// - [`DriverError::InvalidPayload`] when reth rejects the block.
+    /// - Engine-API transport failures or `committer_closed`.
+    pub async fn import(&self, payload: <T as PayloadTypes>::ExecutionData) -> DriverResult<()> {
+        let (response_tx, response_rx) = oneshot::channel();
+        self.sender
+            .send(CommitCommand::Import {
+                payload,
+                response: response_tx,
+            })
+            .await
+            .map_err(|_| DriverError::CommitterClosed)?;
+        response_rx
+            .await
+            .map_err(|_| DriverError::CommitterClosed)?
+    }
+
     /// Re-publishes the current forkchoice state without attaching
     /// payload attributes. Used by the Sequencer's slow refresh timer
     /// to keep reth's engine view alive during quiet periods.
@@ -577,6 +606,10 @@ where
                     response,
                 } => {
                     let result = self.process_build(parent_hash, attrs).await;
+                    let _ = response.send(result);
+                }
+                CommitCommand::Import { payload, response } => {
+                    let result = self.import(payload).await;
                     let _ = response.send(result);
                 }
                 CommitCommand::RefreshForkchoice { response } => {
@@ -1093,6 +1126,34 @@ mod tests {
             2,
             "only the derive reaches the engine"
         );
+    }
+
+    #[tokio::test]
+    async fn import_validates_without_forkchoice() {
+        let genesis = test_engine::genesis();
+        let (engine, committer, mut witness) = fed_committer(&genesis);
+        let (block, payload) = child(&genesis);
+
+        committer.import(payload.clone()).await.unwrap();
+        engine.queue_new_payload(MockStatus::Syncing);
+        let syncing = committer.import(payload.clone()).await;
+        assert!(
+            matches!(syncing, Err(DriverError::EngineNotReady(_))),
+            "{syncing:?}"
+        );
+        engine.queue_new_payload(MockStatus::Invalid);
+        let invalid = committer.import(payload).await;
+        assert!(
+            matches!(invalid, Err(DriverError::InvalidPayload(_))),
+            "{invalid:?}"
+        );
+
+        assert_eq!(
+            engine.calls(),
+            vec![EngineCall::NewPayload { hash: block.hash() }; 3]
+        );
+        assert_eq!(committer.last_header().hash(), genesis.hash());
+        assert!(fed(&mut witness).is_empty());
     }
 
     #[tokio::test]

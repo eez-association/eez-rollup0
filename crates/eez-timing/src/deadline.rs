@@ -1,12 +1,7 @@
 //! Deadlines for a Sync slot's proof, as pure functions of the time.
 
-use std::time::Duration;
-
+use crate::clock::millis;
 use crate::timing::RollupTiming;
-
-fn millis(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-}
 
 /// True if a bundle for the Sync block at `sync_ts` (unix seconds) cannot
 /// reach the relay by `sync_ts·1000 − slack` when the trigger runs at

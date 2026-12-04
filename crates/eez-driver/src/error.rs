@@ -41,6 +41,11 @@ pub enum DriverError {
     /// Sequencer's snapshotted `parent_hash` no longer matches `last_header`.
     #[error("stale parent on sequence: snapshot was {expected}, last_header is now {actual}")]
     StaleParent { expected: B256, actual: B256 },
+    /// The composer gave no usable block: none is connected, it missed the
+    /// deadline or was not ready, or its block was refused. The Sequencer
+    /// skips the trigger.
+    #[error("no block from the composer: {0}")]
+    ComposerUnavailable(String),
 }
 
 impl From<eez_timing::TimingError> for DriverError {

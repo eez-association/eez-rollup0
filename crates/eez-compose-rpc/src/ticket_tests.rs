@@ -1,0 +1,170 @@
+//! Tickets over a real loopback socket: when they go out, what a block answer
+//! must pass, and how a build ends without a composer's block.
+
+use std::time::Duration;
+
+use alloy_primitives::B256;
+use eez_control_rpc::compose::v1::{SubmitRefusal, answer};
+use eez_driver::{DriverError, SlotKind};
+use eez_primitives::Block;
+use reth_primitives_traits::SealedBlock;
+use tokio::time::Instant;
+
+use crate::support::{
+    FEE_RECIPIENT, NewPayloadAnswer, Sequencer, WAIT, block_with, chain, changed, ended,
+    is_accepted, refusal, system_tx, unavailable, user_tx,
+};
+use crate::{Ticket, TicketKind};
+
+/// A ticket goes out only after the head of its parent.
+#[tokio::test]
+async fn a_ticket_goes_out_only_after_the_head_of_its_parent() {
+    let blocks = chain(3);
+    let mut sequencer = Sequencer::start(WAIT).await;
+    sequencer.publish(&blocks[0]);
+    let mut composer = sequencer.subscribe().await;
+    assert_eq!(composer.head().await, blocks[0].hash());
+
+    // The Sequencer builds on block 1 before its head is signed.
+    let build = sequencer.build(SlotKind::Live, &blocks[1]);
+    assert_eq!(
+        composer.next(Duration::from_millis(300)).await,
+        None,
+        "no ticket before the head of its parent",
+    );
+    sequencer.publish(&blocks[1]);
+    assert_eq!(composer.head().await, blocks[1].hash());
+    let ticket = composer.ticket().await;
+    assert_eq!(
+        (ticket.parent, ticket.timestamp),
+        (blocks[1].num_hash(), blocks[2].timestamp)
+    );
+    assert!(is_accepted(
+        &composer.submit_block(ticket.id, &blocks[2]).await
+    ));
+    assert_eq!(ended(build).await.unwrap().header.hash(), blocks[2].hash());
+}
+
+/// With no composer the build fails at once. A lone composer silent past the
+/// deadline fails it then, and its late answer is refused.
+#[tokio::test]
+async fn without_a_block_the_build_fails_and_a_late_answer_is_refused() {
+    let deadline = Duration::from_millis(1_000);
+    let blocks = chain(3);
+    let mut sequencer = Sequencer::start(deadline).await;
+    let started = Instant::now();
+    let reason = unavailable(ended(sequencer.build(SlotKind::Future, &blocks[1])).await);
+    assert_eq!(reason, "no composer is connected");
+    assert!(started.elapsed() < deadline, "{:?}", started.elapsed());
+
+    sequencer.publish(&blocks[1]);
+    let mut composer = sequencer.subscribe().await;
+    composer.head().await;
+    let started = Instant::now();
+    let build = sequencer.build(SlotKind::Live, &blocks[1]);
+    let ticket = composer.ticket().await;
+    assert_eq!(unavailable(ended(build).await), "no answer within 1000 ms");
+    assert!(started.elapsed() >= deadline);
+    let late = composer.submit_block(ticket.id, &blocks[2]).await;
+    assert_eq!(refusal(&late), SubmitRefusal::Late, "{late:?}");
+}
+
+/// Each check refuses the block answer that fails it, naming what failed;
+/// the block that passes them all is taken.
+#[tokio::test]
+async fn every_block_check_refuses_its_block() {
+    let sequencer = Sequencer::start(WAIT).await;
+    let blocks = chain(3);
+    let good = &blocks[2];
+    let ticket = Ticket {
+        sequencer_instance: sequencer.composer.instance(),
+        id: 1,
+        kind: TicketKind::Block(SlotKind::Live),
+        parent: blocks[1].num_hash(),
+        timestamp: good.timestamp,
+    };
+    let block = |block: &SealedBlock<Block>| {
+        answer::Kind::Block(alloy_rlp::encode(block.clone().into_block()))
+    };
+    let with_a_system_tx = block_with(
+        good.parent_hash,
+        good.number,
+        good.timestamp,
+        FEE_RECIPIENT,
+        vec![user_tx(0), system_tx(&[])],
+    );
+    let rows = [
+        // The block is the child of the ticket's parent at the ticket's
+        // timestamp, which only the caller of the header rule can pass.
+        (
+            block(&changed(good, |header| header.parent_hash = B256::ZERO)),
+            SubmitRefusal::Invalid,
+            "parent_hash is ",
+        ),
+        (
+            block(&changed(good, |header| header.timestamp += 1)),
+            SubmitRefusal::Invalid,
+            "timestamp is ",
+        ),
+        // A field the header rule fixes and `newPayload` does not check; the
+        // rule's other fields are tested with the rule.
+        (
+            block(&changed(good, |header| {
+                header.mix_hash = B256::with_last_byte(1);
+            })),
+            SubmitRefusal::Invalid,
+            "mix_hash is ",
+        ),
+        (
+            block(&with_a_system_tx),
+            SubmitRefusal::Invalid,
+            "is a system transaction",
+        ),
+        (
+            answer::Kind::Block(vec![0xc0]),
+            SubmitRefusal::Malformed,
+            "the block",
+        ),
+    ];
+    for (answer, expected, detail) in rows {
+        let (reply, _) = sequencer.composer.check(answer, &ticket);
+        assert_eq!(refusal(&reply), expected, "{reply:?}");
+        assert!(reply.detail.contains(detail), "{detail}: {reply:?}");
+    }
+    let (reply, _) = sequencer.composer.check(block(good), &ticket);
+    assert!(is_accepted(&reply), "{reply:?}");
+}
+
+/// The head moves off the parent of an outstanding ticket, as when the
+/// Deriver replaces it: the build ends as a stale parent, not as an
+/// unavailable composer, whether no answer came or the engine could not
+/// import the answer's block.
+#[tokio::test]
+async fn a_build_whose_parent_the_head_left_ends_as_a_stale_parent() {
+    let blocks = chain(3);
+    for answered in [false, true] {
+        let mut sequencer = Sequencer::start(Duration::from_millis(300)).await;
+        sequencer.publish(&blocks[1]);
+        let mut composer = sequencer.subscribe().await;
+        composer.head().await;
+        let build = sequencer.build(SlotKind::Live, &blocks[1]);
+        let ticket = composer.ticket().await;
+        sequencer
+            .committer
+            .reorg_to(blocks[0].clone_sealed_header())
+            .await
+            .unwrap();
+        if answered {
+            sequencer.engine.answer_next(NewPayloadAnswer::Syncing);
+            assert!(is_accepted(
+                &composer.submit_block(ticket.id, &blocks[2]).await
+            ));
+        }
+        match ended(build).await {
+            Err(DriverError::StaleParent { expected, actual }) => {
+                assert_eq!((expected, actual), (blocks[1].hash(), blocks[0].hash()));
+            }
+            other => panic!("answered {answered}: expected a stale parent, got {other:?}"),
+        }
+    }
+}

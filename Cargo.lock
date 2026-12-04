@@ -3417,6 +3417,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "eez-compose-rpc"
+version = "0.1.0"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
+ "alloy-primitives",
+ "alloy-rlp",
+ "alloy-rpc-types-engine",
+ "alloy-signer-local",
+ "async-trait",
+ "eez-control-rpc",
+ "eez-driver",
+ "eez-engine",
+ "eez-p2p",
+ "eez-primitives",
+ "eez-seq-sig",
+ "eez-timing",
+ "reth-chainspec",
+ "reth-engine-primitives",
+ "reth-payload-builder",
+ "reth-payload-primitives",
+ "reth-primitives-traits",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+]
+
+[[package]]
 name = "eez-composer"
 version = "0.1.0"
 dependencies = [
@@ -3473,6 +3502,7 @@ dependencies = [
  "prost",
  "protoc-bin-vendored",
  "serde_json",
+ "thiserror 2.0.20",
  "tokio",
  "tokio-stream",
  "tonic",
@@ -3817,6 +3847,7 @@ dependencies = [
  "alloy-signer-local",
  "eez-primitives",
  "eez-seq-sig",
+ "eez-timing",
  "eyre",
  "futures-util",
  "libp2p",
