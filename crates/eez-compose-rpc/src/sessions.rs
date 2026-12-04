@@ -41,10 +41,12 @@ pub(crate) struct Session {
     pub(crate) outbox: Outbox,
     /// The last ticket for which a strike ranks its blocks last.
     strike_until: u64,
-    /// It gave no usable answer in time to its last block ticket, and has
-    /// kept up with none since. A ticket waits for it only while no usable
-    /// answer has arrived.
+    /// It gave no usable answer in time to ticket `paced_by`. A ticket waits
+    /// for it only while no usable answer has arrived.
     pub(crate) behind: bool,
+    /// The newest ticket whose answer, or lack of one, set `behind`; the
+    /// result of an older ticket does not change it.
+    paced_by: u64,
 }
 
 /// An open subscription of a session.
@@ -165,6 +167,7 @@ impl Sessions {
                 outbox: Outbox::new(self.last_numbering),
                 strike_until: 0,
                 behind: false,
+                paced_by: 0,
             });
             (&self.table[self.table.len() - 1], None)
         };
@@ -222,18 +225,31 @@ impl Sessions {
         self.table.iter().filter(|s| s.connected())
     }
 
-    /// `instance` gave a usable answer in time: it is not behind.
-    pub(crate) fn kept_up(&mut self, instance: B128) {
-        if let Some(session) = self.get_mut(instance) {
+    /// `instance` gave a usable answer in time to `ticket`: it is not behind,
+    /// unless a newer ticket set its pace.
+    pub(crate) fn kept_up(&mut self, instance: B128, ticket: u64) {
+        if let Some(session) = self.paced(instance, ticket) {
             session.behind = false;
         }
     }
 
-    /// `instance` gave no usable answer in time: it is behind. Returns its name
-    /// when it was not behind until now.
-    pub(crate) fn fell_behind(&mut self, instance: B128) -> Option<String> {
-        let session = self.get_mut(instance)?;
+    /// `instance` gave no usable answer in time to `ticket`: it is behind,
+    /// unless a newer ticket set its pace. Returns its name when it was not
+    /// behind until now.
+    pub(crate) fn fell_behind(&mut self, instance: B128, ticket: u64) -> Option<String> {
+        let session = self.paced(instance, ticket)?;
         (!std::mem::replace(&mut session.behind, true)).then(|| session.name.clone())
+    }
+
+    /// The session of `instance`, whose pace `ticket` sets, unless a newer
+    /// ticket set it.
+    fn paced(&mut self, instance: B128, ticket: u64) -> Option<&mut Session> {
+        let session = self.get_mut(instance)?;
+        if ticket < session.paced_by {
+            return None;
+        }
+        session.paced_by = ticket;
+        Some(session)
     }
 
     /// Ranks the blocks of `instance` last for the [`STRIKE_TICKETS`] tickets
@@ -294,5 +310,20 @@ mod tests {
         assert!(sessions.has_strike(instance, 11));
         assert!(sessions.has_strike(instance, 10 + STRIKE_TICKETS));
         assert!(!sessions.has_strike(instance, 11 + STRIKE_TICKETS));
+    }
+
+    /// The result of an older ticket, landing after a newer ticket's, leaves
+    /// the pace the newer one set.
+    #[test]
+    fn an_older_tickets_result_does_not_change_the_pace() {
+        let mut sessions = Sessions::default();
+        let instance = B128::repeat_byte(1);
+        sessions.subscribe(instance, "").unwrap();
+        sessions.kept_up(instance, 2);
+        assert_eq!(sessions.fell_behind(instance, 1), None);
+        assert!(!sessions.get(instance).unwrap().behind);
+        assert!(sessions.fell_behind(instance, 3).is_some());
+        sessions.kept_up(instance, 2);
+        assert!(sessions.get(instance).unwrap().behind);
     }
 }

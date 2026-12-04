@@ -239,7 +239,7 @@ fn every_rich_block_check_refuses_its_block() {
     };
     let check = |rich: &RichSyncBlock| check_rich(rich, &ticket, &terms, &chain_spec());
     assert_eq!(check(&rich_of(&ticket, 0xfe)), Ok(()));
-    let rows: [(fn(&mut RichSyncBlock), &str); 13] = [
+    let rows: [(fn(&mut RichSyncBlock), &str); 14] = [
         // One field stands for every field of a listed tx: they are compared
         // whole.
         (
@@ -272,6 +272,10 @@ fn every_rich_block_check_refuses_its_block() {
         (
             |rich| rich.compositions.clear(),
             "no composition names the inbound tx",
+        ),
+        (
+            |rich| rich.compositions.push(rich.compositions[0].clone()),
+            "two compositions name the inbound tx",
         ),
         (with_an_unpaired_user_tx, "follows no table load"),
         (
@@ -503,6 +507,60 @@ async fn a_copy_of_a_judged_block_gets_that_blocks_verdict() {
             EngineCall::NewPayload(x.hash),
             EngineCall::NewPayload(y.hash)
         ]
+    );
+}
+
+/// A and B send the same block, B with another anchor claim, A first. The
+/// prover's rejection of A's answer does not judge B's, which the batch is
+/// built from differently: B's is imported, proven in its place, and hears
+/// its own outcome.
+#[tokio::test]
+async fn a_rejection_does_not_reach_another_answer_with_the_same_block() {
+    let (sequencer, mut subscribers, blocks) = several(WAIT, &[0xa, 0xb]).await;
+    let task = sequencer.compose(sync_ticket(&blocks[1]));
+    let ticket = next_ticket(&mut subscribers).await;
+    let block = rich_of(&ticket, 0xa).header.num_hash();
+    let anchor = B256::repeat_byte(0xb0);
+    let mut b = rich_of(&ticket, 0xa);
+    b.candidates.anchor = anchor;
+    for (subscriber, rich) in subscribers.iter_mut().zip([rich_of(&ticket, 0xa), b]) {
+        let answer = rich_answer(rich);
+        assert!(is_accepted(&subscriber.submit(ticket.id, answer).await));
+    }
+    let held = ended(task).await.unwrap().block.unwrap();
+    assert_ne!(held.candidates.anchor, anchor, "A's answer is held");
+    let rejected = CandidateOutcome::Rejected {
+        culprit: None,
+        budget: sync_ticket(&blocks[1]).budget,
+    };
+    let next = sequencer
+        .composer
+        .candidate_outcome(1, rejected.clone())
+        .await
+        .unwrap()
+        .expect("B's answer is proven");
+    assert_eq!(next.candidates.anchor, anchor);
+    assert_eq!(
+        sequencer.engine.calls(),
+        [EngineCall::NewPayload(block.hash); 2]
+    );
+    assert_eq!(
+        outcome_frame(&mut subscribers[0]).await,
+        outcome_of(&ticket, block, rejected)
+    );
+    assert!(sequencer.struck(0xa, &ticket) && !sequencer.struck(0xb, &ticket));
+
+    let staged = CandidateOutcome::Staged {
+        batch_id: B256::repeat_byte(0xb1),
+    };
+    let next = sequencer
+        .composer
+        .candidate_outcome(1, staged.clone())
+        .await;
+    assert!(next.unwrap().is_none());
+    assert_eq!(
+        outcome_frame(&mut subscribers[1]).await,
+        outcome_of(&ticket, block, staged)
     );
 }
 

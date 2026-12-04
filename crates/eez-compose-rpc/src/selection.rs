@@ -172,6 +172,18 @@ pub(crate) struct Verdict {
     pub(crate) reason: String,
 }
 
+/// The verdict in `judged` on `answer`, whose block is `block`: reth's on the
+/// block, kept by its hash, or the prover's on an identical answer, kept by
+/// the answer's digest. The prover judges the batch built from the answer's
+/// other parts too, which the block hash does not bind.
+pub(crate) fn verdict_on<'a>(
+    judged: &'a HashMap<B256, Verdict>,
+    block: B256,
+    answer: &CheckedAnswer,
+) -> Option<&'a Verdict> {
+    judged.get(&block).or_else(|| judged.get(&answer.digest()?))
+}
+
 /// A ticket's answers sorted for the choice of its block.
 pub(crate) struct Sorted {
     /// The answers that carry a block, best first.
@@ -210,14 +222,15 @@ pub(crate) fn describe(mut reasons: Vec<(String, String)>) -> String {
 
 impl RemoteComposers {
     /// Asks every connected composer for the `kind` child of `parent` at
-    /// `timestamp` and collects the answers for `allowed`, or until
-    /// [`Open::awaits`] no more. Returns the ticket with what came of it, or
-    /// why it went to no one.
+    /// `timestamp` and collects the answers until `allowed` after `asked`,
+    /// the ticket's deadline, or until [`Open::awaits`] no more. Returns the
+    /// ticket with what came of it, or why it went to no one.
     pub(crate) async fn collect(
         &self,
         kind: TicketKind,
         parent: BlockNumHash,
         timestamp: u64,
+        asked: Instant,
         allowed: Duration,
     ) -> (Ticket, Result<Collected, String>) {
         let mut ticket = Ticket {
@@ -227,7 +240,7 @@ impl RemoteComposers {
             parent,
             timestamp,
         };
-        match self.issue(&mut ticket, allowed) {
+        match self.issue(&mut ticket, asked, allowed) {
             Ok(pending) => {
                 let collected = self.gather(pending).await;
                 (ticket, Ok(collected))
@@ -243,9 +256,14 @@ impl RemoteComposers {
     }
 
     /// Queues `ticket` for every connected composer and opens it under the
-    /// next id.
-    fn issue(&self, ticket: &mut Ticket, allowed: Duration) -> Result<Pending, String> {
-        let deadline = Instant::now() + allowed;
+    /// next id, until `allowed` after `asked`.
+    fn issue(
+        &self,
+        ticket: &mut Ticket,
+        asked: Instant,
+        allowed: Duration,
+    ) -> Result<Pending, String> {
+        let deadline = asked + allowed;
         let mut state = self.lock();
         let mut issued = ticket.clone();
         issued.id = state.last_ticket + 1;
@@ -381,7 +399,7 @@ impl RemoteComposers {
             .into_iter()
             .filter(|_| !rich)
             .filter_map(|(composer, reason)| {
-                let name = state.sessions.fell_behind(composer)?;
+                let name = state.sessions.fell_behind(composer, id)?;
                 Some((composer, name, reason))
             })
             .collect();
@@ -537,7 +555,9 @@ impl RemoteComposers {
     /// Records the answer that `arrived`, checked into `reply` and `checked`,
     /// and what it says of its composer's pace; returns the reply for
     /// `Submit`. An answer whose ticket closed before it or during its checks
-    /// is not taken: refused `LATE` if it passed them.
+    /// is not taken: refused `LATE` if it passed them. One whose composer's
+    /// session ended, or gave way to a new one, during its checks is refused
+    /// `UNKNOWN_SESSION`, as if it never arrived.
     pub(crate) fn record(
         &self,
         arrived: Arrived,
@@ -557,21 +577,37 @@ impl RemoteComposers {
         let gas_used = checked.block().map_or(0, |(header, ..)| header.gas_used);
         let mut guard = self.lock();
         let state = &mut *guard;
-        // A usable answer in time catches its composer up; any other puts it
-        // behind, except on a rich Sync ticket, whose deadline is the proof
-        // cutoff's.
-        let fell = if checked.is_usable() {
-            state.sessions.kept_up(composer);
-            None
-        } else if rich {
-            None
-        } else {
-            state.sessions.fell_behind(composer)
-        };
         let open = state
             .open
             .as_mut()
             .filter(|open| closed.is_none() && open.ticket.id == id);
+        // An answer counts for the session it arrived in, the only one its
+        // outcome reaches; with that session gone, it never arrived.
+        let session_held = state
+            .sessions
+            .get(composer)
+            .is_some_and(|session| session.outbox.numbering() == numbering);
+        if !session_held {
+            if let Some(open) = open {
+                if let Some(target) = open.targets.iter_mut().find(|t| t.composer == composer) {
+                    target.answering = Answering::Awaited;
+                }
+                open.notify.notify_one();
+            }
+            let detail = "the composer's session ended while its answer was checked";
+            return (refused(SubmitRefusal::UnknownSession, detail), Some(id));
+        }
+        // A usable answer in time catches its composer up; any other puts it
+        // behind, except on a rich Sync ticket, whose deadline is the proof
+        // cutoff's. Neither counts once a newer ticket set its pace.
+        let fell = if checked.is_usable() {
+            state.sessions.kept_up(composer, id);
+            None
+        } else if rich {
+            None
+        } else {
+            state.sessions.fell_behind(composer, id)
+        };
         let reply = match open {
             Some(open) => {
                 if let Some(target) = open.targets.iter_mut().find(|t| t.composer == composer) {
@@ -650,11 +686,11 @@ impl RemoteComposers {
 
     /// Imports the blocks of `answers` to `ticket`, asked at `asked`, best
     /// first, until this sequencer's reth accepts one; returns it with the
-    /// answers behind it, or why each was refused. A block in `judged`, where
-    /// each one reth refuses goes, gets that [`Verdict`] without an import.
-    /// With `until`, no answer is tried once it has passed, but the first
-    /// when `try_first`; the answers left then are released, each refused
-    /// for time.
+    /// answers behind it, or why each was refused. An answer with a
+    /// [`verdict_on`] it in `judged`, where each block reth refuses goes,
+    /// gets that [`Verdict`] without an import. With `until`, no answer is
+    /// tried once it has passed, but the first when `try_first`; the answers
+    /// left then are released, each refused for time.
     ///
     /// # Errors
     ///
@@ -697,7 +733,7 @@ impl RemoteComposers {
                 continue;
             };
             let (block, payload) = (header.num_hash(), payload.clone());
-            let verdict = match judged.get(&block.hash) {
+            let verdict = match verdict_on(judged, block.hash, &answer.answer) {
                 Some(verdict) => verdict.clone(),
                 None => match self.import(ticket, payload, block).await {
                     Ok(()) => {

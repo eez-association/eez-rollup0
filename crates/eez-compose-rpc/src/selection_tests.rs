@@ -210,6 +210,30 @@ async fn an_answer_is_taken_though_its_submit_is_dropped_during_its_checks() {
     assert_eq!(ended(build).await.unwrap().header.hash(), blocks[2].hash());
 }
 
+/// An answer whose composer's session ends during its checks is refused, and
+/// its block is not taken: its composer could hear no outcome.
+#[tokio::test]
+async fn an_answer_whose_session_ended_during_its_checks_is_refused() {
+    let (sequencer, mut composers, blocks) = several(Duration::from_millis(300), &[0xa]).await;
+    let build = sequencer.build(SlotKind::Live, &blocks[1]);
+    let ticket = next_ticket(&mut composers).await;
+    let answer = Answer {
+        ticket_id: Some(ticket.id),
+        kind: Some(answer::Kind::Block(alloy_rlp::encode(
+            blocks[2].clone().into_block(),
+        ))),
+        sequencer_instance: composers[0].sequencer.to_vec(),
+        secret: composers[0].secret.to_vec(),
+    };
+    let (arrived, kind) = sequencer.composer.arrive(answer).unwrap();
+    let (reply, checked) = sequencer.composer.check(kind, &arrived.ticket);
+    let instance = composers[0].secret.instance();
+    sequencer.composer.lock().sessions.remove(instance);
+    let (reply, _) = sequencer.composer.record(arrived, reply, checked);
+    assert_eq!(refusal(&reply), SubmitRefusal::UnknownSession, "{reply:?}");
+    unavailable(ended(build).await);
+}
+
 /// With every session connected a ninth composer is refused as the table is
 /// full; once one disconnects, the ninth takes its session's place. Back, the
 /// third gets a session with a new numbering, which no frame of its old one

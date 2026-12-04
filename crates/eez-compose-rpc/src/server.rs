@@ -53,10 +53,10 @@ type Frames = mpsc::Sender<Result<Frame, Status>>;
 /// Serves `compose.v1`. A subscriber whose config matches gets a welcome, the
 /// current signed head and then the newest head each time its writer finds
 /// a newer one, and its session's tickets and frames, each subscription from
-/// its own writer task and queue. `heads` keeps only the newest head, so a
-/// head replaced while the writer waits to send is never sent: a subscriber
-/// that misses one fetches the blocks under the next with `Blocks`, which
-/// reads `chain`.
+/// its own writer task and queue. `heads` keeps only the newest head, which
+/// the writer reads once its queue has room: a head replaced before then is
+/// skipped, and a subscriber that misses one fetches the blocks under the
+/// next with `Blocks`, which reads `chain`.
 #[derive(Debug, Clone)]
 pub struct ComposeServer<P> {
     config: ComposeConfig,
@@ -333,10 +333,14 @@ impl Stream for FrameStream {
     }
 }
 
-/// One subscription's writer: the welcome, then each signed head, the outcome
-/// and dispose frames, and each ticket after the head of its parent and the
-/// frames pushed before it; a ticket whose parent's head has not gone out by
-/// its deadline is dropped, logged. A queue full for [`SEND_WAIT`] ends it.
+/// One subscription's writer: the welcome, then the newest signed head each
+/// time it changes, the outcome and dispose frames, and each ticket after the
+/// head of its parent and the frames pushed before it. It reads the head, or
+/// the time a ticket has left, once the queue has room for the frame: a head
+/// replaced before then is skipped, and a ticket that then waits unread in
+/// the queue still states the time left when it was queued. A ticket whose
+/// parent's head has not gone out, or that finds no room in the queue, by its
+/// deadline is dropped, logged. A queue full for [`SEND_WAIT`] ends it.
 struct Writer {
     frames: Frames,
     heads: watch::Receiver<Option<Envelope>>,
@@ -371,12 +375,9 @@ impl Writer {
             if let Some(out) = self
                 .waiting
                 .take_if(|out| Some(out.ticket.parent.hash) == self.last_head)
+                && !self.send_ticket(out).await
             {
-                if out.deadline <= tokio::time::Instant::now() {
-                    self.withheld(&out);
-                } else if !self.send_ticket(out).await {
-                    return;
-                }
+                return;
             }
             head_changed = false;
             let withhold_at = self.waiting.as_ref().map(|out| out.deadline);
@@ -415,21 +416,22 @@ impl Writer {
         }
     }
 
-    /// Sends the current head; false once the subscription is over.
+    /// Sends the newest head, read once the queue has room for it; false once
+    /// the subscription is over.
     async fn send_head(&mut self) -> bool {
+        let Some(slot) = self.reserve().await else {
+            return false;
+        };
         let Some(envelope) = self.heads.borrow_and_update().clone() else {
             return true;
         };
         match eez_p2p::encode(&envelope) {
             Ok(bytes) => {
-                let frame = Frame {
+                slot.send(Ok(Frame {
                     rollup_id: Some(self.rollup_id),
                     kind: Some(frame::Kind::Head(bytes)),
                     seq: None,
-                };
-                if !self.send(frame).await {
-                    return false;
-                }
+                }));
                 self.last_head = Some(envelope.head.block_hash);
             }
             Err(error) => event!(
@@ -466,25 +468,34 @@ impl Writer {
         true
     }
 
-    /// Sends `out`'s ticket, with the time left to its deadline; false once
-    /// the subscription is over.
+    /// Sends `out`'s ticket once the queue has room for it, with the time
+    /// left to its deadline then, or withholds it if its deadline has passed
+    /// by then; false once the subscription is over.
     async fn send_ticket(&self, out: TicketOut) -> bool {
+        let Some(slot) = self.reserve().await else {
+            return false;
+        };
         let time_left = out
             .deadline
             .saturating_duration_since(tokio::time::Instant::now());
-        let frame = Frame {
+        if time_left.is_zero() {
+            self.withheld(&out);
+            return true;
+        }
+        slot.send(Ok(Frame {
             rollup_id: Some(self.rollup_id),
             kind: Some(frame::Kind::Ticket(out.ticket.to_wire(time_left))),
             seq: None,
-        };
-        self.send(frame).await
+        }));
+        true
     }
 
     /// Logs `out`'s ticket, which this writer drops unsent: the head of its
-    /// parent had not gone out by its deadline, or a newer ticket came first.
-    /// Its composer may be put behind for it all the same. A ticket replaced
-    /// before its deadline after it closed puts no composer behind and is not
-    /// logged; one that reaches its deadline here is logged either way.
+    /// parent had not gone out, or the queue had no room for it, by its
+    /// deadline, or a newer ticket came first. Its composer may be put behind
+    /// for it all the same. A ticket replaced before its deadline after it
+    /// closed puts no composer behind and is not logged; one that reaches its
+    /// deadline here is logged either way.
     fn withheld(&self, out: &TicketOut) {
         let ticket = &out.ticket;
         if tokio::time::Instant::now() < out.deadline && !self.composers.is_open(ticket.id) {
@@ -500,18 +511,29 @@ impl Writer {
             parent.number = ticket.parent.number,
             parent.hash = %ticket.parent.hash,
             last_head = ?self.last_head,
-            "did not send ticket {{ticket}}: the head of its parent {{parent.number}} had not gone out by its deadline, or before the next ticket; the last head sent is {{last_head}}",
+            "did not send ticket {{ticket}}: the head of its parent {{parent.number}} had not gone out, or the queue had no room for it, by its deadline, or before the next ticket; the last head sent is {{last_head}}",
         );
     }
 
     /// Queues `frame` for the subscriber once there is room, waiting at most
     /// [`SEND_WAIT`]; false once the subscription is over.
     async fn send(&self, frame: Frame) -> bool {
-        match tokio::time::timeout(SEND_WAIT, self.frames.send(Ok(frame))).await {
-            Ok(Ok(())) => true,
+        let Some(slot) = self.reserve().await else {
+            return false;
+        };
+        slot.send(Ok(frame));
+        true
+    }
+
+    /// A slot in the subscriber's queue, once there is one, waiting at most
+    /// [`SEND_WAIT`]; `None` once the subscription is over.
+    async fn reserve(&self) -> Option<mpsc::OwnedPermit<Result<Frame, Status>>> {
+        let slot = self.frames.clone().reserve_owned();
+        match tokio::time::timeout(SEND_WAIT, slot).await {
+            Ok(Ok(slot)) => Some(slot),
             Ok(Err(_)) => {
                 self.disconnected();
-                false
+                None
             }
             Err(_) => {
                 event!(
@@ -530,7 +552,7 @@ impl Writer {
                         SEND_WAIT.as_millis()
                     ),
                 );
-                false
+                None
             }
         }
     }
