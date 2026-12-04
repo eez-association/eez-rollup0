@@ -38,6 +38,9 @@ Example for member 1:
 }
 ```
 
+`rpc_timeout_ms` also bounds each replicated entry and snapshot transfer; at the 2 s
+default a near-cap entry (~15 MiB) fails outright below roughly 60 Mbps, so leave headroom.
+
 Change `id`, `listen`, and `storage` for each member. Keep the peer map identical;
 set `bootstrap: false` on members 2 and 3. Bootstrap exactly one member of a new
 cluster. Restart with the same member ID and persistent storage; never bootstrap

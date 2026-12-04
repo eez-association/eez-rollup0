@@ -27,6 +27,8 @@ pub(crate) struct Network {
     client: reqwest::Client,
     token: String,
     cluster: String,
+    /// Deadline for RPCs that carry log entries or a snapshot.
+    write_timeout: Duration,
 }
 impl Network {
     pub fn new(config: &Config) -> eyre::Result<Self> {
@@ -38,6 +40,7 @@ impl Network {
                 .build()?,
             token: config.token.clone(),
             cluster: config.cluster.clone(),
+            write_timeout: Duration::from_millis(config.rpc_timeout_ms),
         })
     }
 }
@@ -113,8 +116,17 @@ impl RaftNetworkV2<TypeConfig> for Connection {
         rpc: AppendEntriesRequest<TypeConfig>,
         option: RPCOption,
     ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
+        // OpenRaft sets the hard TTL to the heartbeat interval. That suits an
+        // empty heartbeat, but an entry can hold a multi-MiB checkpoint, which
+        // cannot cross a real link, be parsed and fsynced in 100 ms: it would
+        // time out and resend forever. Entries get the write timeout instead.
+        let timeout = if rpc.entries.is_empty() {
+            option.hard_ttl()
+        } else {
+            option.hard_ttl().max(self.network.write_timeout)
+        };
         let result: Result<Option<LogIdOf<TypeConfig>>, StreamAppendError<TypeConfig>> =
-            self.call("append", &rpc, option.hard_ttl()).await?;
+            self.call("append", &rpc, timeout).await?;
         Ok(result.map_err(Into::into))
     }
     async fn vote(
@@ -152,7 +164,7 @@ impl RaftNetworkV2<TypeConfig> for Connection {
                 .map_err(|e| StreamingError::Unreachable(Unreachable::new(&e)))?,
         };
         tokio::select! {
-            result = self.call("snapshot", &request, option.hard_ttl()) => result.map_err(Into::into),
+            result = self.call("snapshot", &request, option.hard_ttl().max(self.network.write_timeout)) => result.map_err(Into::into),
             closed = cancel => Err(StreamingError::Closed(closed)),
         }
     }

@@ -376,6 +376,9 @@ impl Drop for Cluster {
 }
 impl Cluster {
     fn new() -> Self {
+        Self::with_heartbeat(100)
+    }
+    fn with_heartbeat(heartbeat_ms: u64) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let sockets: Vec<_> = (0..3)
             .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
@@ -398,7 +401,7 @@ impl Cluster {
                 bootstrap: i == 0,
                 rpc_timeout_ms: 1000,
                 health_timeout_ms: 5000,
-                heartbeat_ms: 100,
+                heartbeat_ms,
                 election_min_ms: 500,
                 election_max_ms: 1000,
             })
@@ -634,7 +637,9 @@ async fn all_quarantined_members_recover_without_restart() {
 
 #[tokio::test]
 async fn process_restart_replays_large_checkpoints() {
-    let mut cluster = Cluster::new();
+    // A 15 ms heartbeat on loopback stands in for 100 ms over a real link: an
+    // entry must replicate within the write timeout, not one heartbeat.
+    let mut cluster = Cluster::with_heartbeat(15);
     let leader = cluster.leader(None).await;
     let lagger = (leader + 1) % 3;
     cluster.stop(lagger);
