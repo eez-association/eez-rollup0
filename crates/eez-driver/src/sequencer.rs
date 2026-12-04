@@ -17,7 +17,7 @@
 //! The Sequencer does **not** keep a local mirror of the canonical head.
 //! Every iteration of `advance` reads the current head from the
 //! [`BlockCommitterHandle::last_header`] — the actor is the single source
-//! of truth, updated synchronously inside every Sequence + Derive command.
+//! of truth, updated synchronously inside every Derive and Reorg command.
 //! This is what fixes the race where the Deriver-driven canonical change
 //! was visible to the actor immediately, but the Sequencer's own mirror
 //! lagged behind reth's `CanonStateNotification` broadcast — producing
@@ -27,20 +27,18 @@
 use core::fmt;
 use std::{sync::Arc, time::Duration};
 
-use alloy_primitives::{Address, B256};
-use reth_chainspec::{EthChainSpec, EthereumHardforks};
+use alloy_consensus::Header;
 use reth_ethereum_engine_primitives::EthPayloadAttributes;
 use reth_payload_primitives::{BuiltPayload, PayloadTypes};
-use reth_primitives_traits::{
-    AlloyBlockHeader, HeaderTy, NodePrimitives, SealedHeader, SealedHeaderFor,
-};
+use reth_primitives_traits::{AlloyBlockHeader, NodePrimitives, SealedHeader, SealedHeaderFor};
 use tracing::{Level, event};
 
 use tokio::sync::mpsc;
 
-use crate::block_committer::BlockCommitterHandle;
+use crate::block_builder::BlockBuilder;
+use crate::block_committer::{BlockCommitterHandle, BuiltBlock};
 use crate::error::{DriverError, DriverResult};
-use crate::slot::{SyncSlotComposerHandle, SyncSlotMode};
+use crate::slot::{SyncSlotBatcherHandle, SyncSlotMode};
 use eez_timing::deadline::misses_l1_slot;
 use eez_timing::{RollupTiming, SharedClock, SlotComposition, SlotEvent, SlotKind};
 
@@ -56,11 +54,10 @@ const FCU_REFRESH: Duration = Duration::from_secs(1);
 /// window keeps recent ancestors alive for the Deriver's replay.
 pub const DEFAULT_MAX_SPECULATIVE_DEPTH: u64 = 64;
 
-/// Log a benign stale-parent skip: the Deriver advanced the canonical
-/// head between our snapshot and the engine FCU, so this commit
-/// targeted a no-longer-canonical parent. The caller bails (its
-/// backfill loop or the whole trigger) and the next trigger rebuilds
-/// from the fresh head. `phase` names the commit site for attribution.
+/// Log a benign stale-parent skip: the head moved off the block's parent
+/// while the block was built or committed, so the block is refused. The
+/// caller bails (its backfill loop or the whole trigger) and the next trigger
+/// rebuilds from the fresh head. `phase` names the commit site for attribution.
 fn log_stale_parent(phase: &str) {
     event!(
         name: "eez.sequencer.stale_parent",
@@ -70,83 +67,17 @@ fn log_stale_parent(phase: &str) {
     );
 }
 
-/// Builds [`EthPayloadAttributes`] for the next block.
-///
-/// Stage 1 produces minimal valid attributes: a strictly-increasing timestamp
-/// honoring the caller's target, a placeholder `prev_randao`, a
-/// caller-configured `suggested_fee_recipient`, and the post-Shanghai /
-/// post-Cancun fields filled in based on the chainspec.
-///
-/// Stage 3 will replace the placeholder `prev_randao` with an L1-derived
-/// value per the protocol spec (§13.14). Stage 4 will add a hook for
-/// composer-supplied system transactions.
-#[derive(Debug, Clone)]
-pub struct EthAttributesBuilder<ChainSpec> {
-    chain_spec: Arc<ChainSpec>,
-    suggested_fee_recipient: Address,
-}
-
-impl<ChainSpec> EthAttributesBuilder<ChainSpec> {
-    /// Creates a builder using the given chainspec and a zero fee recipient.
-    #[must_use]
-    pub const fn new(chain_spec: Arc<ChainSpec>) -> Self {
-        Self {
-            chain_spec,
-            suggested_fee_recipient: Address::ZERO,
-        }
-    }
-
-    /// Configures the `suggested_fee_recipient` field on built attributes.
-    #[must_use]
-    pub const fn with_fee_recipient(mut self, recipient: Address) -> Self {
-        self.suggested_fee_recipient = recipient;
-        self
-    }
-}
-
-impl<ChainSpec> EthAttributesBuilder<ChainSpec>
-where
-    ChainSpec: EthChainSpec + EthereumHardforks + Send + Sync + 'static,
-{
-    /// Builds attributes for the block following `parent` with timestamp
-    /// `target_timestamp` (clamped upward to preserve strict monotonicity).
-    #[must_use]
-    pub fn build(
-        &self,
-        parent: &SealedHeader<ChainSpec::Header>,
-        target_timestamp: u64,
-    ) -> EthPayloadAttributes {
-        let timestamp = core::cmp::max(parent.timestamp().saturating_add(1), target_timestamp);
-        EthPayloadAttributes {
-            timestamp,
-            // TODO(stage 3): derive from L1 per spec §13.14. Zeroed for
-            // stage 1 — no security depends on prev_randao yet.
-            prev_randao: B256::ZERO,
-            suggested_fee_recipient: self.suggested_fee_recipient,
-            withdrawals: self
-                .chain_spec
-                .is_shanghai_active_at_timestamp(timestamp)
-                .then(Default::default),
-            parent_beacon_block_root: self
-                .chain_spec
-                .is_cancun_active_at_timestamp(timestamp)
-                .then_some(B256::ZERO),
-            // Amsterdam-fork additions; not active for stage-1 dev chains.
-            slot_number: None,
-            target_gas_limit: None,
-        }
-    }
-}
-
-/// Translates scheduler proposals into engine-API `forkchoiceUpdated`
-/// then `newPayload` via the [`BlockCommitter`](crate::BlockCommitterHandle).
+/// Turns slot events into blocks: asks the [`BlockBuilder`] (or, on Sync
+/// slots, the [`SyncSlotBatcher`](crate::SyncSlotBatcher)) for each block
+/// and commits it through the [`BlockCommitter`](crate::BlockCommitterHandle).
 /// Stateless w.r.t. head — reads `committer.last_header()` (the actor
-/// writes synchronously on every Sequence/Derive).
-pub struct Sequencer<T, ChainSpec>
+/// writes synchronously on every Derive/Reorg).
+pub struct Sequencer<T>
 where
     T: PayloadTypes<PayloadAttributes = EthPayloadAttributes>,
 {
-    attributes: EthAttributesBuilder<ChainSpec>,
+    /// Builds the Live, Future and plain Sync blocks.
+    builder: Arc<dyn BlockBuilder<T>>,
     schedule_rx: mpsc::Receiver<SlotEvent>,
     committer: BlockCommitterHandle<T>,
     /// Per-rollup timing (L1/L2 cadence, proof window, slack). Used to
@@ -156,7 +87,7 @@ where
     /// Wall clock for the defer-on-lateness check.
     clock: SharedClock,
     rollup_id: u64,
-    composer: SyncSlotComposerHandle,
+    composer: SyncSlotBatcherHandle,
     max_speculative_depth: u64,
     l1_head: Arc<eez_l1::L1CanonicalHead>,
     /// Consecutive Sync blocks skipped for off-grid drift. A skip self-heals
@@ -164,7 +95,7 @@ where
     off_grid_skips: u32,
 }
 
-impl<T, ChainSpec> fmt::Debug for Sequencer<T, ChainSpec>
+impl<T> fmt::Debug for Sequencer<T>
 where
     T: PayloadTypes<PayloadAttributes = EthPayloadAttributes>,
 {
@@ -177,7 +108,7 @@ where
     }
 }
 
-impl<T, ChainSpec> Sequencer<T, ChainSpec>
+impl<T> Sequencer<T>
 where
     T: PayloadTypes<
             PayloadAttributes = EthPayloadAttributes,
@@ -188,11 +119,6 @@ where
     <T::BuiltPayload as BuiltPayload>::Primitives:
         NodePrimitives<BlockHeader = alloy_consensus::Header> + Send + Sync + 'static,
     SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>: Send,
-    ChainSpec: EthChainSpec<Header = HeaderTy<<T::BuiltPayload as BuiltPayload>::Primitives>>
-        + EthereumHardforks
-        + Send
-        + Sync
-        + 'static,
 {
     /// Construct an L1-anchored composer sequencer. All composer-only
     /// dependencies are mandatory and share the binary-owned committer with
@@ -200,18 +126,18 @@ where
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn composer(
-        attributes: EthAttributesBuilder<ChainSpec>,
+        builder: Arc<dyn BlockBuilder<T>>,
         committer: BlockCommitterHandle<T>,
         schedule_rx: mpsc::Receiver<SlotEvent>,
         timing: RollupTiming,
         clock: SharedClock,
         rollup_id: u64,
-        composer: SyncSlotComposerHandle,
+        composer: SyncSlotBatcherHandle,
         max_speculative_depth: u64,
         l1_head: Arc<eez_l1::L1CanonicalHead>,
     ) -> Self {
         Self {
-            attributes,
+            builder,
             schedule_rx,
             committer,
             timing,
@@ -356,7 +282,7 @@ where
         let rollup_id = self.rollup_id;
         let composer = Arc::clone(&self.composer);
         // Before the composition: a pending verdict would seed the whole burst
-        // on a doomed head, for compose_sync_slot to reorg away at its end.
+        // on a doomed head, for prepare_sync_slot to reorg away at its end.
         composer.recover_failed(rollup_id).await;
         let head = self.committer.last_header().number();
         // Catchup ignores the speculative cap (a steady-state bound): a
@@ -428,7 +354,7 @@ where
                     // Supply the immediate next L1 block for a cap-triggered
                     // historical chunk. The ordinary catch-up marker remains
                     // unpinned so it can survive an L1 reorg.
-                    .compose_sync_slot(
+                    .prepare_sync_slot(
                         rollup_id,
                         parent,
                         sync_ts,
@@ -531,7 +457,7 @@ where
                         header: last_header.clone(),
                     };
                     composer
-                        .compose_sync_slot(
+                        .prepare_sync_slot(
                             rollup_id,
                             parent,
                             expected_sync_ts,
@@ -546,7 +472,7 @@ where
                     composer
                         // Steady: aim the immediate next L1 block, pinned to
                         // expected_sync_ts (re-derivable; == the L1 slot ts on-grid).
-                        .compose_sync_slot(
+                        .prepare_sync_slot(
                             rollup_id,
                             parent,
                             expected_sync_ts,
@@ -603,9 +529,10 @@ where
         false
     }
 
-    /// Commit a pre-built Sync block (from the cross-chain composer)
-    /// via `commit_derived` — same engine-API tail the Deriver uses
-    /// for L1-derived blocks. Holds the reconcile lock so a sync-slot
+    /// Commit a block built elsewhere — a Sync block from the
+    /// [`SyncSlotBatcher`](crate::SyncSlotBatcher) or a block from the
+    /// [`BlockBuilder`] — via `commit_derived`, the same engine-API tail the
+    /// Deriver uses for L1-derived blocks. Holds the reconcile lock so the
     /// commit can't race with a deriver-side reconcile. Releases the
     /// block's bundle only after the commit; on any error it is withheld.
     /// A block reth rejects as invalid is reported as rejected.
@@ -619,14 +546,13 @@ where
             header,
             release,
         } = built;
-        // `commit_derived` doesn't take the lock itself (only
-        // `commit_sequenced` does, and the Deriver already holds it via
-        // `begin_reconcile`), so hold it here too.
+        // `commit_derived` doesn't take the lock itself (the Deriver
+        // holds it via `begin_reconcile`), so hold it here too.
         let _reconcile_guard = self.committer.begin_reconcile().await;
-        // Stale-parent check under the lock, like commit_sequenced: the
-        // Deriver (or a failed-batch recovery) can move the head between
-        // compose and commit, and a prebuilt block on a stale parent
-        // would silently reorg that newer work via commit_derived's FCU.
+        // Stale-parent check under the lock: the Deriver (or a failed-batch
+        // recovery) can move the head between build and commit, and a
+        // prebuilt block on a stale parent would silently reorg that newer
+        // work via commit_derived's FCU.
         let current_head = self.committer.last_header().hash();
         let built_parent = header.parent_hash();
         if current_head != built_parent {
@@ -640,7 +566,7 @@ where
         let block_timestamp = header.timestamp();
         let outcome = self
             .committer
-            // feed_witness=true: this is a PRODUCED Sync block — emit it to the
+            // feed_witness=true: this is a PRODUCED block — emit it to the
             // prover witness-capture feed (the follower/deriver passes false).
             .commit_derived(payload, header, true)
             .await;
@@ -664,32 +590,24 @@ where
         Ok(())
     }
 
-    /// Commit one block of the given kind at
-    /// `parent.timestamp() + L2_block_time`. Logs `eez.sequencer.block.produced`.
+    /// Build one block of the given kind at
+    /// `parent.timestamp() + L2_block_time` through the [`BlockBuilder`] and
+    /// commit it through [`Self::commit_one_prebuilt`].
     async fn commit_one(
         &mut self,
         kind: SlotKind,
-        parent: &SealedHeader<ChainSpec::Header>,
+        parent: &SealedHeader<Header>,
     ) -> DriverResult<()> {
-        let parent_hash = parent.hash();
-        let parent_ts = parent.timestamp();
-        let next_ts = parent_ts.saturating_add(self.timing.l2_block_time().as_secs());
-        let attrs = self.attributes.build(parent, next_ts);
-        let timestamp = attrs.timestamp;
-        let outcome = self.committer.commit_sequenced(parent_hash, attrs).await?;
-        let block_number = outcome.header.number();
-        let block_hash = outcome.header.hash();
-
-        event!(
-            name: "eez.sequencer.block.produced",
-            Level::INFO,
-            slot.kind = %kind,
-            block.number = block_number,
-            block.hash = %block_hash,
-            block.timestamp = timestamp,
-            "produced block {block_number} hash={block_hash} ts={timestamp} kind={kind}",
-        );
-        Ok(())
+        let next_ts = parent
+            .timestamp()
+            .saturating_add(self.timing.l2_block_time().as_secs());
+        let BuiltBlock { header, payload } = self.builder.build(parent.clone(), next_ts).await?;
+        let built = crate::slot::SyncSlotBlock {
+            payload,
+            header,
+            release: None,
+        };
+        self.commit_one_prebuilt(kind, built).await
     }
 }
 
@@ -697,15 +615,17 @@ where
 mod tests {
     use std::sync::Mutex;
 
-    use alloy_consensus::Header;
+    use alloy_primitives::B256;
+    use alloy_rpc_types_engine::{ExecutionData, PayloadId};
     use async_trait::async_trait;
     use eez_l1::{BatchRecord, L1CanonicalHead, scan::PostId};
     use eez_timing::TokioClock;
-    use reth_chainspec::{ChainSpec, ChainSpecBuilder};
+    use reth_chainspec::ChainSpecBuilder;
     use reth_ethereum_engine_primitives::EthEngineTypes;
 
     use super::*;
-    use crate::slot::{BundleRelease, ParentContext, SyncSlotBlock, SyncSlotComposer};
+    use crate::block_builder::{EthAttributesBuilder, LocalBlockBuilder};
+    use crate::slot::{BundleRelease, ParentContext, SyncSlotBatcher, SyncSlotBlock};
     use crate::test_engine::{EngineCall, MockEngine, MockStatus};
     use tokio::sync::oneshot;
 
@@ -734,7 +654,7 @@ mod tests {
     /// What the composer returns for the Sync block.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Prebuild {
-        /// No block: the Sequencer commits the Sync block through the engine.
+        /// No block: the Sequencer builds the Sync block through its builder.
         NoBlock,
         /// A prebuilt child of the parent, with a bundle release.
         Child,
@@ -795,8 +715,8 @@ mod tests {
     }
 
     #[async_trait]
-    impl SyncSlotComposer for RecordingComposer {
-        async fn compose_sync_slot(
+    impl SyncSlotBatcher for RecordingComposer {
+        async fn prepare_sync_slot(
             &self,
             _rollup_id: u64,
             parent: ParentContext,
@@ -823,10 +743,29 @@ mod tests {
         }
     }
 
+    /// An empty child of `parent` that differs from any block the engine
+    /// builds on it, as the Deriver would commit.
+    fn derived_child(parent: &SealedHeader) -> (SealedHeader, ExecutionData) {
+        let header = SealedHeader::seal_slow(Header {
+            parent_hash: parent.hash(),
+            number: parent.number + 1,
+            timestamp: parent.timestamp + 2,
+            gas_limit: parent.gas_limit,
+            extra_data: vec![1].into(),
+            ..Default::default()
+        });
+        let block = reth_primitives_traits::SealedBlock::<reth_ethereum_primitives::Block>::from_sealed_parts(
+            header.clone(),
+            Default::default(),
+        );
+        let payload = <EthEngineTypes as PayloadTypes>::block_to_payload(block, None);
+        (header, payload)
+    }
+
     struct Fixture {
         engine: MockEngine,
         composer: Arc<RecordingComposer>,
-        sequencer: Sequencer<EthEngineTypes, ChainSpec>,
+        sequencer: Sequencer<EthEngineTypes>,
     }
 
     impl Fixture {
@@ -844,9 +783,13 @@ mod tests {
                 release: Mutex::default(),
             });
             let chain_spec = Arc::new(ChainSpecBuilder::mainnet().build());
+            let builder = Arc::new(LocalBlockBuilder::new(
+                EthAttributesBuilder::new(chain_spec),
+                committer.clone(),
+            ));
             let (_schedule_tx, schedule_rx) = mpsc::channel(1);
             let sequencer = Sequencer::composer(
-                EthAttributesBuilder::new(chain_spec),
+                builder,
                 committer,
                 schedule_rx,
                 TIMING,
@@ -987,15 +930,18 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn speculative_cap_holds_future_and_sync() {
         let l1_head = L1CanonicalHead::default();
-        l1_head.seed(BatchRecord {
-            post: PostId {
-                l1_block: 1,
-                l1_block_hash: B256::repeat_byte(1),
-                log_index: 0,
+        l1_head.seed(
+            BatchRecord {
+                post: PostId {
+                    l1_block: 1,
+                    l1_block_hash: B256::repeat_byte(1),
+                    log_index: 0,
+                },
+                tx_hash: B256::repeat_byte(2),
+                last_l2_block: 1,
             },
-            tx_hash: B256::repeat_byte(2),
-            last_l2_block: 1,
-        });
+            1,
+        );
         let mut f = Fixture::new(TRIGGER_MS, 3, l1_head);
         f.sync_slot(SYNC_TS).await;
 
@@ -1065,5 +1011,69 @@ mod tests {
         assert!(matches!(err, DriverError::InvalidPayload(_)), "{err}");
         assert_eq!(f.composer.released().await, Ok(None));
         assert_eq!(f.head(), 5);
+    }
+
+    /// The Deriver moves the head while a Live block is being built. The
+    /// build does not hold the lock while its payload builds, so the Deriver
+    /// takes it at once, and the built block, now on a stale parent, is
+    /// neither imported nor adopted.
+    #[tokio::test(start_paused = true)]
+    async fn head_moved_after_the_build_refuses_the_block() {
+        let mut f = Fixture::new(
+            TRIGGER_MS,
+            DEFAULT_MAX_SPECULATIVE_DEPTH,
+            L1CanonicalHead::default(),
+        );
+        let committer = f.sequencer.committer.clone();
+        let genesis = committer.last_header();
+        let (derived, payload) = derived_child(&genesis);
+        let (reached, release) = f.engine.hold_next_resolve();
+
+        let deriver = async {
+            // The build waits on its payload, inside the committer actor.
+            reached.await.unwrap();
+            // The Deriver takes the lock at once. Its command queues behind
+            // the build and is served once the build ends.
+            let _guard = committer.begin_reconcile().await;
+            let (outcome, ()) = tokio::join!(
+                biased;
+                committer.commit_derived(payload, derived.clone(), false),
+                async { release.send(()).unwrap() },
+            );
+            outcome
+        };
+        let tick = Box::pin(f.sequencer.advance(SlotEvent::LiveTick {
+            sync_slot_block_height: SYNC_HEIGHT,
+        }));
+        let (ticked, derive) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(tick, deriver)
+        })
+        .await
+        .expect("the Deriver waited for the build to finish");
+        // The stale parent is a benign skip.
+        ticked.unwrap();
+        derive.unwrap();
+
+        assert_eq!(committer.last_header().hash(), derived.hash());
+        assert_eq!(
+            f.engine.calls(),
+            [
+                EngineCall::Fcu {
+                    head: genesis.hash(),
+                    with_attrs: true
+                },
+                EngineCall::Resolve {
+                    id: PayloadId::new(1_u64.to_be_bytes())
+                },
+                EngineCall::NewPayload {
+                    hash: derived.hash()
+                },
+                EngineCall::Fcu {
+                    head: derived.hash(),
+                    with_attrs: false
+                },
+            ],
+            "the built block is neither imported nor adopted"
+        );
     }
 }

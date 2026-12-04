@@ -4,6 +4,8 @@
 //! attributes starts a payload job on the FCU head; resolving the job
 //! returns an empty child of that head with the attributes' timestamp.
 //! Every call answers VALID unless a status was queued for it.
+//! [`MockEngine::hold_next_resolve`] keeps one build in flight until a test
+//! releases it.
 
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
@@ -48,6 +50,9 @@ struct State {
     headers: HashMap<B256, Header>,
     /// Started payload jobs: parent hash and attributes.
     jobs: HashMap<PayloadId, (B256, EthPayloadAttributes)>,
+    /// Holds the next resolved payload: fires the first sender once the
+    /// payload is awaited, and yields it when the receiver fires.
+    held_resolve: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     next_job: u64,
     fcu_statuses: VecDeque<MockStatus>,
     new_payload_statuses: VecDeque<MockStatus>,
@@ -110,6 +115,15 @@ impl MockEngine {
         self.lock().log.clone()
     }
 
+    /// Holds the next resolved payload until the returned sender fires. The
+    /// returned receiver fires once the payload is awaited.
+    pub(crate) fn hold_next_resolve(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached_tx, reached_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        self.lock().held_resolve = Some((reached_tx, release_rx));
+        (reached_rx, release_tx)
+    }
+
     /// Logs a bundle release in call order.
     pub(crate) fn note_release(&self, hash: B256) {
         self.lock().log.push(EngineCall::BundleReleased { hash });
@@ -158,8 +172,15 @@ impl MockEngine {
         while let Some(command) = rx.recv().await {
             match command {
                 PayloadServiceCommand::Resolve(id, _kind, tx) => {
+                    let held = self.lock().held_resolve.take();
                     let built = self.on_resolve(id).map(|payload| {
-                        let future: PayloadFuture = Box::pin(async move { Ok(payload) });
+                        let future: PayloadFuture = Box::pin(async move {
+                            if let Some((reached, release)) = held {
+                                let _ = reached.send(());
+                                let _ = release.await;
+                            }
+                            Ok(payload)
+                        });
                         future
                     });
                     let _ = tx.send(built);
@@ -270,18 +291,27 @@ pub(crate) fn attrs(timestamp: u64) -> EthPayloadAttributes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::DriverError;
+    use crate::{DriverError, DriverResult};
+
+    /// Builds a child of `parent` at `timestamp`, then imports and adopts it.
+    async fn produce(
+        committer: &BlockCommitterHandle<EthEngineTypes>,
+        parent: B256,
+        timestamp: u64,
+    ) -> DriverResult<SealedHeader> {
+        let built = committer.build(parent, attrs(timestamp)).await?;
+        committer
+            .commit_derived(built.payload, built.header.clone(), true)
+            .await?;
+        Ok(built.header)
+    }
 
     #[tokio::test]
-    async fn sequenced_commit_builds_a_child_and_logs_every_call() {
+    async fn produced_block_is_a_child_and_every_call_is_logged() {
         let genesis = genesis();
         let (engine, committer) = MockEngine::committer(&genesis);
 
-        let outcome = committer
-            .commit_sequenced(genesis.hash(), attrs(1_002))
-            .await
-            .unwrap();
-        let block = outcome.header;
+        let block = produce(&committer, genesis.hash(), 1_002).await.unwrap();
         assert_eq!(block.parent_hash, genesis.hash());
         assert_eq!((block.number, block.timestamp), (1, 1_002));
         assert_eq!(committer.last_header().hash(), block.hash());
@@ -310,16 +340,14 @@ mod tests {
         let (engine, committer) = MockEngine::committer(&genesis);
 
         engine.queue_new_payload(MockStatus::Invalid);
-        let err = committer
-            .commit_sequenced(genesis.hash(), attrs(1_002))
+        let err = produce(&committer, genesis.hash(), 1_002)
             .await
             .unwrap_err();
         assert!(matches!(err, DriverError::InvalidPayload(_)), "{err}");
         assert_eq!(committer.last_header().hash(), genesis.hash());
 
         engine.queue_fcu(MockStatus::Invalid);
-        let err = committer
-            .commit_sequenced(genesis.hash(), attrs(1_002))
+        let err = produce(&committer, genesis.hash(), 1_002)
             .await
             .unwrap_err();
         assert!(matches!(err, DriverError::InvalidForkchoice(_)), "{err}");
@@ -328,10 +356,7 @@ mod tests {
         let err = committer.refresh_forkchoice().await.unwrap_err();
         assert!(matches!(err, DriverError::EngineNotReady(_)), "{err}");
 
-        // The queue is drained: the next commit is VALID throughout.
-        committer
-            .commit_sequenced(genesis.hash(), attrs(1_002))
-            .await
-            .unwrap();
+        // The queue is drained: the next block is VALID throughout.
+        produce(&committer, genesis.hash(), 1_002).await.unwrap();
     }
 }
