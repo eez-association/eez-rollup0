@@ -239,7 +239,7 @@ fn every_rich_block_check_refuses_its_block() {
     };
     let check = |rich: &RichSyncBlock| check_rich(rich, &ticket, &terms, &chain_spec());
     assert_eq!(check(&rich_of(&ticket, 0xfe)), Ok(()));
-    let rows: [(fn(&mut RichSyncBlock), &str); 13] = [
+    let rows: [(fn(&mut RichSyncBlock), &str); 14] = [
         // One field stands for every field of a listed tx: they are compared
         // whole.
         (
@@ -272,6 +272,10 @@ fn every_rich_block_check_refuses_its_block() {
         (
             |rich| rich.compositions.clear(),
             "no composition names the inbound tx",
+        ),
+        (
+            |rich| rich.compositions.push(rich.compositions[0].clone()),
+            "two compositions name the inbound tx",
         ),
         (with_an_unpaired_user_tx, "follows no table load"),
         (

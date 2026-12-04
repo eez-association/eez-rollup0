@@ -5,7 +5,7 @@
 //! that built the batch.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     time::Duration,
 };
 
@@ -508,11 +508,11 @@ pub(crate) fn check_rich(
 /// order; each inbound L1 tx decodes, its signer recovers, and no other
 /// inbound tx or block user tx has its hash; `rich.txs` lists each tx the
 /// answer carries once, with the hash, sender, direction and nonce of its
-/// bytes, which recovery reads; and compositions and inbound txs name each
-/// other by hash. Neither this check nor the proof
-/// signer, which never sees the L1 txs, checks what an inbound L1 tx calls or
-/// that its composition is what it does on L1: the bundle's tail is the
-/// composer's choice. EEZ.sol applies an inbound entry only when a proxy call
+/// bytes, which recovery reads; and each composition names an inbound tx by
+/// hash, each inbound tx named by exactly one. Neither this check nor the
+/// proof signer, which never sees the L1 txs, checks what an inbound L1 tx
+/// calls or that its composition is what it does on L1: the bundle's tail is
+/// the composer's choice. EEZ.sol applies an inbound entry only when a proxy call
 /// in that L1 block matches it, and leaves it and every later entry unapplied
 /// otherwise.
 fn check_txs(rich: &RichSyncBlock) -> Result<(), String> {
@@ -601,6 +601,14 @@ fn check_txs(rich: &RichSyncBlock) -> Result<(), String> {
             .any(|tx| tx.hash == *held && tx.direction == Direction::Inbound)
     }) {
         return Err(format!("a composition names {held}, not an inbound tx"));
+    }
+    let mut named = HashSet::new();
+    if let Some((_, twice)) = rich
+        .compositions
+        .iter()
+        .find(|(_, held)| !named.insert(*held))
+    {
+        return Err(format!("two compositions name the inbound tx {twice}"));
     }
     if let Some(unnamed) = rich.txs.iter().find(|tx| {
         tx.direction == Direction::Inbound
