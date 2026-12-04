@@ -10,7 +10,7 @@ use std::{
 
 use alloy_consensus::Header;
 use alloy_eips::{BlockNumHash, Typed2718};
-use alloy_primitives::{B128, TxHash};
+use alloy_primitives::{B128, B256, TxHash, keccak256};
 use async_trait::async_trait;
 use eez_composer::RichSyncBlock;
 use eez_control_rpc::compose::v1::{
@@ -23,6 +23,7 @@ use eez_driver::{
 use eez_engine::EezEngineTypes;
 use eez_primitives::{Block, SYSTEM_TX_TYPE};
 use eez_timing::millis;
+use prost::Message as _;
 use reth_chainspec::ChainSpec;
 use reth_payload_primitives::PayloadTypes;
 use reth_primitives_traits::{SealedBlock, SealedHeader};
@@ -43,8 +44,9 @@ use crate::wire::Wire;
 pub(crate) enum CheckedAnswer {
     /// A Live, Future or plain Sync block, and its encoded size.
     Block(Box<BuiltBlock<EezEngineTypes>>, usize),
-    /// A rich Sync block, and its encoded size.
-    Rich(Box<RichSyncBlock>, usize),
+    /// A rich Sync block, its encoded size, and the digest of its wire
+    /// message, which covers every part of the answer.
+    Rich(Box<RichSyncBlock>, usize, B256),
     /// No rich Sync block: nothing to compose.
     Nothing,
     /// The composer was not ready, and why.
@@ -63,8 +65,16 @@ impl CheckedAnswer {
     pub(crate) fn block(&self) -> Option<(&SealedHeader<Header>, &Payload, usize)> {
         match self {
             Self::Block(built, bytes) => Some((&built.header, &built.payload, *bytes)),
-            Self::Rich(rich, bytes) => Some((&rich.header, &rich.payload, *bytes)),
+            Self::Rich(rich, bytes, _) => Some((&rich.header, &rich.payload, *bytes)),
             Self::Nothing | Self::NotReady(_) | Self::Failed(_) | Self::Refused(_) => None,
+        }
+    }
+
+    /// The digest of a rich Sync answer.
+    pub(crate) const fn digest(&self) -> Option<B256> {
+        match self {
+            Self::Rich(_, _, digest) => Some(*digest),
+            _ => None,
         }
     }
 
@@ -80,9 +90,10 @@ impl CheckedAnswer {
         }
     }
 
-    pub(crate) fn into_rich(self) -> Option<RichSyncBlock> {
+    /// The rich Sync block it carries, and the answer's digest.
+    pub(crate) fn into_rich(self) -> Option<(RichSyncBlock, B256)> {
         match self {
-            Self::Rich(rich, _) => Some(*rich),
+            Self::Rich(rich, _, digest) => Some((*rich, digest)),
             _ => None,
         }
     }
@@ -459,7 +470,11 @@ impl RemoteComposers {
                 match RichSyncBlock::from_wire(&message) {
                     Err(error) => refuse(SubmitRefusal::Malformed, error.to_string()),
                     Ok(rich) => match check_rich(&rich, ticket, slot, &self.inner.chain_spec) {
-                        Ok(()) => (accepted(), CheckedAnswer::Rich(Box::new(rich), bytes)),
+                        Ok(()) => {
+                            let digest = keccak256(message.encode_to_vec());
+                            let rich = CheckedAnswer::Rich(Box::new(rich), bytes, digest);
+                            (accepted(), rich)
+                        }
                         Err(detail) => refuse(SubmitRefusal::Invalid, detail),
                     },
                 }

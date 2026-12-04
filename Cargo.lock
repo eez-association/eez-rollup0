@@ -3439,6 +3439,7 @@ dependencies = [
  "eez-protocol",
  "eez-seq-sig",
  "eez-timing",
+ "prost",
  "reth-chainspec",
  "reth-engine-primitives",
  "reth-payload-builder",

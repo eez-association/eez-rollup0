@@ -23,6 +23,7 @@ eez-primitives.workspace          = true
 eez-protocol.workspace            = true
 eez-seq-sig.workspace             = true
 eez-timing.workspace              = true
+prost.workspace                   = true
 reth-chainspec.workspace          = true
 reth-payload-primitives.workspace = true
 reth-primitives-traits.workspace  = true

@@ -27,7 +27,7 @@ use tokio::time::Instant;
 use tracing::{Level, event};
 
 use crate::remote_composers::{RemoteComposers, unavailable};
-use crate::selection::{Collected, Received, Verdict, describe};
+use crate::selection::{Collected, Received, Verdict, describe, verdict_on};
 use crate::ticket::{Ticket, TicketKind};
 use crate::wire::{RichSyncTerms, TicketOutcome, Wire};
 
@@ -43,13 +43,17 @@ pub(crate) struct SyncAnswers {
     /// Another answer is taken only before it.
     deadline: Instant,
     asked: Instant,
-    /// The verdict on each block judged so far, by hash.
+    /// The verdict on each block reth refused, by the block's hash, and on
+    /// each answer the prover rejected, by the answer's digest; see
+    /// [`verdict_on`].
     judged: HashMap<B256, Verdict>,
     builder: B128,
     /// The numbering of the builder's session when it answered.
     numbering: u64,
     builder_name: String,
     block: BlockNumHash,
+    /// The digest of the held answer.
+    digest: B256,
     rest: VecDeque<Received>,
 }
 
@@ -108,8 +112,9 @@ impl RemoteComposers {
     }
 
     /// Releases `answers` to the rich Sync `ticket`, which the sequencer did
-    /// not take: a block in `judged` gets that verdict and a strike, every
-    /// other `NotPosted`. Answers to any other ticket hold nothing to release.
+    /// not take: one with a [`verdict_on`] it in `judged` gets that verdict
+    /// and a strike, every other `NotPosted`. Answers to any other ticket hold
+    /// nothing to release.
     pub(crate) fn release(
         &self,
         ticket: &Ticket,
@@ -124,7 +129,7 @@ impl RemoteComposers {
                 continue;
             };
             let block = header.num_hash();
-            if let Some(verdict) = judged.get(&block.hash) {
+            if let Some(verdict) = verdict_on(judged, block.hash, &answer.answer) {
                 self.judge(
                     ticket,
                     answer.composer,
@@ -193,7 +198,7 @@ impl RemoteComposers {
         taken: Received,
         rest: VecDeque<Received>,
     ) -> RichSyncBlock {
-        let rich = taken
+        let (rich, digest) = taken
             .answer
             .into_rich()
             .expect("check takes only rich Sync blocks on a Sync ticket");
@@ -206,6 +211,7 @@ impl RemoteComposers {
             numbering: taken.numbering,
             builder_name: taken.name,
             block: rich.header.num_hash(),
+            digest,
             rest,
         });
         rich
@@ -346,7 +352,8 @@ impl Composer for RemoteComposers {
     /// would fail any block: the slot ends, the latter striking the held
     /// block's composer; the outcome reaches it as the batcher gave it. A
     /// rejection or a refused block strikes its composer, and the next answer
-    /// takes its place before the ticket's deadline.
+    /// takes its place before the ticket's deadline. A rejection turns down
+    /// an identical answer too, and a refused block every answer carrying it.
     async fn candidate_outcome(
         &self,
         rollup_id: u64,
@@ -374,6 +381,7 @@ impl Composer for RemoteComposers {
             numbering,
             builder_name,
             block,
+            digest,
             rest,
         } = answers;
         let ends = match &outcome {
@@ -406,7 +414,11 @@ impl Composer for RemoteComposers {
             reason: "the batcher could not stage it".to_owned(),
         };
         self.judge(&ticket, builder, numbering, &builder_name, block, &verdict);
-        judged.insert(block.hash, verdict);
+        let judged_as = match verdict.outcome {
+            CandidateOutcome::Rejected { .. } => digest,
+            _ => block.hash,
+        };
+        judged.insert(judged_as, verdict);
         let taken = self
             .take_best(&ticket, rest, &mut judged, Some(deadline), false, asked)
             .await;

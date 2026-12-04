@@ -172,6 +172,18 @@ pub(crate) struct Verdict {
     pub(crate) reason: String,
 }
 
+/// The verdict in `judged` on `answer`, whose block is `block`: reth's on the
+/// block, kept by its hash, or the prover's on an identical answer, kept by
+/// the answer's digest. The prover judges the batch built from the answer's
+/// other parts too, which the block hash does not bind.
+pub(crate) fn verdict_on<'a>(
+    judged: &'a HashMap<B256, Verdict>,
+    block: B256,
+    answer: &CheckedAnswer,
+) -> Option<&'a Verdict> {
+    judged.get(&block).or_else(|| judged.get(&answer.digest()?))
+}
+
 /// A ticket's answers sorted for the choice of its block.
 pub(crate) struct Sorted {
     /// The answers that carry a block, best first.
@@ -656,11 +668,11 @@ impl RemoteComposers {
 
     /// Imports the blocks of `answers` to `ticket`, asked at `asked`, best
     /// first, until this sequencer's reth accepts one; returns it with the
-    /// answers behind it, or why each was refused. A block in `judged`, where
-    /// each one reth refuses goes, gets that [`Verdict`] without an import.
-    /// With `until`, no answer is tried once it has passed, but the first
-    /// when `try_first`; the answers left then are released, each refused
-    /// for time.
+    /// answers behind it, or why each was refused. An answer with a
+    /// [`verdict_on`] it in `judged`, where each block reth refuses goes,
+    /// gets that [`Verdict`] without an import. With `until`, no answer is
+    /// tried once it has passed, but the first when `try_first`; the answers
+    /// left then are released, each refused for time.
     ///
     /// # Errors
     ///
@@ -703,7 +715,7 @@ impl RemoteComposers {
                 continue;
             };
             let (block, payload) = (header.num_hash(), payload.clone());
-            let verdict = match judged.get(&block.hash) {
+            let verdict = match verdict_on(judged, block.hash, &answer.answer) {
                 Some(verdict) => verdict.clone(),
                 None => match self.import(ticket, payload, block).await {
                     Ok(()) => {

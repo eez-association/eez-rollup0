@@ -510,6 +510,60 @@ async fn a_copy_of_a_judged_block_gets_that_blocks_verdict() {
     );
 }
 
+/// A and B send the same block, B with another anchor claim, A first. The
+/// prover's rejection of A's answer does not judge B's, which the batch is
+/// built from differently: B's is imported, proven in its place, and hears
+/// its own outcome.
+#[tokio::test]
+async fn a_rejection_does_not_reach_another_answer_with_the_same_block() {
+    let (sequencer, mut subscribers, blocks) = several(WAIT, &[0xa, 0xb]).await;
+    let task = sequencer.compose(sync_ticket(&blocks[1]));
+    let ticket = next_ticket(&mut subscribers).await;
+    let block = rich_of(&ticket, 0xa).header.num_hash();
+    let anchor = B256::repeat_byte(0xb0);
+    let mut b = rich_of(&ticket, 0xa);
+    b.candidates.anchor = anchor;
+    for (subscriber, rich) in subscribers.iter_mut().zip([rich_of(&ticket, 0xa), b]) {
+        let answer = rich_answer(rich);
+        assert!(is_accepted(&subscriber.submit(ticket.id, answer).await));
+    }
+    let held = ended(task).await.unwrap().block.unwrap();
+    assert_ne!(held.candidates.anchor, anchor, "A's answer is held");
+    let rejected = CandidateOutcome::Rejected {
+        culprit: None,
+        budget: sync_ticket(&blocks[1]).budget,
+    };
+    let next = sequencer
+        .composer
+        .candidate_outcome(1, rejected.clone())
+        .await
+        .unwrap()
+        .expect("B's answer is proven");
+    assert_eq!(next.candidates.anchor, anchor);
+    assert_eq!(
+        sequencer.engine.calls(),
+        [EngineCall::NewPayload(block.hash); 2]
+    );
+    assert_eq!(
+        outcome_frame(&mut subscribers[0]).await,
+        outcome_of(&ticket, block, rejected)
+    );
+    assert!(sequencer.struck(0xa, &ticket) && !sequencer.struck(0xb, &ticket));
+
+    let staged = CandidateOutcome::Staged {
+        batch_id: B256::repeat_byte(0xb1),
+    };
+    let next = sequencer
+        .composer
+        .candidate_outcome(1, staged.clone())
+        .await;
+    assert!(next.unwrap().is_none());
+    assert_eq!(
+        outcome_frame(&mut subscribers[1]).await,
+        outcome_of(&ticket, block, staged)
+    );
+}
+
 /// The frames `subscriber` gets until none comes for a while, heads left out.
 async fn frames(subscriber: &mut Subscriber) -> Vec<frame::Kind> {
     let mut frames = Vec::new();
