@@ -461,6 +461,95 @@ async fn an_inbound_nonce_spent_at_the_l1_parent_is_stale_not_poison() {
     assert_eq!((rich.evicted_stale, rich.evicted_poison), (1, 0));
 }
 
+/// The batcher is gone: its candidate and every batch in flight return to the
+/// front of the pool uncharged, in drain order, ahead of what was queued; a
+/// body kept after its release, whose nonce is spent, does not.
+#[tokio::test]
+async fn requeue_in_flight_returns_every_reserved_tx_uncharged_in_drain_order() {
+    let fixture = Fixture::new();
+    let first = at_attempts(held(A, Direction::Inbound, 0, 1), 1);
+    let settled = held(B, Direction::Outbound, 0, 2);
+    fixture.pending(&[&first, &settled], &[]);
+    fixture
+        .outcome(CandidateOutcome::Staged { batch_id: BATCH })
+        .await
+        .unwrap();
+    // Settled: released, its body kept until finality in case of an L1 reorg.
+    fixture.composer.dispose(
+        1,
+        vec![BatchDisposition {
+            batch_id: BATCH,
+            refuse_at: None,
+            txs: vec![(settled.hash, TxDisposition::Release)],
+            keep_released: true,
+        }],
+    );
+    let second = held(A, Direction::Inbound, 1, 3);
+    fixture.pending(&[&second], &[]);
+    let next_batch = B256::repeat_byte(0xb2);
+    fixture
+        .outcome(CandidateOutcome::Staged {
+            batch_id: next_batch,
+        })
+        .await
+        .unwrap();
+    let candidate = held(A, Direction::Inbound, 2, 4);
+    let queued = held(A, Direction::Inbound, 3, 5);
+    fixture.pending(&[&candidate], &[&queued]);
+
+    let requeued = fixture.composer.requeue_in_flight(1);
+
+    assert_eq!(
+        requeued,
+        InFlightRequeued {
+            candidate_txs: 1,
+            batches: 2,
+            batch_txs: 2,
+            spent: 1,
+        }
+    );
+    assert_eq!(
+        fixture.queued(),
+        vec![
+            (first.hash, 1),
+            (second.hash, 0),
+            (candidate.hash, 0),
+            (queued.hash, 0),
+        ],
+        "in drain order, attempts as they were"
+    );
+    assert!(
+        fixture.outcome(CandidateOutcome::NotPosted).await.is_err(),
+        "no candidate awaits an outcome any more"
+    );
+    assert_eq!(
+        fixture.composer.requeue_in_flight(1),
+        InFlightRequeued::default(),
+        "nothing is left in flight"
+    );
+}
+
+/// A rich Sync block that never got its outcome: the next Sync ticket
+/// returns its txs to the pool uncharged, though nothing else is held.
+#[tokio::test]
+async fn a_candidate_with_no_outcome_is_released_at_the_next_sync_ticket() {
+    let fixture = Fixture::new();
+    let tx = at_attempts(held(A, Direction::Inbound, 0, 1), MAX_BUNDLE_ATTEMPTS - 1);
+    fixture.pending(&[&tx], &[]);
+
+    // An unsized blob budget fails the composition after the drain, so the
+    // error shows the released tx was drained again.
+    let composed = fixture
+        .compose(fixture.l1_parent, Err("no blob fork".to_owned()))
+        .await;
+    assert_eq!(composed.unwrap_err(), "no blob fork");
+    assert_eq!(fixture.queued(), vec![(tx.hash, MAX_BUNDLE_ATTEMPTS - 1)]);
+    assert!(
+        fixture.outcome(CandidateOutcome::NotPosted).await.is_err(),
+        "no candidate awaits an outcome any more"
+    );
+}
+
 /// A ticket whose L1 parent is not this L1 node's best block drains nothing:
 /// another block at its number, or a parent whose child this node holds.
 #[tokio::test]
@@ -481,4 +570,34 @@ async fn a_ticket_on_another_l1_block_drains_nothing() {
     let composed = fixture.compose(parent, Ok(None)).await.unwrap();
     assert_eq!(composed.drained, 0);
     assert_eq!(fixture.queued(), vec![(tx.hash, 0)]);
+}
+
+/// A composer process settles a rejection naming a culprit without
+/// recomposing: the culprit leaves with its nonce suffix, the rest goes back
+/// to the pool uncharged for the next Sync slot, and no candidate is held.
+#[tokio::test]
+async fn a_culprit_settled_without_recomposing_leaves_the_rest_queued() {
+    let fixture = Fixture::new();
+    let survivor = inbound_tx(&fixture.sender(0), fixture.inbound_call(), 0);
+    let culprit = held(A, Direction::Inbound, 0, 1);
+    let suffix = held(A, Direction::Inbound, 1, 2);
+    let queued_suffix = held(A, Direction::Inbound, 2, 4);
+    fixture.pending(&[&culprit, &suffix, &survivor], &[&queued_suffix]);
+
+    fixture.composer.settle_candidate(
+        1,
+        CandidateOutcome::Rejected {
+            culprit: Some(culprit.hash),
+            budget: budget(Ok(None)),
+        },
+    );
+    assert_eq!(fixture.queued(), vec![(survivor.hash, 0)]);
+    assert!(
+        fixture.nonce_is_free(&culprit),
+        "the whole suffix is evicted"
+    );
+    assert!(
+        fixture.outcome(CandidateOutcome::NotPosted).await.is_err(),
+        "no candidate is held"
+    );
 }

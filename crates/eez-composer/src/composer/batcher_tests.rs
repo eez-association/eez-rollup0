@@ -586,3 +586,60 @@ async fn an_empty_slot_reads_its_committed_range_once() {
         "a parent off the canonical chain is read afresh"
     );
 }
+
+/// The composer chooses the Sync block's beneficiary and extra data: the blob
+/// budget covers the stream of a Sync block that pays another address than its
+/// parent and carries 32 bytes of extra data.
+#[tokio::test]
+async fn the_blob_budget_covers_a_sync_block_with_its_builders_choices() {
+    let fixture = Fixture::posting(
+        None,
+        0,
+        Some(crate::BlobPostingConfig {
+            chain_spec: Arc::new(ChainSpecBuilder::mainnet().cancun_activated().build()),
+            max_fee_per_blob_gas: 1_000_000_000,
+        }),
+    );
+    let rollup = &fixture.batcher.inner.rollups[&1];
+    // The committed block pays the sequencer's own fee recipient.
+    let committed = SealedHeader::seal_slow(Header {
+        number: 1,
+        parent_hash: fixture.parent.hash(),
+        beneficiary: rollup.config.fee_recipient,
+        ..fixture.parent.header().clone()
+    });
+    fixture.l2.add_block(
+        committed.hash(),
+        reth_ethereum_primitives::Block::new(committed.header().clone(), Default::default()),
+    );
+    let slot = SlotTarget {
+        parent_header: &committed,
+        timestamp: SLOT_TIMESTAMP,
+        fee_recipient: rollup.config.fee_recipient,
+        bundle_target: BundleTarget::Exact {
+            block: 42,
+            timestamp: SLOT_TIMESTAMP,
+        },
+    };
+    let budget = fixture
+        .batcher
+        .blob_budget(1, rollup, slot)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let sync = SealedHeader::seal_slow(Header {
+        number: 2,
+        parent_hash: committed.hash(),
+        beneficiary: Address::repeat_byte(0xc0),
+        extra_data: Bytes::from(vec![0xee; eez_payload_codec::MAX_EXTRA_DATA]),
+        ..committed.header().clone()
+    });
+    let committed_blocks = fixture
+        .batcher
+        .committed_da_blocks(rollup, &committed, 1)
+        .unwrap();
+    let (blocks, actions) = build_da_payload(1, committed_blocks, &sync, &[], &[], &[]).unwrap();
+    let stream = blob_stream_len(1, &blocks, &actions).unwrap();
+    assert!(budget.used >= stream, "{} < {stream}", budget.used);
+}

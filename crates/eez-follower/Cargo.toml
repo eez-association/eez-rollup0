@@ -36,6 +36,7 @@ reth-storage-api.workspace                = true
 
 clap.workspace      = true
 eyre.workspace      = true
+jsonrpsee.workspace = true
 thiserror.workspace = true
 tokio.workspace     = true
 tracing.workspace   = true

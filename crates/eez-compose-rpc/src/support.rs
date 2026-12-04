@@ -1,10 +1,13 @@
 //! What the crate's tests share: a sequencer's [`RemoteComposers`] behind a
 //! [`ComposeServer`] on a loopback port, raw subscribers that answer by hand,
-//! and the blocks and tickets they trade.
+//! a composer process in miniature, and the blocks and tickets they trade.
 
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -17,8 +20,12 @@ use alloy_network::TxSignerSync as _;
 use alloy_primitives::{Address, B128, B256, Bytes, Signature, TxKind, U256};
 use alloy_rpc_types_engine::{PayloadStatus, PayloadStatusEnum};
 use alloy_signer_local::PrivateKeySigner;
+use async_trait::async_trait;
 use eez_composer::local::SyncCandidates;
-use eez_composer::{BatchBudget, BatchTx, Direction, RichSyncBlock, SyncDrain, SyncTicket};
+use eez_composer::{
+    BatchBudget, BatchDisposition, BatchTx, CandidateOutcome, Direction, InFlightRequeued,
+    RichSyncBlock, SyncDrain, SyncTicket,
+};
 use eez_control_rpc::compose::v1::{
     Answer, Frame, SubmitRefusal, SubmitReply, answer, compose_client::ComposeClient, frame,
     submit_reply,
@@ -28,17 +35,18 @@ use eez_driver::{
 };
 use eez_engine::EezEngineTypes;
 use eez_l1::BundleTarget;
-use eez_primitives::{Block, BlockBody, EezTxEnvelope};
+use eez_primitives::{Block, BlockBody, EezPrimitives, EezTxEnvelope};
 use eez_protocol::abi::ExecutionEntrySol;
 use eez_protocol::l1_context::LiveSettlementContext;
 use eez_protocol::{Composition, EvmBatch, RollupId, SourceComposition, TargetComposition};
-use eez_seq_sig::{Envelope, HeadDomain, HeadSigner};
+use eez_seq_sig::{Envelope, HeadDomain, HeadSigner, VerifiedHead};
 use reth_engine_primitives::{
     BeaconEngineMessage, BeaconOnNewPayloadError, ConsensusEngineHandle, OnForkChoiceUpdated,
 };
 use reth_payload_builder::PayloadBuilderHandle;
 use reth_payload_primitives::PayloadTypes as _;
 use reth_primitives_traits::{RecoveredBlock, SealedBlock, SealedHeader};
+use reth_provider::test_utils::MockEthProvider;
 use tokio::{
     net::TcpListener,
     sync::{mpsc, watch},
@@ -47,7 +55,10 @@ use tokio::{
 use tonic::{Streaming, transport::Channel};
 
 use crate::secret::Secret;
-use crate::{ComposeConfig, ComposeServer, RemoteComposers, Ticket};
+use crate::{
+    BlockProducer, ComposeConfig, ComposeServer, HeldPoolComposer, Refused, RemoteComposers,
+    Request, SequencerClient, SequencerEndpoint, Ticket,
+};
 
 pub(crate) const WAIT: Duration = Duration::from_secs(10);
 
@@ -61,6 +72,9 @@ const GENESIS_TS: u64 = 1_700_000_000;
 
 /// A signer epoch in the past, as a real signer's start time is.
 const EPOCH_MS: u64 = 1_700_000_000_000;
+
+/// An hour, in milliseconds.
+pub(crate) const HOUR_MS: i64 = 3_600_000;
 
 /// The secret of a composer process, made of `byte`.
 pub(crate) fn secret(byte: u8) -> Secret {
@@ -470,6 +484,18 @@ impl Engine {
     }
 }
 
+/// A wall clock this many milliseconds off this host's: another host's.
+#[derive(Debug)]
+pub(crate) struct SkewedClock(pub(crate) i64);
+
+impl eez_driver::Clock for SkewedClock {
+    fn now_unix_ms(&self) -> u64 {
+        eez_driver::SystemClock
+            .now_unix_ms()
+            .saturating_add_signed(self.0)
+    }
+}
+
 /// A sequencer's builder, server and head store on a loopback port.
 pub(crate) struct Sequencer {
     pub(crate) url: String,
@@ -478,12 +504,19 @@ pub(crate) struct Sequencer {
     pub(crate) engine: Engine,
     /// Imports the blocks; its head is `chain(2)[1]`.
     pub(crate) committer: BlockCommitterHandle<EezEngineTypes>,
+    /// The blocks the server serves.
+    pub(crate) blocks: MockEthProvider<EezPrimitives>,
     pub(crate) heads: watch::Sender<Option<Envelope>>,
     pub(crate) signer: HeadSigner,
 }
 
 impl Sequencer {
     pub(crate) async fn start(timeout: Duration) -> Self {
+        Self::start_with(timeout, Arc::new(eez_driver::SystemClock)).await
+    }
+
+    /// A sequencer whose wall clock is `clock`.
+    pub(crate) async fn start_with(timeout: Duration, clock: eez_driver::SharedClock) -> Self {
         let signer = signer(key(1), config().head_domain());
         let (heads, receiver) = watch::channel(None);
         let (engine, committer) = Engine::committer(&chain(2)[1].clone_sealed_header());
@@ -493,18 +526,26 @@ impl Sequencer {
             committer.clone(),
             timeout,
             timing(),
-            Arc::new(eez_driver::SystemClock),
+            clock,
             eez_driver::RefusedTxs::default(),
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let server = ComposeServer::new(config(), signer.address(), receiver, composer.clone());
+        let blocks = MockEthProvider::<EezPrimitives>::new();
+        let server = ComposeServer::new(
+            config(),
+            signer.address(),
+            receiver,
+            blocks.clone(),
+            composer.clone(),
+        );
         tokio::spawn(async move { server.serve(listener).await.unwrap() });
         Self {
             url,
             composer,
             engine,
             committer,
+            blocks,
             heads,
             signer,
         }
@@ -718,5 +759,183 @@ pub(crate) async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
     while !done() {
         assert!(tokio::time::Instant::now() < deadline, "never: {what}");
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The sequencer at `url`, dialled in plaintext.
+pub(crate) fn plaintext(url: &str) -> SequencerEndpoint {
+    SequencerEndpoint::new(url).unwrap()
+}
+
+/// Starts `client.follow`; returns where its heads and requests arrive and
+/// how it ended.
+pub(crate) fn follow(
+    client: SequencerClient,
+) -> (
+    mpsc::Receiver<VerifiedHead>,
+    mpsc::Receiver<Request>,
+    JoinHandle<Result<(), Refused>>,
+) {
+    let (heads, received) = mpsc::channel(64);
+    let (requests, unread) = mpsc::channel(64);
+    let task = tokio::spawn(async move { client.follow(heads, requests).await });
+    (received, unread, task)
+}
+
+pub(crate) async fn next_head(received: &mut mpsc::Receiver<VerifiedHead>) -> VerifiedHead {
+    tokio::time::timeout(WAIT, received.recv())
+        .await
+        .expect("no head within the wait")
+        .expect("head channel closed")
+}
+
+/// Builds the child of its parent with one user tx, and records each call.
+#[derive(Default)]
+pub(crate) struct ChildBuilder {
+    calls: Mutex<usize>,
+}
+
+#[async_trait]
+impl BlockBuilder<EezEngineTypes> for ChildBuilder {
+    async fn build(
+        &self,
+        _kind: SlotKind,
+        parent: SealedHeader<Header>,
+        timestamp: u64,
+    ) -> DriverResult<BuiltBlock<EezEngineTypes>> {
+        *self.calls.lock().unwrap() += 1;
+        let block = block_with(
+            parent.hash(),
+            parent.number + 1,
+            timestamp,
+            FEE_RECIPIENT,
+            vec![user_tx(parent.number)],
+        );
+        Ok(BuiltBlock {
+            header: block.clone_sealed_header(),
+            payload: EezEngineTypes::block_to_payload(block, None),
+        })
+    }
+}
+
+/// The composition side as the producer drives it: each call recorded, each
+/// result scripted.
+#[derive(Default)]
+pub(crate) struct ScriptedComposition {
+    /// What each `compose_sync` returns, in order; nothing when empty.
+    pub(crate) drains: Mutex<VecDeque<SyncDrain>>,
+    pub(crate) composed: Mutex<Vec<SyncTicket>>,
+    pub(crate) outcomes: Mutex<Vec<CandidateOutcome>>,
+    /// Whether the composer's L1 node has not reached the L1 parent yet.
+    pub(crate) l1_behind: AtomicBool,
+}
+
+#[async_trait]
+impl eez_composer::Composer for ScriptedComposition {
+    async fn compose_sync(&self, ticket: SyncTicket) -> Result<SyncDrain, String> {
+        self.composed.lock().unwrap().push(ticket);
+        Ok(self
+            .drains
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(SyncDrain {
+                drained: 0,
+                block: None,
+            }))
+    }
+
+    /// A composer process never asks for this: it settles its candidate
+    /// without recomposing.
+    async fn candidate_outcome(
+        &self,
+        _rollup_id: u64,
+        outcome: CandidateOutcome,
+    ) -> Result<Option<RichSyncBlock>, String> {
+        panic!("a composer process recomposed after {outcome:?}")
+    }
+
+    fn dispose(&self, _rollup_id: u64, _dispositions: Vec<BatchDisposition>) {}
+
+    fn refuse(&self, _rollup_id: u64, _hashes: Vec<alloy_primitives::TxHash>, _height: u64) {}
+}
+
+impl HeldPoolComposer for ScriptedComposition {
+    fn awaits_l1_parent(&self, _rollup_id: u64, _l1_parent: L1BlockRef) -> bool {
+        self.l1_behind.load(Ordering::Relaxed)
+    }
+
+    fn requeue_in_flight(&self, _rollup_id: u64) -> InFlightRequeued {
+        InFlightRequeued::default()
+    }
+
+    fn settle_candidate(&self, _rollup_id: u64, outcome: CandidateOutcome) {
+        self.outcomes.lock().unwrap().push(outcome);
+    }
+}
+
+/// A composer process in miniature: its client follows the sequencer and its
+/// producer builds on the head `head` holds and composes with `composition`.
+pub(crate) struct Composer {
+    /// Holds the producer's head where it started.
+    _head: watch::Sender<SealedHeader<Header>>,
+    builder: Arc<ChildBuilder>,
+    pub(crate) composition: Arc<ScriptedComposition>,
+    pub(crate) requests: mpsc::Sender<Request>,
+}
+
+impl Composer {
+    /// Follows `sequencer` with its head at `head`, once it is served.
+    pub(crate) async fn start(sequencer: &Sequencer, head: &SealedBlock<Block>) -> Self {
+        let client = SequencerClient::new(
+            &plaintext(&sequencer.url),
+            sequencer.signer.address(),
+            config(),
+        );
+        let (head, head_rx) = watch::channel(head.clone_sealed_header());
+        let builder = Arc::new(ChildBuilder::default());
+        let composition = Arc::new(ScriptedComposition::default());
+        let (requests, request_rx) = mpsc::channel(64);
+        let producer = BlockProducer::new(
+            request_rx,
+            head_rx,
+            builder.clone(),
+            composition.clone(),
+            client.clone(),
+            config().rollup_id,
+        );
+        tokio::spawn(producer.run());
+        let (heads, mut heads_rx) = mpsc::channel(64);
+        let following = requests.clone();
+        // Heads are read and dropped: this composer moves its head by hand.
+        tokio::spawn(async move { while heads_rx.recv().await.is_some() {} });
+        tokio::spawn(async move { client.follow(heads, following).await });
+        eventually("the composer is served", || {
+            !sequencer.composer.connected().is_empty()
+        })
+        .await;
+        Self {
+            _head: head,
+            builder,
+            composition,
+            requests,
+        }
+    }
+
+    /// How many blocks its builder built.
+    pub(crate) fn built(&self) -> usize {
+        *self.builder.calls.lock().unwrap()
+    }
+
+    /// Its composition answers the next Sync ticket with `rich`.
+    pub(crate) fn will_compose(&self, rich: RichSyncBlock) {
+        self.composition
+            .drains
+            .lock()
+            .unwrap()
+            .push_back(SyncDrain {
+                drained: 2,
+                block: Some(rich),
+            });
     }
 }

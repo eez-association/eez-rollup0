@@ -55,6 +55,11 @@ impl fmt::Display for TicketKind {
 }
 
 impl Ticket {
+    /// The number of the block it asks for.
+    pub const fn number(&self) -> u64 {
+        self.parent.number.saturating_add(1)
+    }
+
     /// The ticket as sent with `time_left` to answer it.
     pub(crate) fn to_wire(&self, time_left: Duration) -> wire::Ticket {
         let unit = wire::Unit {};
@@ -77,7 +82,6 @@ impl Ticket {
 
     /// The ticket sequencer process `sequencer_instance` sent, and the time
     /// left to answer it.
-    #[cfg_attr(not(test), allow(dead_code, reason = "only tests call it"))]
     pub(crate) fn from_wire(
         sequencer_instance: B128,
         ticket: &wire::Ticket,

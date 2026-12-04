@@ -64,7 +64,7 @@ use batcher::{
 pub use blob::BlobPostingConfig;
 use blob::blob_fee;
 pub use budget::{BatchBudget, BlobBytes};
-pub use compose::LocalComposer;
+pub use compose::{InFlightRequeued, LocalComposer};
 use recovery::RecoveryOutcome;
 
 /// The Sync slot a block is built for: the block it extends, its timestamp and
@@ -207,9 +207,10 @@ pub enum CandidateOutcome {
         charge_attempt: bool,
     },
     /// The prover rejected it. A `culprit` is a held tx the batcher matched to a
-    /// validated rejection: the composer evicts its nonce suffix and recomposes
-    /// the rest against `budget`. Without one, as after a prover error that is
-    /// not retryable, every tx is charged an attempt.
+    /// validated rejection: the composer evicts its nonce suffix, and a local
+    /// composer recomposes the rest against `budget`, a composer process
+    /// re-queues it for the next Sync slot. Without one, as after a prover
+    /// error that is not retryable, every tx is charged an attempt.
     Rejected {
         /// The held tx the rejection names.
         culprit: Option<TxHash>,

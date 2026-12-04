@@ -4,21 +4,29 @@ use std::time::Duration;
 
 use alloy_consensus::Header;
 use alloy_primitives::{B256, Bytes};
+use eez_driver::millis;
 use eez_seq_sig::{Envelope, HeadSigner};
 use reth_primitives_traits::SealedHeader;
 use reth_storage_api::BlockReader;
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Instant};
 use tracing::{Level, event};
 
-/// A head can reach the watch before its block is readable.
+/// A head can reach the watch before its block is readable; it is read again
+/// this often until it is, or a newer head replaces it.
 const BLOCK_READ_RETRY: Duration = Duration::from_millis(50);
-const BLOCK_READ_DEADLINE: Duration = Duration::from_secs(1);
+/// After its first log line, a head still unreadable is logged again at this
+/// interval.
+const UNREADABLE_LOG_INTERVAL: Duration = Duration::from_secs(5);
+/// How long a head may stay unreadable before the first log line.
+const UNREADABLE_GRACE: Duration = Duration::from_secs(1);
 
 /// Latest signed head, which the overlay publishes.
 pub(crate) type SignedHeadStore = watch::Sender<Option<Envelope>>;
 
 /// Sign every change of the canonical head, starting with the head current at
-/// launch. Returns when the committer is gone; never panics.
+/// launch. The newest head is never given up: its block is read until it is
+/// readable or a newer head replaces it. Returns when the committer is gone;
+/// never panics.
 pub(crate) async fn run_head_signer<P>(
     mut heads: watch::Receiver<SealedHeader<Header>>,
     blocks: P,
@@ -31,11 +39,18 @@ pub(crate) async fn run_head_signer<P>(
     loop {
         // The boot head is already marked seen, so it is signed here rather than on a change.
         let header = heads.borrow_and_update().clone();
-        if last_signed != Some(header.hash())
-            && let Some(envelope) = sign_head(&blocks, &heads, &mut signer, &header).await
-        {
-            last_signed = Some(header.hash());
-            store.send_replace(Some(envelope));
+        if last_signed != Some(header.hash()) {
+            match read_head_block(&blocks, &mut heads, &header).await {
+                HeadBlock::Readable(block) => {
+                    if let Some(envelope) = sign_head(&mut signer, &header, &block) {
+                        last_signed = Some(header.hash());
+                        store.send_replace(Some(envelope));
+                    }
+                }
+                // Sign the newer head next, without waiting for another change.
+                HeadBlock::Replaced => continue,
+                HeadBlock::CommitterGone => return,
+            }
         }
         if heads.changed().await.is_err() {
             return;
@@ -43,57 +58,85 @@ pub(crate) async fn run_head_signer<P>(
     }
 }
 
-async fn sign_head<P>(
+/// What reading a head's block came to.
+enum HeadBlock {
+    Readable(Box<eez_primitives::Block>),
+    /// A newer head arrived first; the old one is not signed.
+    Replaced,
+    CommitterGone,
+}
+
+/// Reads `header`'s block, again every [`BLOCK_READ_RETRY`] while it is not
+/// readable, until it is or `heads` moves on. A head unreadable past
+/// [`UNREADABLE_GRACE`] logs a WARN, then one every [`UNREADABLE_LOG_INTERVAL`].
+async fn read_head_block<P>(
     blocks: &P,
-    heads: &watch::Receiver<SealedHeader<Header>>,
-    signer: &mut HeadSigner,
+    heads: &mut watch::Receiver<SealedHeader<Header>>,
     header: &SealedHeader<Header>,
-) -> Option<Envelope>
+) -> HeadBlock
 where
     P: BlockReader<Block = eez_primitives::Block>,
 {
-    let deadline = tokio::time::Instant::now() + BLOCK_READ_DEADLINE;
-    let block = loop {
-        match blocks.block_by_hash(header.hash()) {
-            Ok(Some(block)) => break block,
-            // A replaced head is never readable (canonical-only lookup), so stop waiting.
-            Ok(None) if heads.has_changed().unwrap_or(true) => {
+    let started = Instant::now();
+    let mut next_log = started + UNREADABLE_GRACE;
+    let mut logged = false;
+    loop {
+        let error = match blocks.block_by_hash(header.hash()) {
+            Ok(Some(block)) => {
+                if logged {
+                    event!(
+                        name: "eez.node.head_signer.block_readable",
+                        Level::INFO,
+                        number = header.number,
+                        hash = %header.hash(),
+                        waited_ms = millis(started.elapsed()),
+                        "head block readable after {{waited_ms}} ms; signing it",
+                    );
+                }
+                return HeadBlock::Readable(Box::new(block));
+            }
+            Ok(None) => None,
+            Err(err) => Some(err.to_string()),
+        };
+        let now = Instant::now();
+        if now >= next_log {
+            event!(
+                name: "eez.node.head_signer.block_unreadable",
+                Level::WARN,
+                number = header.number,
+                hash = %header.hash(),
+                waited_ms = millis(now.duration_since(started)),
+                error = error.as_deref().unwrap_or("not found"),
+                "head block not readable yet; not signed until it is or a newer head replaces it: {{error}}",
+            );
+            logged = true;
+            next_log = now + UNREADABLE_LOG_INTERVAL;
+        }
+        tokio::select! {
+            () = tokio::time::sleep(BLOCK_READ_RETRY) => {}
+            changed = heads.changed() => {
+                if changed.is_err() {
+                    return HeadBlock::CommitterGone;
+                }
                 event!(
                     name: "eez.node.head_signer.superseded",
                     Level::INFO,
                     number = header.number,
                     hash = %header.hash(),
-                    "head replaced before its block was readable; skipping it",
+                    "head replaced before its block was readable; signing the newer head",
                 );
-                return None;
-            }
-            Ok(None) if tokio::time::Instant::now() < deadline => {
-                tokio::time::sleep(BLOCK_READ_RETRY).await;
-            }
-            Ok(None) => {
-                event!(
-                    name: "eez.node.head_signer.block_unreadable",
-                    Level::WARN,
-                    number = header.number,
-                    hash = %header.hash(),
-                    "head block not readable; not signing it",
-                );
-                return None;
-            }
-            Err(err) => {
-                event!(
-                    name: "eez.node.head_signer.read_failed",
-                    Level::ERROR,
-                    number = header.number,
-                    hash = %header.hash(),
-                    %err,
-                    "reading head block failed; not signing it",
-                );
-                return None;
+                return HeadBlock::Replaced;
             }
         }
-    };
-    match signer.sign(header, Bytes::from(alloy_rlp::encode(&block))) {
+    }
+}
+
+fn sign_head(
+    signer: &mut HeadSigner,
+    header: &SealedHeader<Header>,
+    block: &eez_primitives::Block,
+) -> Option<Envelope> {
+    match signer.sign(header, Bytes::from(alloy_rlp::encode(block))) {
         Ok(envelope) => Some(envelope),
         Err(err) => {
             event!(
@@ -133,12 +176,12 @@ mod tests {
         SealedHeader::seal_slow(block.header.clone())
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn signer_skips_unreadable_head() {
-        let provider = Mock::new();
-        let (a, b, c) = (block(1), block(2), block(3));
-        let (ha, hb, hc) = (sealed(&a), sealed(&b), sealed(&c));
-        let (tx, rx) = watch::channel(ha.clone());
+    /// A signer task on `provider` whose head starts at `boot`, and its store.
+    fn spawn_signer(
+        provider: &Mock,
+        boot: &SealedHeader<Header>,
+    ) -> (watch::Sender<SealedHeader<Header>>, SignedHeadStore) {
+        let (tx, rx) = watch::channel(boot.clone());
         let store = SignedHeadStore::default();
         let domain = HeadDomain {
             l2_chain_id: 1,
@@ -147,31 +190,56 @@ mod tests {
         };
         let signer = HeadSigner::new(PrivateKeySigner::random(), domain, 1);
         tokio::spawn(run_head_signer(rx, provider.clone(), signer, store.clone()));
-        // Step in retry-sized slices so the task runs between timer wake-ups.
-        let advance = |steps: u32| async move {
-            for _ in 0..steps {
-                tokio::time::advance(BLOCK_READ_RETRY).await;
-            }
-        };
+        (tx, store)
+    }
 
-        // The startup pass retries while A's block is absent, then signs it.
+    /// Steps paused time in retry-sized slices so the task runs between wake-ups.
+    async fn advance(steps: u32) {
+        for _ in 0..steps {
+            tokio::time::advance(BLOCK_READ_RETRY).await;
+        }
+    }
+
+    fn signed(store: &SignedHeadStore) -> Option<(B256, u64)> {
+        store
+            .borrow()
+            .as_ref()
+            .map(|envelope| (envelope.head.block_hash, envelope.head.counter))
+    }
+
+    /// A head whose block is not readable yet is signed once it is, unless a
+    /// newer head replaced it first; a replaced head takes no counter value.
+    #[tokio::test(start_paused = true)]
+    async fn a_head_is_signed_once_its_block_is_readable_unless_replaced() {
+        let provider = Mock::new();
+        let (a, b, c, d) = (block(1), block(2), block(3), block(4));
+        let (ha, hb, hc, hd) = (sealed(&a), sealed(&b), sealed(&c), sealed(&d));
+        let (tx, store) = spawn_signer(&provider, &ha);
+
+        // The boot head waits for its block, then is signed.
         advance(10).await;
-        assert!(store.borrow().is_none());
+        assert_eq!(signed(&store), None);
         provider.add_block(ha.hash(), a);
         advance(2).await;
-        let got = store.borrow().clone().expect("A signed");
-        assert_eq!((got.head.block_hash, got.head.counter), (ha.hash(), 1));
+        assert_eq!(signed(&store), Some((ha.hash(), 1)));
 
-        // B's block never appears: the retry window ends and A stays.
+        // B's block appears only after three seconds; B is still signed.
         tx.send(hb.clone()).unwrap();
-        advance(30).await;
-        assert_eq!(store.borrow().as_ref().unwrap().head.block_hash, ha.hash());
-
-        // The skipped B consumed no counter value.
-        provider.add_block(hc.hash(), c);
-        tx.send(hc.clone()).unwrap();
+        advance(60).await;
+        assert_eq!(signed(&store), Some((ha.hash(), 1)));
+        provider.add_block(hb.hash(), b);
         advance(2).await;
-        let got = store.borrow().clone().unwrap();
-        assert_eq!((got.head.block_hash, got.head.counter), (hc.hash(), 2));
+        assert_eq!(signed(&store), Some((hb.hash(), 2)));
+
+        // C never becomes readable before D replaces it, and is never signed.
+        tx.send(hc.clone()).unwrap();
+        advance(30).await;
+        provider.add_block(hd.hash(), d);
+        tx.send(hd.clone()).unwrap();
+        advance(2).await;
+        assert_eq!(signed(&store), Some((hd.hash(), 3)));
+        provider.add_block(hc.hash(), c);
+        advance(10).await;
+        assert_eq!(signed(&store), Some((hd.hash(), 3)));
     }
 }

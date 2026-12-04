@@ -327,6 +327,14 @@ impl HeldPool {
         }
     }
 
+    /// Splits `txs` into those whose nonce is still reserved in flight and
+    /// those released already.
+    pub(crate) fn partition_reserved(&self, txs: Vec<HeldTx>) -> (Vec<HeldTx>, Vec<HeldTx>) {
+        let state = self.state.lock().expect("held_pool mutex poisoned");
+        txs.into_iter()
+            .partition(|tx| state.in_flight.contains_key(&tx.hash))
+    }
+
     /// Release the nonce reservations of `hashes`; a reservation is keyed by
     /// hash, so no body is needed.
     pub(crate) fn release_by_hash(&self, hashes: impl IntoIterator<Item = TxHash>) {

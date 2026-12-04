@@ -35,7 +35,7 @@ pub use gnosis_adapter::GnosisL1Adapter;
 #[doc(inline)]
 pub use slot::LocalComposeClients;
 // Slot execution contexts are driven only by `composer.rs`.
-pub(crate) use slot::{InboundL2TargetSession, L1SlotState, L1TargetSession};
+pub(crate) use slot::{InboundL2TargetSession, L1ParentError, L1SlotState, L1TargetSession};
 // `Role` + `LocalExecutionSession` are implementation details of
 // `local.rs` and `session.rs`; not re-exported beyond the crate.
 #[allow(unused_imports, reason = "future test/public consumers")]
