@@ -982,3 +982,23 @@ async fn takeover_requeues_restored_settlements_l1_no_longer_holds() {
     server.stop().unwrap();
     server.stopped().await;
 }
+
+/// A takeover retreat must drop the blocks above `safe` by committing an empty
+/// sibling, as the Deriver does, not by rewinding: a rewind loses the dropped
+/// blocks' pure L2 txs instead of returning them to reth's pool.
+#[tokio::test]
+async fn retreat_commits_an_empty_sibling_instead_of_rewinding() {
+    let fixture = Fixture::new(ProviderBuilder::default().connect_mocked_client(Asserter::new()));
+    let l2 = &fixture.rollup().l2_provider;
+    let (safe, dropped) = (header(9), header(10));
+    l2.add_header(safe.hash(), safe.header().clone());
+    l2.add_block(
+        dropped.hash(),
+        reth_ethereum_primitives::Block::new(dropped.header().clone(), Default::default()),
+    );
+    fixture.batcher.retreat_to(safe.clone()).await.unwrap();
+    let head = fixture.batcher.inner.committer.last_header();
+    assert_eq!(head.number(), 10, "a rewind would leave the head at 9");
+    assert_eq!(head.parent_hash(), safe.hash());
+    assert_ne!(head.hash(), dropped.hash());
+}

@@ -652,6 +652,105 @@ where
         outcome
     }
 
+    /// Drop the local blocks above `safe` the way the Deriver retreats from an
+    /// L1 reorg: commit an empty block in their place while they are still
+    /// canonical. That is a reth reorg, so the L2 pool takes back their pure L2
+    /// txs; a rewind would lose them. User txs of dropped Sync blocks are
+    /// cross-chain, so they are refused rather than mined again as L2 calls.
+    /// Rewinds only when nothing above `safe` can be replaced.
+    pub async fn retreat_to(
+        &self,
+        safe: reth_primitives_traits::SealedHeader<alloy_consensus::Header>,
+    ) -> Result<(), String> {
+        let committer = &self.inner.committer;
+        let head = committer.last_header();
+        let [(&rollup_id, rollup)] = self.inner.rollups.iter().collect::<Vec<_>>()[..] else {
+            return Err("a retreat drives exactly one rollup".into());
+        };
+        if head.number() > safe.number() {
+            match self
+                .replace_above(rollup_id, rollup, &safe, head.number())
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(error) => event!(
+                    name: "eez.composer.retreat.replace_failed",
+                    Level::WARN,
+                    rollup_id,
+                    safe = safe.number(),
+                    error = %error,
+                    "empty-block retreat failed; rewinding instead",
+                ),
+            }
+        }
+        if committer.last_header().hash() != safe.hash() {
+            committer.reorg_to(safe).await.map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// The Deriver's `replace_above`: an existing empty child stays, since
+    /// committing it again would unwind to it silently instead of reorging.
+    async fn replace_above(
+        &self,
+        rollup_id: u64,
+        rollup: &RollupState<L2>,
+        safe: &reth_primitives_traits::SealedHeader<alloy_consensus::Header>,
+        head: u64,
+    ) -> Result<(), String> {
+        let l2 = rollup.l2_provider.as_ref();
+        let block_time = self.inner.emission.timing.l2_block_time().as_secs();
+        for number in safe.number()..head {
+            let parent = if number == safe.number() {
+                safe.clone()
+            } else {
+                l2.sealed_header(number)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("no local L2 header {number}"))?
+            };
+            let built = build_sync_block(
+                l2,
+                &self.inner.evm_config,
+                &parent,
+                parent.timestamp().saturating_add(block_time),
+                safe.beneficiary(),
+                &[],
+            )
+            .map_err(|e| e.to_string())?;
+            if l2.block_hash(number + 1).map_err(|e| e.to_string())? == Some(built.header.hash()) {
+                continue;
+            }
+            let mut refused = Vec::new();
+            for dropped in number + 1..=head {
+                let txs = l2
+                    .transactions_by_block(dropped.into())
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("no local L2 block {dropped}"))?;
+                let encoded: Vec<_> = txs.iter().map(Encodable2718::encoded_2718).collect();
+                if encoded
+                    .iter()
+                    .any(|tx| tx.first() == Some(&eez_primitives::SYSTEM_TX_TYPE))
+                {
+                    refused.extend(
+                        encoded
+                            .iter()
+                            .filter(|tx| tx.first() != Some(&eez_primitives::SYSTEM_TX_TYPE))
+                            .map(alloy_primitives::keccak256),
+                    );
+                }
+            }
+            self.inner.composer.refuse(rollup_id, refused, head);
+            // feed_witness=true: a produced block, posted with the next batch.
+            self.inner
+                .committer
+                .commit_derived(built.payload, built.header, true)
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        Ok(())
+    }
+
     /// Commit an empty sibling in place of the failed Sync block.
     async fn replace_failed_sync_block(
         &self,

@@ -19,7 +19,7 @@ use eez_engine::EezEngineTypes;
 use eez_l1::{L1CanonicalHead, L1Reader};
 use eyre::{Result, bail, eyre};
 use reth_primitives_traits::SealedHeader;
-use reth_storage_api::BlockReader;
+use reth_storage_api::{BlockReader, StateProviderFactory};
 
 pub(crate) struct Journal<P>(pub Conductor, pub Arc<L1CanonicalHead>, pub P);
 
@@ -192,7 +192,12 @@ pub(crate) async fn run<P>(
     l1_head: Arc<L1CanonicalHead>,
     reader: L1Reader,
 ) where
-    P: BlockReader<Block = eez_primitives::Block, Header = Header> + Clone + Send + Sync + 'static,
+    P: BlockReader<Block = eez_primitives::Block, Header = Header>
+        + StateProviderFactory
+        + Clone
+        + Send
+        + Sync
+        + 'static,
 {
     let mut ticks = tokio::time::interval(Duration::from_millis(100));
     let mut last_candidate = None;
@@ -234,7 +239,7 @@ pub(crate) async fn run<P>(
             if let Some(session) = candidate { conductor.confirm(session).await?; }
             let expected_revision = conductor.state().revision;
             composer.discard_candidates();
-            let superseded = restore(&conductor, &committer, &provider, &recovery, &l1_head, &reader).await?;
+            let superseded = restore(&conductor, &committer, &composer, &provider, &recovery, &l1_head, &reader).await?;
             if conductor.is_quarantined() && conductor.resume_campaigning(expected_revision).await {
                 tracing::info!("application reconciled; sequencer eligible for leadership again");
             }
@@ -250,9 +255,7 @@ pub(crate) async fn run<P>(
                     let safe = provider
                         .sealed_header(l1_head.cursor())?
                         .ok_or_else(|| eyre!("L1-confirmed local header unavailable"))?;
-                    if committer.last_header().hash() != safe.hash() {
-                        committer.reorg_to(safe).await?;
-                    }
+                    composer.retreat_to(safe).await.map_err(eyre::Report::msg)?;
                 }
                 let superseded = superseded || rolled_out;
                 conductor.activate(session, u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?, expected_revision).await?;
@@ -304,13 +307,18 @@ where
 async fn restore<P>(
     conductor: &Conductor,
     committer: &BlockCommitterHandle<EezEngineTypes>,
+    composer: &Batcher<P>,
     provider: &P,
     recovery: &RecoveryState,
     l1_head: &L1CanonicalHead,
     reader: &L1Reader,
 ) -> Result<bool>
 where
-    P: BlockReader<Block = eez_primitives::Block, Header = Header>,
+    P: BlockReader<Block = eez_primitives::Block, Header = Header>
+        + StateProviderFactory
+        + Send
+        + Sync
+        + 'static,
 {
     // A cursor from a stale/offline L1 view cannot veto the committed branch.
     // Let the Deriver catch up before attempting either replay or promotion.
@@ -340,7 +348,10 @@ where
                 .await??
                 .ok_or_else(|| eyre!("committed settlement origin unavailable from L1"))?;
         if canonical.to_string() != *hash {
-            committer.reorg_to(safe).await?;
+            composer
+                .retreat_to(safe.clone())
+                .await
+                .map_err(eyre::Report::msg)?;
             return Ok(true);
         }
     }
@@ -350,7 +361,10 @@ where
         path.push(head.clone());
         if head.number == safe.number + 1 {
             if parent_hash != safe.hash() {
-                committer.reorg_to(safe).await?;
+                composer
+                    .retreat_to(safe.clone())
+                    .await
+                    .map_err(eyre::Report::msg)?;
                 return Ok(true);
             }
             break;
@@ -363,11 +377,17 @@ where
     }
     if path.is_empty() {
         if head.number < safe.number || head.hash != safe.hash().to_string() {
-            committer.reorg_to(safe).await?;
+            composer
+                .retreat_to(safe.clone())
+                .await
+                .map_err(eyre::Report::msg)?;
             return Ok(true);
         }
         if committer.last_header().hash() != safe.hash() {
-            committer.reorg_to(safe).await?;
+            composer
+                .retreat_to(safe.clone())
+                .await
+                .map_err(eyre::Report::msg)?;
         }
         return Ok(false);
     }
