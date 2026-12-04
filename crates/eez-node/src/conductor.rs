@@ -222,12 +222,19 @@ pub(crate) async fn run<P>(
         let Ok(_operation) = conductor.operations.try_lock() else {
             continue;
         };
+        // Rewinds may be initiated by L1 or existing optimistic recovery:
+        // serialize them into the same log before signing or producing. The
+        // Deriver can hold this lock for a whole catch-up, so waiting for it is
+        // not charged to the RPC budget below; that would pause a healthy leader.
+        // Bounded, though: the health check above must still run if it hangs.
+        let Ok(reconcile) =
+            tokio::time::timeout(conductor.health_timeout(), committer.begin_reconcile()).await
+        else {
+            continue;
+        };
         let result = tokio::time::timeout(conductor.timeout() * 3, async {
             if conductor.is_ready() {
                 let session = conductor.session().await?;
-                // Rewinds may be initiated by L1 or existing optimistic recovery.
-                // Serialize them into the same log before signing or producing.
-                let _reconcile = committer.begin_reconcile().await;
                 commit_local_head(&conductor, session, &committer, &provider, &l1_head).await?;
                 if l1_head.finalized_l2() > conductor.state().finalized {
                     conductor.write(session, Change::Prune { finalized: l1_head.finalized_l2() }).await?;
@@ -235,7 +242,6 @@ pub(crate) async fn run<P>(
                 composer.resume_deliveries(&conductor).map_err(eyre::Report::msg)?;
                 return Ok::<_, eyre::Report>(());
             }
-            let _reconcile = committer.begin_reconcile().await;
             if let Some(session) = candidate { conductor.confirm(session).await?; }
             let expected_revision = conductor.state().revision;
             composer.discard_candidates();
@@ -279,6 +285,7 @@ pub(crate) async fn run<P>(
             }
             Ok(())
         }).await.unwrap_or_else(|error| Err(error.into()));
+        drop(reconcile);
         if let Err(error) = result {
             conductor.pause();
             tracing::warn!(%error, "conductor waiting for application reconciliation");
