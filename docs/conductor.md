@@ -144,6 +144,7 @@ this implementation for a busy chain.
 HA requires a relay that actually enforces exact block/timestamp targets and
 bundle semantics. The HA submission path never falls back to the public mempool,
 never changes an authorized bundle's target, and only observes an expired target.
+If the tip read is slow or fails, it sends anyway and relies on the relay to refuse a passed target.
 The embedded `Testing` chain's bundle shim ignores targets and forwards into a
 mempool, so HA startup rejects that mode. Local chain-level testing needs a shared
 devnet L1 and a target-enforcing builder.

@@ -225,6 +225,7 @@ where
 
     /// Finality audit: check each rollup's settled batches at or below the
     /// finalized L1 block before they are discarded.
+    /// An inconclusive receipt lookup keeps the entry for the next audit instead of releasing it unaudited.
     fn audit_finalized_batches(&self, block_number: u64) {
         // Settled batches at or below L1 finality can never be
         // rolled out — but "Settled" is the observer's/cursor's
