@@ -976,15 +976,18 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn speculative_cap_holds_future_and_sync() {
         let l1_head = L1CanonicalHead::default();
-        l1_head.seed(BatchRecord {
-            post: PostId {
-                l1_block: 1,
-                l1_block_hash: B256::repeat_byte(1),
-                log_index: 0,
+        l1_head.seed(
+            BatchRecord {
+                post: PostId {
+                    l1_block: 1,
+                    l1_block_hash: B256::repeat_byte(1),
+                    log_index: 0,
+                },
+                tx_hash: B256::repeat_byte(2),
+                last_l2_block: 1,
             },
-            tx_hash: B256::repeat_byte(2),
-            last_l2_block: 1,
-        });
+            1,
+        );
         let mut f = Fixture::new(TRIGGER_MS, 3, l1_head);
         f.sync_slot(SYNC_TS).await;
 

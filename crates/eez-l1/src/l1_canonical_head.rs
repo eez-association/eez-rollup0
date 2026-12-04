@@ -13,13 +13,30 @@ use crate::scan::PostId;
 
 /// One winning `BatchPosted` event in the per-post index. Walked by the
 /// L1-reorg and L1-finality handlers. Losers aren't recorded.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BatchRecord {
     /// The post's `BatchPosted` log. Its block hash lets the Deriver's resync
     /// verify the record is still canonical — survives a missed `L1Event::Reorg`.
     pub post: PostId,
     pub tx_hash: B256,
     pub last_l2_block: u64,
+}
+
+impl BatchRecord {
+    /// The record at the end of L1 block `l1_block`, where L2 is settled to
+    /// `last_l2_block`: every post in that block reads as processed.
+    #[must_use]
+    pub const fn at_block_end(l1_block: u64, l1_block_hash: B256, last_l2_block: u64) -> Self {
+        Self {
+            post: PostId {
+                l1_block,
+                l1_block_hash,
+                log_index: u64::MAX,
+            },
+            tx_hash: B256::ZERO,
+            last_l2_block,
+        }
+    }
 }
 
 /// Shared canonical-head state. See module docs.
@@ -52,19 +69,18 @@ impl L1CanonicalHead {
         self.finalized_l2.load(Ordering::Acquire)
     }
 
-    /// Start an empty index at `record`: cursor and finalized become its L2
-    /// block, and its post becomes the floor.
+    /// Start an empty index at `record`: cursor becomes its L2 block, finalized
+    /// `finalized_l2`, and its post the floor.
     ///
     /// # Panics
     ///
     /// If the index is not empty or a mutex is poisoned.
-    pub fn seed(&self, record: BatchRecord) {
+    pub fn seed(&self, record: BatchRecord, finalized_l2: u64) {
         let mut batches = self.batches.lock().unwrap();
         assert!(batches.is_empty(), "seed requires an empty index");
         batches.push(record);
         self.cursor.store(record.last_l2_block, Ordering::Release);
-        self.finalized_l2
-            .store(record.last_l2_block, Ordering::Release);
+        self.finalized_l2.store(finalized_l2, Ordering::Release);
         *self.floor.lock().unwrap() = Some(record.post);
     }
 
@@ -366,7 +382,7 @@ mod tests {
     #[test]
     fn seed_marks_its_block_processed() {
         let head = L1CanonicalHead::default();
-        head.seed(record(100, u64::MAX, 40));
+        head.seed(record(100, u64::MAX, 40), 40);
         assert!(head.is_processed(post(100, 7)), "same block, later log");
         assert!(!head.is_processed(post(101, 0)));
         assert_eq!(head.cursor(), 40);
@@ -379,7 +395,7 @@ mod tests {
     #[test]
     fn retreat_below_floor_is_refused() {
         let head = L1CanonicalHead::default();
-        head.seed(record(100, u64::MAX, 40));
+        head.seed(record(100, u64::MAX, 40), 40);
         head.append(record(105, 1, 50));
         head.set_finalized_l2(45);
         assert_eq!(head.retreat_on_l1_reorg(99), Err(post(100, u64::MAX)));
