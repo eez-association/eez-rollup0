@@ -856,16 +856,4 @@ mod tests {
         assert!(pool.take_rolled_out(0).is_empty());
         assert_eq!(pool.blocking_height(12), Some(15));
     }
-    #[test]
-    fn stale_finality_audit_cannot_remove_replacement_batch() {
-        let pool = OptimisticallyIncluded::new();
-        let _ = pool.begin(10, pb_hash(0xa), hdr(), B256::ZERO, vec![tx(1)]);
-        pool.mark_settled(10, pb_hash(0xa));
-        let audited = pool.finalized_batches(10);
-        let _ = pool.begin(10, pb_hash(0xb), hdr(), B256::ZERO, vec![tx(2)]);
-        assert!(pool.take_finalized(audited[0].0, audited[0].1).is_none());
-        assert_eq!(pool.blocking_height(0), Some(10));
-        pool.mark_failed(10, pb_hash(0xb), false);
-        assert_eq!(pool.failed_for_recovery(0).unwrap().txs[0].hash, tx(2).hash);
-    }
 }

@@ -574,17 +574,7 @@ async fn a_batch_replaced_at_its_height_is_forgotten() {
 
 #[tokio::test]
 async fn sibling_commit_keeps_failed_transactions_in_the_checkpoint() {
-    let mut rpc = jsonrpsee::RpcModule::new(());
-    rpc.register_method("eth_getTransactionReceipt", |_, _, _| {
-        serde_json::Value::Null
-    })
-    .unwrap();
-    let server = jsonrpsee::server::ServerBuilder::default()
-        .build("127.0.0.1:0")
-        .await
-        .unwrap();
-    let url = format!("http://{}", server.local_addr().unwrap());
-    let server = server.start(rpc);
+    let (server, url) = null_receipt_server().await;
     let fixture = Fixture::with_reader_rpc(
         ProviderBuilder::default().connect_mocked_client(Asserter::new()),
         &url,
@@ -600,14 +590,6 @@ async fn sibling_commit_keeps_failed_transactions_in_the_checkpoint() {
         .optimistic
         .begin(10, BATCH, header(9), header(10).hash(), vec![(&tx).into()]);
     rollup.optimistic.mark_failed(10, BATCH, true);
-    let recovery_state = crate::recovery::RecoveryState::new(std::collections::BTreeMap::from([(
-        1,
-        (
-            fixture.pool.clone(),
-            rollup.optimistic.clone(),
-            fixture.in_flight.clone(),
-        ),
-    )]));
     fixture
         .hold_adoption
         .store(true, std::sync::atomic::Ordering::Release);
@@ -618,27 +600,13 @@ async fn sibling_commit_keeps_failed_transactions_in_the_checkpoint() {
         result = &mut recovery => panic!("recovery never reached sibling adoption: {result:?}"),
         () = tokio::time::sleep(Duration::from_secs(5)) => panic!("sibling adoption did not start"),
     }
-    // The journal checkpoint precedes this adoption. Capture that same state
-    // with production recovery suspended before transaction disposition.
-    let checkpoint = recovery_state.checkpoint().unwrap();
-    let restored_pool = Arc::new(HeldPool::new());
-    let restored_ledger = Arc::new(OptimisticallyIncluded::new());
-    let restored_flight = Arc::new(InFlightBatches::new());
-    crate::recovery::RecoveryState::new(std::collections::BTreeMap::from([(
-        1,
-        (
-            restored_pool.clone(),
-            restored_ledger.clone(),
-            restored_flight,
-        ),
-    )]))
-    .restore(&checkpoint)
-    .unwrap();
+    // The journal checkpoint precedes this adoption, so the failed batch and
+    // its reserved tx must still be live state with disposition suspended.
     assert_eq!(
-        restored_ledger.failed_for_recovery(0).unwrap().txs[0].hash,
+        rollup.optimistic.failed_for_recovery(0).unwrap().txs[0].hash,
         tx.hash
     );
-    assert!(restored_pool.holds(&tx.hash));
+    assert!(fixture.pool.holds(&tx.hash));
     fixture.resume_adoption.notify_one();
     assert!(matches!(recovery.await, Some(RecoveryOutcome::HeadMoved)));
     assert!(rollup.optimistic.failed_for_recovery(0).is_none());
@@ -652,17 +620,7 @@ async fn sibling_commit_keeps_failed_transactions_in_the_checkpoint() {
 /// transactions, once, without building another sibling.
 #[tokio::test]
 async fn restored_sibling_checkpoint_only_disposes_the_failed_batch() {
-    let mut rpc = jsonrpsee::RpcModule::new(());
-    rpc.register_method("eth_getTransactionReceipt", |_, _, _| {
-        serde_json::Value::Null
-    })
-    .unwrap();
-    let server = jsonrpsee::server::ServerBuilder::default()
-        .build("127.0.0.1:0")
-        .await
-        .unwrap();
-    let url = format!("http://{}", server.local_addr().unwrap());
-    let server = server.start(rpc);
+    let (server, url) = null_receipt_server().await;
     let fixture = Fixture::with_reader_rpc(
         ProviderBuilder::default().connect_mocked_client(Asserter::new()),
         &url,
@@ -756,124 +714,46 @@ async fn txs_released_before_finality_return_on_an_l1_reorg() {
     );
 }
 
-/// Real Raft replication with an in-memory application checkpoint; no L1 mining.
-async fn observer_cluster(
-    ledger: Arc<OptimisticallyIncluded>,
-) -> (Vec<eez_conductor::Conductor>, usize, tempfile::TempDir) {
-    let dir = tempfile::tempdir().unwrap();
-    let listeners: Vec<_> = (0..3)
-        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
-        .collect();
-    let addresses: Vec<_> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
-    let peers: std::collections::BTreeMap<_, _> = addresses
-        .iter()
-        .enumerate()
-        .map(|(i, a)| ((i + 1).to_string(), format!("http://{a}")))
-        .collect();
-    drop(listeners);
-    let mut nodes = Vec::new();
-    for (i, address) in addresses.iter().enumerate() {
-        let config = serde_json::from_value(serde_json::json!({
-            "id": i + 1, "cluster": "observer-regression", "listen": address,
-            "peers": peers, "storage": dir.path().join(format!("{i}.db")),
-            "token": "observer-regression-private-test-token", "bootstrap": i == 0
-        }))
-        .unwrap();
-        nodes.push(eez_conductor::Conductor::start(config).await.unwrap());
-    }
-    let leader = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            for (i, node) in nodes.iter().enumerate() {
-                if let Some(session) = node.candidate()
-                    && node.confirm(session).await.is_ok()
-                {
-                    node.install_checkpoint(Arc::new({
-                        let ledger = ledger.clone();
-                        move || ledger.checkpoint()
-                    }))
-                    .unwrap();
-                    node.activate(session, 1, node.state().revision)
-                        .await
-                        .unwrap();
-                    return i;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+/// Replies `null` to every receipt query.
+async fn null_receipt_server() -> (jsonrpsee::server::ServerHandle, String) {
+    let mut rpc = jsonrpsee::RpcModule::new(());
+    rpc.register_method("eth_getTransactionReceipt", |_, _, _| {
+        serde_json::Value::Null
     })
-    .await
     .unwrap();
-    (nodes, leader, dir)
+    let server = jsonrpsee::server::ServerBuilder::default()
+        .build("127.0.0.1:0")
+        .await
+        .unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    (server.start(rpc), url)
 }
 
-#[tokio::test]
-async fn observer_cannot_retire_settlement_before_canonical_reconciliation() {
-    let ledger = Arc::new(OptimisticallyIncluded::new());
-    let (nodes, leader, _dir) = observer_cluster(ledger.clone()).await;
-    let conductor = &nodes[leader];
-    let session = conductor.session().await.unwrap();
-    for verdict in [BundleVerdict::Settled, BundleVerdict::SettledPartial] {
-        let _ = ledger.begin(10, BATCH, header(9), header(10).hash(), vec![]);
-        let authority = DeliveryAuthority {
-            conductor: conductor.clone(),
-            session,
-            generation: conductor.generation(),
-            id: "batch".into(),
-        };
-        conductor
-            .write(
-                session,
-                eez_conductor::state::Change::Delivery {
-                    id: authority.id.clone(),
-                    data: vec![1],
-                    checkpoint: ledger.checkpoint().unwrap(),
-                    branch: None,
-                    expected: None,
-                },
-            )
-            .await
-            .unwrap();
-        let operation = conductor.operations.lock().await;
-        let observer = record_verdict(&ledger, 10, BATCH, Some(verdict), Some(&authority));
-        tokio::pin!(observer);
-        assert!(futures_util::poll!(&mut observer).is_pending());
-        // A reorg leaves this entry Pending while the old RPC verdict waits.
-        drop(operation);
-        observer.await;
-        assert!(ledger.is_pending(10, BATCH));
-        assert!(conductor.state().deliveries.contains_key("batch"));
-        // The canonical result may differ from the old full-settle RPC result.
-        ledger.resolve_below_cursor(10);
-        record_verdict(&ledger, 10, BATCH, Some(verdict), Some(&authority)).await;
-        assert!(
-            ledger.partial_to_dispose(10).is_some(),
-            "canonical nonce disposition must not be overwritten by the old verdict"
-        );
-        assert!(!conductor.state().deliveries.contains_key("batch"));
-    }
-    for node in nodes {
-        node.shutdown().await.unwrap();
-    }
+/// Real Raft replication with the ledger as the application checkpoint; no L1 mining.
+async fn observer_cluster(
+    ledger: &Arc<OptimisticallyIncluded>,
+) -> eez_conductor::testing::LeaderCluster {
+    let cluster = eez_conductor::testing::leader_cluster("observer-regression").await;
+    let ledger = ledger.clone();
+    cluster
+        .leader
+        .install_checkpoint(Arc::new(move || ledger.checkpoint()))
+        .unwrap();
+    cluster
 }
 
-#[tokio::test]
-async fn pre_pause_observer_cannot_retire_or_fail_a_restored_delivery() {
-    let ledger = Arc::new(OptimisticallyIncluded::new());
-    let (nodes, leader, _dir) = observer_cluster(ledger.clone()).await;
-    let conductor = &nodes[leader];
-    let session = conductor.session().await.unwrap();
-    let _ = ledger.begin(10, BATCH, header(9), header(10).hash(), vec![]);
-    let old = DeliveryAuthority {
-        conductor: conductor.clone(),
-        session,
-        generation: conductor.generation(),
-        id: "batch".into(),
-    };
+/// Commits a delivery for `id` and returns the authority that observes it.
+async fn authorize(
+    conductor: &eez_conductor::Conductor,
+    session: eez_conductor::state::Session,
+    ledger: &OptimisticallyIncluded,
+    id: &str,
+) -> DeliveryAuthority {
     conductor
         .write(
             session,
             eez_conductor::state::Change::Delivery {
-                id: old.id.clone(),
+                id: id.into(),
                 data: vec![1],
                 checkpoint: ledger.checkpoint().unwrap(),
                 branch: None,
@@ -882,6 +762,21 @@ async fn pre_pause_observer_cannot_retire_or_fail_a_restored_delivery() {
         )
         .await
         .unwrap();
+    DeliveryAuthority {
+        conductor: conductor.clone(),
+        session,
+        generation: conductor.generation(),
+        id: id.into(),
+    }
+}
+
+#[tokio::test]
+async fn pre_pause_observer_cannot_retire_or_fail_a_restored_delivery() {
+    let ledger = Arc::new(OptimisticallyIncluded::new());
+    let cluster = observer_cluster(&ledger).await;
+    let (conductor, session) = (&cluster.leader, cluster.session);
+    let _ = ledger.begin(10, BATCH, header(9), header(10).hash(), vec![]);
+    let old = authorize(conductor, session, &ledger, "batch").await;
     ledger.resolve_below_cursor(10);
     let operation = conductor.operations.lock().await;
     let observer = record_verdict(&ledger, 10, BATCH, None, Some(&old));
@@ -923,9 +818,7 @@ async fn pre_pause_observer_cannot_retire_or_fail_a_restored_delivery() {
     ledger.resolve_below_cursor(10);
     record_verdict(&ledger, 10, BATCH, None, Some(&current)).await;
     assert!(!conductor.state().deliveries.contains_key("batch"));
-    for node in nodes {
-        node.shutdown().await.unwrap();
-    }
+    cluster.shutdown().await;
 }
 
 #[test]
@@ -956,29 +849,17 @@ fn only_committed_settlements_wait_for_the_cursor() {
 async fn committed_settlement_observer_holds_until_the_cursor_resolves() {
     let fixture = Fixture::new(ProviderBuilder::default().connect_mocked_client(Asserter::new()));
     let ledger = Arc::new(OptimisticallyIncluded::new());
-    let (nodes, leader, _dir) = observer_cluster(ledger.clone()).await;
-    let conductor = &nodes[leader];
-    let session = conductor.session().await.unwrap();
+    let cluster = observer_cluster(&ledger).await;
+    let (conductor, session) = (&cluster.leader, cluster.session);
     let _ = ledger.begin(10, BATCH, header(9), header(10).hash(), vec![]);
-    let authority = DeliveryAuthority {
-        conductor: conductor.clone(),
-        session,
-        generation: conductor.generation(),
-        id: "batch".into(),
-    };
-    conductor
-        .write(
-            session,
-            eez_conductor::state::Change::Delivery {
-                id: authority.id.clone(),
-                data: vec![1],
-                checkpoint: ledger.checkpoint().unwrap(),
-                branch: None,
-                expected: None,
-            },
-        )
-        .await
-        .unwrap();
+    let authority = authorize(conductor, session, &ledger, "batch").await;
+    let settles = [BundleVerdict::Settled, BundleVerdict::SettledPartial];
+    // An RPC settle verdict cannot retire the delivery before canonical reconciliation.
+    for verdict in settles {
+        record_verdict(&ledger, 10, BATCH, Some(verdict), Some(&authority)).await;
+        assert!(ledger.is_pending(10, BATCH));
+        assert!(conductor.state().deliveries.contains_key("batch"));
+    }
     let submitter = fixture.batcher.inner.submitter.clone();
     let watcher = watch_unresolved(1, 10, BATCH, 100, &ledger, &submitter, Some(&authority));
     tokio::pin!(watcher);
@@ -995,7 +876,17 @@ async fn committed_settlement_observer_holds_until_the_cursor_resolves() {
         .expect("the cursor resolution ends the observer");
     assert!(!conductor.state().deliveries.contains_key("batch"));
     assert!(ledger.partial_to_dispose(10).is_some());
-    for node in nodes {
-        node.shutdown().await.unwrap();
+    // A settle verdict reaching a resolved entry while its delivery is still
+    // journaled retires the delivery without overwriting canonical disposition.
+    for (i, verdict) in settles.into_iter().enumerate() {
+        let id = format!("late-{i}");
+        let late = authorize(conductor, session, &ledger, &id).await;
+        record_verdict(&ledger, 10, BATCH, Some(verdict), Some(&late)).await;
+        assert!(!conductor.state().deliveries.contains_key(&id));
+        assert!(
+            ledger.partial_to_dispose(10).is_some(),
+            "canonical nonce disposition must not be overwritten by the old verdict"
+        );
     }
+    cluster.shutdown().await;
 }

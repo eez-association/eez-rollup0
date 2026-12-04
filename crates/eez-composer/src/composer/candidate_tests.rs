@@ -374,14 +374,11 @@ async fn a_recomposed_candidate_is_staged_with_only_its_survivors() {
 #[tokio::test]
 async fn checkpoint_restore_discards_an_unfinished_candidate() {
     let fixture = Fixture::new();
-    let recovery = crate::recovery::RecoveryState::new(std::collections::BTreeMap::from([(
-        1,
-        (
-            fixture.pool.clone(),
-            Arc::new(crate::OptimisticallyIncluded::new()),
-            fixture.composer.rollups[&1].in_flight.clone(),
-        ),
-    )]));
+    let recovery = crate::recovery::RecoveryState::single(
+        fixture.pool.clone(),
+        Arc::new(crate::OptimisticallyIncluded::new()),
+        fixture.composer.rollups[&1].in_flight.clone(),
+    );
     let restored = recovery.checkpoint().unwrap();
     let stale = held(A, Direction::Inbound, 0, 1);
     fixture.pending(&[&stale], &[]);

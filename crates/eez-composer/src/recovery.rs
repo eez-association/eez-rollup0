@@ -22,6 +22,16 @@ impl RecoveryState {
         Self { rollups }
     }
 
+    /// Rollup 1 alone, as most tests configure it.
+    #[cfg(test)]
+    pub(crate) fn single(
+        pool: Arc<HeldPool>,
+        ledger: Arc<OptimisticallyIncluded>,
+        in_flight: Arc<InFlightBatches>,
+    ) -> Self {
+        Self::new(BTreeMap::from([(1, (pool, ledger, in_flight))]))
+    }
+
     /// The caller serializes mutations with the conductor's operations lock.
     pub fn checkpoint(&self) -> Result<Vec<u8>, String> {
         let data = self
@@ -85,10 +95,7 @@ mod tests {
         let pool = Arc::new(HeldPool::new());
         let ledger = Arc::new(OptimisticallyIncluded::new());
         let bodies = Arc::new(InFlightBatches::new());
-        let recovery = RecoveryState::new(BTreeMap::from([(
-            1,
-            (pool.clone(), ledger.clone(), bodies.clone()),
-        )]));
+        let recovery = RecoveryState::single(pool.clone(), ledger.clone(), bodies.clone());
         let tx = HeldTx {
             raw_tx: Bytes::from_static(&[1, 2, 3]),
             hash: B256::repeat_byte(1),

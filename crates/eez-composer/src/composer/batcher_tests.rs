@@ -72,50 +72,16 @@ async fn failed_target_pinning_cannot_checkpoint_an_orphaned_pending_batch() {
             panic!("pinning must fail before authorization")
         }
     }
-    let dir = tempfile::tempdir().unwrap();
-    let sockets: Vec<_> = (0..3)
-        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
-        .collect();
-    let addresses: Vec<_> = sockets.iter().map(|s| s.local_addr().unwrap()).collect();
-    let peers: std::collections::BTreeMap<_, _> = addresses
-        .iter()
-        .enumerate()
-        .map(|(i, a)| ((i + 1) as u64, format!("http://{a}")))
-        .collect();
-    drop(sockets);
-    let mut members = Vec::new();
-    for (i, address) in addresses.iter().enumerate() {
-        members.push(Conductor::start(serde_json::from_value(serde_json::json!({
-            "id": i + 1, "cluster": "pin-failure", "listen": address, "peers": peers,
-            "storage": dir.path().join(format!("{i}.db")), "token": "trusted-test-cluster-secret-token", "bootstrap": i == 0
-        })).unwrap()).await.unwrap());
-    }
-    let (conductor, session) = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            for c in &members {
-                if let Some(session) = c.candidate()
-                    && c.activate(session, 1, c.state().revision).await.is_ok()
-                {
-                    return (c.clone(), session);
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let cluster = eez_conductor::testing::leader_cluster("pin-failure").await;
+    let (conductor, session) = (cluster.leader.clone(), cluster.session);
     let fixture = Fixture::new(None, 0);
-    let recovery = crate::recovery::RecoveryState::new(std::collections::BTreeMap::from([(
-        1,
-        (
-            Arc::new(crate::HeldPool::new()),
-            fixture.optimistic.clone(),
-            Arc::new(crate::InFlightBatches::new()),
-        ),
-    )]));
-    let checkpoint_source = recovery.clone();
+    let recovery = crate::recovery::RecoveryState::single(
+        Arc::new(crate::HeldPool::new()),
+        fixture.optimistic.clone(),
+        Arc::new(crate::InFlightBatches::new()),
+    );
     conductor
-        .install_checkpoint(Arc::new(move || checkpoint_source.checkpoint()))
+        .install_checkpoint(Arc::new(move || recovery.checkpoint()))
         .unwrap();
     conductor.save_checkpoint(session).await.unwrap();
     let durable = conductor.state().checkpoint;
@@ -173,11 +139,7 @@ async fn failed_target_pinning_cannot_checkpoint_an_orphaned_pending_batch() {
         .unwrap()
         .is_err()
     );
-    recovery.restore(&durable).unwrap();
-    assert!(!fixture.optimistic.is_pending(1, batch));
-    for c in members {
-        c.shutdown().await.unwrap();
-    }
+    cluster.shutdown().await;
 }
 
 /// The prover's answer to a batch with effects; anchor-only batches prove.

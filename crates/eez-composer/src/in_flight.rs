@@ -549,4 +549,19 @@ mod tests {
         );
         pool.release_in_flight_batch(&remaining);
     }
+
+    /// The conductor compares checkpoint bytes, so they must not depend on
+    /// insertion order or the map's per-instance hash seed.
+    #[test]
+    fn checkpoint_bytes_are_independent_of_insertion_order() {
+        let (forward, reverse) = (InFlightBatches::new(), InFlightBatches::new());
+        for tag in 1..=16u8 {
+            let tx = held(Address::repeat_byte(tag), Direction::Inbound, 0, tag);
+            forward.begin(B256::repeat_byte(tag), vec![tx]);
+            let tag = 17 - tag;
+            let tx = held(Address::repeat_byte(tag), Direction::Inbound, 0, tag);
+            reverse.begin(B256::repeat_byte(tag), vec![tx]);
+        }
+        assert_eq!(forward.checkpoint().unwrap(), reverse.checkpoint().unwrap());
+    }
 }
