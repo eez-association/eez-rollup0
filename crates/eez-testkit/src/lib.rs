@@ -2443,6 +2443,13 @@ impl NodeHandle {
         self.composers.first().unwrap_or(self)
     }
 
+    /// In pair topology, this node's composer processes, in the order they
+    /// started. Each is a handle of its own process, so its RPC, fronts, logs
+    /// and lifecycle are its own.
+    pub fn composers(&self) -> &[Self] {
+        &self.composers
+    }
+
     /// Composer `index` of this pair, from 0.
     ///
     /// # Errors
