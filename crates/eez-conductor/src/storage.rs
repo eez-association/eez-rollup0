@@ -26,6 +26,7 @@ struct Applied {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SavedSnapshot {
     meta: SnapshotMetaOf<TypeConfig>,
+    #[serde(with = "crate::state::base64_bytes")]
     data: Vec<u8>,
 }
 

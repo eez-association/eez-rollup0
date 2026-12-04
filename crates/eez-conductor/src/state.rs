@@ -5,22 +5,22 @@ use serde::{Deserialize, Serialize};
 /// Opaque payloads as base64 strings. serde_json writes a plain `Vec<u8>` as a
 /// number array (~3.6 chars per byte), and these fields nest JSON documents,
 /// which made the 16 MiB state cap hold a fraction of its size in real data.
-mod base64_bytes {
+pub(crate) mod base64_bytes {
     use std::collections::BTreeMap;
 
     use base64::{Engine, engine::general_purpose::STANDARD};
     use serde::{Deserialize, Deserializer, Serializer, de::Error};
 
-    pub(super) fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+    pub(crate) fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
         s.serialize_str(&STANDARD.encode(bytes))
     }
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
         STANDARD
             .decode(String::deserialize(d)?)
             .map_err(D::Error::custom)
     }
 
-    pub(super) mod map {
+    pub(crate) mod map {
         use super::{BTreeMap, Deserialize, Deserializer, Engine, Error, STANDARD, Serializer};
         use serde::ser::SerializeMap;
 
