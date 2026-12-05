@@ -31,8 +31,8 @@ Historical chunks have no block to wait for and send at once. Their one event is
 nothing was sent.
 
 - `reply` is the relay's answer: `Accepted`, `Rejected`, `Unanswered` (no usable answer arrived,
-  including a relay 5xx, so the relay may have taken the bundle) or `Unsupported` (the relay has no
-  `eth_sendBundle`).
+  including a relay 408, 429 or 5xx, so the relay may have taken the bundle) or `Unsupported` (the
+  relay has no `eth_sendBundle`).
 - `outcome` is what L1 shows: the post landed (`Included`), landed but its settlement could not be
   read (`IncludedUnread`), or the target passed without it (`Dropped`).
 
@@ -47,9 +47,9 @@ nothing was sent.
 | target passed without the post | failed |
 
 The relay's answer only affects the charge. A sent bundle's failed batch is charged only if the
-relay reply was `Accepted`, the node did not send it late, the pinned slot was not skipped and, for
-a drop, the target block's timestamp matches the pin. A `Rejected` or `Unanswered` reply says
-nothing about the txs, so it is never charged.
+relay reply was `Accepted`, the node did not send it late, the pinned slot was not skipped and the
+target block's timestamp matches the pin. A `Rejected` or `Unanswered` reply says nothing about the
+txs, so it is never charged.
 
 L1 then picks which budget the charge uses:
 
@@ -72,7 +72,9 @@ The send starts later by the time the commit takes. Both `dispatched` events car
 
 - `relay_reply_lost_bundle_still_settles` (`eez-node-e2e`, `cross_chain`): the builder stub takes
   the bundle and drops the reply (`ack-lost`); the batch still settles.
-- `bundle_verdict_selects_the_retry_budget` and `withheld_bundle_is_never_sent` (`eez-composer`).
+- `bundle_verdict_selects_the_retry_budget`, `empty_settlement_checks_the_pin_before_charging` and
+  `withheld_bundle_is_never_sent` (`eez-composer`).
+- `post_bundle_classifies_every_reply` (`eez-l1`).
 - `valid_cross_chain_tx_survives_repeated_builder_exclusions` (`eez-node-e2e`, `cross_chain`): an
   accepted bundle that keeps being excluded uses up exclusions, not attempts, and the tx still settles.
 - `stale_parent_withholds_the_bundle` (`eez-driver`).

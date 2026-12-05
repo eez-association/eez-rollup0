@@ -684,8 +684,14 @@ async fn post_bundle(
         Ok(reply) => reply,
         Err(e) => {
             let detail = format!("eth_sendBundle HTTP: {e}");
-            // A gateway or server error says nothing about the bundle itself.
-            return PostReply::Relay(if e.status().is_some_and(|s| s.is_server_error()) {
+            // A gateway or server error, a rate limit or a timeout can come before
+            // the relay reads the bundle, so it says nothing about the bundle itself.
+            let unanswered = e.status().is_some_and(|s| {
+                s.is_server_error()
+                    || s == reqwest::StatusCode::TOO_MANY_REQUESTS
+                    || s == reqwest::StatusCode::REQUEST_TIMEOUT
+            });
+            return PostReply::Relay(if unanswered {
                 RelayReply::Unanswered(detail)
             } else {
                 RelayReply::Rejected(detail)
@@ -1034,6 +1040,8 @@ mod tests {
                 "Unsupported",
             ),
             ("400", relay(Some((400, error))).await, "Rejected"),
+            ("408", relay(Some((408, ""))).await, "Unanswered"),
+            ("429", relay(Some((429, error))).await, "Unanswered"),
             ("502", relay(Some((502, ""))).await, "Unanswered"),
             ("503", relay(Some((503, error))).await, "Unanswered"),
             ("closed unanswered", relay(None).await, "Unanswered"),

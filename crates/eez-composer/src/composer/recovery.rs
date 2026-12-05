@@ -819,6 +819,31 @@ async fn pin_mismatch(submitter: &Submitter, block: u64, pin: u64) -> bool {
     true
 }
 
+/// [`bundle_verdict`], with a charge at an `Exact` target waived when
+/// `pin_mismatch` finds the target block's timestamp differs from the pin. A
+/// drop and a landed post that applied nothing are both checked.
+async fn pin_checked_verdict<F: std::future::Future<Output = bool>>(
+    sent: &SentBundle,
+    expected_final_root: B256,
+    sent_late: bool,
+    target: BundleTarget,
+    pin_mismatch: impl FnOnce(u64, u64) -> F,
+) -> BundleVerdict {
+    let verdict = bundle_verdict(sent, expected_final_root, sent_late);
+    // Only a charge can be waived, and only an Exact target carries a pin.
+    if let (
+        BundleVerdict::Failed {
+            charge: AttemptCharge::Excluded | AttemptCharge::Settlement,
+        },
+        BundleTarget::Exact { block, timestamp },
+    ) = (verdict, target)
+        && pin_mismatch(block, timestamp).await
+    {
+        return bundle_verdict(sent, expected_final_root, true);
+    }
+    verdict
+}
+
 /// Background bundle observer — verdict recording ONLY. Marks the ledger
 /// entry Settled or Failed; never mutates chain state. The destructive
 /// Recovery for failed entries runs at the next Sync slot through
@@ -859,18 +884,14 @@ pub(super) async fn observe_bundle_outcome(
             return;
         }
     };
-    let mut verdict = bundle_verdict(&sent, expected_final_root, sent_late);
-    // Only a charge can be waived, and only an Exact target carries a pin.
-    if let (
-        BundleVerdict::Failed {
-            charge: AttemptCharge::Excluded,
-        },
-        BundleTarget::Exact { block, timestamp },
-    ) = (verdict, target)
-        && pin_mismatch(&submitter, block, timestamp).await
-    {
-        verdict = bundle_verdict(&sent, expected_final_root, true);
-    }
+    let verdict = pin_checked_verdict(
+        &sent,
+        expected_final_root,
+        sent_late,
+        target,
+        |block, pin| pin_mismatch(&submitter, block, pin),
+    )
+    .await;
     log_bundle_verdict(rollup_id, sync_height, &sent, verdict);
     match verdict {
         BundleVerdict::Settled => optimistic.mark_settled(sync_height, post_batch_hash),
@@ -1118,6 +1139,39 @@ mod tests {
                     assert_eq!(got, want, "{reply:?} {case} waive_charge={waive_charge}");
                 }
             }
+        }
+    }
+
+    /// A landed post that applied nothing is charged an attempt only if the
+    /// target block's timestamp matches the pin.
+    #[tokio::test]
+    async fn empty_settlement_checks_the_pin_before_charging() {
+        let sent = SentBundle {
+            reply: RelayReply::Accepted,
+            outcome: SendOutcome::Included {
+                tx_hash: TxHash::ZERO,
+                l1_block: 9,
+                settlement: eez_l1::scan::Settlement::NONE,
+            },
+        };
+        let target = BundleTarget::Exact {
+            block: 9,
+            timestamp: 1,
+        };
+        for (mismatch, want) in [
+            (false, AttemptCharge::Settlement),
+            (true, AttemptCharge::None),
+        ] {
+            let got = pin_checked_verdict(&sent, B256::ZERO, false, target, |block, pin| {
+                assert_eq!((block, pin), (9, 1));
+                std::future::ready(mismatch)
+            })
+            .await;
+            assert_eq!(
+                got,
+                BundleVerdict::Failed { charge: want },
+                "pin_mismatch={mismatch}"
+            );
         }
     }
 
