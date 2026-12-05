@@ -41,7 +41,8 @@ pub enum AttemptCharge {
     /// Re-queue without charging either counter.
     #[default]
     None,
-    /// The bundle missed its target or the relay rejected it.
+    /// Count against the exclusion limit: the relay accepted the bundle, but it
+    /// missed its target.
     Excluded,
     /// Count against the settlement attempt limit, also used for prover failures.
     Settlement,

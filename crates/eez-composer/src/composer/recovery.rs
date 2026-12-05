@@ -35,7 +35,8 @@ pub(super) enum RecoveryOutcome {
 }
 
 /// A recovered batch's disposition: a spent nonce (`landed`) releases the tx,
-/// anything else returns it to the pool with `charge` applied. The txs are refused at the Sync block they came from.
+/// anything else returns it to the pool with `charge` applied. The txs are
+/// refused at the Sync block they came from.
 fn recovered_disposition(
     batch_id: B256,
     sync_height: u64,
@@ -759,13 +760,18 @@ pub(super) enum BundleVerdict {
     Unresolved { l1_block: u64 },
 }
 
-/// Classify the settlement and the retry budget for unsuccessful bundles.
+/// The verdict L1's outcome gives. The relay's answer never decides it: only a
+/// bundle the relay accepted is charged, and a skipped pinned slot or
+/// `waive_charge` (the target block's timestamp differs from the pin, or the
+/// node sent the bundle late) waives that. L1 picks the budget: a drop costs
+/// an exclusion, a landed post that applied nothing an attempt.
 pub(super) fn bundle_verdict(
     sent: &SentBundle,
     expected_final_root: B256,
     waive_charge: bool,
 ) -> BundleVerdict {
-    let waive_charge = waive_charge || sent.reply == RelayReply::Unsupported;
+    let charged = sent.reply == RelayReply::Accepted && !waive_charge;
+    let charge_if = |charge| if charged { charge } else { AttemptCharge::None };
     match &sent.outcome {
         SendOutcome::Included { settlement, .. }
             if settlement.final_state == Some(expected_final_root) =>
@@ -778,21 +784,16 @@ pub(super) fn bundle_verdict(
             BundleVerdict::SettledPartial
         }
         SendOutcome::Included { .. } => BundleVerdict::Failed {
-            charge: if waive_charge {
-                AttemptCharge::None
-            } else {
-                AttemptCharge::Settlement
-            },
+            charge: charge_if(AttemptCharge::Settlement),
         },
-        SendOutcome::Dropped { reason, .. } => BundleVerdict::Failed {
-            charge: if waive_charge
-                || *reason == DropReason::PinnedSlotSkipped
-                || matches!(sent.reply, RelayReply::Unanswered(_))
-            {
-                AttemptCharge::None
-            } else {
-                AttemptCharge::Excluded
-            },
+        SendOutcome::Dropped {
+            reason: DropReason::PinnedSlotSkipped,
+            ..
+        } => BundleVerdict::Failed {
+            charge: AttemptCharge::None,
+        },
+        SendOutcome::Dropped { .. } => BundleVerdict::Failed {
+            charge: charge_if(AttemptCharge::Excluded),
         },
         SendOutcome::IncludedUnread { l1_block, .. } => BundleVerdict::Unresolved {
             l1_block: *l1_block,
@@ -1015,7 +1016,7 @@ mod tests {
     use super::*;
     use crate::composer::tests::held;
     use crate::held_pool::{HeldPool, HeldTx};
-    use crate::in_flight::{InFlightBatches, MAX_BUNDLE_ATTEMPTS, MAX_EXCLUDED_SLOTS, dispose};
+    use crate::in_flight::{InFlightBatches, MAX_BUNDLE_ATTEMPTS, MAX_EXCLUSIONS, dispose};
 
     /// The ledger's record of a held tx.
     fn record(sender: Address, direction: Direction, nonce: u64, hash_byte: u8) -> BatchTx {
@@ -1037,6 +1038,8 @@ mod tests {
         dispose(1, pool, &batches, vec![disposition]);
     }
 
+    /// Every relay answer, L1 outcome and waiver: only an accepted, unwaived
+    /// bundle is charged, and L1's outcome picks which budget.
     #[test]
     fn bundle_verdict_selects_the_retry_budget() {
         use eez_l1::scan::{AppliedEntry, EntryRole, Settlement};
@@ -1096,17 +1099,13 @@ mod tests {
                         "settled" => BundleVerdict::Settled,
                         "partial" => BundleVerdict::SettledPartial,
                         "unread" => BundleVerdict::Unresolved { l1_block: 7 },
-                        "nothing applied" if !waive_charge && *reply != RelayReply::Unsupported => {
+                        "nothing applied" if !waive_charge && *reply == RelayReply::Accepted => {
                             BundleVerdict::Failed {
                                 charge: AttemptCharge::Settlement,
                             }
                         }
                         "slot excluded" | "target passed"
-                            if !waive_charge
-                                && matches!(
-                                    reply,
-                                    RelayReply::Accepted | RelayReply::Rejected(_)
-                                ) =>
+                            if !waive_charge && *reply == RelayReply::Accepted =>
                         {
                             BundleVerdict::Failed {
                                 charge: AttemptCharge::Excluded,
@@ -1269,21 +1268,21 @@ mod tests {
     fn settlement_charge_preserves_exclusions_and_none_preserves_both_counters() {
         let pool = HeldPool::new();
         let mut tx = held(Address::repeat_byte(0xa), Direction::Inbound, 0, 1);
-        tx.excluded_slots = MAX_EXCLUDED_SLOTS - 1;
+        tx.exclusions = MAX_EXCLUSIONS - 1;
         let hash = tx.hash;
         dispose_recovered(&pool, vec![tx], &[], AttemptCharge::Settlement);
         let queued = pool.pop_all();
         assert_eq!(queued.len(), 1);
         assert_eq!(
-            (queued[0].hash, queued[0].attempts, queued[0].excluded_slots),
-            (hash, 1, MAX_EXCLUDED_SLOTS - 1)
+            (queued[0].hash, queued[0].attempts, queued[0].exclusions),
+            (hash, 1, MAX_EXCLUSIONS - 1)
         );
         dispose_recovered(&pool, queued, &[], AttemptCharge::None);
         let queued = pool.pop_all();
         assert_eq!(queued.len(), 1);
         assert_eq!(
-            (queued[0].hash, queued[0].attempts, queued[0].excluded_slots),
-            (hash, 1, MAX_EXCLUDED_SLOTS - 1)
+            (queued[0].hash, queued[0].attempts, queued[0].exclusions),
+            (hash, 1, MAX_EXCLUSIONS - 1)
         );
     }
 
@@ -1299,7 +1298,7 @@ mod tests {
             queued = pool.pop_all();
             assert_eq!(queued.len(), 1, "exclusion {exclusions} evicted the tx");
             assert_eq!(
-                (queued[0].hash, queued[0].attempts, queued[0].excluded_slots),
+                (queued[0].hash, queued[0].attempts, queued[0].exclusions),
                 (hash, MAX_BUNDLE_ATTEMPTS - 1, exclusions)
             );
         }
