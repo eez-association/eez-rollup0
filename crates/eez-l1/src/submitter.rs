@@ -56,11 +56,13 @@ pub enum BundleTarget {
 /// What the relay answered to a bundle. It decides nothing about the outcome.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelayReply {
+    /// The relay has no bundle API and the post went through the mempool.
+    Unsupported,
     /// The relay accepted the bundle.
     Accepted,
     /// The relay answered with an error.
     Rejected(String),
-    /// No answer arrived, so the relay may have taken the bundle.
+    /// No usable bundle response arrived, so the relay may have taken it.
     Unanswered(String),
 }
 
@@ -426,9 +428,6 @@ impl Inner {
                     );
                 }
                 // No builder took the bundle, so it is never `Accepted`.
-                let mut reply = RelayReply::Rejected(
-                    "relay has no eth_sendBundle; postBatch sent through the mempool".into(),
-                );
                 if let Err(err) = alloy_provider::Provider::send_raw_transaction(
                     &self.build_target_provider(),
                     raw_txs[0].as_ref(),
@@ -436,25 +435,22 @@ impl Inner {
                 .await
                 {
                     // L1 still decides whether the postBatch landed.
-                    let detail = format!("mempool fallback: postBatch send: {err}");
-                    reply = if err.is_error_resp() {
-                        RelayReply::Rejected(detail)
-                    } else {
-                        RelayReply::Unanswered(detail)
-                    };
                     event!(
                         name: "eez.submitter.bundle.not_accepted",
                         Level::WARN,
                         tx_hash = %post_batch_hash,
                         target_block,
-                        relay_reply = ?reply,
+                        error = %err,
                         "mempool did not accept the postBatch; L1 decides its outcome",
                     );
                 }
                 // No bundle API, no timestamp pin: the postBatch can genuinely
                 // land in a later block, so the conservative rule is the only one.
                 let outcome = self.observe(post_batch_hash, target_block, None).await;
-                Ok(SentBundle { reply, outcome })
+                Ok(SentBundle {
+                    reply: RelayReply::Unsupported,
+                    outcome,
+                })
             }
         }
     }
@@ -469,6 +465,22 @@ impl Inner {
     /// the relay, whatever it answered; it gets the early verdict below.
     async fn observe(
         &self,
+        tx_hash: TxHash,
+        target_block: u64,
+        pin_timestamp: Option<u64>,
+    ) -> SendOutcome {
+        self.observe_with_provider(
+            &self.build_target_provider(),
+            tx_hash,
+            target_block,
+            pin_timestamp,
+        )
+        .await
+    }
+
+    async fn observe_with_provider<P: Provider>(
+        &self,
+        target_provider: &P,
         tx_hash: TxHash,
         target_block: u64,
         pin_timestamp: Option<u64>,
@@ -489,7 +501,6 @@ impl Inner {
         // `pinned` buys a slot without weakening that: min == max timestamp
         // leaves one satisfiable height, so the block there decides it.
         let start = tokio::time::Instant::now();
-        let target_provider = self.build_target_provider();
         let mut slow_logged = false;
         let mut settlement_read_warned: Option<tokio::time::Instant> = None;
         loop {
@@ -515,7 +526,7 @@ impl Inner {
                             && log.topic0() == Some(&BatchPosted::SIGNATURE_HASH)
                     });
                     let read = self
-                        .observe_settlement(&target_provider, l1_block, tx_hash, posted)
+                        .observe_settlement(target_provider, l1_block, tx_hash, posted)
                         .await;
                     match included_outcome(tx_hash, l1_block, read) {
                         Ok(outcome) => return outcome,
@@ -540,7 +551,7 @@ impl Inner {
                 Ok(None) => {
                     let verdict = match pin_timestamp {
                         Some(pin_ts) => {
-                            pinned_slot_check(&target_provider, target_block, tx_hash, pin_ts).await
+                            pinned_slot_check(target_provider, target_block, tx_hash, pin_ts).await
                         }
                         None => PinnedVerdict::Pending,
                     };
@@ -672,7 +683,19 @@ async fn post_bundle(
     let reply = match reply.error_for_status() {
         Ok(reply) => reply,
         Err(e) => {
-            return PostReply::Relay(RelayReply::Rejected(format!("eth_sendBundle HTTP: {e}")));
+            let detail = format!("eth_sendBundle HTTP: {e}");
+            // A gateway or server error, a rate limit or a timeout can come before
+            // the relay reads the bundle, so it says nothing about the bundle itself.
+            let unanswered = e.status().is_some_and(|s| {
+                s.is_server_error()
+                    || s == reqwest::StatusCode::TOO_MANY_REQUESTS
+                    || s == reqwest::StatusCode::REQUEST_TIMEOUT
+            });
+            return PostReply::Relay(if unanswered {
+                RelayReply::Unanswered(detail)
+            } else {
+                RelayReply::Rejected(detail)
+            });
         }
     };
     let resp: serde_json::Value = match reply.json().await {
@@ -837,6 +860,59 @@ mod tests {
 
     const PIN: u64 = 1_700_000_012;
 
+    #[tokio::test]
+    async fn observe_returns_the_reason_for_each_drop_path() {
+        use super::{DropReason, SendOutcome, Submitter, SubmitterConfig};
+        use crate::L1ReaderConfig;
+        use alloy_provider::{ProviderBuilder, mock::Asserter};
+        use alloy_rpc_types_eth::{Block, Transaction};
+        use alloy_signer_local::PrivateKeySigner;
+
+        const TARGET: u64 = 10;
+        let url = "http://127.0.0.1:1".parse::<url::Url>().unwrap();
+        let submitter = Submitter::new(SubmitterConfig {
+            builder_rpc_url: url.clone(),
+            target_rpc_url: None,
+            reader: L1ReaderConfig {
+                rpc_url: url.clone(),
+                trace_rpc_url: url,
+                eez: Address::ZERO,
+                rollup_id: 1,
+                deploy_block: 0,
+                beacon_url: None,
+            },
+            poster: PrivateKeySigner::from_bytes(&B256::repeat_byte(1)).unwrap(),
+        });
+        for (pin, timestamp, expected) in [
+            (Some(PIN), Some(PIN), DropReason::PinnedSlotExcluded),
+            (Some(PIN), Some(PIN + 5), DropReason::PinnedSlotSkipped),
+            (None, None, DropReason::TargetPassed),
+            (Some(PIN), None, DropReason::TargetPassed),
+        ] {
+            let rpc = Asserter::new();
+            rpc.push_success(&serde_json::Value::Null); // receipt
+            if let Some(timestamp) = timestamp {
+                let mut block = Block::<Transaction>::default();
+                block.header.inner.timestamp = timestamp;
+                rpc.push_success(&block);
+            } else {
+                if pin.is_some() {
+                    rpc.push_success(&serde_json::Value::Null); // pinned height unavailable
+                }
+                rpc.push_success(&"0xb"); // head passed TARGET
+            }
+            let provider = ProviderBuilder::default().connect_mocked_client(rpc);
+            let outcome = submitter
+                .inner
+                .observe_with_provider(&provider, TxHash::ZERO, TARGET, pin)
+                .await;
+            assert!(
+                matches!(outcome, SendOutcome::Dropped { tx_hash: TxHash::ZERO, target_block: TARGET, reason } if reason == expected),
+                "{outcome:?}"
+            );
+        }
+    }
+
     /// The postBatch at index 0 is never whitelisted: if it reverts nothing
     /// settled, so letting the user_txs land would deliver calls with no state.
     #[test]
@@ -963,7 +1039,11 @@ mod tests {
                 relay(Some((200, unsupported))).await,
                 "Unsupported",
             ),
-            ("502", relay(Some((502, ""))).await, "Rejected"),
+            ("400", relay(Some((400, error))).await, "Rejected"),
+            ("408", relay(Some((408, ""))).await, "Unanswered"),
+            ("429", relay(Some((429, error))).await, "Unanswered"),
+            ("502", relay(Some((502, ""))).await, "Unanswered"),
+            ("503", relay(Some((503, error))).await, "Unanswered"),
             ("closed unanswered", relay(None).await, "Unanswered"),
             ("refused", refused, "Unanswered"),
         ] {
@@ -971,7 +1051,7 @@ mod tests {
                 PostReply::Relay(RelayReply::Accepted) => "Accepted",
                 PostReply::Relay(RelayReply::Rejected(_)) => "Rejected",
                 PostReply::Relay(RelayReply::Unanswered(_)) => "Unanswered",
-                PostReply::Unsupported => "Unsupported",
+                PostReply::Relay(RelayReply::Unsupported) | PostReply::Unsupported => "Unsupported",
             };
             assert_eq!(got, want, "{case}");
         }
