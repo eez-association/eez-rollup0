@@ -234,7 +234,7 @@ impl Fixture {
                 raw_tx: Bytes::from(vec![n]),
                 hash: B256::with_last_byte(n + 1),
                 attempts: if n == 0 { MAX_BUNDLE_ATTEMPTS - 1 } else { 0 },
-                excluded_slots: 0,
+                exclusions: 0,
                 sender: SENDER,
                 nonce: u64::from(n),
                 direction,
@@ -299,7 +299,7 @@ impl Fixture {
                         tx.direction,
                         tx.nonce,
                         tx.attempts,
-                        tx.excluded_slots,
+                        tx.exclusions,
                     )
                 })
                 .collect::<Vec<_>>()
@@ -532,7 +532,7 @@ async fn excluded_failure_before_rival_is_indexed_does_not_evict() {
         let rollup = fixture.rollup();
         assert_eq!(rollup.l1_head.cursor(), 9);
 
-        // The rival's bundle won the target block, so the relay excluded ours.
+        // The rival's bundle won the target block, so the builder left ours out.
         let sent = SentBundle {
             reply: RelayReply::Accepted,
             outcome: SendOutcome::Dropped {
@@ -573,7 +573,7 @@ async fn excluded_failure_before_rival_is_indexed_does_not_evict() {
         // tx0 was one strike from MAX_BUNDLE_ATTEMPTS; only the batched txs
         // pay an exclusion, and the queued suffix is untouched.
         for tx in &mut expected[..2] {
-            tx.excluded_slots = 1;
+            tx.exclusions = 1;
         }
         fixture.assert_requeued(&expected);
     }

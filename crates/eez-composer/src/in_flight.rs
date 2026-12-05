@@ -28,8 +28,9 @@ use crate::optimistic::AttemptCharge;
 /// backstops is the residual: L1 state that moves between compose time and the
 /// bundle's inclusion block.
 pub const MAX_BUNDLE_ATTEMPTS: u32 = 3;
-/// Exclusion budget per held transaction (about two minutes of Gnosis slots).
-pub const MAX_EXCLUDED_SLOTS: u32 = 24;
+/// Accepted bundles that missed their target allowed before a held user_tx and
+/// its nonce suffix are evicted: about two minutes of 5 second Gnosis slots.
+pub const MAX_EXCLUSIONS: u32 = 24;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum SettlementFailureSource {
@@ -65,8 +66,8 @@ pub(crate) fn recover_settlement_failure(
                 tx.attempts >= MAX_BUNDLE_ATTEMPTS
             }
             AttemptCharge::Excluded => {
-                tx.excluded_slots = tx.excluded_slots.saturating_add(1);
-                tx.excluded_slots >= MAX_EXCLUDED_SLOTS
+                tx.exclusions = tx.exclusions.saturating_add(1);
+                tx.exclusions >= MAX_EXCLUSIONS
             }
             AttemptCharge::None => false,
         };
@@ -97,8 +98,8 @@ pub(crate) fn recover_settlement_failure(
                     direction = ?tx.direction,
                     nonce = tx.nonce,
                     attempts = tx.attempts,
-                    excluded_slots = tx.excluded_slots,
-                    "user_tx evicted after MAX_EXCLUDED_SLOTS excluded target slots; resubmit required",
+                    exclusions = tx.exclusions,
+                    "user_tx evicted after MAX_EXCLUSIONS excluded bundles; resubmit required",
                 );
             }
             evicted.push(tx);
@@ -246,13 +247,13 @@ impl InFlightBatches {
 /// Carry out recovery's decisions on the held pool in one pass: refuse each
 /// batch's txs at its `refuse_at`, release the `Release` txs, re-queue the
 /// `Requeue` txs at the front in one push, then charge the `Charge` txs an
-/// attempt and the `Exclude` txs an excluded slot. A
-/// `Forget` tx only loses its body.
+/// attempt and the `Exclude` txs an exclusion. A `Forget` tx only loses its
+/// body.
 ///
 /// A pass that refuses reports the txs it released (`nonce_burned`) and its
 /// totals (`re_pushed`); recovery hands such a pass one batch. A `Release`
-/// needs only the tx's hash. A `Requeue`, `Charge` or `Exclude` tx with no body here (an
-/// unknown or already disposed batch) is left alone.
+/// needs only the tx's hash. A `Requeue`, `Charge` or `Exclude` tx with no
+/// body here (an unknown or already disposed batch) is left alone.
 pub(crate) fn dispose(
     rollup_id: u64,
     pool: &HeldPool,
@@ -582,7 +583,7 @@ mod tests {
         let mut root = held(sender, Direction::Inbound, 0, 1);
         match charge {
             AttemptCharge::Settlement => root.attempts = MAX_BUNDLE_ATTEMPTS - 1,
-            AttemptCharge::Excluded => root.excluded_slots = MAX_EXCLUDED_SLOTS - 1,
+            AttemptCharge::Excluded => root.exclusions = MAX_EXCLUSIONS - 1,
             AttemptCharge::None => unreachable!(),
         }
         let in_flight_suffix = held(sender, Direction::Inbound, 1, 2);
