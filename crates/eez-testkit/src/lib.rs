@@ -21,7 +21,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, LazyLock, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -31,6 +31,7 @@ use alloy_consensus::transaction::SignerRecoverable as _;
 use alloy_eips::eip2718::Decodable2718 as _;
 use alloy_primitives::{Address, B256, Bytes, Signature, U256, address, hex};
 use alloy_provider::{Provider, ProviderBuilder};
+use alloy_rpc_types_engine::JwtSecret;
 use alloy_rpc_types_eth::{BlockNumHash, BlockNumberOrTag, TransactionReceipt, TransactionRequest};
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::{SolCall, SolError, SolEvent, SolValue, sol};
@@ -83,6 +84,16 @@ pub const PAIR_COMPOSER_FEE_RECIPIENT: Address = Address::repeat_byte(0xc0);
 /// The most composer processes one pair runs: as many as its sequencer serves
 /// at once.
 pub const MAX_PAIR_COMPOSERS: usize = 8;
+
+/// The fee recipient of composer `index` of a pair, from 0:
+/// [`PAIR_COMPOSER_FEE_RECIPIENT`], then `0xc1…c1`, `0xc2…c2` and so on.
+pub fn pair_composer_fee_recipient(index: usize) -> Address {
+    assert!(
+        index < MAX_PAIR_COMPOSERS,
+        "a pair runs at most {MAX_PAIR_COMPOSERS} composers"
+    );
+    Address::repeat_byte(0xc0 + index as u8)
+}
 
 // K = L1/L2 = 2 leaves one L2 slot for proving.
 const L1_BLOCK_TIME_SECS: u64 = 4;
@@ -1758,7 +1769,9 @@ async fn deploy<P: Provider>(
 /// A node the harness started. In pair topology a composer node is two
 /// processes: this handle is the sequencer, and [`Self::composer`] is the
 /// composer process that follows its chain, hosts the embedded L1, the
-/// cross-chain fronts and the held pool, and builds its blocks.
+/// cross-chain fronts and the held pool, and builds its blocks. The composer
+/// reaches the sequencer through a loopback relay the tests can cut. Which
+/// processes can be stopped and started again alone: [`Self::stop`].
 /// [`Self::l2_rpc_url`] is the composer's RPC, where plain L2 transactions go;
 /// [`Self::sequencer_rpc_url`] is the sequencer's. The log readers read the
 /// events of the Deriver, the L1 watcher and boot from the sequencer alone and
@@ -1783,9 +1796,329 @@ pub struct NodeHandle {
     pub p2p_port: u16,
     /// discv5 UDP port; bound only with [`NodeConfig::discovery`].
     pub discv5_port: u16,
+    /// The devp2p secret key, hex, that names this process in its enode.
+    p2p_key: String,
+    /// The port of the L1 cross-chain front a composer process serves.
+    l1_xchain_port: u16,
     /// In pair topology, the composer processes that follow this node's
-    /// sequencer: the one started with it.
+    /// sequencer: the one started with it, then those
+    /// [`Self::start_another_composer`] added, in that order.
     composers: Vec<NodeHandle>,
+    /// What this process was started with, to start it again.
+    relaunch: Relaunch,
+    /// Stopped by [`Self::stop`] and not started again yet; its exit is no
+    /// death.
+    stopped: AtomicBool,
+    /// When this process is a composer of a pair, what it has beside itself.
+    pair_composer: Option<PairComposer>,
+    /// In pair topology, what its composer processes are started from.
+    pair_launch: Option<PairLaunch>,
+}
+
+/// What a pair's composer process has beside the process itself.
+struct PairComposer {
+    /// Its link to the sequencer.
+    link: ComposeLink,
+    /// Its name in the sequencer's logs (`EEZ_COMPOSER_NAME`).
+    name: String,
+    /// The beneficiary of the blocks it builds.
+    fee_recipient: Address,
+    /// Why the feed that copies the node's L1 into its embedded L1 stopped,
+    /// for a composer that has one.
+    l1_feed_failure: Option<Arc<Mutex<Option<String>>>>,
+}
+
+/// What a pair's composer processes are started from.
+struct PairLaunch {
+    /// The node's name.
+    node: String,
+    /// The node's datadir; each process of the pair has its own under it.
+    datadir: PathBuf,
+    /// The node's env, as [`NodeHandle::start`] got it.
+    env: Vec<(&'static str, String)>,
+    /// Where the sequencer serves `compose.v1`.
+    compose_port: u16,
+    genesis_path: Option<PathBuf>,
+    /// The `--engine.*` flags of the node's command line ([`engine_args`]).
+    engine_args: Vec<String>,
+    /// The node's L1 RPC when that L1 is the first composer's embedded L1
+    /// ([`l1_in_first_composer`]); every other composer's embedded L1 copies
+    /// its blocks.
+    l1_source: Option<String>,
+    /// The devp2p identity of each composer the pair may start, taken when it
+    /// starts.
+    composer_p2p: Mutex<Vec<Option<P2pIdentity>>>,
+    /// The enodes of the sequencer and of every composer the pair may start:
+    /// each process names all the others as trusted peers, so any two of them
+    /// connect as soon as the second is up, whatever the start order.
+    enodes: Vec<String>,
+}
+
+/// The variables of the node's env that name the first composer's own
+/// ports, datadir and L2 upstream; every other composer leases its own.
+const FIRST_COMPOSER_ENV: &[&str] = &[
+    "EEZ_L1_HTTP_PORT",
+    "EEZ_L1_AUTH_PORT",
+    "EEZ_L1_P2P_PORT",
+    "EEZ_L1_DISCV5_PORT",
+    "EEZ_L1_DATADIR",
+    "EEZ_L1_XCHAIN_PORT",
+    "EEZ_L2_XCHAIN_PORT",
+    "EEZ_L2_RPC_URL",
+];
+
+/// The L1 RPC of a node started with `env` when that RPC is the embedded L1 of
+/// its first composer, as in the cross-chain fixture: `EEZ_L1_RPC_URL` points
+/// at the loopback port `EEZ_L1_HTTP_PORT` names. `None` for an L1 of its own,
+/// such as Anvil.
+fn l1_in_first_composer(env: &[(&'static str, String)]) -> Option<String> {
+    let value = |var: &str| env.iter().find(|(name, _)| *name == var).map(|(_, v)| v);
+    let port: u16 = value("EEZ_L1_HTTP_PORT")?.parse().ok()?;
+    let rpc = value("EEZ_L1_RPC_URL")?;
+    let url = reqwest::Url::parse(rpc).ok()?;
+    (url.port() == Some(port) && matches!(url.host_str(), Some("127.0.0.1" | "localhost")))
+        .then(|| rpc.clone())
+}
+
+impl PairLaunch {
+    /// Starts composer `index` of the pair, from 0: through a link of its own
+    /// to the sequencer, under its own datadir, with its own ports, embedded
+    /// L1, fee recipient ([`pair_composer_fee_recipient`]), name and devp2p
+    /// identity, a peer of every other process of the pair. Composer
+    /// 0 takes `port_leases` and the ports the node's env names. Every other
+    /// one leases its own; when the node's L1 is composer 0's embedded L1, its
+    /// embedded L1 is a devnet L1 that a feed fills with that L1's blocks
+    /// ([`native::mirror_l1`]), so every composer composes against the same
+    /// chain.
+    async fn spawn_composer(
+        &self,
+        index: usize,
+        mut port_leases: Vec<PortLease>,
+    ) -> Result<NodeHandle> {
+        let p2p = self
+            .composer_p2p
+            .lock()
+            .map_err(|_| anyhow!("composer p2p mutex poisoned"))?
+            .get_mut(index)
+            .and_then(Option::take)
+            .with_context(|| format!("composer {index} has no devp2p identity left"))?;
+        let own = p2p.enode();
+        let peers: Vec<String> = self.enodes.iter().filter(|e| **e != own).cloned().collect();
+        let link_port = unused_tcp_port();
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, link_port))
+            .await
+            .with_context(|| format!("bind the compose link on {link_port}"))?;
+        let (link, relay) = ComposeLink::start(
+            listener,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, self.compose_port)),
+        );
+        let (dir, process) = match index {
+            0 => ("composer".to_owned(), format!("{}-composer", self.node)),
+            _ => (
+                format!("composer-{}", index + 1),
+                format!("{}-composer-{}", self.node, index + 1),
+            ),
+        };
+        let dir = self.datadir.join(dir);
+        std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+        let name = format!("composer-{}", index + 1);
+        let fee_recipient = pair_composer_fee_recipient(index);
+        let mut env = paired_composer_env(&self.env, link_port, fee_recipient, &name)?;
+        let mut feed = None;
+        if index > 0 {
+            env.retain(|(var, _)| !FIRST_COMPOSER_ENV.contains(var));
+            if let Some(source) = &self.l1_source {
+                let (http, auth) = (PortLease::http_pair(), PortLease::tcp());
+                let rpc = format!("http://127.0.0.1:{}", http.port());
+                let engine = format!("http://127.0.0.1:{}", auth.port());
+                // Test-only engine authentication between the feed and this L1.
+                let jwt = "11".repeat(32);
+                let jwt_path = dir.join("l1-jwt.hex");
+                std::fs::write(&jwt_path, &jwt)
+                    .with_context(|| format!("write {}", jwt_path.display()))?;
+                for (var, value) in [
+                    ("EEZ_L1_CHAIN", "devnet".to_owned()),
+                    ("EEZ_L1_HTTP_PORT", http.port().to_string()),
+                    ("EEZ_L1_AUTH_PORT", auth.port().to_string()),
+                    ("EEZ_L1_JWT_SECRET", jwt_path.to_string_lossy().into_owned()),
+                    ("EEZ_L1_RPC_URL", rpc),
+                ] {
+                    env.retain(|(name, _)| *name != var);
+                    env.push((var, value));
+                }
+                port_leases.extend([http, auth]);
+                feed = Some((source.clone(), engine, JwtSecret::from_hex(&jwt)?));
+            }
+        }
+        let env = own_datadir(env, &self.datadir, &dir);
+        let mut extra_args = self.engine_args.clone();
+        extra_args.extend(trusted_peers(&peers));
+        let cfg = NodeConfig {
+            binary: NodeBinary::Composer,
+            genesis_path: self.genesis_path.as_deref(),
+            extra_args,
+            ..Default::default()
+        };
+        let mut composer = NodeHandle::spawn_process(&process, &dir, &cfg, &env, port_leases, p2p)?;
+        let tasks = composer
+            .background_tasks
+            .get_mut()
+            .expect("node background task mutex poisoned");
+        tasks.push(relay);
+        let l1_feed_failure = feed.map(|(source, engine, jwt)| {
+            let failure = Arc::new(Mutex::new(None));
+            let slot = Arc::clone(&failure);
+            tasks.push(tokio::spawn(async move {
+                if let Err(err) = native::mirror_l1(&source, &engine, jwt).await {
+                    *slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(format!("{err:#}"));
+                }
+            }));
+            failure
+        });
+        composer.pair_composer = Some(PairComposer {
+            link,
+            name,
+            fee_recipient,
+            l1_feed_failure,
+        });
+        Ok(composer)
+    }
+}
+
+/// How [`NodeHandle::stop`] stops a process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// SIGKILL, as a crash: what reth holds only in memory is lost.
+    Kill,
+}
+
+/// How long a stopped process may take to exit.
+const STOP_TIMEOUT: Duration = Duration::from_mins(1);
+
+/// A process's program, arguments, environment and working directory, as it
+/// was first started.
+struct Relaunch {
+    program: std::ffi::OsString,
+    args: Vec<std::ffi::OsString>,
+    env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    dir: Option<PathBuf>,
+}
+
+impl Relaunch {
+    /// What `cmd`, whose environment was cleared, starts.
+    fn of(cmd: &Command) -> Self {
+        Self {
+            program: cmd.get_program().to_owned(),
+            args: cmd.get_args().map(ToOwned::to_owned).collect(),
+            env: cmd
+                .get_envs()
+                .filter_map(|(name, value)| Some((name.to_owned(), value?.to_owned())))
+                .collect(),
+            dir: cmd.get_current_dir().map(Path::to_path_buf),
+        }
+    }
+
+    /// Starts the process again, its output appended to `log`.
+    fn spawn(&self, log: &Path) -> Result<Child> {
+        let out = std::fs::OpenOptions::new()
+            .append(true)
+            .open(log)
+            .with_context(|| format!("open {} to append", log.display()))?;
+        let err = out.try_clone().context("clone log file")?;
+        let mut cmd = Command::new(&self.program);
+        cmd.args(&self.args)
+            .env_clear()
+            .envs(self.env.iter().map(|(name, value)| (name, value)))
+            .stdout(Stdio::from(out))
+            .stderr(Stdio::from(err));
+        if let Some(dir) = &self.dir {
+            cmd.current_dir(dir);
+        }
+        cmd.spawn().context("start the node role again")
+    }
+}
+
+/// A composer's link to its sequencer in a pair: a loopback relay the tests
+/// can cut, as a network partition would, and restore, or slow down.
+struct ComposeLink {
+    /// Whether the relay passes connections; cutting closes those it holds.
+    open: tokio::sync::watch::Sender<bool>,
+    /// How long what the composer sends waits in the relay before it goes on.
+    delay: tokio::sync::watch::Sender<Duration>,
+}
+
+impl ComposeLink {
+    /// Relays connections to `listener` to `target` while the link is open.
+    fn start(listener: tokio::net::TcpListener, target: SocketAddr) -> (Self, JoinHandle<()>) {
+        let (open, watch) = tokio::sync::watch::channel(true);
+        let (delay, delays) = tokio::sync::watch::channel(Duration::ZERO);
+        let task = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                let Ok((inbound, _)) = listener.accept().await else {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    continue;
+                };
+                if !*watch.borrow() {
+                    continue;
+                }
+                let mut cut = watch.clone();
+                let delays = delays.clone();
+                connections.spawn(async move {
+                    let Ok(outbound) = tokio::net::TcpStream::connect(target).await else {
+                        return;
+                    };
+                    tokio::select! {
+                        () = relay(inbound, outbound, delays) => {}
+                        _ = cut.wait_for(|open| !*open) => {}
+                    }
+                });
+                while connections.try_join_next().is_some() {}
+            }
+        });
+        (Self { open, delay }, task)
+    }
+}
+
+/// Relays one connection of a composer, `composer`, to its sequencer,
+/// `sequencer`, until either side closes it. What the composer sends goes on
+/// once the delay `delays` holds when it arrives has passed, in order.
+async fn relay(
+    composer: tokio::net::TcpStream,
+    sequencer: tokio::net::TcpStream,
+    delays: tokio::sync::watch::Receiver<Duration>,
+) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let _ = composer.set_nodelay(true);
+    let _ = sequencer.set_nodelay(true);
+    let (mut from_composer, mut to_composer) = composer.into_split();
+    let (mut from_sequencer, mut to_sequencer) = sequencer.into_split();
+    let (chunks, mut held) = tokio::sync::mpsc::unbounded_channel();
+    let read = async move {
+        let mut buf = vec![0; 64 * 1024];
+        while let Ok(n @ 1..) = from_composer.read(&mut buf).await {
+            let due = tokio::time::Instant::now() + *delays.borrow();
+            if chunks.send((due, buf[..n].to_vec())).is_err() {
+                break;
+            }
+        }
+    };
+    let write = async move {
+        while let Some((due, chunk)) = held.recv().await {
+            tokio::time::sleep_until(due).await;
+            if to_sequencer.write_all(&chunk).await.is_err() {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        _ = async { tokio::join!(read, write) } => {}
+        _ = tokio::io::copy(&mut from_sequencer, &mut to_composer) => {}
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1853,6 +2186,52 @@ pub struct NodeConfig<'a> {
     pub discovery: bool,
     /// Appended to the node command line.
     pub extra_args: Vec<String>,
+}
+
+/// `--trusted-peers` naming `enodes`; nothing for none. reth dials a trusted
+/// peer again whenever its connection drops, but waits 30 s after a refused
+/// dial, so the processes that peer name each other both ways.
+fn trusted_peers(enodes: &[String]) -> Vec<String> {
+    if enodes.is_empty() {
+        return Vec::new();
+    }
+    vec!["--trusted-peers".into(), enodes.join(",")]
+}
+
+/// A process's devp2p identity, chosen before it starts so that the
+/// processes it peers with can name it: its key and its leased RLPx port.
+struct P2pIdentity {
+    key: String,
+    /// The flags that set `key`; none when the process's own args name it.
+    key_args: Vec<String>,
+    port: PortLease,
+}
+
+impl P2pIdentity {
+    /// The key `args` name with `--p2p-secret-key-hex`, else a fresh one, and a
+    /// fresh port.
+    fn for_args(args: &[String]) -> Self {
+        let named = args
+            .iter()
+            .position(|arg| arg == "--p2p-secret-key-hex")
+            .and_then(|at| args.get(at + 1));
+        let (key, key_args) = match named {
+            Some(key) => (key.clone(), Vec::new()),
+            None => {
+                let key = alloy_primitives::hex::encode(PrivateKeySigner::random().to_bytes());
+                (key.clone(), vec!["--p2p-secret-key-hex".into(), key])
+            }
+        };
+        Self {
+            key,
+            key_args,
+            port: PortLease::tcp(),
+        }
+    }
+
+    fn enode(&self) -> String {
+        enode(&self.key, self.port.port(), self.port.port())
+    }
 }
 
 /// Enode of a loopback node started with `--p2p-secret-key-hex <secret_hex>`.
@@ -2038,9 +2417,10 @@ impl NodeHandle {
     }
 
     /// Spawns the node; in pair topology a composer node is spawned as its
-    /// composer process under `datadir/composer`, which takes `port_leases`,
-    /// and, once the L1 RPC the sequencer reads answers, an `eez-sequencer`
-    /// under `datadir/sequencer`.
+    /// first composer process ([`PairLaunch::spawn_composer`]), which takes
+    /// `port_leases`, and, once the L1 RPC the sequencer reads answers, an
+    /// `eez-sequencer` under `datadir/sequencer`; the two name each other as
+    /// devp2p peers.
     async fn spawn_with_reservations(
         name: &str,
         datadir: &std::path::Path,
@@ -2049,39 +2429,45 @@ impl NodeHandle {
         port_leases: Vec<PortLease>,
     ) -> Result<Self> {
         if !matches!(cfg.binary, NodeBinary::Composer) || Topology::current() == Topology::Single {
-            return Self::spawn_process(name, datadir, cfg, env, port_leases);
+            let p2p = P2pIdentity::for_args(&cfg.extra_args);
+            return Self::spawn_process(name, datadir, cfg, env, port_leases, p2p);
         }
         let sequencer_dir = datadir.join("sequencer");
         std::fs::create_dir_all(&sequencer_dir)
             .with_context(|| format!("create {}", sequencer_dir.display()))?;
-        let compose_port = unused_tcp_port();
+        // The L2 processes of a pair are devp2p peers both ways, so pure L2 txs
+        // reach every pool.
+        let sequencer_p2p = P2pIdentity::for_args(&cfg.extra_args);
+        let composer_p2p: Vec<P2pIdentity> = (0..MAX_PAIR_COMPOSERS)
+            .map(|_| P2pIdentity::for_args(&[]))
+            .collect();
+        let enodes = std::iter::once(sequencer_p2p.enode())
+            .chain(composer_p2p.iter().map(P2pIdentity::enode))
+            .collect();
+        let launch = PairLaunch {
+            node: name.to_owned(),
+            datadir: datadir.to_path_buf(),
+            env: env.to_vec(),
+            compose_port: unused_tcp_port(),
+            genesis_path: cfg.genesis_path.map(std::path::Path::to_path_buf),
+            engine_args: engine_args(&cfg.extra_args),
+            l1_source: l1_in_first_composer(env),
+            composer_p2p: Mutex::new(composer_p2p.into_iter().map(Some).collect()),
+            enodes,
+        };
         let sequencer_env = own_datadir(
-            paired_sequencer_env(env, compose_port),
+            paired_sequencer_env(env, launch.compose_port),
             datadir,
             &sequencer_dir,
         );
-        let composer_dir = datadir.join("composer");
-        std::fs::create_dir_all(&composer_dir)
-            .with_context(|| format!("create {}", composer_dir.display()))?;
-        let composer_env =
-            paired_composer_env(env, compose_port, PAIR_COMPOSER_FEE_RECIPIENT, "composer-1")?;
-        let composer_cfg = NodeConfig {
-            binary: NodeBinary::Composer,
-            genesis_path: cfg.genesis_path,
-            extra_args: engine_args(&cfg.extra_args),
-            ..Default::default()
-        };
-        let composer = Self::spawn_process(
-            &format!("{name}-composer"),
-            &composer_dir,
-            &composer_cfg,
-            &own_datadir(composer_env, datadir, &composer_dir),
-            port_leases,
-        )?;
-        let sequencer_cfg = NodeConfig {
+        let composer = launch.spawn_composer(0, port_leases).await?;
+        let mut sequencer_cfg = NodeConfig {
             binary: NodeBinary::Sequencer,
             ..cfg.clone()
         };
+        sequencer_cfg
+            .extra_args
+            .extend(trusted_peers(&launch.enodes[1..]));
         let l1_rpc = env
             .iter()
             .find(|(name, _)| *name == "EEZ_L1_RPC_URL")
@@ -2096,8 +2482,10 @@ impl NodeHandle {
             &sequencer_cfg,
             &sequencer_env,
             Vec::new(),
+            sequencer_p2p,
         )?;
         node.composers.push(composer);
+        node.pair_launch = Some(launch);
         Ok(node)
     }
 
@@ -2108,6 +2496,7 @@ impl NodeHandle {
         cfg: &NodeConfig<'_>,
         env: &[(&'static str, String)],
         mut port_leases: Vec<PortLease>,
+        p2p: P2pIdentity,
     ) -> Result<Self> {
         let (log_path, log_tempdir) = test_log_destination(&format!("eez-node-{name}"))?;
         let f = std::fs::File::create(&log_path).context("create log file")?;
@@ -2116,7 +2505,11 @@ impl NodeHandle {
         let authrpc_lease = PortLease::tcp();
         let http_lease = PortLease::tcp();
         let ws_lease = PortLease::tcp();
-        let p2p_lease = PortLease::tcp();
+        let P2pIdentity {
+            key: p2p_key,
+            key_args,
+            port: p2p_lease,
+        } = p2p;
         let discv5_lease = PortLease::udp();
         let l1_http_lease = PortLease::http_pair();
         let l1_auth_lease = PortLease::tcp();
@@ -2225,7 +2618,7 @@ impl NodeHandle {
         } else {
             cmd.arg("--disable-discovery");
         }
-        cmd.args(&cfg.extra_args);
+        cmd.args(key_args).args(&cfg.extra_args);
         // A sequencer of a pair hosts no embedded L1 and no fronts.
         if !matches!(cfg.binary, NodeBinary::Sequencer) {
             cmd.env("EEZ_L1_HTTP_PORT", l1_http_port.to_string())
@@ -2244,10 +2637,17 @@ impl NodeHandle {
             }
             cmd.env(*k, v);
         }
+        // The env may name the front's port itself.
+        let l1_xchain_port = env
+            .iter()
+            .find(|(name, _)| *name == "EEZ_L1_XCHAIN_PORT")
+            .and_then(|(_, port)| port.parse().ok())
+            .unwrap_or(l1_xchain_port);
         // Keep every selected port bound until the child command is complete.
         // The subprocess bind itself cannot be atomic, but this leaves only the
         // unavoidable drop/spawn boundary exposed to another process.
         drop(port_leases);
+        let relaunch = Relaunch::of(&cmd);
         let child = cmd.spawn().context("spawn eez node role")?;
         Ok(Self {
             child: Mutex::new(child),
@@ -2260,7 +2660,13 @@ impl NodeHandle {
             ws_port,
             p2p_port,
             discv5_port,
+            p2p_key,
+            l1_xchain_port,
             composers: Vec::new(),
+            relaunch,
+            stopped: AtomicBool::new(false),
+            pair_composer: None,
+            pair_launch: None,
         })
     }
 
@@ -2298,9 +2704,19 @@ impl NodeHandle {
         std::iter::once(self).chain(&self.composers)
     }
 
-    /// The first of this handle's processes that exited, as a failure report.
+    /// The first of this handle's processes that exited, or whose L1 feed
+    /// stopped, as a failure report.
     fn death(&self) -> Option<String> {
         self.processes().find_map(|process| {
+            if let Some(failure) = process.l1_feed_failure() {
+                return Some(format!(
+                    "{}: the feed of its embedded L1 stopped: {failure}",
+                    process.name
+                ));
+            }
+            if process.stopped.load(Ordering::Relaxed) {
+                return None;
+            }
             let status = process.own_exit_status()?;
             Some(format!(
                 "{} exited unexpectedly with {status}; log:\n{}",
@@ -2308,6 +2724,16 @@ impl NodeHandle {
                 process.log_tail(80),
             ))
         })
+    }
+
+    /// Why the feed of this composer process's embedded L1 stopped, if it
+    /// has one and it stopped.
+    fn l1_feed_failure(&self) -> Option<String> {
+        let failure = self.pair_composer.as_ref()?.l1_feed_failure.as_ref()?;
+        failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// In pair topology, waits until blocks are produced through the
@@ -2338,12 +2764,16 @@ impl NodeHandle {
         )
     }
 
-    /// In pair topology, waits until each composer process converges on the
-    /// sequencer ([`Self::wait_for_composer_convergence`]). Ok at once for a
-    /// single process.
+    /// In pair topology, waits until each composer process that is not
+    /// stopped converges on the sequencer
+    /// ([`Self::wait_for_composer_convergence`]). Ok at once for a single
+    /// process.
     async fn wait_for_pair_convergence(&self, timeout: Duration) -> Result<()> {
         let start = Instant::now();
         for composer in &self.composers {
+            if composer.stopped.load(Ordering::Relaxed) {
+                continue;
+            }
             let left = timeout.saturating_sub(start.elapsed());
             self.wait_for_composer_convergence(composer, left).await?;
         }
@@ -2439,6 +2869,12 @@ impl NodeHandle {
         self.own_rpc_url()
     }
 
+    /// The URL of this node's L1 cross-chain front: its first composer's in
+    /// pair topology.
+    pub fn l1_xchain_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.first_process().l1_xchain_port)
+    }
+
     /// The process that composes this node's blocks: its first composer in
     /// pair topology, itself otherwise.
     fn first_process(&self) -> &Self {
@@ -2446,7 +2882,8 @@ impl NodeHandle {
     }
 
     /// In pair topology, this node's composer processes, in the order they
-    /// started. Each is a handle of its own process, so its RPC, fronts, logs
+    /// started: the first one, then those [`Self::start_another_composer`]
+    /// added. Each is a handle of its own process, so its RPC, fronts, logs
     /// and lifecycle are its own.
     pub fn composers(&self) -> &[Self] {
         &self.composers
@@ -2461,6 +2898,129 @@ impl NodeHandle {
         self.composers
             .get(index)
             .with_context(|| format!("{} has no composer {index}", self.name))
+    }
+
+    /// This process's enode on loopback.
+    pub fn enode(&self) -> String {
+        enode(&self.p2p_key, self.p2p_port, self.discv5_port)
+    }
+
+    /// The flags that make another process a devp2p peer of every process of
+    /// this node, as a follower of it is, so pure L2 txs reach its pool and
+    /// its own reach theirs.
+    pub fn peer_args(&self) -> Vec<String> {
+        trusted_peers(&self.processes().map(Self::enode).collect::<Vec<_>>())
+    }
+
+    /// A composer process's name in its sequencer's logs; `None` for any
+    /// other process.
+    pub fn compose_name(&self) -> Option<&str> {
+        self.pair_composer.as_ref().map(|pair| pair.name.as_str())
+    }
+
+    /// The beneficiary of the blocks a composer process builds; `None` for any
+    /// other process.
+    pub fn fee_recipient(&self) -> Option<Address> {
+        self.pair_composer.as_ref().map(|pair| pair.fee_recipient)
+    }
+
+    /// Which of this pair's composers built block `number` of the
+    /// sequencer's chain, told by its beneficiary; `None` when it is no
+    /// composer's fee recipient, as for the blocks the sequencer builds
+    /// itself.
+    ///
+    /// # Errors
+    ///
+    /// The sequencer has no such block, or the read fails.
+    pub async fn composer_that_built(&self, number: u64) -> Result<Option<usize>> {
+        let block = ProviderBuilder::new()
+            .connect_http(self.own_rpc_url().parse()?)
+            .get_block_by_number(number.into())
+            .await?
+            .with_context(|| format!("{} has no block {number}", self.name))?;
+        Ok(self
+            .composers
+            .iter()
+            .position(|composer| composer.fee_recipient() == Some(block.header.beneficiary)))
+    }
+
+    /// In pair topology, starts another composer process that follows this
+    /// node's sequencer the way the first one does
+    /// ([`PairLaunch::spawn_composer`]): through a link of its own, from its
+    /// own datadir under the node's, with its own ports, embedded L1, fee
+    /// recipient ([`pair_composer_fee_recipient`]) and name. When the node's
+    /// L1 is the first composer's embedded L1, the new composer's embedded L1
+    /// copies its blocks. Returns its index among [`Self::composers`] once its
+    /// L2 RPC answers.
+    ///
+    /// # Errors
+    ///
+    /// There is no pair, it has [`MAX_PAIR_COMPOSERS`] composers already, or
+    /// the process cannot be started or its RPC does not answer.
+    pub async fn start_another_composer(&mut self) -> Result<usize> {
+        let launch = self
+            .pair_launch
+            .as_ref()
+            .with_context(|| format!("{} is not a pair", self.name))?;
+        let index = self.composers.len();
+        if index >= MAX_PAIR_COMPOSERS {
+            bail!("{} runs {index} composers already", self.name);
+        }
+        let composer = launch.spawn_composer(index, Vec::new()).await?;
+        composer
+            .wait_for_rpc(&composer.own_rpc_url(), Duration::from_mins(3), "L2 RPC")
+            .await?;
+        self.composers.push(composer);
+        Ok(index)
+    }
+
+    /// Waits until composer `index` built a block for one of the sequencer's
+    /// tickets after `cursor`, a cursor of this node: the sequencer serves it.
+    /// Returns its record of that block.
+    ///
+    /// # Errors
+    ///
+    /// The node has no such composer, a process exits, or no such block is
+    /// built within `timeout`.
+    pub async fn wait_for_composer_served(
+        &self,
+        index: usize,
+        cursor: SignalCursor,
+        timeout: Duration,
+    ) -> Result<NodeSignal> {
+        let composer = self.composer(index)?;
+        wait_for(timeout, || async {
+            if let Some(death) = self.death() {
+                bail!("{death}");
+            }
+            Ok(self
+                .composer_signals_since(index, cursor)?
+                .into_iter()
+                .find(|signal| signal.name == signals::COMPOSER_BLOCK_BUILT))
+        })
+        .await
+        .with_context(|| format!("{} built no block for a ticket", composer.name))
+    }
+
+    /// The structured records composer `index` emitted after `cursor`, a
+    /// cursor of this node, in order.
+    ///
+    /// # Errors
+    ///
+    /// The node has no such composer, or its log cannot be read.
+    pub fn composer_signals_since(
+        &self,
+        index: usize,
+        cursor: SignalCursor,
+    ) -> Result<Vec<NodeSignal>> {
+        let composer = self.composer(index)?;
+        let contents = std::fs::read_to_string(&composer.log_path)
+            .with_context(|| format!("read signal stream {}", composer.log_path.display()))?;
+        Ok(contents
+            .lines()
+            .skip(cursor.lines[1 + index])
+            .filter_map(signals::parse)
+            .collect())
     }
 
     /// Waits until this process's reth has saved block `number`, or a later
@@ -2530,7 +3090,9 @@ impl NodeHandle {
     }
 
     /// Suspends this process without closing its sockets, as a hung process
-    /// would be.
+    /// would be. A composer whose embedded L1 a feed fills ([`Self::stop`])
+    /// can be paused for at most about 10 s: the feed's call to it times out
+    /// after 10 s, and the feed ends.
     ///
     /// # Errors
     ///
@@ -2548,6 +3110,110 @@ impl NodeHandle {
     #[cfg(unix)]
     pub fn resume(&self) -> Result<()> {
         send_signal(&self.child, "-CONT", &self.name)
+    }
+
+    /// Stops this process as `how` says and waits for it to exit; its exit
+    /// is no death.
+    ///
+    /// The sequencer can be stopped and started again alone. So can a
+    /// composer, unless the node's L1 is its first composer's embedded L1
+    /// and a second composer runs: then a feed fills each other composer's
+    /// embedded L1 from the first one's, and a feed ends at its first failed
+    /// call, is never started again, and is reported as a death of its
+    /// composer even while that composer is stopped. Stopping the first
+    /// composer there ends every feed, and stops the node's L1; stopping
+    /// another one ends its own feed.
+    ///
+    /// # Errors
+    ///
+    /// The signal fails, or the process does not exit within a minute.
+    #[cfg(unix)]
+    pub async fn stop(&self, how: Stop) -> Result<()> {
+        self.stopped.store(true, Ordering::Relaxed);
+        match how {
+            Stop::Kill => self
+                .child
+                .lock()
+                .map_err(|_| anyhow!("{} child mutex poisoned", self.name))?
+                .kill()
+                .with_context(|| format!("kill {}", self.name))?,
+        }
+        let start = Instant::now();
+        while self.own_exit_status().is_none() {
+            if start.elapsed() > STOP_TIMEOUT {
+                bail!(
+                    "{} did not exit within {STOP_TIMEOUT:?} of {how:?}",
+                    self.name
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(())
+    }
+
+    /// Starts this process again, stopped by [`Self::stop`], on its datadir,
+    /// ports and environment. Its output continues in the same log, so signal
+    /// cursors stay valid. The feed of a composer's embedded L1
+    /// ([`Self::stop`]) is not started again.
+    ///
+    /// # Errors
+    ///
+    /// The process still runs, or it cannot be started.
+    pub fn start_again(&self) -> Result<()> {
+        let mut child = self
+            .child
+            .lock()
+            .map_err(|_| anyhow!("{} child mutex poisoned", self.name))?;
+        if child.try_wait()?.is_none() {
+            bail!("{} still runs", self.name);
+        }
+        *child = self.relaunch.spawn(&self.log_path)?;
+        self.stopped.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Opens or cuts this composer process's link to its sequencer. Cutting
+    /// closes the connections it carries and refuses new ones, as a network
+    /// partition would; both processes run on.
+    ///
+    /// # Errors
+    ///
+    /// This is not a composer process of a pair.
+    pub fn set_link_open(&self, open: bool) -> Result<()> {
+        self.link()?.open.send_replace(open);
+        Ok(())
+    }
+
+    /// Holds back what this composer process sends to its sequencer by
+    /// `delay` on its link, from now on; zero passes it at once again. Its
+    /// answers then arrive late while its connection stays up, as from a
+    /// composer far away. Keep `delay` below the link's keepalive timeout (2 s),
+    /// or the sequencer ends the connection.
+    ///
+    /// # Errors
+    ///
+    /// This is not a composer process of a pair.
+    pub fn set_link_delay(&self, delay: Duration) -> Result<()> {
+        self.link()?.delay.send_replace(delay);
+        Ok(())
+    }
+
+    /// How long this composer process's link holds back what it sends
+    /// ([`Self::set_link_delay`]).
+    ///
+    /// # Errors
+    ///
+    /// This is not a composer process of a pair.
+    pub fn link_delay(&self) -> Result<Duration> {
+        Ok(*self.link()?.delay.borrow())
+    }
+
+    /// This composer process's link to its sequencer.
+    fn link(&self) -> Result<&ComposeLink> {
+        self.pair_composer
+            .as_ref()
+            .map(|pair| &pair.link)
+            .with_context(|| format!("{} is no composer of a pair", self.name))
     }
 
     /// Starts managed background traffic; the task is aborted with the node.

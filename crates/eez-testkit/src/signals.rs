@@ -57,10 +57,31 @@ pub const TX_POISON_EVICTED: &str = "eez.composer.recovery.poison_evicted";
 pub const COMPOSER_EXCLUSION_CHARGED: &str = "eez.composer.recovery.exclusion_charged";
 pub const TX_EXCLUSION_EVICTED: &str = "eez.composer.recovery.exclusion_evicted";
 pub const COMPOSER_RECOVERY_SUBSTITUTED: &str = "eez.composer.recovery.substituted";
+/// The composer built a block for one of its sequencer's tickets.
+pub const COMPOSER_BLOCK_BUILT: &str = "eez.composer.block.built";
 /// The sequencer got a block for one of its tickets.
 pub const SEQUENCER_TICKET_ANSWERED: &str = "eez.sequencer.ticket.answered";
 /// No composer gave a block for a ticket; the sequencer built it itself.
 pub const SEQUENCER_BLOCK_FALLBACK: &str = "eez.sequencer.block.fallback";
+/// A Sync trigger left a block too little time for a ticket; the sequencer built it.
+pub const SEQUENCER_BLOCK_BUILT_WITHOUT_TICKET: &str = "eez.sequencer.block.built_without_ticket";
+/// A composer process the sequencer had no session for subscribed and got
+/// one.
+pub const SEQUENCER_COMPOSER_JOINED: &str = "eez.sequencer.composer.joined";
+/// The composer carried out the sequencer's outcome for its rich Sync block.
+pub const COMPOSER_OUTCOME_APPLIED: &str = "eez.composer.outcome.applied";
+/// The composer follows another sequencer process: what it dropped and
+/// re-queued.
+pub const COMPOSER_SEQUENCER_RESTARTED: &str = "eez.composer.sequencer.restarted";
+/// The drain dropped a held tx whose nonce its source chain has spent.
+pub const COMPOSER_STALE_NONCE_EVICTED: &str = "eez.composer.cc_compose.stale_nonce_evicted";
+/// The composer carried out a disposition that returned a batch's txs to its
+/// pool.
+pub const COMPOSER_RE_PUSHED: &str = "eez.composer.recovery.re_pushed";
+/// A composer missed a ticket's deadline or was not ready. Its pace is kept
+/// per kind of ticket: until it answers one of that kind in time, a ticket of
+/// that kind waits for it only while no block has arrived.
+pub const SEQUENCER_COMPOSER_SLOW: &str = "eez.sequencer.composer.slow";
 
 pub const FATAL: &[&str] = &[
     NODE_BOOT_CATCH_UP_FAILED,
@@ -109,6 +130,16 @@ impl NodeSignal {
             .as_u64()
             .or_else(|| value.as_str().and_then(|value| value.parse().ok()))
             .ok_or_else(|| anyhow!("signal {} field {field} is not a u64: {value}", self.name))
+    }
+
+    pub fn bool(&self, field: &str) -> Result<bool> {
+        let value = self
+            .fields
+            .get(field)
+            .ok_or_else(|| anyhow!("signal {} has no {field} field", self.name))?;
+        value
+            .as_bool()
+            .ok_or_else(|| anyhow!("signal {} field {field} is not a bool: {value}", self.name))
     }
 
     pub fn b256(&self, field: &str) -> Result<B256> {
@@ -183,12 +214,13 @@ mod tests {
     #[test]
     fn parses_stable_event_name_and_typed_fields() {
         let signal = parse(
-            r#"{"fields":{"event_name":"eez.test.ready","rollup_id":7,"root":"0x000000000000000000000000000000000000000000000000000000000000002a"}}"#,
+            r#"{"fields":{"event_name":"eez.test.ready","rollup_id":7,"done":true,"root":"0x000000000000000000000000000000000000000000000000000000000000002a"}}"#,
         )
         .expect("structured signal");
 
         assert_eq!(signal.name, "eez.test.ready");
         assert_eq!(signal.u64("rollup_id").unwrap(), 7);
+        assert!(signal.bool("done").unwrap());
         let mut expected_root = [0; 32];
         expected_root[31] = 42;
         assert_eq!(signal.b256("root").unwrap(), B256::from(expected_root));
