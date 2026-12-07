@@ -27,6 +27,7 @@ mod composer_rpc;
 mod head_signer;
 mod ingress;
 mod l1_embedded;
+mod link_tls;
 mod sequencer;
 mod witness_source;
 

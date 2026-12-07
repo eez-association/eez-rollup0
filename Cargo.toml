@@ -55,6 +55,8 @@ tonic-prost-build     = "0.14"
 protoc-bin-vendored   = "3"
 prost                 = "0.14"
 tokio-stream          = "0.1"
+# compose.v1 mutual TLS: rustls with the ring provider, as tonic's `tls-ring`.
+tokio-rustls          = { version = "0.26", default-features = false, features = ["ring"] }
 getrandom             = "0.3"
 # compact binary serialization for the persistent witness store's values
 postcard              = { version = "1", features = ["use-std"] }

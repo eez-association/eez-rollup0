@@ -7,6 +7,7 @@
 #![allow(missing_debug_implementations)]
 
 mod artifacts;
+pub mod certificates;
 mod ports;
 pub mod signals;
 
