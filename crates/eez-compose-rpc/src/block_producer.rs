@@ -1,7 +1,7 @@
 //! The composer's loop that builds the blocks its sequencer asks for and
 //! carries out what the sequencer tells it about them.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use alloy_consensus::Header;
 use alloy_eips::{BlockNumHash, Encodable2718};
@@ -27,9 +27,10 @@ use crate::ticket::TicketKind;
 use crate::wire::{RichSyncTerms, TicketOutcome, Wire, outcome_name};
 use crate::{SequencerClient, Ticket};
 
-/// "Not ready" goes out this long before the ticket's deadline, as this
-/// process counts it, so it reaches the sequencer while the ticket is still
-/// open.
+/// "Not ready" goes out this long before the ticket's deadline as this
+/// process counts it, from the ticket's arrival: about one one-way delay
+/// after the sequencer's deadline, or more. So it reaches the sequencer in
+/// time only when the round trip is under this margin.
 const NOT_READY_MARGIN: Duration = Duration::from_millis(50);
 
 /// How often the producer looks again for a Sync ticket's L1 parent.
@@ -70,32 +71,125 @@ where
     }
 }
 
-/// Serves the sequencer's requests in order, one at a time.
+/// Serves the sequencer's requests in the order they arrive, one at a time,
+/// and of its tickets only the newest.
 ///
-/// For a ticket it waits until this composer's head is the ticket's parent,
-/// then builds a Live, Future or plain Sync block, or composes a rich Sync
-/// block once its L1 node holds the ticket's L1 parent, and submits it. It
-/// never adopts the block itself: the sequencer's signed head says which block
-/// was taken. A parent or L1 parent not reached [`NOT_READY_MARGIN`] before the
-/// deadline is answered "not ready", a build error "failed"; the deadline is
-/// counted on this process's monotonic clock from the ticket's arrival.
+/// The sequencer closes a ticket when it issues the next, so a ticket is
+/// superseded once a later one has arrived: a ticket taken while a later one
+/// waits is not served, and a later ticket ends the wait for a ticket's
+/// parent or L1 parent. A superseded ticket gets no answer.
+///
+/// For any other ticket it waits until this composer's head is the ticket's
+/// parent, then builds a Live, Future or plain Sync block, or composes a rich
+/// Sync block once its L1 node holds the ticket's L1 parent, and submits it.
+/// It never adopts the block itself: the sequencer's signed head says which
+/// block was taken. A parent or L1 parent not reached [`NOT_READY_MARGIN`]
+/// before the deadline is answered "not ready", a build error "failed"; the
+/// deadline is counted on this process's monotonic clock from the ticket's
+/// arrival. Each answer goes out on a task of its own, which logs the reply,
+/// so its round trip does not hold up the next request; the refusal of a rich
+/// Sync answer comes back to this loop, which applies it as soon as it sees
+/// it: ahead of the requests waiting, or during a wait, which goes on.
 ///
 /// It applies each outcome and dispose frame to `composer` and acknowledges
-/// it. An outcome for a block it does not hold is logged and left alone. On
-/// [`Request::Restarted`] it drops the rich Sync block awaiting an outcome and
-/// re-queues every tx in flight, uncharged.
+/// it; it skips none. An outcome for a block it does not hold is logged and
+/// left alone. On [`Request::Restarted`] it drops the rich Sync block
+/// awaiting an outcome and re-queues every tx in flight, uncharged.
 pub struct BlockProducer {
-    requests: mpsc::Receiver<Request>,
+    inbox: Inbox,
+    /// Where an answer's task sends the rich Sync block whose answer the
+    /// sequencer refused.
+    refusals: mpsc::UnboundedSender<Answered>,
     head: watch::Receiver<SealedHeader<Header>>,
     builder: Arc<dyn BlockBuilder<EezEngineTypes>>,
     composer: Arc<dyn HeldPoolComposer>,
     sequencer: SequencerClient,
     rollup_id: u64,
-    /// The rich Sync block answered last and awaiting its outcome; the next
-    /// Sync ticket this composer composes for releases it.
+    /// The rich Sync block answered last and awaiting its outcome; its
+    /// outcome, the refusal of its answer or the next Sync ticket this
+    /// composer composes for releases it.
     candidate: Option<Answered>,
     /// The newest frame applied, for the acknowledging task.
     applied: watch::Sender<Option<FrameNumber>>,
+}
+
+/// What the producer serves next.
+enum Step {
+    Request(Request),
+    /// The sequencer refused the answer that carried this rich Sync block.
+    Refused(Answered),
+}
+
+/// What interrupts a wait for a ticket's parent or L1 parent.
+enum Arrival {
+    /// A later ticket, by id: it supersedes the ticket waited for.
+    Ticket(u64),
+    /// The sequencer refused the answer that carried this rich Sync block;
+    /// the wait goes on once it is applied.
+    Refused(Answered),
+}
+
+/// The requests that arrived and are not served yet, and the refusals of
+/// rich Sync answers, each served as soon as the producer sees it.
+struct Inbox {
+    requests: mpsc::Receiver<Request>,
+    refusals: mpsc::UnboundedReceiver<Answered>,
+    /// Oldest first.
+    waiting: VecDeque<Request>,
+}
+
+impl Inbox {
+    /// The next step: a refusal that came back, else the oldest request,
+    /// with every request that arrived meanwhile queued behind it. `None`
+    /// once the request feed is closed, every request is taken and no
+    /// refusal is waiting.
+    async fn next(&mut self) -> Option<Step> {
+        if self.waiting.is_empty() {
+            tokio::select! {
+                biased;
+                Some(refused) = self.refusals.recv() => return Some(Step::Refused(refused)),
+                request = self.requests.recv() => self.waiting.push_back(request?),
+            }
+        }
+        if let Ok(refused) = self.refusals.try_recv() {
+            return Some(Step::Refused(refused));
+        }
+        while let Ok(request) = self.requests.try_recv() {
+            self.waiting.push_back(request);
+        }
+        self.waiting.pop_front().map(Step::Request)
+    }
+
+    /// The id of the first ticket waiting.
+    fn later_ticket(&self) -> Option<u64> {
+        self.waiting.iter().find_map(|request| match request {
+            Request::Ticket { ticket, .. } => Some(ticket.id),
+            _ => None,
+        })
+    }
+
+    /// Queues every request that arrives until a ticket does, and returns
+    /// that ticket; returns a refusal as soon as it comes back. Completes
+    /// only when one of them arrives.
+    async fn arrival(&mut self) -> Arrival {
+        loop {
+            tokio::select! {
+                biased;
+                Some(refused) = self.refusals.recv() => return Arrival::Refused(refused),
+                Some(request) = self.requests.recv() => {
+                    let ticket = match &request {
+                        Request::Ticket { ticket, .. } => Some(ticket.id),
+                        _ => None,
+                    };
+                    self.waiting.push_back(request);
+                    if let Some(id) = ticket {
+                        return Arrival::Ticket(id);
+                    }
+                }
+                else => std::future::pending::<()>().await,
+            }
+        }
+    }
 }
 
 /// The sequencer's reply to an answer.
@@ -108,7 +202,7 @@ enum Reply {
 }
 
 /// A rich Sync block this composer answered a ticket with.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Answered {
     /// The sequencer process that issued the ticket.
     sequencer_instance: B128,
@@ -136,8 +230,14 @@ impl BlockProducer {
         sequencer: SequencerClient,
         rollup_id: u64,
     ) -> Self {
+        let (refusals, refused) = mpsc::unbounded_channel();
         Self {
-            requests,
+            inbox: Inbox {
+                requests,
+                refusals: refused,
+                waiting: VecDeque::new(),
+            },
+            refusals,
             head,
             builder,
             composer,
@@ -159,9 +259,19 @@ impl BlockProducer {
                 }
             }
         });
-        while let Some(request) = self.requests.recv().await {
+        while let Some(step) = self.inbox.next().await {
+            let request = match step {
+                Step::Request(request) => request,
+                Step::Refused(refused) => {
+                    self.release_refused(&refused);
+                    continue;
+                }
+            };
             match request {
-                Request::Ticket { ticket, deadline } => self.produce(ticket, deadline).await,
+                Request::Ticket { ticket, deadline } => match self.inbox.later_ticket() {
+                    Some(later) => superseded(&ticket, later),
+                    None => self.produce(ticket, deadline).await,
+                },
                 Request::Outcome { frame, outcome } => {
                     self.apply_outcome(frame.sequencer_instance, outcome);
                     self.acknowledge(frame);
@@ -176,6 +286,16 @@ impl BlockProducer {
                 Request::Resent { frame } => self.acknowledge(frame),
                 Request::Restarted { reason } => self.restarted(&reason),
             }
+        }
+    }
+
+    /// Releases `refused`, uncharged, while it is the rich Sync block
+    /// awaiting an outcome: a refused answer gets none.
+    fn release_refused(&mut self, refused: &Answered) {
+        // Otherwise a restart or the next composition already released it.
+        if self.candidate.take_if(|held| held == refused).is_some() {
+            self.composer
+                .settle_candidate(self.rollup_id, CandidateOutcome::NotPosted);
         }
     }
 
@@ -213,30 +333,42 @@ impl BlockProducer {
         self.applied.send_replace(Some(frame));
     }
 
-    /// Builds or composes `ticket`'s block, due by `deadline`.
+    /// Builds or composes `ticket`'s block, due by `deadline`, unless a later
+    /// ticket arrives while it waits for the parent.
     async fn produce(&mut self, ticket: Ticket, deadline: Instant) {
         let received = Instant::now();
         if deadline <= received {
-            self.not_ready(&ticket, "no time was left when the producer took it")
-                .await;
+            self.not_ready(&ticket, "no time was left when the producer took it");
             return;
         }
         let ready_by = deadline
             .checked_sub(NOT_READY_MARGIN)
             .map_or(received, |ready_by| ready_by.max(received));
         let wanted = ticket.parent.hash;
-        let adopted = tokio::time::timeout_at(ready_by, async {
-            self.head
-                .wait_for(|head| head.hash() == wanted)
-                .await
-                .map(|head| head.clone())
-        })
-        .await;
+        let adopted = loop {
+            let head = &mut self.head;
+            // A later ticket wins over a parent adopted in the same poll.
+            let arrival = tokio::select! {
+                biased;
+                arrival = self.inbox.arrival() => arrival,
+                adopted = tokio::time::timeout_at(ready_by, async {
+                    head.wait_for(|head| head.hash() == wanted)
+                        .await
+                        .map(|head| head.clone())
+                }) => break adopted,
+            };
+            match arrival {
+                Arrival::Ticket(later) => {
+                    superseded(&ticket, later);
+                    return;
+                }
+                Arrival::Refused(refused) => self.release_refused(&refused),
+            }
+        };
         let parent = match adopted {
             Ok(Ok(parent)) => parent,
             Ok(Err(_)) => {
-                self.failed(&ticket, "the block committer is gone".to_owned())
-                    .await;
+                self.failed(&ticket, "the block committer is gone".to_owned());
                 return;
             }
             Err(_) => {
@@ -245,7 +377,7 @@ impl BlockProducer {
                     "the parent was not adopted in time; this composer's head is #{} {}",
                     head.number, head.hash
                 );
-                self.not_ready(&ticket, &reason).await;
+                self.not_ready(&ticket, &reason);
                 return;
             }
         };
@@ -275,7 +407,7 @@ impl BlockProducer {
         {
             Ok(built) => built,
             Err(error) => {
-                self.failed(ticket, error.to_string()).await;
+                self.failed(ticket, error.to_string());
                 return;
             }
         };
@@ -283,34 +415,23 @@ impl BlockProducer {
         let block = match sealed_block(&built) {
             Ok(block) => block,
             Err(error) => {
-                self.failed(ticket, error).await;
+                self.failed(ticket, error);
                 return;
             }
         };
-        let rlp = alloy_rlp::encode(block.clone().into_block());
-        if self
-            .submit(ticket.sequencer_instance, ticket.id, Kind::Block(rlp))
-            .await
-            == Reply::Accepted
-        {
-            event!(
-                name: "eez.composer.block.built",
-                Level::INFO,
-                event_name = "eez.composer.block.built",
-                ticket = ticket.id,
-                kind = %ticket.kind,
-                block.number = block.number,
-                block.hash = %block.hash(),
-                tx_count = block.body().transactions.len(),
-                wait_ms,
-                build_ms,
-                "built the {{kind}} block {{block.number}} the sequencer asked for",
-            );
-        }
+        let (id, ticket_kind, num_hash) = (ticket.id, ticket.kind.clone(), block.num_hash());
+        let tx_count = block.body().transactions.len();
+        let rlp = alloy_rlp::encode(block.into_block());
+        self.answer(ticket, Kind::Block(rlp), move |reply| {
+            if reply == Reply::Accepted {
+                built_block(id, &ticket_kind, num_hash, tx_count, wait_ms, build_ms);
+            }
+        });
     }
 
     /// Composes the rich Sync block of `ticket` once this composer's L1 node
-    /// holds its L1 parent, or no later than `ready_by`.
+    /// holds its L1 parent, or no later than `ready_by`, unless a later
+    /// ticket arrives first.
     async fn compose(
         &mut self,
         ticket: &Ticket,
@@ -331,10 +452,21 @@ impl BlockProducer {
                     "this composer's L1 node has not reached the L1 parent #{} {}",
                     l1_parent.number, l1_parent.hash
                 );
-                self.not_ready(ticket, &reason).await;
+                self.not_ready(ticket, &reason);
                 return;
             }
-            tokio::time::sleep(L1_PARENT_POLL).await;
+            let arrival = tokio::select! {
+                biased;
+                arrival = self.inbox.arrival() => arrival,
+                () = tokio::time::sleep(L1_PARENT_POLL) => continue,
+            };
+            match arrival {
+                Arrival::Ticket(later) => {
+                    superseded(ticket, later);
+                    return;
+                }
+                Arrival::Refused(refused) => self.release_refused(&refused),
+            }
         }
         // The composition side releases the block it holds, if any.
         self.candidate = None;
@@ -358,33 +490,33 @@ impl BlockProducer {
             }) => {
                 let block = rich.header.num_hash();
                 let txs = rich.txs.len();
-                // Held before the answer goes out: the sequencer may take it
-                // even when the reply is lost.
-                self.candidate = Some(Answered {
+                let answered = Answered {
                     sequencer_instance: ticket.sequencer_instance,
                     ticket: ticket.id,
                     block,
-                });
-                let rich = rich.to_wire();
-                match self
-                    .submit(ticket.sequencer_instance, ticket.id, Kind::Rich(rich))
-                    .await
-                {
-                    Reply::Accepted => composed_rich(ticket.id, block, txs, wait_ms, compose_ms),
-                    // A refused answer gets no outcome: the block goes back now.
-                    Reply::Refused => {
-                        self.candidate = None;
-                        self.composer
-                            .settle_candidate(self.rollup_id, CandidateOutcome::NotPosted);
+                };
+                // Held before the answer goes out: the sequencer may take it
+                // even when the reply is lost.
+                self.candidate = Some(answered.clone());
+                let refusals = self.refusals.clone();
+                self.answer(ticket, Kind::Rich(rich.to_wire()), move |reply| {
+                    match reply {
+                        Reply::Accepted => {
+                            composed_rich(answered.ticket, block, txs, wait_ms, compose_ms);
+                        }
+                        // A refused answer gets no outcome: the loop releases
+                        // the block.
+                        Reply::Refused => {
+                            let _ = refusals.send(answered);
+                        }
+                        Reply::Lost => {}
                     }
-                    Reply::Lost => {}
-                }
+                });
             }
             Ok(SyncDrain { block: None, .. }) => {
-                self.submit(ticket.sequencer_instance, ticket.id, Kind::Nothing(Unit {}))
-                    .await;
+                self.answer(ticket, Kind::Nothing(Unit {}), |_| {});
             }
-            Err(error) => self.failed(ticket, error).await,
+            Err(error) => self.failed(ticket, error),
         }
     }
 
@@ -431,7 +563,7 @@ impl BlockProducer {
         self.composer.settle_candidate(self.rollup_id, outcome);
     }
 
-    async fn not_ready(&self, ticket: &Ticket, reason: &str) {
+    fn not_ready(&self, ticket: &Ticket, reason: &str) {
         event!(
             name: "eez.composer.ticket.not_ready",
             Level::WARN,
@@ -443,15 +575,10 @@ impl BlockProducer {
             %reason,
             "not ready for ticket {{ticket}}: {{reason}}",
         );
-        self.submit(
-            ticket.sequencer_instance,
-            ticket.id,
-            Kind::NotReady(reason.to_owned()),
-        )
-        .await;
+        self.answer(ticket, Kind::NotReady(reason.to_owned()), |_| {});
     }
 
-    async fn failed(&self, ticket: &Ticket, error: String) {
+    fn failed(&self, ticket: &Ticket, error: String) {
         event!(
             name: "eez.composer.ticket.failed",
             Level::WARN,
@@ -463,56 +590,101 @@ impl BlockProducer {
             %error,
             "could not build the block of ticket {{ticket}}: {{error}}",
         );
-        self.submit(ticket.sequencer_instance, ticket.id, Kind::Failed(error))
-            .await;
+        self.answer(ticket, Kind::Failed(error), |_| {});
     }
 
-    /// Answers ticket `ticket` of sequencer process `sequencer` with `kind`.
-    /// Every refusal and failed call is logged.
-    async fn submit(&self, sequencer: B128, ticket: u64, kind: Kind) -> Reply {
-        let answer = Answer {
-            ticket_id: Some(ticket),
-            kind: Some(kind),
-            sequencer_instance: sequencer.to_vec(),
-            // The client sets its process's secret.
-            secret: Vec::new(),
-        };
-        let reply = match self.sequencer.submit(answer).await {
-            Ok(reply) => reply,
-            Err(status) => {
-                event!(
-                    name: "eez.composer.ticket.submit_failed",
-                    Level::WARN,
-                    event_name = "eez.composer.ticket.submit_failed",
-                    ticket,
-                    error = %status,
-                    "could not answer ticket {{ticket}}: {{error}}",
-                );
-                return Reply::Lost;
-            }
-        };
-        match reply.outcome {
-            Some(submit_reply::Outcome::Accepted(_)) => Reply::Accepted,
-            outcome => {
-                let refusal = match outcome {
-                    Some(submit_reply::Outcome::Refused(refusal)) => {
-                        SubmitRefusal::try_from(refusal).map_or("unknown", |r| r.as_str_name())
-                    }
-                    _ => "no outcome",
-                };
-                event!(
-                    name: "eez.composer.ticket.refused",
-                    Level::WARN,
-                    event_name = "eez.composer.ticket.refused",
-                    ticket,
-                    refusal,
-                    detail = %reply.detail,
-                    "the sequencer refused the answer to ticket {{ticket}}: {{refusal}}: {{detail}}",
-                );
-                Reply::Refused
-            }
+    /// Answers `ticket` with `kind` on a task of its own, so the round trip
+    /// does not hold up the next request; `on_reply` takes the reply there.
+    fn answer(&self, ticket: &Ticket, kind: Kind, on_reply: impl FnOnce(Reply) + Send + 'static) {
+        let sequencer = self.sequencer.clone();
+        let (instance, id) = (ticket.sequencer_instance, ticket.id);
+        tokio::spawn(async move { on_reply(submit(&sequencer, instance, id, kind).await) });
+    }
+}
+
+/// Answers ticket `ticket` of sequencer process `sequencer` with `kind`
+/// through `client`. Every refusal and failed call is logged.
+async fn submit(client: &SequencerClient, sequencer: B128, ticket: u64, kind: Kind) -> Reply {
+    let answer = Answer {
+        ticket_id: Some(ticket),
+        kind: Some(kind),
+        sequencer_instance: sequencer.to_vec(),
+        // The client sets its process's secret.
+        secret: Vec::new(),
+    };
+    let reply = match client.submit(answer).await {
+        Ok(reply) => reply,
+        Err(status) => {
+            event!(
+                name: "eez.composer.ticket.submit_failed",
+                Level::WARN,
+                event_name = "eez.composer.ticket.submit_failed",
+                ticket,
+                error = %status,
+                "could not answer ticket {{ticket}}: {{error}}",
+            );
+            return Reply::Lost;
+        }
+    };
+    match reply.outcome {
+        Some(submit_reply::Outcome::Accepted(_)) => Reply::Accepted,
+        outcome => {
+            let refusal = match outcome {
+                Some(submit_reply::Outcome::Refused(refusal)) => {
+                    SubmitRefusal::try_from(refusal).map_or("unknown", |r| r.as_str_name())
+                }
+                _ => "no outcome",
+            };
+            event!(
+                name: "eez.composer.ticket.refused",
+                Level::WARN,
+                event_name = "eez.composer.ticket.refused",
+                ticket,
+                refusal,
+                detail = %reply.detail,
+                "the sequencer refused the answer to ticket {{ticket}}: {{refusal}}: {{detail}}",
+            );
+            Reply::Refused
         }
     }
+}
+
+/// Logs `ticket`, which gets no answer: ticket `later` arrived after it, so
+/// the sequencer has closed it.
+fn superseded(ticket: &Ticket, later: u64) {
+    event!(
+        name: "eez.composer.ticket.superseded",
+        Level::INFO,
+        event_name = "eez.composer.ticket.superseded",
+        ticket = ticket.id,
+        kind = %ticket.kind,
+        superseded_by = later,
+        "ticket {{ticket}} is superseded by ticket {{superseded_by}}, which arrived after it; not answered",
+    );
+}
+
+/// Logs a Live, Future or plain Sync block the sequencer accepted.
+fn built_block(
+    ticket: u64,
+    kind: &TicketKind,
+    block: BlockNumHash,
+    tx_count: usize,
+    wait_ms: u64,
+    build_ms: u64,
+) {
+    event!(
+        name: "eez.composer.block.built",
+        Level::INFO,
+        event_name = "eez.composer.block.built",
+        ticket,
+        %kind,
+        block.number = block.number,
+        block.hash = %block.hash,
+        tx_count,
+        wait_ms,
+        build_ms,
+        "built the {{kind}} block {{block.number}} the sequencer asked for",
+    );
 }
 
 /// Logs a rich Sync block the sequencer accepted.

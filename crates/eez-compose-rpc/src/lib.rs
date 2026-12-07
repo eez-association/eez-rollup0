@@ -4,8 +4,9 @@
 //! The sequencer's [`ComposeServer`] streams its signed heads and the
 //! [`Ticket`]s of its [`RemoteComposers`], which takes the best answer its
 //! reth accepts. The composer's [`SequencerClient`] feeds the heads to the
-//! unsafe-head follower, and its [`BlockProducer`] answers each ticket once
-//! the follower has adopted the parent.
+//! unsafe-head follower, and its [`BlockProducer`] answers the tickets once
+//! the follower has adopted their parents; it skips a ticket when a later one
+//! arrives before it starts on that ticket's block.
 
 mod block_producer;
 mod client;

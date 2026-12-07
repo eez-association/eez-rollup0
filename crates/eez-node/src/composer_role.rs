@@ -35,9 +35,11 @@ use crate::{Shared, composer_rpc, contracts_from_env, l1_provider_from_env, opti
 /// client drops the newest and WARNs.
 const HEAD_BUFFER: usize = 64;
 
-/// Tickets, outcome and dispose frames queued for the block producer. Past
-/// it the client drops the newest ticket and WARNs, and waits to pass on an
-/// outcome or dispose frame.
+/// Tickets, outcome and dispose frames on their way to the block producer,
+/// which moves them to its own queue before each request and while it waits,
+/// so they fill this only while it builds or composes a block. Past it the
+/// client drops the newest ticket and WARNs, and waits to pass on an outcome
+/// or dispose frame.
 const REQUEST_BUFFER: usize = 64;
 
 /// Launches the composer role against the sequencer at `url`.
