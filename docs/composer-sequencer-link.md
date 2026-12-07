@@ -16,10 +16,11 @@ never waits for a composer.
             | choice, commit, signed heads, L1,    |
             | batching, proving, posting, recovery |
             +----+-------------+---------------+---+
-     compose.v1  |             |               |   gRPC, plaintext
+     compose.v1  |             |               |   gRPC, plaintext or mutual TLS
                  v             v               v
           eez-composer    eez-composer   ... up to 8: reth (L2), embedded L1,
                                                   pools, fronts, block building
+     peered L2 reths gossip pure L2 txs over devp2p
 ```
 
 ## The two binaries
@@ -45,24 +46,36 @@ sequencer. The link adds or changes these:
 
 | Variable | Process | Default | Meaning |
 |---|---|---|---|
-| `EEZ_SEQUENCER_URL` | composer | unset | `http://host:port` |
+| `EEZ_SEQUENCER_URL` | composer | unset | `http://host:port`, or `https://host:port` for TLS |
 | `EEZ_SEQUENCER_ADDRESS` | composer | required | the signer of the heads it follows |
 | `EEZ_COMPOSER_NAME` | composer | instance's first 4 bytes, hex | its name in the sequencer's log |
 | `EEZ_L1_CHAIN_ID` | composer | required | the L1 chain id its L1 RPC must serve |
 | `EEZ_COMPOSE_LISTEN` | sequencer | required | socket address composers subscribe on |
 | `EEZ_SEQUENCER_KEY` | sequencer | required | the key that signs the heads |
 | `EEZ_TICKET_TIMEOUT_MS` | sequencer | 500 | wait for a Live, Future or plain Sync ticket, ms; at least 100 and below the L2 block time; at a Sync trigger a ticket may get less, or none |
+| `EEZ_COMPOSE_TIME_MS` | sequencer | 0 | least time between a Sync trigger and its proof-start cutoff, ms; composers get it less 200 ms (see the limits) |
 | `EEZ_L1_CHAIN` | both | `testing` | `testing`, `devnet` or `chiado` |
 | `EEZ_L1_CHAIN_PATH` | both | reth's `dev` chain | L1 genesis JSON for `testing` and `devnet` |
 | `EEZ_L2_FEE_RECIPIENT` | both | genesis fee collector, or zero | beneficiary of its own blocks |
+| `EEZ_COMPOSE_TLS_CERT` | sequencer | unset | PEM: its certificate chain, its own first |
+| `EEZ_COMPOSE_TLS_KEY` | sequencer | unset | PEM: the key of that certificate |
+| `EEZ_COMPOSE_TLS_CLIENT_CA` | sequencer | unset | PEM: the CA composers' certificates chain to |
+| `EEZ_SEQUENCER_TLS_CA` | composer | unset | PEM: the CA the sequencer's certificate chains to |
+| `EEZ_SEQUENCER_TLS_CLIENT_CERT` | composer | unset | PEM: its certificate chain, its own first |
+| `EEZ_SEQUENCER_TLS_CLIENT_KEY` | composer | unset | PEM: the key of that certificate |
 
 - `EEZ_SEQUENCER_ADDRESS` is the address of the sequencer's `EEZ_SEQUENCER_KEY`.
+- `EEZ_COMPOSE_TIME_MS` sets the slot layout of the sequencer, and of the single process
+  (`eez-composer` without `EEZ_SEQUENCER_URL`). A composer process and `eez-follower` only check
+  it with the other timing variables at startup, and the subscription does not compare it.
 - `EEZ_COMPOSER_NAME` proves nothing; the logs show at most 64 characters of it.
 - The sequencer runs no L1 node. It reads the L1 chain spec from `EEZ_L1_CHAIN` and
   `EEZ_L1_CHAIN_PATH` for the blob schedule and the chain id `EEZ_L1_RPC_URL` must serve. A
   composer launches its embedded L1 from the same two variables.
 - A composer takes its heads from the link and refuses to start with `EEZ_P2P_LISTEN` or
   `EEZ_P2P_PEERS` set.
+- A composer refuses to start with `EEZ_SEQUENCER_KEY` or `EEZ_L1_POSTER_KEY` set: only the
+  sequencer holds them. An empty value counts as unset.
 - The sequencer refuses to start when its Sync trigger leaves under 100 ms to the Sync block's
   compose deadline, 200 ms before the slot's proof-start cutoff, since no rich Sync ticket could
   then go out (see "A composer far from the sequencer" in the limits). The refusal names the
@@ -75,7 +88,7 @@ sequencer. The link adds or changes these:
   L2 RPC. The front checks only that it serves the L2 chain, so the sequencer's RPC is taken too:
   the front's checks then read the sequencer's state, and what it forwards, a contract creation
   among them, enters the sequencer's pool, which only fallback blocks draw on; such a tx lands
-  only in a fallback block.
+  once gossip carries it to a composer or a fallback block takes it.
 
 At subscription the sequencer compares the composer's `compose.v1` version, rollup id, L2 chain
 id, genesis hash, EEZ registry, `EEZL2` address, `EEZ_L1_BLOCK_TIME_MS`, `EEZ_L2_BLOCK_TIME_MS`, a
@@ -181,15 +194,15 @@ deadline is not issued either: the slot logs the WARN `eez.sequencer.composer.un
 the milliseconds left and gets the sequencer's empty Sync block. A trigger past its cutoff
 shortens nothing.
 
-For example, with 12 s L1 blocks, 2 s L2 blocks, `EEZ_PROOF_TIME_MS=2000` and
-`EEZ_SUBMISSION_SLACK_MS=1000`, the trigger fires 1 s before the cutoff, 800 ms before the
-compose deadline. With two blocks to make before the Sync block, the first ticket waits at most
-200 ms and the second a third of what is then left. With 500 ms from the trigger to the cutoff,
-300 ms to the compose deadline and three blocks to make, the shares are 60 ms, then at most 75 ms,
-then at most 100 ms of what is then left. The first two shares are under 100 ms, so the sequencer
-builds those blocks itself; the third gets a ticket only if a full 100 ms is left. The rich Sync
-ticket keeps what they leave: nearly all of the 300 ms, unless the third block's ticket waits its
-100 ms.
+For example, with 12 s L1 blocks, 2 s L2 blocks, `EEZ_PROOF_TIME_MS=2000`,
+`EEZ_SUBMISSION_SLACK_MS=1000` and no `EEZ_COMPOSE_TIME_MS`, the trigger fires 1 s before the
+cutoff, 800 ms before the compose deadline. With two blocks to make before the Sync block, the
+first ticket waits at most 200 ms and the second a third of what is then left. With 500 ms from
+the trigger to the cutoff, 300 ms to the compose deadline and three blocks to make, the shares
+are 60 ms, then at most 75 ms, then at most 100 ms of what is then left. The first two shares are
+under 100 ms, so the sequencer builds those blocks itself; the third gets a ticket only if a full
+100 ms is left. The rich Sync ticket keeps what they leave: nearly all of the 300 ms, unless the
+third block's ticket waits its 100 ms.
 
 **Pace.** A composer's pace is kept apart for block tickets (Live, Future and plain Sync) and
 rich Sync tickets, with the same rules for both. A composer falls behind on one kind when, on a
@@ -253,18 +266,20 @@ composer whose Live, Future or plain Sync block is not taken needs no message: i
 txs and the next signed head says what was committed.
 
 **Which block is committed.** For a Live, Future or plain Sync ticket, on its parent and
-timestamp: the first composer's block reth accepts; else the sequencer's own block, built from its
-L2 pool by reth's payload service; else, when that build fails, the empty block, built from state
-alone. So with no composer connected, no answer in time, only "not ready", "failed" or refused
-answers, or only blocks reth refused or left unimported at the deadline, the sequencer builds the
-block itself, and logs the WARN `eez.sequencer.block.fallback` with the reason and the number of
-fallbacks in a row. A late answer to that ticket is refused `LATE`; the composer follows the
-committed block like any other. That number counts the fallbacks in a row among the blocks the
-sequencer asks composers for (Live, Future and plain Sync): a composer's block of those kinds
+timestamp: the first composer's block reth accepts; else the sequencer's own block, built from
+its L2 pool by reth's payload service; else, when that build fails, the empty block, built from
+state alone. So with no composer connected, no answer in time, only "not ready", "failed" or
+refused answers, or only blocks reth refused or left unimported at the deadline, the sequencer
+builds the block itself, and logs the WARN `eez.sequencer.block.fallback` with the reason and the
+number of fallbacks in a row. A late answer to that ticket is refused `LATE`; the composer follows
+the committed block like any other. That number counts the fallbacks in a row among the blocks
+the sequencer asks composers for (Live, Future and plain Sync): a composer's block of those kinds
 resets it, a rich Sync block does not, and a block built without a ticket neither counts nor
-resets it. From as many fallbacks in a row as an L1 slot has blocks, the event is logged at ERROR.
-So a composer slower than a trigger's share that serves the other blocks it is asked for costs
-WARNs, not ERRORs (but see the limits for a layout with one Live block per slot).
+resets it. From as many fallbacks in a row as an L1 slot has blocks, the event is logged at
+ERROR, once a composer has joined this sequencer process: the blocks a starting sequencer builds
+while its composers connect are WARNs, and so are all the fallbacks of a sequencer no composer
+ever joins. So a composer slower than a trigger's share that serves the other blocks it is asked
+for costs WARNs, not ERRORs (but see the limits for a layout with one Live block per slot).
 
 ## The Sync slot
 
@@ -369,11 +384,16 @@ extra data, and the Deriver rebuilds every block with them. The blob budget size
 if its beneficiary differs from its parent's and it carries 32 bytes of extra data that differ
 from its parent's, so a composer's choices never push a batch over the budget.
 
-## Transactions: fronts and refusals
+## Transactions: gossip, fronts and refusals
 
-- **Pure L2 txs are not gossiped**: every eez node runs reth with `--disable-tx-gossip`. A tx
-  sent to a composer's RPC lands in a block that composer builds; one sent to the sequencer's
-  lands only in a block the sequencer builds itself, when no composer gives one.
+- **Pure L2 txs are gossiped** between L2 nodes over devp2p, when the operator peers them. A tx
+  sent to any node can reach every composer and the sequencer; whoever builds the block that
+  includes it gets its tip. `--disable-tx-gossip` is the operator's choice, never forced.
+- **Peer both ways** with reth's own flags: name every other L2 node in each node's
+  `--trusted-peers`, or use discovery with `--bootnodes`. reth backs off at least 30 s before it
+  dials again a peer it could not reach, so a node that starts or restarts before its peer would
+  otherwise stay unpeered that long. Every eez node binary refuses to start with discovery on and
+  no `--bootnodes`, because reth would then dial Ethereum mainnet's bootnodes.
 - **Cross-chain txs never enter a normal pool.** A composer runs one front per source chain
   (`EEZ_L1_XCHAIN_PORT`, `EEZ_L2_XCHAIN_PORT`). A front forwards `eth_*` reads to the source
   chain's RPC and takes a single `eth_sendRawTransaction`: a tx that passes the front's checks
@@ -384,7 +404,7 @@ from its parent's, so a composer's choices never push a batch over the budget.
 - **A dropped Sync block's cross-chain txs are refused.** When a node drops Sync blocks it held
   (a failed bundle's rollback, the Deriver's replacements and retreats, the head follower's
   moves), it first refuses their cross-chain user txs: each user tx that directly follows a table
-  load. Its L2 pool turns them away, so it does not mine them as plain L2 calls. The
+  load. Its L2 pool turns them away, so it neither mines nor gossips them as plain L2 calls. The
   refusal lasts until the node's head is 64 blocks above the last height it dropped, or until
   the node restarts. A node that never held the block does not refuse them, except a composer
   whose block the sequencer refuses for them (next entry).
@@ -420,6 +440,41 @@ from its parent's, so a composer's choices never push a batch over the budget.
   first usable answer in time to each kind of ticket catches it up on that kind. It is newly
   joined for its first 32 tickets.
 
+## Mutual TLS
+
+The link runs in plaintext or with mutual TLS. Plaintext is for loopback or a private network:
+anyone who reaches the port can subscribe as a composer.
+
+- Each side's three TLS variables are set together, or none of them for plaintext. An empty value
+  counts as unset; a partial set is a startup error naming the missing variables. On the
+  composer, an `https` URL needs the three, and the three need an `https` URL.
+- The files are read and checked at startup: a file that cannot be read, holds no certificate or
+  no key, or a key that is not its certificate's, is a startup error naming the file.
+- Each side logs at INFO which the link is (`eez.node.compose_listen.bound` on the sequencer,
+  `eez.node.sequencer_link` on the composer, with `link = "mutual TLS"` or `"plaintext"`). Key
+  material and file contents are never logged. A plaintext sequencer bound beyond loopback logs
+  the WARN `eez.node.compose_listen.not_loopback`.
+- The sequencer's certificate names the host of `EEZ_SEQUENCER_URL` (a DNS name or an IPv4
+  address; an `https` URL whose host is an IPv6 literal, such as `https://[::1]:50051`, is
+  refused at startup) and chains to `EEZ_SEQUENCER_TLS_CA`. A composer's chains to
+  `EEZ_COMPOSE_TLS_CLIENT_CA`; anyone holding one may be a composer. A certificate that lists
+  extended key usages must include `serverAuth` (the sequencer) or `clientAuth` (a composer).
+  Both use rustls, TLS 1.2 or 1.3, the sequencer with the ring provider.
+
+A composer without a certificate, with one from another CA or an expired one, and a sequencer
+certificate that does not name the URL's host, are all refused at the handshake:
+
+- The composer logs WARN `eez.composer.sequencer.disconnected` with the error and the errors
+  under it, rustls's reason among them, and tries again with its usual backoff, so a fixed
+  certificate on either side is picked up without a restart of the other.
+- The sequencer drops the connection and logs it only at DEBUG
+  (`eez.sequencer.composer.handshake_failed`). A peer that sends no handshake within 5 s is
+  dropped the same way.
+- A plaintext composer against a TLS sequencer gets an HTTP/2 error and logs the same WARN on
+  every try.
+- A TLS failure never stops the composer; a subscription refused with `FAILED_PRECONDITION`, or a
+  welcome naming another version, rollup id or head signer, does.
+
 ## Limits and known gaps
 
 - **Numbers.** 8 composers at once; 1,024 unacknowledged frames per session; a strike lasts 32
@@ -439,12 +494,13 @@ from its parent's, so a composer's choices never push a batch over the budget.
   10 s behind the sequencer's: one further behind adopts no head until the sequencer has run for
   the difference less 10 s, and meanwhile answers "not ready" to tickets on the heads it ignored,
   so the sequencer builds those blocks through its fallback.
-- **A composer that keeps losing.** Its cross-chain txs are only in its own held pool, so they
-  land only in a rich Sync block it builds; each time it loses they re-queue uncharged, and they
-  can wait with no bound.
+- **A composer that keeps losing.** Its pure L2 txs still land through gossip in other blocks.
+  Its cross-chain txs are only in its own held pool, so they land only in a rich Sync block it
+  builds; each time it loses they re-queue uncharged, and they can wait with no bound.
 - **A restarted or new composer wins no block for about 32 tickets** while an established
-  composer answers with a block, whatever gas its own blocks use. The pure L2 txs sent only to it
-  wait that long: no gossip carries them to another composer.
+  composer answers with a block, whatever gas its own blocks use. Gossip carries the pure L2 txs
+  sent to it to the other composers, whose blocks take them and earn their tips; those sent only
+  to it wait that long when it is unpeered or the operator runs it with `--disable-tx-gossip`.
 - **A new session ranks behind established ones only while an established composer answers with a
   block.** When none does (in the first 32 tickets after a sequencer restart, after a lone
   composer restarts, or while the established composers are struck, behind or not ready), sessions
@@ -457,24 +513,34 @@ from its parent's, so a composer's choices never push a batch over the budget.
   ends past the deadline, so the other answers are refused for time and the sequencer builds the
   block itself. The session then has a strike for 32 tickets, after which it can do it again: one
   block ticket in 33 per such session, about 7 in 33 with 7 sessions. The txs are not lost: they
-  stay in their composers' pools for a later block.
+  stay in their composers' pools and, with gossip on and the nodes peered, in the sequencer's,
+  whose fallback block takes them.
 - **The first import is not bounded.** The first block of a ticket is imported even after the
   deadline, so one block's execution can take the sequencer past it.
 - **A lone composer that is stuck but connected** is waited for until the deadline on every
   ticket, so a catch-up burst behind it costs one timeout per block.
+- **Shared pools give the block to the fastest composer.** Gossip gives every composer the same
+  pure L2 txs, so their blocks use the same gas and, among composers of the same standing (both
+  established or both newly joined, neither struck), the earlier answer wins. Tips follow answer
+  speed, not which node the user sent the tx to.
 - **A composer far from the sequencer.** A Sync trigger fires
   `(future + 1) × L2 block time − EEZ_PROOF_TIME_MS − EEZ_SUBMISSION_SLACK_MS` before the slot's
-  proof-start cutoff, where `future` is the number of Future blocks per slot. That time lies
-  between 0 and one L2 block time, and `EEZ_SUBMISSION_SLACK_MS` moves it. A rich Sync answer is
-  due by the compose deadline, 200 ms before the cutoff, and a rich Sync ticket is not issued
-  with under 100 ms left to it, so the sequencer refuses to start with a trigger that fires less
-  than 300 ms before the cutoff: when `EEZ_PROOF_TIME_MS` plus `EEZ_SUBMISSION_SLACK_MS` is a
-  whole multiple of the L2 block time, or less than 300 ms below one. With 1 s L2 blocks, a
-  2500 ms proof time and 1300 ms of slack fire the trigger 200 ms before the cutoff and are
-  refused; 900 ms of slack fires it 600 ms before. The blocks the trigger makes before
-  the Sync block share the time to the compose deadline, the Sync block counting for two; a block
-  whose share is under 100 ms gets no ticket, and the rich Sync ticket gets what those blocks
-  leave, if that is 100 ms or more. A composer whose round trip is longer than a trigger's
+  proof-start cutoff, where `future`, the number of Future blocks per slot, is
+  `ceil((EEZ_PROOF_TIME_MS + EEZ_SUBMISSION_SLACK_MS + EEZ_COMPOSE_TIME_MS) / L2 block time) − 1`.
+  That time is at least `EEZ_COMPOSE_TIME_MS` and less than one L2 block time more. Without
+  `EEZ_COMPOSE_TIME_MS` it is less than one L2 block time and `EEZ_SUBMISSION_SLACK_MS` moves it;
+  when `EEZ_PROOF_TIME_MS` plus `EEZ_SUBMISSION_SLACK_MS` is a whole multiple of the L2 block time
+  it is zero. A rich Sync answer is due by the compose deadline, 200 ms before the cutoff, and a
+  rich Sync ticket is not issued with under 100 ms left to it, so the sequencer refuses to start
+  with a trigger that fires less than 300 ms before the cutoff. With 1 s L2 blocks, a 2500 ms
+  proof time, 1300 ms of slack and no compose time fire the trigger 200 ms before the cutoff and
+  are refused; 900 ms of slack fires it 600 ms before. The sequencer logs the trigger's time and
+  what it leaves to the compose deadline at startup (`eez.node.timing`), and WARNs when that is
+  under `EEZ_TICKET_TIMEOUT_MS` + 100 ms (`eez.node.timing.ticket_timeout_over_compose_window`;
+  next entry). The blocks the trigger makes before the Sync block share the time to the compose
+  deadline, the Sync block counting for two; a block whose share is under 100 ms gets no ticket,
+  and the rich Sync ticket gets what those blocks leave, if that is 100 ms or more. A composer
+  whose round trip is longer than a trigger's
   share loses that trigger's block tickets and is logged as behind at most once per slot; one
   whose round trip and composition take longer than the time the rich Sync ticket gets loses the
   rich Sync block too. Its late answers to the block tickets do not hold up the rich Sync ticket:
@@ -488,6 +554,11 @@ from its parent's, so a composer's choices never push a batch over the budget.
   behind on that kind of ticket until it answers one in time. A rich Sync block it finishes within
   the last round trip of the ticket's time, as it counts it, arrives late: it is refused `LATE`
   and returned to the composer's pool uncharged.
+  `EEZ_COMPOSE_TIME_MS` gives far composers at least its value less the 200 ms margin, so it gives
+  them a rich Sync ticket only from 300 ms. It comes at a cost: each L2 block time of it adds one
+  Future block per slot, so after a trigger a pure L2 tx can wait one L2 block time longer for a
+  block, and a cross-chain tx must reach a composer's held pool one L2 block time earlier before
+  its L1 slot.
 - **A block ticket that runs into the Sync trigger.** A live tick's ticket waits up to
   `EEZ_TICKET_TIMEOUT_MS` like any other. When it is still waiting at the trigger's instant, the
   trigger starts that much later: its shares shrink, and its blocks left under 100 ms are built
@@ -499,6 +570,8 @@ from its parent's, so a composer's choices never push a batch over the budget.
   bound, a slow composer can take the rich Sync ticket's time in the slots where a tick falls just
   before the trigger. With 1 s from the trigger to the cutoff and the 500 ms default, such a tick
   leaves the trigger about 300 ms to the compose deadline, less the import and commit of its block.
+  The sequencer WARNs at startup when its timing is below that bound
+  (`eez.node.timing.ticket_timeout_over_compose_window`).
 - **A lone composer slower than a trigger's share.** In a layout with one Live block per slot, the
   trigger makes that block when no live tick has made it since the slot's L1 head arrived. A lone
   composer slower than the trigger's share but inside `EEZ_TICKET_TIMEOUT_MS` can then have that
@@ -577,7 +650,9 @@ from its parent's, so a composer's choices never push a batch over the budget.
   struck, the rank is as it was before the strikes. Recovery charges no tx, so no one is struck,
   when the relay did not accept the bundle, the target L1 block's timestamp is not the pinned
   one, the pinned slot was skipped, the bundle went out late, or it was never sent or was
-  withheld.
+  withheld. A strike never excludes a composer: the operator can shut one out only by replacing
+  `EEZ_COMPOSE_TLS_CLIENT_CA` with a new CA, reissuing the other composers' certificates under it
+  and restarting the sequencer and those composers.
 - **An outcome frame can be lost.** One the composer cannot decode is skipped, and the candidate
   stays held until the next Sync ticket the composer composes for, which releases its txs uncharged.
   So does the block of an answer the sequencer refused when the reply is lost.
@@ -591,9 +666,15 @@ from its parent's, so a composer's choices never push a batch over the budget.
   txs do not return to the held pool: their users send them again. A lost `Staged` does not have
   the txs composed again while their batch is on L1, since no rich Sync ticket goes out while a
   batch is in flight; those the batch spent are evicted as stale when they are next drained.
-- **No allowlist of composers.** The link is plaintext, for loopback or a private network: anyone
-  who reaches the port can subscribe as a composer. A sequencer bound beyond loopback logs the
-  WARN `eez.node.compose_listen.not_loopback`. Sessions, strikes and builder records are in
-  memory.
+- **No allowlist of composers** beyond the TLS CA, no certificate revocation, and replacing a
+  certificate or key takes a restart of that process. Sessions, strikes and builder records are
+  in memory.
+- **TLS variables set on the wrong process are not read.** A sequencer reads only
+  `EEZ_COMPOSE_TLS_*`, a composer process only `EEZ_SEQUENCER_TLS_*`, and the single process
+  neither, so a sequencer given the composer's names runs in plaintext. The startup lines
+  `eez.node.compose_listen.bound` and `eez.node.sequencer_link` say which the link is.
+- **Pending TLS handshakes are not capped.** The sequencer holds each accepted connection up to
+  5 s for its TLS handshake, with no cap on how many, so the compose port belongs on a private
+  network.
 - **`compose.v1` is unstable until it is released.** Its messages may still change without a
   version bump.
