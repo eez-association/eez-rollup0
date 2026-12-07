@@ -1269,6 +1269,7 @@ async fn valid_cross_chain_tx_survives_repeated_builder_exclusions() {
     .expect("the original outbound call must settle after forwarding resumes");
     assert_no_evictions(&w.node.signals_since(cursor).unwrap());
     w.node.assert_no_divergence_failure_logs();
+    w.node.assert_pair_converged().await;
 }
 
 /// When a dropped bundle makes the composer replace its rich Sync block, a
