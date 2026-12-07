@@ -14,7 +14,7 @@ use eez_testkit::{
     ANVIL_ADDR, ANVIL_ADDR_3, ANVIL_ATTESTER_KEY, ANVIL_KEY, ANVIL_KEY_1, ANVIL_KEY_2, ANVIL_KEY_3,
     ANVIL_KEY_4, ANVIL_KEY_6, BuilderStubMode, Harness, INVALID_PROOF_SELECTOR,
     INVALID_PROOF_SYSTEM_CONFIG_SELECTOR, NodeBinary, NodeConfig, NodeHandle,
-    PAIR_COMPOSER_FEE_RECIPIENT, QuorumSigner, SEED_KEY, STAGING_USER_KEY, Topology,
+    PAIR_COMPOSER_FEE_RECIPIENT, QuorumSigner, SEED_KEY, STAGING_USER_KEY, Stop, Topology,
     block_number_and_hash_at, enode, overlay_follower, overlay_seed, override_env, peers_mode,
     posted_batches, rollup_root_at, safe_block_hash, send_l2_value_transfer,
     send_l2_value_transfer_confirmed, verify_batch_proofs, wait_for, wait_for_l2_success,
@@ -1918,11 +1918,13 @@ async fn follower_restart_below_finalized_resyncs_from_peers() {
     composer.assert_no_process_death();
 }
 
-/// While its composer process is paused, the sequencer builds the blocks
-/// itself: a tx sent to a follower meanwhile, which gossip carries to the
-/// sequencer, lands in one of them, L2 keeps its cadence, a minimal batch
-/// settles the blocks on L1 and the L1-derived follower derives them. Its L1
-/// is Anvil, so the sequencer keeps its slots while the composer is gone.
+/// While its composer process is paused, and again once it is killed, the
+/// sequencer builds the blocks itself: a tx sent to a follower meanwhile,
+/// which gossip carries to the sequencer, lands in one of them, L2 keeps its
+/// cadence, a minimal batch settles the blocks on L1 and the L1-derived
+/// follower derives them. The killed composer, started again, is served in a
+/// new session without operator action. Its L1 is Anvil, so the sequencer
+/// keeps its slots while the composer is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pair_the_sequencer_builds_the_blocks_while_its_composer_is_down() {
     eez_testkit::require_topology(Topology::Pair);
@@ -2035,10 +2037,29 @@ async fn pair_the_sequencer_builds_the_blocks_while_its_composer_is_down() {
     })
     .await
     .expect("L1 never settled the blocks the sequencer built itself");
+    let resumed = node.signal_cursor().unwrap();
     node.composer(0).unwrap().resume().unwrap();
     wait_for_safe_chain_contains(&follower, settled, root, DEFAULT_TIMEOUT)
         .await
         .expect("the follower did not derive the blocks the sequencer built itself");
+    // Killed once it is served again, so the next fallback is the kill's.
+    after(resumed, signals::SEQUENCER_TICKET_ANSWERED)
+        .await
+        .expect("the sequencer never took a block of the resumed composer");
+
+    let stopped = node.signal_cursor().unwrap();
+    node.composer(0).unwrap().stop(Stop::Kill).await.unwrap();
+    after(stopped, signals::SEQUENCER_BLOCK_FALLBACK)
+        .await
+        .expect("the sequencer never built a block itself");
+    let restarted = node.signal_cursor().unwrap();
+    node.composer(0).unwrap().start_again().unwrap();
+    after(restarted, signals::SEQUENCER_COMPOSER_JOINED)
+        .await
+        .expect("the sequencer never took the new composer process for another one");
+    after(restarted, signals::SEQUENCER_TICKET_ANSWERED)
+        .await
+        .expect("the sequencer never took a block of the new composer process");
     follower.assert_no_process_death();
     node.assert_pair_converged().await;
     node.assert_no_process_death();
