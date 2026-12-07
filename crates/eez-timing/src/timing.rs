@@ -1,25 +1,31 @@
 //! Per-rollup wall-clock timing configuration.
 //!
-//! [`RollupTiming`] is a `Copy` value type carrying four input fields:
+//! [`RollupTiming`] is a `Copy` value type carrying five input fields:
 //!
 //! - `l1_block_time_ms` — L1 cadence (12 000 mainnet, 5 000 chiado).
 //! - `l2_block_time_ms` — L2 cadence (2 000 mainnet target, 2 500
 //!   chiado-slow, 1 000 chiado-fast).
 //! - `proof_time_ms` — worst-case prover wall-clock budget.
 //! - `submission_slack_ms` — how early the proven bundle must reach the
-//!   relay before the next L1 slot. With `proof_time`, sizes the Future
-//!   region (see [`RollupTiming::future_count`]). Default 100 ms.
+//!   relay before the next L1 slot. Default 100 ms.
+//! - `compose_time_ms` — the least time between the Sync trigger and the
+//!   proof-start cutoff, for the blocks the trigger makes and the Sync
+//!   block's composition. Default 0.
 //!
-//! Derived helpers ([`RollupTiming::k`], [`RollupTiming::future_count`],
-//! [`RollupTiming::live_count`], [`RollupTiming::per_trigger_composition`])
-//! compute the per-sync-slot block layout deterministically from these four
-//! fields. No I/O, no allocation; the Sequencer calls them once per trigger.
+//! The sum of `proof_time`, `submission_slack` and `compose_time` sizes the
+//! Future region (see [`RollupTiming::future_count`]). Derived helpers
+//! ([`RollupTiming::k`], [`RollupTiming::future_count`],
+//! [`RollupTiming::live_count`], [`RollupTiming::compose_window`],
+//! [`RollupTiming::per_trigger_composition`]) compute the per-sync-slot block
+//! layout deterministically from these five fields. No I/O, no allocation;
+//! the Sequencer calls them once per trigger.
 //!
 //! Validation ([`RollupTiming::validate`]) refuses any of: non-integer K, K < 2,
-//! `proof_time + slack ≥ l1_block_time`, `proof_time > (K-1) * l2_block_time`,
-//! or any zero field. Hard error at startup per `invariant 7` — the
-//! Sequencer refuses to start on misconfig rather than producing surprising
-//! block patterns.
+//! `proof_time + slack + compose_time ≥ l1_block_time`,
+//! `proof_time + slack + compose_time > (K-1) * l2_block_time`, or a zero L1
+//! block time, L2 block time or proof time. Hard error at startup per
+//! `invariant 7` — the Sequencer refuses to start on misconfig rather than
+//! producing surprising block patterns.
 //!
 //! Per-rollup placement: stored inside each `RollupState` in the
 //! `eez-composer` umbrella. Different L2s on the same composer can run
@@ -27,14 +33,17 @@
 //!
 //! # Worked examples
 //!
-//! `future = ceil((proof + slack) / L2) − 1`, `live = K − future − 1`,
-//! `trigger = L1 − (future + 1)·L2`:
+//! `future = ceil((proof + slack + compose) / L2) − 1`, `live = K − future − 1`,
+//! `trigger = L1 − (future + 1)·L2` after the anchor L1 block, and
+//! `window = (future + 1)·L2 − proof − slack` from the trigger to the
+//! proof-start cutoff:
 //!
-//! | Deployment  | L1 (ms) | L2 (ms) | proof | slack | K | future | live | trigger (ms) |
-//! |---|---|---|---|---|---|---|---|---|
-//! | mainnet     | 12 000  | 2 000   | 4 000 | 1 500 | 6 | 2      | 3    | 6 000        |
-//! | chiado      | 5 000   | 1 000   | 200   | 1 700 | 5 | 1      | 3    | 3 000        |
-//! | chiado-slow | 4 000   | 2 000   | 1 500 | 100   | 2 | 0      | 1    | 2 000        |
+//! | Deployment  | L1 (ms) | L2 (ms) | proof | slack | compose | K | future | live | trigger (ms) | window (ms) |
+//! |---|---|---|---|---|---|---|---|---|---|---|
+//! | mainnet     | 12 000  | 2 000   | 4 000 | 1 500 | 0       | 6 | 2      | 3    | 6 000        | 500         |
+//! | chiado      | 5 000   | 1 000   | 200   | 1 700 | 0       | 5 | 1      | 3    | 3 000        | 100         |
+//! | chiado-slow | 4 000   | 2 000   | 1 500 | 100   | 0       | 2 | 0      | 1    | 2 000        | 400         |
+//! | far composers | 12 000 | 2 000  | 1 500 | 500   | 5 000   | 6 | 3      | 2    | 4 000        | 6 000       |
 
 use std::env;
 use std::num::ParseIntError;
@@ -56,15 +65,17 @@ const ENV_L1_BLOCK_TIME_MS: &str = "EEZ_L1_BLOCK_TIME_MS";
 const ENV_L2_BLOCK_TIME_MS: &str = "EEZ_L2_BLOCK_TIME_MS";
 const ENV_PROOF_TIME_MS: &str = "EEZ_PROOF_TIME_MS";
 const ENV_SUBMISSION_SLACK_MS: &str = "EEZ_SUBMISSION_SLACK_MS";
+const ENV_COMPOSE_TIME_MS: &str = "EEZ_COMPOSE_TIME_MS";
 
 const DEFAULT_SUBMISSION_SLACK_MS: u32 = 100;
+const DEFAULT_COMPOSE_TIME_MS: u32 = 0;
 
 /// `RollupTiming` env loading or validation failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("RollupTiming misconfig: {0}")]
 pub struct TimingError(pub String);
 
-/// Per-rollup timing configuration. Cheap `Copy` value type (four
+/// Per-rollup timing configuration. Cheap `Copy` value type (five
 /// `u32` fields).
 //
 // `_ms` postfixes are intentional: each field carries milliseconds at
@@ -80,11 +91,12 @@ pub struct RollupTiming {
     l2_block_time_ms: u32,
     proof_time_ms: u32,
     submission_slack_ms: u32,
+    compose_time_ms: u32,
 }
 
 impl RollupTiming {
-    /// Construct from raw values. Does not validate — call
-    /// [`Self::validate`] before relying on derived methods, or use
+    /// Construct from raw values, with no compose time. Does not validate —
+    /// call [`Self::validate`] before relying on derived methods, or use
     /// [`Self::from_env`] which validates as part of loading.
     #[must_use]
     pub const fn new(
@@ -98,12 +110,23 @@ impl RollupTiming {
             l2_block_time_ms,
             proof_time_ms,
             submission_slack_ms,
+            compose_time_ms: DEFAULT_COMPOSE_TIME_MS,
+        }
+    }
+
+    /// This timing with `compose_time_ms` as the least time between the Sync
+    /// trigger and the proof-start cutoff. Does not validate.
+    #[must_use]
+    pub const fn with_compose_time(self, compose_time_ms: u32) -> Self {
+        Self {
+            compose_time_ms,
+            ..self
         }
     }
 
     /// Read fields from `EEZ_L1_BLOCK_TIME_MS`, `EEZ_L2_BLOCK_TIME_MS`,
-    /// `EEZ_PROOF_TIME_MS`, `EEZ_SUBMISSION_SLACK_MS` (the slack
-    /// defaults to 100 ms if unset). Runs [`Self::validate`] on the
+    /// `EEZ_PROOF_TIME_MS`, `EEZ_SUBMISSION_SLACK_MS` (100 ms if unset) and
+    /// `EEZ_COMPOSE_TIME_MS` (0 if unset). Runs [`Self::validate`] on the
     /// result.
     ///
     /// # Errors
@@ -116,7 +139,8 @@ impl RollupTiming {
             parse_env(ENV_L2_BLOCK_TIME_MS)?,
             parse_env(ENV_PROOF_TIME_MS)?,
             parse_env_or(ENV_SUBMISSION_SLACK_MS, DEFAULT_SUBMISSION_SLACK_MS)?,
-        );
+        )
+        .with_compose_time(parse_env_or(ENV_COMPOSE_TIME_MS, DEFAULT_COMPOSE_TIME_MS)?);
         t.validate()?;
         Ok(t)
     }
@@ -128,7 +152,7 @@ impl RollupTiming {
     /// # Errors
     ///
     /// Returns [`TimingError`] for any of:
-    /// - any zero field
+    /// - a zero L1 block time, L2 block time or proof time
     /// - `L2_block_time % 1000 != 0` — L2 block time must be whole
     ///   seconds. Block timestamps are unix integer-seconds and the
     ///   Scheduler computes `block_height = (sync_slot_ts - genesis_ts)
@@ -136,9 +160,9 @@ impl RollupTiming {
     ///   Sequencer perpetually behind the target.
     /// - `L1_block_time % L2_block_time != 0` (K not integer)
     /// - `K < 2` (Sync slot must be distinct from surrounding Lives)
-    /// - `proof_time + submission_slack >= L1_block_time`
-    /// - `proof_time > (K - 1) * L2_block_time` (no room for Future
-    ///   blocks before Sync)
+    /// - `proof_time + submission_slack + compose_time >= L1_block_time`
+    /// - `proof_time + submission_slack + compose_time > (K - 1) *
+    ///   L2_block_time` (no room for Future blocks before Sync)
     pub fn validate(&self) -> Result<(), TimingError> {
         if self.l1_block_time_ms == 0 || self.l2_block_time_ms == 0 || self.proof_time_ms == 0 {
             return Err(TimingError(
@@ -165,24 +189,37 @@ impl RollupTiming {
                 "K must be >= 2 (got {k}); Sync slot must be distinct from surrounding Live blocks"
             )));
         }
-        if self.proof_time_ms.saturating_add(self.submission_slack_ms) >= self.l1_block_time_ms {
+        let budget = self.budget_ms();
+        if budget >= self.l1_block_time_ms {
             return Err(TimingError(format!(
-                "proof_time ({} ms) + submission_slack ({} ms) must be < L1 block time ({} ms)",
-                self.proof_time_ms, self.submission_slack_ms, self.l1_block_time_ms,
+                "proof_time ({} ms) + submission_slack ({} ms) + compose_time ({} ms) must be < L1 block time ({} ms)",
+                self.proof_time_ms,
+                self.submission_slack_ms,
+                self.compose_time_ms,
+                self.l1_block_time_ms,
             )));
         }
         let max_budget = (k - 1) * self.l2_block_time_ms;
-        if self.proof_time_ms.saturating_add(self.submission_slack_ms) > max_budget {
+        if budget > max_budget {
             return Err(TimingError(format!(
-                "proof_time ({} ms) + submission_slack ({} ms) must be <= (K-1) * L2 block time ({} * {} = {} ms); else there is no room for Future blocks before Sync",
+                "proof_time ({} ms) + submission_slack ({} ms) + compose_time ({} ms) must be <= (K-1) * L2 block time ({} * {} = {} ms); else there is no room for Future blocks before Sync",
                 self.proof_time_ms,
                 self.submission_slack_ms,
+                self.compose_time_ms,
                 k - 1,
                 self.l2_block_time_ms,
                 max_budget,
             )));
         }
         Ok(())
+    }
+
+    /// The time a slot keeps after the trigger: `proof_time +
+    /// submission_slack + compose_time`, in milliseconds.
+    const fn budget_ms(self) -> u32 {
+        self.proof_time_ms
+            .saturating_add(self.submission_slack_ms)
+            .saturating_add(self.compose_time_ms)
     }
 
     /// L1 block time as a [`Duration`].
@@ -209,18 +246,28 @@ impl RollupTiming {
         Duration::from_millis(self.submission_slack_ms as u64)
     }
 
+    /// The least time between the Sync trigger and the proof-start cutoff,
+    /// as a [`Duration`].
+    #[must_use]
+    pub const fn compose_time(self) -> Duration {
+        Duration::from_millis(self.compose_time_ms as u64)
+    }
+
     /// L2 blocks per sync slot. `K = L1_block_time / L2_block_time`.
     #[must_use]
     pub const fn k(self) -> u32 {
         self.l1_block_time_ms / self.l2_block_time_ms
     }
 
-    /// Future blocks per slot: `ceil((proof_time + submission_slack) / l2) − 1`.
-    /// Sized so the proven bundle reaches the relay `submission_slack` before
-    /// the next L1 slot, letting the postBatch target the immediate next block.
+    /// Future blocks per slot:
+    /// `ceil((proof_time + submission_slack + compose_time) / l2) − 1`.
+    /// Sized so the trigger leaves at least `compose_time` before the
+    /// proof-start cutoff and the proven bundle reaches the relay
+    /// `submission_slack` before the next L1 slot, letting the postBatch
+    /// target the immediate next block.
     #[must_use]
     pub const fn future_count(self) -> u32 {
-        let budget_ms = self.proof_time_ms.saturating_add(self.submission_slack_ms);
+        let budget_ms = self.budget_ms();
         // Manual ceil — div_ceil isn't const on the pinned toolchain.
         let blocks = budget_ms
             .saturating_add(self.l2_block_time_ms)
@@ -238,12 +285,25 @@ impl RollupTiming {
 
     /// Wall-clock offset after the anchor L1 block at which the trigger
     /// fires — the end of the Live region, `l1 − (future + 1)·l2`. Leaves
-    /// the prover `proof_time` and the relay `submission_slack` before the
-    /// next slot. Always whole seconds, so `.as_secs()` is lossless.
+    /// [`Self::compose_window`] before the proof-start cutoff, then the
+    /// prover `proof_time` and the relay `submission_slack` before the next
+    /// slot. Always whole seconds, so `.as_secs()` is lossless.
     #[must_use]
     pub const fn proof_window_open(self) -> Duration {
         let reserved_ms = (self.future_count() + 1).saturating_mul(self.l2_block_time_ms);
         Duration::from_millis(self.l1_block_time_ms.saturating_sub(reserved_ms) as u64)
+    }
+
+    /// The time between the Sync trigger and the slot's proof-start cutoff,
+    /// `(future + 1)·l2 − proof_time − submission_slack`: at least
+    /// `compose_time`, and less than one L2 block time more.
+    #[must_use]
+    pub const fn compose_window(self) -> Duration {
+        let reserved_ms = (self.future_count() + 1).saturating_mul(self.l2_block_time_ms);
+        let window_ms = reserved_ms
+            .saturating_sub(self.proof_time_ms)
+            .saturating_sub(self.submission_slack_ms);
+        Duration::from_millis(window_ms as u64)
     }
 
     /// Wall-clock offset from "L1 block N landed" by which the
@@ -517,6 +577,39 @@ mod tests {
         assert_eq!(t.live_count(), 3);
         // +3s trigger: 200ms prove finishes 1.7s before the +5s slot.
         assert_eq!(t.proof_window_open(), Duration::from_secs(3));
+    }
+
+    /// Each timing's layout, its compose time counted with proof and slack.
+    /// Without a compose time a timing keeps the layout of proof and slack
+    /// alone; a sum with no room for a Future block is refused.
+    #[test]
+    fn layout_counts_the_compose_time() {
+        let far = RollupTiming::new(12_000, 2_000, 1_500, 500).with_compose_time(5_000);
+        // Timing, future, live, trigger and window in ms.
+        let rows = [
+            (mainnet(), 2, 3, 6_000, 500),
+            (chiado_fast(), 1, 3, 3_000, 100),
+            (chiado_slow(), 0, 1, 2_000, 400),
+            (far, 3, 2, 4_000, 6_000),
+        ];
+        for (t, future, live, trigger_ms, window_ms) in rows {
+            t.validate().unwrap();
+            let layout = (
+                t.future_count(),
+                t.live_count(),
+                t.proof_window_open(),
+                t.compose_window(),
+            );
+            let expected = (
+                future,
+                live,
+                Duration::from_millis(trigger_ms),
+                Duration::from_millis(window_ms),
+            );
+            assert_eq!(layout, expected, "{t:?}");
+        }
+        let err = mainnet().with_compose_time(5_000).validate().unwrap_err();
+        assert!(err.to_string().contains("compose_time (5000 ms)"), "{err}");
     }
 
     #[test]
