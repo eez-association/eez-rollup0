@@ -50,14 +50,18 @@ const HEAD_BUFFER: usize = 64;
 /// producer has not taken.
 const REQUEST_BUFFER: usize = 64;
 
+/// The sequencer's private keys: the one that signs its heads and the one that
+/// signs its postBatches. A composer process reads neither.
+const SEQUENCER_KEYS: [&str; 2] = ["EEZ_SEQUENCER_KEY", "EEZ_L1_POSTER_KEY"];
+
 /// Launches the composer role against the sequencer at `url`.
 ///
 /// # Errors
 ///
-/// `EEZ_SEQUENCER_ADDRESS` is missing or malformed, `url` is not a URI, the
-/// TLS files and `url`'s scheme do not go together or a TLS file is unusable,
-/// a composer-side variable is missing or malformed, the embedded L1 fails to
-/// launch, or the follower launch fails.
+/// One of the sequencer's keys is set, `EEZ_SEQUENCER_ADDRESS` is missing or
+/// malformed, `url` is not a URI, the TLS files and `url`'s scheme do not go
+/// together or a TLS file is unusable, a composer-side variable is missing or
+/// malformed, the embedded L1 fails to launch, or the follower launch fails.
 pub(crate) async fn launch(builder: L2NodeBuilder, url: String) -> eyre::Result<()> {
     event!(
         name: "eez.node.launching",
@@ -66,6 +70,7 @@ pub(crate) async fn launch(builder: L2NodeBuilder, url: String) -> eyre::Result<
         %url,
         "launching eez composer following the sequencer at {{url}}",
     );
+    no_sequencer_keys(optional_env)?;
     let sequencer = sequencer_address_from_env()?;
     let endpoint = sequencer_endpoint_from_env(&url)?;
     let name = composer_name_from_env()?;
@@ -213,4 +218,54 @@ fn sequencer_address_from_env() -> eyre::Result<Address> {
     })?;
     Address::from_str(raw.trim())
         .map_err(|e| eyre::eyre!("EEZ_SEQUENCER_ADDRESS={raw:?} is not an address: {e}"))
+}
+
+/// Only the sequencer holds its keys, so each of [`SEQUENCER_KEYS`] that
+/// `value` gives a value in a composer's environment is an error naming it.
+/// An empty value counts as unset, as for the link's TLS variables.
+fn no_sequencer_keys(value: impl Fn(&str) -> eyre::Result<Option<String>>) -> eyre::Result<()> {
+    let mut set = Vec::new();
+    for name in SEQUENCER_KEYS {
+        if value(name)?.is_some_and(|value| !value.trim().is_empty()) {
+            set.push(name);
+        }
+    }
+    eyre::ensure!(
+        set.is_empty(),
+        "only the sequencer holds its keys: unset {} in this composer's environment",
+        set.join(" and "),
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each key set is refused by name; an unset or empty one is not.
+    #[test]
+    fn refuses_the_sequencers_keys() {
+        let env = |values: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                Ok(values
+                    .iter()
+                    .find(|(set, _)| *set == name)
+                    .map(|(_, value)| (*value).to_owned()))
+            }
+        };
+        assert!(no_sequencer_keys(env(&[])).is_ok());
+        let empty = &[("EEZ_SEQUENCER_KEY", ""), ("EEZ_L1_POSTER_KEY", " ")];
+        assert!(no_sequencer_keys(env(empty)).is_ok());
+        for values in [
+            &[("EEZ_SEQUENCER_KEY", "0x01")][..],
+            &[("EEZ_L1_POSTER_KEY", "0x02")],
+            &[("EEZ_SEQUENCER_KEY", "0x01"), ("EEZ_L1_POSTER_KEY", "0x02")],
+        ] {
+            let err = no_sequencer_keys(env(values)).unwrap_err().to_string();
+            for (name, _) in values {
+                assert!(err.contains(name), "{err}");
+            }
+            assert!(err.contains("only the sequencer holds"), "{err}");
+        }
+    }
 }

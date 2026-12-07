@@ -1946,9 +1946,9 @@ fn paired_sequencer_env(
 }
 
 /// The env of a composer process paired with a sequencer started with `env`:
-/// that env with L1-only sync, no head key and no p2p overlay, that pays
-/// `fee_recipient`, is named `name` in the sequencer's logs and follows the
-/// sequencer on `compose_port`.
+/// that env with L1-only sync, none of the sequencer's keys and no p2p
+/// overlay, that pays `fee_recipient`, is named `name` in the sequencer's logs
+/// and follows the sequencer on `compose_port`.
 fn paired_composer_env(
     env: &[(&'static str, String)],
     compose_port: u16,
@@ -1974,6 +1974,7 @@ fn paired_composer_env(
         !matches!(
             *name,
             "EEZ_SEQUENCER_KEY"
+                | "EEZ_L1_POSTER_KEY"
                 | "EEZ_P2P_LISTEN"
                 | "EEZ_P2P_PEERS"
                 | "EEZ_L2_FEE_RECIPIENT"
