@@ -336,6 +336,9 @@ enum TxDisposition {
   TX_DISPOSITION_CHARGE = 3;
   // The ledger no longer holds it: drop its body, leave the pool.
   TX_DISPOSITION_FORGET = 4;
+  // Back to the pool, one exclusion counted: its bundle was accepted and
+  // missed its target.
+  TX_DISPOSITION_EXCLUDE = 5;
 }
 
 message Acknowledgement {
@@ -356,7 +359,7 @@ enum SubmitRefusal {
   // No such ticket was issued to this composer.
   SUBMIT_REFUSAL_UNKNOWN_TICKET = 1;
   // The ticket closed before the answer was taken: at its deadline, or
-  // early, on the other composers' answers.
+  // early, once another composer's block arrived.
   SUBMIT_REFUSAL_LATE = 2;
   // This composer already answered the ticket.
   SUBMIT_REFUSAL_DUPLICATE = 3;

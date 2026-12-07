@@ -42,6 +42,7 @@ reth-payload-builder.workspace = true
 alloy-network.workspace       = true
 alloy-signer-local.workspace  = true
 reth-provider                 = { workspace = true, features = ["test-utils"] }
+tracing-subscriber.workspace  = true
 
 [lints]
 workspace = true

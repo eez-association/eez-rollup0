@@ -705,8 +705,12 @@ impl Prover for RemoteProver {
 }
 
 /// Preserve the Composer profile's closed retryable-status allowlist across
-/// the transport-neutral [`Prover`] boundary. Every other non-OK status is a
-/// non-retryable backend rejection for the unchanged request.
+/// the transport-neutral [`Prover`] boundary. A status this side's transport
+/// made up, which the prover did not send (a lost connection, an HTTP/2 reset
+/// or GOAWAY with an error code, a cancelled request), carries the
+/// transport's error as its source and is the prover unavailable whatever its
+/// code. Every other non-OK status is a non-retryable backend rejection for
+/// the unchanged request.
 fn map_rpc_status(from_block: u64, to_block: u64, status: Status) -> ProverError {
     let kind = match status.code() {
         Code::Unavailable => Some(RetryableProverError::Unavailable),
@@ -717,6 +721,12 @@ fn map_rpc_status(from_block: u64, to_block: u64, status: Status) -> ProverError
     let message = format!("Prove {from_block}-{to_block}: {status}");
     match kind {
         Some(kind) => ProverError::Retryable { kind, message },
+        None if std::error::Error::source(&status).is_some() => ProverError::Retryable {
+            kind: RetryableProverError::Unavailable,
+            message: format!(
+                "Prove {from_block}-{to_block}: no answer from the prover: the transport failed: {status}"
+            ),
+        },
         None if status.code() == Code::FailedPrecondition => {
             match decode_actionable_failure(status.details()) {
                 Some(failure) => ProverError::Actionable { failure, message },
@@ -821,8 +831,9 @@ mod tests {
     use tokio_stream::Stream;
     use tonic::{Request, Response, Streaming, transport::Server};
 
+    /// Answers every stream with a status of its code.
     #[derive(Debug, Clone, Copy)]
-    struct UnavailableProver;
+    struct StatusProver(Code);
 
     #[derive(Clone)]
     struct RejectedStream {
@@ -1273,13 +1284,13 @@ mod tests {
     }
 
     #[tonic::async_trait]
-    impl StreamingProverService for UnavailableProver {
+    impl StreamingProverService for StatusProver {
         type ProveStreamStream = Pin<Box<dyn Stream<Item = Result<ServerFrame, Status>> + Send>>;
         async fn prove_stream(
             &self,
             _request: Request<Streaming<ClientFrame>>,
         ) -> Result<Response<Self::ProveStreamStream>, Status> {
-            Err(Status::unavailable("test prover is busy"))
+            Err(Status::new(self.0, "test prover failed"))
         }
     }
 
@@ -1313,12 +1324,12 @@ mod tests {
         format!("http://{addr}")
     }
 
-    async fn spawn_unavailable_stub() -> String {
+    async fn spawn_status_stub(code: Code) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             Server::builder()
-                .add_service(StreamingProverServer::new(UnavailableProver))
+                .add_service(StreamingProverServer::new(StatusProver(code)))
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
                 .await
                 .unwrap();
@@ -1519,16 +1530,78 @@ mod tests {
         );
     }
 
+    /// A status the prover sends keeps its code's meaning: UNAVAILABLE is
+    /// retryable, UNKNOWN a rejection.
     #[tokio::test]
-    async fn unavailable_rpc_status_surfaces_as_retryable() {
-        let prover = RemoteProver::new(spawn_unavailable_stub().await, Address::ZERO);
+    async fn a_status_the_prover_sends_maps_by_its_code() {
+        for (code, retryable) in [
+            (Code::Unavailable, Some(RetryableProverError::Unavailable)),
+            (Code::Unknown, None),
+        ] {
+            let prover = RemoteProver::new(spawn_status_stub(code).await, Address::ZERO);
 
-        let error = prover.prove(test_context()).await.unwrap_err();
+            let error = prover.prove(test_context()).await.unwrap_err();
 
+            assert_eq!(error.retryable_kind(), retryable, "{error}");
+            assert_eq!(
+                matches!(error, ProverError::Backend(_)),
+                retryable.is_none(),
+                "{error}"
+            );
+        }
+    }
+
+    /// The prover's connection is lost while it proves, as when its process
+    /// is killed: the status this side's transport makes for it, whatever its
+    /// code, is the prover unavailable.
+    #[tokio::test]
+    async fn a_connection_lost_during_a_proof_is_the_prover_unavailable() {
+        use tokio_stream::StreamExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Phase 4: Ready and Validated, then Finalize is never answered.
+        let reached = Arc::new(AtomicUsize::new(0));
+        let service = StalledStream {
+            phase: 4,
+            reached: Arc::clone(&reached),
+        };
+        let sockets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let accepted = Arc::clone(&sockets);
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener).map(
+            move |stream| -> std::io::Result<tokio::net::TcpStream> {
+                let stream = stream?.into_std()?;
+                accepted.lock().unwrap().push(stream.try_clone()?);
+                tokio::net::TcpStream::from_std(stream)
+            },
+        );
+        let server = tokio::spawn(
+            Server::builder()
+                .add_service(StreamingProverServer::new(service))
+                .serve_with_incoming(incoming),
+        );
+        let prover = RemoteProver::new(format!("http://{addr}"), Address::ZERO);
+        let proof = tokio::spawn(async move { prover.prove(test_context()).await });
+        while reached.load(Ordering::SeqCst) != 4 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        for socket in sockets.lock().unwrap().iter() {
+            socket.shutdown(std::net::Shutdown::Both).unwrap();
+        }
+
+        let error = proof.await.unwrap().unwrap_err();
         assert_eq!(
             error.retryable_kind(),
-            Some(RetryableProverError::Unavailable)
+            Some(RetryableProverError::Unavailable),
+            "{error}"
         );
+        assert!(
+            error
+                .to_string()
+                .contains("no answer from the prover: the transport failed"),
+            "{error}"
+        );
+        server.abort();
     }
 
     /// `RemoteProver` must not retain a dead transport. Each proof call

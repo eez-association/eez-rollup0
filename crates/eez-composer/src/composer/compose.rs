@@ -36,6 +36,7 @@ use crate::local::{
     build::{SyncBlockState, truncated_hex},
     build_sync_block, sync_block_candidates,
 };
+use crate::optimistic::AttemptCharge;
 use crate::prover_retry::partition_retryable;
 use crate::rollup::RollupPool;
 
@@ -202,8 +203,13 @@ fn evict_culprit(
 
 /// Count one opaque settlement failure for every tx of a rejected candidate.
 fn charge_opaque_rejection(pool: &HeldPool, rollup_id: u64, txs: Vec<HeldTx>) {
-    let recovery =
-        recover_settlement_failure(pool, rollup_id, txs, SettlementFailureSource::Prover);
+    let recovery = recover_settlement_failure(
+        pool,
+        rollup_id,
+        txs,
+        SettlementFailureSource::Prover,
+        AttemptCharge::Settlement,
+    );
     event!(
         name: "eez.composer.prover.failure_recovered",
         Level::WARN,
@@ -1341,6 +1347,7 @@ where
                     rollup_id,
                     candidate.survivors,
                     SettlementFailureSource::Reth,
+                    AttemptCharge::Settlement,
                 );
                 event!(
                     name: "eez.composer.candidate.block_refused",
@@ -1423,11 +1430,12 @@ where
     }
 
     /// Returns every tx `rollup_id` holds in flight to the front of its held
-    /// pool, with no attempt counted: those of its rich Sync block awaiting an
-    /// outcome, and those of its batches in flight whose nonces are still
-    /// reserved, in the order they were drained. The batcher they were held
-    /// for is gone and will say nothing more of them. A tx that landed
-    /// meanwhile is dropped by the next drain's stale-nonce check.
+    /// pool, with no attempt or exclusion counted and those counted before
+    /// kept: those of its rich Sync block awaiting an outcome, and those of
+    /// its batches in flight whose nonces are still reserved, in the order
+    /// they were drained. The batcher they were held for is gone and will say
+    /// nothing more of them. A tx that landed meanwhile is dropped by the next
+    /// drain's stale-nonce check.
     pub fn requeue_in_flight(&self, rollup_id: u64) -> InFlightRequeued {
         let Some(rollup) = self.rollups.get(&rollup_id) else {
             unknown_rollup(rollup_id, "requeue_in_flight");

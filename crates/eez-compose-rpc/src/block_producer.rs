@@ -268,7 +268,11 @@ impl BlockProducer {
         wait_ms: u64,
     ) {
         let building = Instant::now();
-        let built = match self.builder.build(kind, parent, ticket.timestamp).await {
+        let built = match self
+            .builder
+            .build(kind, parent, ticket.timestamp, None)
+            .await
+        {
             Ok(built) => built,
             Err(error) => {
                 self.failed(ticket, error.to_string()).await;

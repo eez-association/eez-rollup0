@@ -37,7 +37,7 @@ mod test_engine;
 pub mod witness;
 
 #[doc(inline)]
-pub use block_builder::{BlockBuilder, EthAttributesBuilder, LocalBlockBuilder};
+pub use block_builder::{BlockBuilder, EthAttributesBuilder, LocalBlockBuilder, MIN_TICKET_TIME};
 #[doc(inline)]
 pub use block_committer::{BlockCommitterHandle, BuiltBlock, DeriveOutcome, ForkchoiceOutcome};
 #[doc(inline)]

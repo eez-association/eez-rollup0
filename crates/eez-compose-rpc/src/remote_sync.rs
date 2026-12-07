@@ -19,9 +19,9 @@ use eez_composer::{
     SyncTicket,
 };
 use eez_control_rpc::compose::v1::frame;
-use eez_driver::check_next_header;
+use eez_driver::{MIN_TICKET_TIME, check_next_header};
 use eez_primitives::{EezTxEnvelope, SYSTEM_TX_TYPE, execution_group_end_positions};
-use eez_timing::{deadline::proof_start_cutoff_ms, millis};
+use eez_timing::{deadline::sync_compose_deadline_ms, millis};
 use reth_chainspec::ChainSpec;
 use tokio::time::Instant;
 use tracing::{Level, event};
@@ -31,11 +31,6 @@ use crate::selection::{Collected, Received, Verdict, describe, verdict_on};
 use crate::ticket::{Ticket, TicketKind};
 use crate::wire::{RichSyncTerms, TicketOutcome, Wire};
 
-/// The time kept between a rich Sync ticket's deadline and its slot's
-/// proof-start cutoff, to import the block and re-execute it before proving
-/// starts.
-pub(crate) const SYNC_PREPARE_MARGIN: Duration = Duration::from_millis(200);
-
 /// The rich Sync answers to one ticket while the batcher decides its slot:
 /// the composer of the block it holds, and the other answers, best first.
 pub(crate) struct SyncAnswers {
@@ -43,6 +38,8 @@ pub(crate) struct SyncAnswers {
     /// Another answer is taken only before it.
     deadline: Instant,
     asked: Instant,
+    /// The ticket closed at its deadline, not early on its answers.
+    ran_to_deadline: bool,
     /// The verdict on each block reth refused, by the block's hash, and on
     /// each answer the prover rejected, by the answer's digest; see
     /// [`verdict_on`].
@@ -59,12 +56,11 @@ pub(crate) struct SyncAnswers {
 
 impl RemoteComposers {
     /// The time left to answer the rich Sync ticket for the Sync block at
-    /// `timestamp`, if any.
-    fn sync_time_left(&self, timestamp: u64) -> Option<Duration> {
-        let deadline_ms = proof_start_cutoff_ms(self.inner.timing, timestamp)
-            .saturating_sub(millis(SYNC_PREPARE_MARGIN));
-        let left = deadline_ms.checked_sub(self.inner.clock.now_unix_ms())?;
-        (left > 0).then(|| Duration::from_millis(left))
+    /// `timestamp`: until the Sync block's compose deadline, zero once that
+    /// has passed.
+    fn sync_time_left(&self, timestamp: u64) -> Duration {
+        let deadline_ms = sync_compose_deadline_ms(self.inner.timing, timestamp);
+        Duration::from_millis(deadline_ms.saturating_sub(self.inner.clock.now_unix_ms()))
     }
 
     /// Sends `composer` in its session of `numbering` what became of `block`,
@@ -193,7 +189,7 @@ impl RemoteComposers {
     /// the slot is decided; returns its block.
     fn hold(
         &self,
-        (ticket, deadline, asked): (Ticket, Instant, Instant),
+        (ticket, deadline, asked, ran_to_deadline): (Ticket, Instant, Instant, bool),
         judged: HashMap<B256, Verdict>,
         taken: Received,
         rest: VecDeque<Received>,
@@ -206,6 +202,7 @@ impl RemoteComposers {
             ticket,
             deadline,
             asked,
+            ran_to_deadline,
             judged,
             builder: taken.composer,
             numbering: taken.numbering,
@@ -239,12 +236,14 @@ impl RemoteComposers {
                 &mut judged,
                 Some(deadline),
                 true,
+                sorted.ran_to_deadline,
                 asked,
             )
             .await;
         match taken {
             Ok(Ok((taken, rest))) => {
-                let rich = self.hold((ticket, deadline, asked), judged, taken, rest);
+                let held = (ticket, deadline, asked, sorted.ran_to_deadline);
+                let rich = self.hold(held, judged, taken, rest);
                 return Ok(SyncDrain {
                     drained: rich.txs.len(),
                     block: Some(rich),
@@ -258,7 +257,8 @@ impl RemoteComposers {
             }
         }
         if let Some(name) = sorted.nothing {
-            self.answered(&ticket, &name, "nothing", None, asked.elapsed(), 0);
+            let waited = (asked.elapsed(), sorted.ran_to_deadline);
+            self.answered(&ticket, &name, "nothing", None, waited, 0);
             return Ok(SyncDrain {
                 drained: 0,
                 block: None,
@@ -320,17 +320,19 @@ impl Composer for RemoteComposers {
         }));
         let asked = Instant::now();
         let parent = parent.num_hash();
-        let Some(left) = self.sync_time_left(timestamp) else {
-            unavailable(
-                parent,
-                timestamp,
-                "the slot's proof-start cutoff leaves no time to compose",
+        let left = self.sync_time_left(timestamp);
+        if left < MIN_TICKET_TIME {
+            let reason = format!(
+                "{} ms are left to the Sync block's compose deadline, under the {} ms a ticket gets at least",
+                millis(left),
+                millis(MIN_TICKET_TIME)
             );
+            unavailable(parent, timestamp, &reason);
             return Ok(SyncDrain {
                 drained: 0,
                 block: None,
             });
-        };
+        }
         let (ticket, collected) = self.collect(kind, parent, timestamp, asked, left).await;
         match collected {
             Ok(collected) => {
@@ -376,6 +378,7 @@ impl Composer for RemoteComposers {
             ticket,
             deadline,
             asked,
+            ran_to_deadline,
             mut judged,
             builder,
             numbering,
@@ -420,13 +423,21 @@ impl Composer for RemoteComposers {
         };
         judged.insert(judged_as, verdict);
         let taken = self
-            .take_best(&ticket, rest, &mut judged, Some(deadline), false, asked)
+            .take_best(
+                &ticket,
+                rest,
+                &mut judged,
+                Some(deadline),
+                false,
+                ran_to_deadline,
+                asked,
+            )
             .await;
         let Ok(Ok((taken, rest))) = taken else {
             return Ok(None);
         };
         Ok(Some(self.hold(
-            (ticket, deadline, asked),
+            (ticket, deadline, asked, ran_to_deadline),
             judged,
             taken,
             rest,

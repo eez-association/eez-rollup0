@@ -268,6 +268,8 @@ async fn launch_stack(builder: L2NodeBuilder, role: Role) -> eyre::Result<()> {
                     Arc::new(shared.provider.clone()),
                     shared.evm_config.clone(),
                     shared.rollup_config.fee_recipient,
+                    // ERROR once a whole L1 slot's blocks came from no composer.
+                    timing.k(),
                 )),
             };
             (Side::Remote((listener, remote)), handles)

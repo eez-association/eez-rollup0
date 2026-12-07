@@ -3,6 +3,8 @@
 //! the prover turns the held one down, and outcomes and dispositions that
 //! reach only the composer they are about.
 
+use std::time::Duration;
+
 use alloy_consensus::Header;
 use alloy_eips::{BlockNumHash, Encodable2718 as _};
 use alloy_primitives::{Address, B128, B256, Bytes, TxHash};
@@ -10,19 +12,20 @@ use eez_composer::{
     BatchDisposition, BatchTx, CandidateOutcome, Composer as _, Direction, RichSyncBlock,
     TxDisposition,
 };
-use eez_control_rpc::compose::v1::{Unit, answer, frame};
-use eez_driver::{Clock as _, SystemClock};
+use eez_control_rpc::compose::v1::{SubmitRefusal, Unit, answer, frame};
+use eez_driver::{Clock as _, SlotKind, SystemClock};
 use eez_engine::EezEngineTypes;
 use eez_l1::BundleTarget;
 use eez_primitives::EezTxEnvelope;
 use reth_payload_primitives::PayloadTypes as _;
 use reth_primitives_traits::{RecoveredBlock, SealedBlock};
+use tokio::task::JoinHandle;
 
 use crate::remote_sync::check_rich;
 use crate::support::{
     EngineCall, FEE_RECIPIENT, NewPayloadAnswer, Sequencer, Subscriber, WAIT, block_with, chain,
-    chain_spec, ended, eventually, fuller, is_accepted, key, l1_parent, next_ticket, rich_of,
-    secret, several, signed, sync_ticket, sync_ticket_due_soon,
+    chain_spec, ended, eventually, fuller, is_accepted, key, l1_parent, next_ticket, refusal,
+    rich_of, secret, several, signed, sync_ticket, sync_ticket_due_soon,
 };
 use crate::wire::{NO_BUDGET, RichSyncTerms, TicketOutcome, Wire};
 use crate::{Ticket, TicketKind};
@@ -83,9 +86,9 @@ fn disposition(byte: u8, keep_released: bool) -> BatchDisposition {
 /// its path: no block and a minimal batch, a failed composition, or the
 /// block held. Reth refusing the block charges its txs; this node failing to
 /// import it does not. A refused answer gets no outcome. The head stays on
-/// the parent throughout. No answer, nor silence past the deadline, puts the
-/// composer behind. A block still held at the next Sync ticket is released
-/// before it.
+/// the parent throughout. No answer to a Sync ticket, nor silence past its
+/// deadline, puts the composer behind on block tickets. A block still held at
+/// the next Sync ticket is released before it.
 #[tokio::test]
 async fn each_answer_to_a_sync_ticket_takes_the_batchers_path() {
     let (sequencer, mut subscribers, blocks) = several(WAIT, &[0x1c]).await;
@@ -188,6 +191,111 @@ async fn each_answer_to_a_sync_ticket_takes_the_batchers_path() {
             .any(|call| matches!(call, EngineCall::Forkchoice(_))),
         "a rich Sync block is imported without moving the head"
     );
+}
+
+/// With under 100 ms left to the Sync block's compose deadline, no rich Sync
+/// ticket is issued: the slot gets no block and the composer no ticket.
+#[tokio::test]
+async fn a_sync_ticket_is_not_issued_with_under_100_ms_to_compose() {
+    let (sequencer, mut subscribers, blocks) = several(WAIT, &[0x1c]).await;
+    let slot = sync_ticket_due_soon(&blocks[1], &SystemClock);
+    // The compose deadline is the Sync block's timestamp less 1.3 s; ask
+    // 70 ms before it.
+    let asked_ms = slot.timestamp * 1_000 - 1_300 - 70;
+    let wait_ms = asked_ms.saturating_sub(SystemClock.now_unix_ms());
+    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+    let drain = ended(sequencer.compose(slot)).await.unwrap();
+    assert!(drain.block.is_none());
+    subscribers[0].no_frame().await;
+}
+
+/// Whether `task` is still running a while later.
+async fn still_running<T>(task: &mut JoinHandle<T>) -> bool {
+    tokio::time::timeout(Duration::from_millis(300), task)
+        .await
+        .is_err()
+}
+
+/// A is silent on a Sync ticket, which waits for it to its deadline: A falls
+/// behind on Sync tickets alone. The next Sync ticket closes at once on B's
+/// block, while a Live ticket still waits for A. A's "nothing to compose" in
+/// time to that Sync ticket, closed early as it is, catches A up: the third
+/// waits for it again though B sent a block. A's "not ready" to it puts A
+/// behind again, and on the fourth B's "nothing to compose" closes nothing:
+/// the ticket waits and takes A's block.
+#[tokio::test]
+async fn a_composer_behind_on_sync_tickets_is_not_waited_for_on_them_alone() {
+    let (sequencer, mut composers, blocks) = several(WAIT, &[0xa, 0xb]).await;
+    let nothing = || answer::Kind::Nothing(Unit {});
+    let rich = |ticket: &Ticket, byte| rich_answer(rich_of(ticket, byte));
+    let held = |drain: eez_composer::SyncDrain| drain.block.map(|rich| rich.header.num_hash());
+    // A rich Sync ticket's deadline is its timestamp less 1.3 s.
+    let deadline_ms = |slot: &eez_composer::SyncTicket| slot.timestamp * 1_000 - 1_300;
+
+    let slot = sync_ticket_due_soon(&blocks[1], &SystemClock);
+    let first_deadline = deadline_ms(&slot);
+    let task = sequencer.compose(slot);
+    let first = next_ticket(&mut composers).await;
+    assert!(is_accepted(&composers[1].submit(first.id, nothing()).await));
+    ended(task).await.unwrap();
+    assert!(
+        SystemClock.now_unix_ms() >= first_deadline,
+        "it waited for A"
+    );
+
+    let slot = sync_ticket(&blocks[1]);
+    let second_deadline = deadline_ms(&slot);
+    let task = sequencer.compose(slot);
+    let second = next_ticket(&mut composers).await;
+    let b_block = rich_of(&second, 0xb).header.num_hash();
+    assert!(is_accepted(
+        &composers[1].submit(second.id, rich(&second, 0xb)).await
+    ));
+    assert_eq!(held(ended(task).await.unwrap()), Some(b_block));
+    assert!(
+        SystemClock.now_unix_ms() + 1_000 < second_deadline,
+        "it closed on B's block"
+    );
+
+    let mut build = sequencer.build(SlotKind::Live, &blocks[1]);
+    let live = next_ticket(&mut composers).await;
+    assert!(is_accepted(
+        &composers[1].submit_block(live.id, &blocks[2]).await
+    ));
+    assert!(still_running(&mut build).await, "a Live ticket waits for A");
+    assert!(is_accepted(
+        &composers[0].submit_block(live.id, &blocks[2]).await
+    ));
+    ended(build).await.unwrap();
+
+    let late = composers[0].submit(second.id, nothing()).await;
+    assert_eq!(refusal(&late), SubmitRefusal::Late, "{late:?}");
+    let mut task = sequencer.compose(sync_ticket(&blocks[1]));
+    outcome_frame(&mut composers[1]).await;
+    let third = next_ticket(&mut composers).await;
+    assert!(is_accepted(
+        &composers[1].submit(third.id, rich(&third, 0xb)).await
+    ));
+    assert!(still_running(&mut task).await, "it waits for A again");
+    let not_ready = answer::Kind::NotReady("its L1 node is behind".to_owned());
+    assert!(is_accepted(&composers[0].submit(third.id, not_ready).await));
+    ended(task).await.unwrap();
+
+    let mut task = sequencer.compose(sync_ticket(&blocks[1]));
+    outcome_frame(&mut composers[1]).await;
+    let fourth = next_ticket(&mut composers).await;
+    assert!(is_accepted(
+        &composers[1].submit(fourth.id, nothing()).await
+    ));
+    assert!(
+        still_running(&mut task).await,
+        "B's nothing to compose does not close it"
+    );
+    assert!(is_accepted(
+        &composers[0].submit(fourth.id, rich(&fourth, 0xa)).await
+    ));
+    let a_block = rich_of(&fourth, 0xa).header.num_hash();
+    assert_eq!(held(ended(task).await.unwrap()), Some(a_block));
 }
 
 fn terms() -> RichSyncTerms {

@@ -268,6 +268,7 @@ fn inbound_tx(signer: &PrivateKeySigner, to: Address, nonce: u64) -> HeldTx {
         hash: alloy_primitives::keccak256(&raw_tx),
         raw_tx,
         attempts: 0,
+        exclusions: 0,
         max_fee_per_gas: 1,
         priority_fee_per_gas: 1,
         sender: signer.address(),

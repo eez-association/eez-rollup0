@@ -56,7 +56,7 @@ mod compose;
 pub(crate) mod nonces;
 mod post_batch;
 mod recovery;
-pub use crate::in_flight::MAX_BUNDLE_ATTEMPTS;
+pub use crate::in_flight::{MAX_BUNDLE_ATTEMPTS, MAX_EXCLUSIONS};
 use batcher::{
     EmissionLimits, NoPostReason, SlotEmission, SlotInputs, bundle_targets_for_slot,
     ensure_submission_identity, slot_emission,
@@ -669,6 +669,7 @@ pub(crate) mod tests {
             raw_tx: Bytes::from(vec![hash_byte; 4]),
             hash: TxHash::repeat_byte(hash_byte),
             attempts: 0,
+            exclusions: 0,
             max_fee_per_gas: u128::from(hash_byte),
             priority_fee_per_gas: u128::from(hash_byte),
             sender,
