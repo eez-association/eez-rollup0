@@ -578,10 +578,12 @@ impl Sequencer {
             .has_strike(secret(byte).instance(), ticket.id + 1)
     }
 
-    /// Whether the composer process with `byte`'s secret is behind.
+    /// Whether the composer process with `byte`'s secret is behind on block
+    /// tickets.
     pub(crate) fn behind(&self, byte: u8) -> bool {
         let state = self.composer.lock();
-        state.sessions.get(secret(byte).instance()).unwrap().behind
+        let session = state.sessions.get(secret(byte).instance()).unwrap();
+        session.block_pace.behind
     }
 }
 

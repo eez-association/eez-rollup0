@@ -160,8 +160,9 @@ impl std::fmt::Debug for RemoteComposers {
 impl RemoteComposers {
     /// Asks for `rollup_id`'s blocks under the header rule of `chain_spec`:
     /// each Live, Future and plain Sync block within `timeout`, or less when
-    /// the Sync trigger says so, each rich Sync block by its proof-start
-    /// cutoff under `timing` and `clock`. Each block is imported through
+    /// the Sync trigger says so, each rich Sync block by the Sync block's
+    /// compose deadline, 200 ms before the slot's proof-start cutoff, under
+    /// `timing` and `clock`. Each block is imported through
     /// `committer` before it is taken; refused txs go to `refused`, this
     /// node's pool filter.
     pub fn new(

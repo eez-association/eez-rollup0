@@ -19,9 +19,9 @@ use eez_composer::{
     SyncTicket,
 };
 use eez_control_rpc::compose::v1::frame;
-use eez_driver::check_next_header;
+use eez_driver::{MIN_TICKET_TIME, check_next_header};
 use eez_primitives::{EezTxEnvelope, SYSTEM_TX_TYPE, execution_group_end_positions};
-use eez_timing::{deadline::proof_start_cutoff_ms, millis};
+use eez_timing::{deadline::sync_compose_deadline_ms, millis};
 use reth_chainspec::ChainSpec;
 use tokio::time::Instant;
 use tracing::{Level, event};
@@ -30,11 +30,6 @@ use crate::remote_composers::{RemoteComposers, unavailable};
 use crate::selection::{Collected, Received, Verdict, describe, verdict_on};
 use crate::ticket::{Ticket, TicketKind};
 use crate::wire::{RichSyncTerms, TicketOutcome, Wire};
-
-/// The time kept between a rich Sync ticket's deadline and its slot's
-/// proof-start cutoff, to import the block and re-execute it before proving
-/// starts.
-pub(crate) const SYNC_PREPARE_MARGIN: Duration = Duration::from_millis(200);
 
 /// The rich Sync answers to one ticket while the batcher decides its slot:
 /// the composer of the block it holds, and the other answers, best first.
@@ -61,12 +56,11 @@ pub(crate) struct SyncAnswers {
 
 impl RemoteComposers {
     /// The time left to answer the rich Sync ticket for the Sync block at
-    /// `timestamp`, if any.
-    fn sync_time_left(&self, timestamp: u64) -> Option<Duration> {
-        let deadline_ms = proof_start_cutoff_ms(self.inner.timing, timestamp)
-            .saturating_sub(millis(SYNC_PREPARE_MARGIN));
-        let left = deadline_ms.checked_sub(self.inner.clock.now_unix_ms())?;
-        (left > 0).then(|| Duration::from_millis(left))
+    /// `timestamp`: until the Sync block's compose deadline, zero once that
+    /// has passed.
+    fn sync_time_left(&self, timestamp: u64) -> Duration {
+        let deadline_ms = sync_compose_deadline_ms(self.inner.timing, timestamp);
+        Duration::from_millis(deadline_ms.saturating_sub(self.inner.clock.now_unix_ms()))
     }
 
     /// Sends `composer` in its session of `numbering` what became of `block`,
@@ -326,17 +320,19 @@ impl Composer for RemoteComposers {
         }));
         let asked = Instant::now();
         let parent = parent.num_hash();
-        let Some(left) = self.sync_time_left(timestamp) else {
-            unavailable(
-                parent,
-                timestamp,
-                "the slot's proof-start cutoff leaves no time to compose",
+        let left = self.sync_time_left(timestamp);
+        if left < MIN_TICKET_TIME {
+            let reason = format!(
+                "{} ms are left to the Sync block's compose deadline, under the {} ms a ticket gets at least",
+                millis(left),
+                millis(MIN_TICKET_TIME)
             );
+            unavailable(parent, timestamp, &reason);
             return Ok(SyncDrain {
                 drained: 0,
                 block: None,
             });
-        };
+        }
         let (ticket, collected) = self.collect(kind, parent, timestamp, asked, left).await;
         match collected {
             Ok(collected) => {

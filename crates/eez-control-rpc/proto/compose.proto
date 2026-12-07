@@ -357,7 +357,7 @@ enum SubmitRefusal {
   // No such ticket was issued to this composer.
   SUBMIT_REFUSAL_UNKNOWN_TICKET = 1;
   // The ticket closed before the answer was taken: at its deadline, or
-  // early, on the other composers' answers.
+  // early, once another composer's block arrived.
   SUBMIT_REFUSAL_LATE = 2;
   // This composer already answered the ticket.
   SUBMIT_REFUSAL_DUPLICATE = 3;

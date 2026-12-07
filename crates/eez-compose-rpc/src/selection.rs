@@ -84,7 +84,8 @@ pub(crate) struct Open {
 impl Open {
     /// Whether the ticket stays open: an answer is being checked, or a
     /// composer it reached may still answer and either it waits for that one
-    /// or no usable answer has come yet.
+    /// or no block has arrived. "Nothing to compose" is its composer's answer
+    /// but closes no ticket early.
     fn awaits(&self) -> bool {
         let may_answer =
             |target: &Target| target.answering == Answering::Awaited && target.unqueued.is_none();
@@ -96,11 +97,11 @@ impl Open {
             .targets
             .iter()
             .any(|target| target.waited && may_answer(target));
-        let usable = self
+        let block = self
             .answers
             .iter()
-            .any(|received| received.answer.is_usable());
-        checking || (self.targets.iter().any(may_answer) && (waited || !usable))
+            .any(|received| received.answer.block().is_some());
+        checking || (self.targets.iter().any(may_answer) && (waited || !block))
     }
 
     /// The ticket, closed with `deadline`.
@@ -133,7 +134,8 @@ pub(crate) struct Closed {
 struct Target {
     composer: B128,
     name: String,
-    /// It was not behind at the issue: the ticket waits for its answer.
+    /// It was not behind on tickets of this kind at the issue: the ticket
+    /// waits for its answer.
     waited: bool,
     /// Why the ticket was not queued for its writer.
     unqueued: Option<String>,
@@ -285,7 +287,7 @@ impl RemoteComposers {
                 Target {
                     composer: session.instance,
                     name: session.name.clone(),
-                    waited: !session.behind,
+                    waited: !session.pace(&issued.kind).behind,
                     unqueued: session.queue(out).err(),
                     answering: Answering::Awaited,
                 }
@@ -361,9 +363,9 @@ impl RemoteComposers {
     }
 
     /// Closes ticket `id`; returns the answers recorded and why each other
-    /// composer gave none. Unless the ticket is a rich Sync one, a composer it
-    /// was not queued for, or that gave no answer by the deadline, falls
-    /// behind; one whose answer is still being checked is judged by its check.
+    /// composer gave none. A composer it was not queued for, or that gave no
+    /// answer by the deadline, falls behind on tickets of its kind; one whose
+    /// answer is still being checked is judged by its check.
     fn close_ticket(&self, id: u64) -> Collected {
         let mut state = self.lock();
         let Some(open) = state.open.take_if(|open| open.ticket.id == id) else {
@@ -371,7 +373,6 @@ impl RemoteComposers {
         };
         let expired = Instant::now() >= open.deadline;
         let allowed_ms = millis(open.allowed);
-        let rich = open.ticket.kind.is_rich();
         state.close(open.closed(open.deadline));
         let mut collected = Collected {
             answers: open.answers,
@@ -393,7 +394,7 @@ impl RemoteComposers {
                     let reason = match target.unqueued {
                         Some(reason) => reason,
                         None if !expired => {
-                            "the ticket closed on the other composers' answers".to_owned()
+                            "the ticket closed early, on another composer's block".to_owned()
                         }
                         None => format!("no answer within {allowed_ms} ms"),
                     };
@@ -407,15 +408,14 @@ impl RemoteComposers {
         }
         let fell: Vec<_> = behind
             .into_iter()
-            .filter(|_| !rich)
             .filter_map(|(composer, reason)| {
-                let name = state.sessions.fell_behind(composer, id)?;
+                let name = state.sessions.fell_behind(composer, &open.ticket)?;
                 Some((composer, name, reason))
             })
             .collect();
         drop(state);
         for (composer, name, reason) in fell {
-            fell_behind(id, composer, &name, &reason);
+            fell_behind(&open.ticket, composer, &name, &reason);
         }
         collected
     }
@@ -534,7 +534,7 @@ impl RemoteComposers {
                 numbering,
                 name,
                 arrival: 0,
-                closed: Some("the ticket closed early, on the other composers' answers"),
+                closed: Some("the ticket closed early, on another composer's block"),
             };
             return Ok((arrived, kind));
         };
@@ -583,7 +583,6 @@ impl RemoteComposers {
             closed,
         } = arrived;
         let id = ticket.id;
-        let rich = ticket.kind.is_rich();
         let gas_used = checked.block().map_or(0, |(header, ..)| header.gas_used);
         let mut guard = self.lock();
         let state = &mut *guard;
@@ -608,16 +607,14 @@ impl RemoteComposers {
             let detail = "the composer's session ended while its answer was checked";
             return (refused(SubmitRefusal::UnknownSession, detail), Some(id));
         }
-        // A usable answer in time catches its composer up; any other puts it
-        // behind, except on a rich Sync ticket, whose deadline is the proof
-        // cutoff's. Neither counts once a newer ticket set its pace.
+        // A usable answer in time catches its composer up on tickets of its
+        // kind; any other puts it behind on them. Neither counts once a newer
+        // ticket of that kind set its pace.
         let fell = if checked.is_usable() {
-            state.sessions.kept_up(composer, id);
-            None
-        } else if rich {
+            state.sessions.kept_up(composer, &ticket);
             None
         } else {
-            state.sessions.fell_behind(composer, id)
+            state.sessions.fell_behind(composer, &ticket)
         };
         let reply = match open {
             Some(open) => {
@@ -643,7 +640,7 @@ impl RemoteComposers {
         };
         drop(guard);
         if let Some(name) = fell {
-            fell_behind(id, composer, &name, "it gave no usable answer");
+            fell_behind(&ticket, composer, &name, "it gave no usable answer");
         }
         (reply, Some(id))
     }
@@ -881,16 +878,25 @@ impl RemoteComposers {
     }
 }
 
-fn fell_behind(ticket: u64, composer: B128, name: &str, reason: &str) {
+/// Logs that `composer`, named `name`, fell behind on tickets of `ticket`'s
+/// kind for `reason`.
+fn fell_behind(ticket: &Ticket, composer: B128, name: &str, reason: &str) {
+    let (tickets, usable) = if ticket.kind.is_rich() {
+        ("rich Sync", "a block or nothing to compose")
+    } else {
+        ("block", "a block")
+    };
     event!(
         name: "eez.sequencer.composer.slow",
         Level::WARN,
         event_name = "eez.sequencer.composer.slow",
         %composer,
         name,
-        ticket,
+        ticket = ticket.id,
+        tickets,
+        usable,
         %reason,
-        "composer {{name}} fell behind on ticket {{ticket}}: {{reason}}; until it answers one in time with a block or nothing to compose, a ticket waits for it only while no usable answer has arrived",
+        "composer {{name}} fell behind on {{tickets}} tickets at ticket {{ticket}}: {{reason}}; until it answers one of them in time with {{usable}}, a {{tickets}} ticket waits for it only while no block has arrived",
     );
 }
 
