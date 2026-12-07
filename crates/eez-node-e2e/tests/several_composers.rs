@@ -639,6 +639,109 @@ async fn pair_a_late_composer_is_waited_for_once_and_served_again() {
     node.assert_no_process_death();
 }
 
+/// How long the slowed composer's link holds back what it sends, in ms. The
+/// cross-chain fixture's Sync trigger fires 900 ms before the proof-start
+/// cutoff (two 1 s L2 blocks less 1000 ms of proof time and 100 ms of slack),
+/// 700 ms before the Sync block's compose deadline, by which its rich Sync
+/// answers are due. So the composer answers a block ticket that gets the whole
+/// 500 ms timeout in time, but no block ticket of a trigger, whose share of
+/// those 700 ms is at most a third; two such tickets that waited for it would
+/// take more than the 700 ms.
+const SLOW_LINK_MS: u64 = 400;
+
+/// L1 blocks after the one it is sent at within which a deposit runs on L1.
+const SETTLED_WITHIN: u64 = 3;
+
+/// A composer whose answers come back within the ticket timeout, but too late
+/// for every block a Sync trigger makes to wait for them, does not take the
+/// time of the Sync block: a deposit the other composer holds settles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pair_a_composer_on_a_slow_link_does_not_take_the_time_of_the_sync_block() {
+    require_topology(Topology::Pair);
+    let mut w = setup_cross_chain_with_builder_stub().await.unwrap();
+    let start = w.node.signal_cursor().unwrap();
+    let slow = w.node.start_another_composer().await.unwrap();
+    let w = w;
+    let node = &w.node;
+    node.wait_for_composer_served(slow, start, TIMEOUT)
+        .await
+        .unwrap();
+    let l1_rpc = w.l1_rpc();
+    let l1 = ProviderBuilder::new().connect_http(l1_rpc.parse().unwrap());
+    let sequencer = ProviderBuilder::new().connect_http(w.sequencer_rpc().parse().unwrap());
+
+    let slowed = node.signal_cursor().unwrap();
+    node.composer(slow)
+        .unwrap()
+        .set_link_delay(Duration::from_millis(SLOW_LINK_MS))
+        .unwrap();
+    // Block tickets wait for the slowed composer: it answers those with the
+    // whole timeout, a live tick's among them, in time.
+    wait_for(TIMEOUT, || async {
+        let waited = block_answers(node, slowed, 0).iter().any(|answer| {
+            let elapsed = answer.u64("elapsed_ms").unwrap();
+            (SLOW_LINK_MS..TICKET_TIMEOUT_MS).contains(&elapsed)
+        });
+        Ok(waited.then_some(()))
+    })
+    .await
+    .expect("no block ticket waited for the slowed composer's answer within the timeout");
+    let credited_before = sequencer.get_balance(w.recipient).await.unwrap();
+    let nonce = onchain_nonce(&l1_rpc, INBOUND_USER).await.unwrap();
+    let sent_at = l1.get_block_number().await.unwrap();
+    let front = node.composer(0).unwrap().l1_xchain_url();
+    let hash = deposit(&w, &front, INBOUND_USER, nonce, 0).await;
+    let receipt = wait_for(TIMEOUT, || async {
+        let head = l1.get_block_number().await?;
+        let receipt = l1.get_transaction_receipt(hash).await?;
+        Ok((receipt.is_some() || head > sent_at + SETTLED_WITHIN).then_some(receipt))
+    })
+    .await
+    .unwrap()
+    .filter(|receipt| receipt.block_number.unwrap() <= sent_at + SETTLED_WITHIN)
+    .unwrap_or_else(|| {
+        panic!(
+            "the deposit sent at L1 block {sent_at} did not run on L1 within {SETTLED_WITHIN} blocks{}",
+            w.settlement_diagnostics()
+        )
+    });
+    assert!(receipt.status(), "the deposit reverted on L1");
+    let unit = U256::from(1_000_000_000_000_000u64);
+    wait_for(TIMEOUT, || async {
+        let credited = sequencer.get_balance(w.recipient).await?;
+        Ok((credited == credited_before + unit).then_some(()))
+    })
+    .await
+    .expect("L2 never credited the deposit");
+    // A Sync trigger's share cut a block's time. Neither sign of it below can
+    // appear without the shares: every block ticket would have the 500 ms
+    // timeout and close on the slowed composer's answer, some 410 ms after it
+    // was asked, and no block would be built without a ticket. Which sign
+    // appears depends on the phase of the live ticks against the trigger.
+    // While the trigger leaves its blocks 100 ms or more, each gets a ticket
+    // of at most a third of its 700 ms, which runs to its deadline before the
+    // slowed composer answers. When a live tick due just before the trigger
+    // waits for that answer, the trigger starts some 400 ms late, its Future
+    // block's share falls under 100 ms, and the sequencer builds that block
+    // without a ticket, at every slot while the phase holds.
+    wait_for(TIMEOUT, || async {
+        let cut_short = block_answers(node, slowed, 0).iter().any(|answer| {
+            answer.bool("ran_to_deadline").unwrap()
+                && answer.u64("elapsed_ms").unwrap() < SLOW_LINK_MS
+        });
+        let built_without_ticket = node
+            .signals_since(slowed)?
+            .iter()
+            .any(|signal| signal.name == signals::SEQUENCER_BLOCK_BUILT_WITHOUT_TICKET);
+        Ok((cut_short || built_without_ticket).then_some(()))
+    })
+    .await
+    .expect(
+        "no block ticket ran to a deadline shorter than the slowed composer's answer, and no block was built without a ticket",
+    );
+    node.assert_no_process_death();
+}
+
 /// The nodes among `nodes` whose pool holds `hash`: they know the tx, and no
 /// block of their chain has it. Panics when a node's RPC fails.
 async fn pools_holding(nodes: &[(String, String)], hash: TxHash) -> Vec<String> {
