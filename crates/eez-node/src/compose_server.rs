@@ -6,7 +6,7 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use alloy_primitives::Address;
 use alloy_signer_local::PrivateKeySigner;
 use eez_compose_rpc::{ComposeConfig, ComposeServer, RemoteComposers};
-use eez_driver::{BlockCommitterHandle, RefusedTxs, RollupTiming, SystemClock};
+use eez_driver::{BlockCommitterHandle, MIN_TICKET_TIME, RefusedTxs, RollupTiming, SystemClock};
 use eez_engine::EezEngineTypes;
 use eez_seq_sig::Envelope;
 use reth_storage_api::BlockReader;
@@ -30,14 +30,16 @@ pub(crate) struct ComposeListener {
 }
 
 /// Binds `EEZ_COMPOSE_LISTEN` and reads `EEZ_TICKET_TIMEOUT_MS`, which must
-/// be below `l2_block_time`: a stuck composer costs every block that timeout.
-/// Composers follow only signed heads, so `key` (`EEZ_SEQUENCER_KEY`) is
-/// required.
+/// be below `l2_block_time`, as a stuck composer costs every block that
+/// timeout, and at least [`MIN_TICKET_TIME`], the least time a ticket is
+/// given. Composers follow only signed heads, so `key`
+/// (`EEZ_SEQUENCER_KEY`) is required.
 ///
 /// # Errors
 ///
-/// A variable is unset or malformed, the ticket timeout is not below the L2
-/// block time, the key is missing, or the address cannot be bound.
+/// A variable is unset or malformed, the ticket timeout is under
+/// [`MIN_TICKET_TIME`] or not below the L2 block time, the key is missing,
+/// or the address cannot be bound.
 pub(crate) async fn bind_from_env(
     key: Option<&PrivateKeySigner>,
     l2_block_time: Duration,
@@ -63,6 +65,13 @@ pub(crate) async fn bind_from_env(
             ),
         },
     };
+    if ticket_timeout < MIN_TICKET_TIME {
+        eyre::bail!(
+            "EEZ_TICKET_TIMEOUT_MS={} is under {} ms, the least time a ticket is given",
+            ticket_timeout.as_millis(),
+            MIN_TICKET_TIME.as_millis()
+        );
+    }
     if ticket_timeout >= l2_block_time {
         eyre::bail!(
             "EEZ_TICKET_TIMEOUT_MS={} must be below the L2 block time, EEZ_L2_BLOCK_TIME_MS={}",
