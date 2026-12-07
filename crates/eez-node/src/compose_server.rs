@@ -119,6 +119,11 @@ pub(crate) async fn bind_from_env(
 }
 
 impl ComposeListener {
+    /// How long a Live, Future or plain Sync ticket waits for its answers.
+    pub(crate) const fn ticket_timeout(&self) -> Duration {
+        self.ticket_timeout
+    }
+
     /// The composers this sequencer asks for its blocks, whose answers it
     /// imports through `block_committer`. Their inbound L1 txs must name no
     /// chain or the one the readiness gate holds `EEZ_L1_RPC_URL` to.
