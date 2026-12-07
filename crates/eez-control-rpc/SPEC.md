@@ -407,7 +407,10 @@ Rejected.code is the standard numeric gRPC status code; message is diagnostic,
 not machine-readable control flow. details may contain the existing ProveFailure
 encoding when an actionable settlement candidate is known. Clients must bind
 such details to the exact request's index/hash before changing candidates.
-RPC transport errors and operation rejections never constitute proofs.
+RPC transport errors and operation rejections never constitute proofs. A client
+treats a status that its own transport made up, which the prover did not send (a
+lost connection, an HTTP/2 reset or GOAWAY with an error code, a cancelled
+request), as UNAVAILABLE, whatever its code.
 
 UNAVAILABLE, DEADLINE_EXCEEDED and ABORTED may permit bounded retries after
 reconciliation. NOT_FOUND permits session-loss recovery. UNIMPLEMENTED means
