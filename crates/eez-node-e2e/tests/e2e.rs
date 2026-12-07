@@ -1248,7 +1248,8 @@ async fn based_mode_logs_peer_batch_as_expected_external() {
     peer.assert_no_process_death();
 }
 
-/// An L1-derived follower; with `seed`, it also follows the seed's signed heads.
+/// An L1-derived follower; with `seed`, it also follows the seed's signed heads
+/// and is a devp2p peer of each of its processes.
 async fn spawn_follower(
     name: &str,
     harness: &Harness,
@@ -1261,6 +1262,7 @@ async fn spawn_follower(
     };
     if let Some(seed) = seed {
         overlay_follower(seed, &mut cfg, &mut env);
+        cfg.extra_args.extend(seed.peer_args());
         env = override_env(env, "RUST_LOG", "warn,eez_follower::unsafe_head=info");
     }
     NodeHandle::start(name, &cfg, &env).await
@@ -1917,9 +1919,10 @@ async fn follower_restart_below_finalized_resyncs_from_peers() {
 }
 
 /// While its composer process is paused, the sequencer builds the blocks
-/// itself: L2 keeps its cadence, a minimal batch settles the blocks on L1 and
-/// the L1-derived follower derives them. Its L1 is Anvil, so the sequencer
-/// keeps its slots while the composer is gone.
+/// itself: a tx sent to a follower meanwhile, which gossip carries to the
+/// sequencer, lands in one of them, L2 keeps its cadence, a minimal batch
+/// settles the blocks on L1 and the L1-derived follower derives them. Its L1
+/// is Anvil, so the sequencer keeps its slots while the composer is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pair_the_sequencer_builds_the_blocks_while_its_composer_is_down() {
     eez_testkit::require_topology(Topology::Pair);
@@ -1935,6 +1938,13 @@ async fn pair_the_sequencer_builds_the_blocks_while_its_composer_is_down() {
     node.run_tx_spammer(ANVIL_KEY_1);
     let sequencer_rpc = node.sequencer_rpc_url();
     let l2 = ProviderBuilder::new().connect_http(sequencer_rpc.parse().unwrap());
+    // Peered both ways, the two connect as soon as the second is up.
+    wait_for(Duration::from_secs(10), || async {
+        let peers: alloy_primitives::U64 = l2.raw_request("net_peerCount".into(), ()).await?;
+        Ok((peers.to::<u64>() >= 1).then_some(()))
+    })
+    .await
+    .expect("the sequencer and its composer are not devp2p peers");
     wait_for(DEFAULT_TIMEOUT, || async {
         Ok((node.count_signal(signals::SEQUENCER_TICKET_ANSWERED)? >= 3).then_some(()))
     })
@@ -1942,6 +1952,7 @@ async fn pair_the_sequencer_builds_the_blocks_while_its_composer_is_down() {
     .expect("the composer never built the sequencer's blocks");
     let follower_cfg = NodeConfig {
         binary: NodeBinary::Follower,
+        extra_args: node.peer_args(),
         ..Default::default()
     };
     let follower = NodeHandle::start(
@@ -1967,6 +1978,15 @@ async fn pair_the_sequencer_builds_the_blocks_while_its_composer_is_down() {
         .await
         .expect("the sequencer never built a block itself");
     let from = first.u64("block.number").unwrap();
+    // The composer is paused, so only the sequencer can mine this tx.
+    let sent = send_l2_value_transfer(
+        &follower.l2_rpc_url(),
+        ANVIL_KEY_2,
+        ANVIL_ADDR_3,
+        U256::from(1u64),
+    )
+    .await
+    .unwrap();
     // Each L1 block is a Sync slot: the chain keeps its cadence through them.
     chain.wait_for_l1_blocks(3, DEFAULT_TIMEOUT).await.unwrap();
     let to = l2.get_block_number().await.unwrap();
@@ -1994,11 +2014,23 @@ async fn pair_the_sequencer_builds_the_blocks_while_its_composer_is_down() {
         );
         previous = block;
     }
+    let landed = l2
+        .get_transaction_receipt(sent)
+        .await
+        .unwrap()
+        .filter(alloy_rpc_types_eth::TransactionReceipt::status)
+        .and_then(|receipt| receipt.block_number)
+        .expect("the tx sent to the follower did not land while the composer was paused");
+    assert_eq!(
+        node.composer_that_built(landed).await.unwrap(),
+        None,
+        "block {landed}, built during the pause, pays a composer"
+    );
     let (settled, root) = wait_for(DEFAULT_TIMEOUT, || async {
         let root = chain.commitment().await?;
         let block = l2.get_block_by_hash(root).await?;
         Ok(block
-            .filter(|block| block.header.number >= from)
+            .filter(|block| block.header.number >= landed)
             .map(|block| (block.header.number, root)))
     })
     .await
