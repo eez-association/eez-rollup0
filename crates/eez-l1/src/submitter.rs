@@ -387,25 +387,7 @@ impl Inner {
         )
         .await
         {
-            PostReply::Relay(reply) => {
-                if reply != RelayReply::Accepted {
-                    event!(
-                        name: "eez.submitter.bundle.not_accepted",
-                        Level::WARN,
-                        tx_hash = %post_batch_hash,
-                        target_block,
-                        relay_reply = ?reply,
-                        "relay did not accept the bundle; L1 decides its outcome",
-                    );
-                }
-                // Relay path: the builder honors the min/max timestamp pin, so
-                // an Exact target's `pin_timestamp` unlocks the early verdict.
-                let outcome = self
-                    .observe(post_batch_hash, target_block, pin_timestamp)
-                    .await;
-                Ok(SentBundle { reply, outcome })
-            }
-            PostReply::Unsupported => {
+            RelayReply::Unsupported => {
                 let unsent = raw_txs.len() - 1;
                 if unsent > 0 {
                     event!(
@@ -451,6 +433,24 @@ impl Inner {
                     reply: RelayReply::Unsupported,
                     outcome,
                 })
+            }
+            reply => {
+                if reply != RelayReply::Accepted {
+                    event!(
+                        name: "eez.submitter.bundle.not_accepted",
+                        Level::WARN,
+                        tx_hash = %post_batch_hash,
+                        target_block,
+                        relay_reply = ?reply,
+                        "relay did not accept the bundle; L1 decides its outcome",
+                    );
+                }
+                // Relay path: the builder honors the min/max timestamp pin, so
+                // an Exact target's `pin_timestamp` unlocks the early verdict.
+                let outcome = self
+                    .observe(post_batch_hash, target_block, pin_timestamp)
+                    .await;
+                Ok(SentBundle { reply, outcome })
             }
         }
     }
@@ -628,19 +628,13 @@ impl Inner {
     }
 }
 
-/// The relay's answer to one `eth_sendBundle` POST.
-#[derive(Debug, PartialEq, Eq)]
-enum PostReply {
-    Relay(RelayReply),
-    /// JSON-RPC `-32601`: a plain execution RPC with no bundle API.
-    Unsupported,
-}
-
 /// POST a multi-tx bundle to a Flashbots-style `eth_sendBundle` relay.
 /// Any non-error `result` is `Accepted` (most relays use `{"result":
 /// {"bundleHash": "0x..."}}`, the chiado builder returns `{"result":
-/// null}`). A non-2xx status or a JSON-RPC error is `Rejected`. A failed
-/// send or an undecodable reply is `Unanswered`.
+/// null}`). JSON-RPC `-32601` is `Unsupported`: a plain execution RPC with
+/// no bundle API. Any other JSON-RPC error, or a non-2xx status other than
+/// 408, 429 or 5xx, is `Rejected`. A 408, 429 or 5xx, a failed send or an
+/// undecodable reply is `Unanswered`.
 ///
 /// `target_block` is encoded as `0x{hex}` in the bundle params. Caller
 /// is responsible for picking a not-yet-proposed block — the relay
@@ -651,7 +645,7 @@ async fn post_bundle(
     raw_tx_hexes: &[&str],
     target_block: u64,
     pin_timestamp: Option<u64>,
-) -> PostReply {
+) -> RelayReply {
     // Any revert OUTSIDE `revertingTxHashes` fails the bundle; whitelisting the
     // user_txs lets one revert while the postBatch lands, so L1 settles partially.
     let reverting = reverting_whitelist(raw_tx_hexes, partial_consumption_enabled());
@@ -677,7 +671,7 @@ async fn post_bundle(
     let reply = match http.post(builder_rpc_url).json(&body).send().await {
         Ok(reply) => reply,
         Err(e) => {
-            return PostReply::Relay(RelayReply::Unanswered(format!("eth_sendBundle POST: {e}")));
+            return RelayReply::Unanswered(format!("eth_sendBundle POST: {e}"));
         }
     };
     let reply = match reply.error_for_status() {
@@ -691,19 +685,17 @@ async fn post_bundle(
                     || s == reqwest::StatusCode::TOO_MANY_REQUESTS
                     || s == reqwest::StatusCode::REQUEST_TIMEOUT
             });
-            return PostReply::Relay(if unanswered {
+            return if unanswered {
                 RelayReply::Unanswered(detail)
             } else {
                 RelayReply::Rejected(detail)
-            });
+            };
         }
     };
     let resp: serde_json::Value = match reply.json().await {
         Ok(resp) => resp,
         Err(e) => {
-            return PostReply::Relay(RelayReply::Unanswered(format!(
-                "eth_sendBundle decode: {e}"
-            )));
+            return RelayReply::Unanswered(format!("eth_sendBundle decode: {e}"));
         }
     };
     event!(
@@ -719,11 +711,11 @@ async fn post_bundle(
         // plain execution RPC (dev reth, anvil) with no bundle API.
         // Typed so `send_bundle` can degrade to mempool submission.
         if err.get("code").and_then(serde_json::Value::as_i64) == Some(-32601) {
-            return PostReply::Unsupported;
+            return RelayReply::Unsupported;
         }
-        return PostReply::Relay(RelayReply::Rejected(format!("eth_sendBundle: {err}")));
+        return RelayReply::Rejected(format!("eth_sendBundle: {err}"));
     }
-    PostReply::Relay(RelayReply::Accepted)
+    RelayReply::Accepted
 }
 
 /// Verdict for a relay-submitted, timestamp-pinned bundle, read off the
@@ -851,8 +843,8 @@ fn settlement_of_our_post(
 #[cfg(test)]
 mod tests {
     use super::{
-        PinnedVerdict, PostReply, RelayReply, SendOutcome, included_outcome, pinned_verdict,
-        post_bundle, reverting_whitelist, settlement_of_our_post,
+        PinnedVerdict, RelayReply, SendOutcome, included_outcome, pinned_verdict, post_bundle,
+        reverting_whitelist, settlement_of_our_post,
     };
     use crate::error::L1Error;
     use crate::scan::{Post, PostId, Settlement};
@@ -1048,10 +1040,10 @@ mod tests {
             ("refused", refused, "Unanswered"),
         ] {
             let got = match post_bundle(&http, &url, &["0xaa"], 7, None).await {
-                PostReply::Relay(RelayReply::Accepted) => "Accepted",
-                PostReply::Relay(RelayReply::Rejected(_)) => "Rejected",
-                PostReply::Relay(RelayReply::Unanswered(_)) => "Unanswered",
-                PostReply::Relay(RelayReply::Unsupported) | PostReply::Unsupported => "Unsupported",
+                RelayReply::Accepted => "Accepted",
+                RelayReply::Rejected(_) => "Rejected",
+                RelayReply::Unanswered(_) => "Unanswered",
+                RelayReply::Unsupported => "Unsupported",
             };
             assert_eq!(got, want, "{case}");
         }
