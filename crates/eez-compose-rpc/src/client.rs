@@ -29,8 +29,8 @@ use crate::config::describe;
 use crate::secret::Secret;
 use crate::wire::{TicketOutcome, Wire};
 use crate::{
-    COMPOSE_VERSION, ComposeConfig, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, MAX_MESSAGE_BYTES,
-    Mismatch, Ticket,
+    COMPOSE_VERSION, ClientTls, ComposeConfig, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, LinkSecurity,
+    MAX_MESSAGE_BYTES, Mismatch, Ticket,
 };
 
 /// Wait before the first resubscription; it doubles up to [`RECONNECT_MAX`]
@@ -38,8 +38,9 @@ use crate::{
 const RECONNECT_MIN: Duration = Duration::from_millis(250);
 const RECONNECT_MAX: Duration = Duration::from_secs(5);
 
-/// Time-box for one connect.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Time-box for each step of one connect: the TCP connect and, with mutual
+/// TLS, the handshake.
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Time-box for one `Blocks` call.
 const BLOCKS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -57,43 +58,66 @@ pub struct Refused {
     pub reason: String,
 }
 
-/// The sequencer a composer dials: an `http` URL, in plaintext.
+/// The sequencer a composer dials: an `http` URL in plaintext, an `https`
+/// URL with mutual TLS.
 #[derive(Clone, Debug)]
 pub struct SequencerEndpoint {
     url: String,
     endpoint: Endpoint,
+    security: LinkSecurity,
 }
 
-/// A sequencer URL that cannot be dialled.
+/// A sequencer URL and TLS settings that do not go together.
 #[derive(Debug, thiserror::Error)]
 pub enum EndpointError {
     #[error("not a URI: {0}")]
     Uri(tonic::transport::Error),
-    #[error("the scheme is {0:?}; it must be http")]
+    #[error("the scheme is {0:?}; it must be http or https")]
     Scheme(Option<String>),
+    #[error("the URL is https, but no TLS files are set")]
+    HttpsWithoutTls,
+    #[error("TLS files are set, but the URL is http; mutual TLS needs https")]
+    TlsWithoutHttps,
+    #[error("TLS: {0}")]
+    Tls(tonic::transport::Error),
 }
 
 impl SequencerEndpoint {
-    /// The sequencer at `url`. Nothing is connected yet.
+    /// The sequencer at `url`, dialled with `tls` when it is set. Nothing is
+    /// connected yet.
     ///
     /// # Errors
     ///
-    /// `url` is not a URI, or its scheme is not `http`.
-    pub fn new(url: &str) -> Result<Self, EndpointError> {
+    /// `url` is not a URI, its scheme is neither `http` nor `https`, `https`
+    /// comes without `tls` or `tls` without `https`, or tonic refuses `tls`.
+    pub fn new(url: &str, tls: Option<&ClientTls>) -> Result<Self, EndpointError> {
         let endpoint = Endpoint::from_shared(url.to_owned())
             .map_err(EndpointError::Uri)?
             .connect_timeout(CONNECT_TIMEOUT)
             .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
             .keep_alive_timeout(KEEPALIVE_TIMEOUT)
             .keep_alive_while_idle(true);
-        match endpoint.uri().scheme_str() {
-            Some("http") => {}
-            scheme => return Err(EndpointError::Scheme(scheme.map(str::to_owned))),
-        }
+        let (endpoint, security) = match (endpoint.uri().scheme_str(), tls) {
+            (Some("http"), None) => (endpoint, LinkSecurity::Plaintext),
+            (Some("https"), Some(tls)) => (
+                endpoint
+                    .tls_config(tls.config().timeout(CONNECT_TIMEOUT))
+                    .map_err(EndpointError::Tls)?,
+                LinkSecurity::MutualTls,
+            ),
+            (Some("https"), None) => return Err(EndpointError::HttpsWithoutTls),
+            (Some("http"), Some(_)) => return Err(EndpointError::TlsWithoutHttps),
+            (scheme, _) => return Err(EndpointError::Scheme(scheme.map(str::to_owned))),
+        };
         Ok(Self {
             url: url.to_owned(),
             endpoint,
+            security,
         })
+    }
+
+    pub fn security(&self) -> LinkSecurity {
+        self.security
     }
 }
 
@@ -105,6 +129,7 @@ impl SequencerEndpoint {
 #[derive(Clone, Debug)]
 pub struct SequencerClient {
     url: String,
+    security: LinkSecurity,
     rpc: ComposeClient<Channel>,
     config: ComposeConfig,
     sequencer: Address,
@@ -191,7 +216,8 @@ impl FramePosition {
 /// How one subscription ended.
 #[derive(Debug)]
 enum Ended {
-    /// The connection or the stream failed; subscribing again can work.
+    /// The connection, its TLS handshake or the stream failed; subscribing
+    /// again can work.
     Lost { error: String, welcomed: bool },
     /// The sequencer refused this composer.
     Refused(String),
@@ -209,6 +235,7 @@ impl SequencerClient {
             .max_encoding_message_size(MAX_MESSAGE_BYTES);
         Self {
             url: endpoint.url.clone(),
+            security: endpoint.security,
             rpc,
             config,
             sequencer,
@@ -231,8 +258,8 @@ impl SequencerClient {
 
     /// Feeds the sequencer's heads into `heads` once each passes the p2p
     /// overlay's validator, and its tickets, outcome and dispose frames into
-    /// `requests`, and subscribes again after every lost connection or stream
-    /// the sequencer ends, each logged at WARN. A
+    /// `requests`, and subscribes again after every lost connection, failed
+    /// TLS handshake or stream the sequencer ends, each logged at WARN. A
     /// frame the sequencer sends again is passed on once.
     /// Returns, logged, once either is closed: nothing takes what the
     /// sequencer sends any more.
@@ -396,7 +423,8 @@ impl SequencerClient {
             sequencer = %self.sequencer,
             instance = %self.instance(),
             numbering = position.numbering,
-            "subscribed to the sequencer's signed heads as composer process {{instance}}",
+            link = %self.security,
+            "subscribed to the sequencer's signed heads over {{link}} as composer process {{instance}}",
         );
         loop {
             let frame = match stream.message().await {
@@ -690,7 +718,8 @@ impl BlockSource for SequencerClient {
     }
 }
 
-/// `error` followed by each error under it.
+/// `error` followed by each error under it, so a failed TLS handshake names
+/// rustls's reason.
 pub(crate) fn with_sources(error: &(dyn std::error::Error + 'static)) -> String {
     let mut text = error.to_string();
     let mut source = error.source();

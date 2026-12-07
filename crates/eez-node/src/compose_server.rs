@@ -5,7 +5,7 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use alloy_primitives::Address;
 use alloy_signer_local::PrivateKeySigner;
-use eez_compose_rpc::{ComposeConfig, ComposeServer, RemoteComposers};
+use eez_compose_rpc::{ComposeConfig, ComposeServer, LinkSecurity, RemoteComposers, ServerTls};
 use eez_driver::{BlockCommitterHandle, MIN_TICKET_TIME, RefusedTxs, RollupTiming, SystemClock};
 use eez_engine::EezEngineTypes;
 use eez_seq_sig::Envelope;
@@ -13,33 +13,36 @@ use reth_storage_api::BlockReader;
 use tokio::{net::TcpListener, sync::watch};
 use tracing::{Level, event};
 
-use crate::{Shared, optional_env};
+use crate::{Shared, link_tls, optional_env};
 
 /// How long the sequencer waits for a composer's block by default.
 const DEFAULT_TICKET_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// What the sequencer serves its composers from: where they subscribe, the
-/// signer of the heads they follow, how long a ticket waits, and the txs its
-/// pool refuses, which its `RemoteComposers` fills.
+/// What the sequencer serves its composers from: where they subscribe and the
+/// TLS they speak there, the signer of the heads they follow, how long a
+/// ticket waits, and the txs its pool refuses, which its `RemoteComposers`
+/// fills.
 #[derive(Debug)]
 pub(crate) struct ComposeListener {
     listener: TcpListener,
+    tls: Option<ServerTls>,
     sequencer: Address,
     ticket_timeout: Duration,
     pub(crate) refused: RefusedTxs,
 }
 
-/// Binds `EEZ_COMPOSE_LISTEN` and reads `EEZ_TICKET_TIMEOUT_MS`, which must
-/// be below `l2_block_time`, as a stuck composer costs every block that
-/// timeout, and at least [`MIN_TICKET_TIME`], the least time a ticket is
-/// given. Composers follow only signed heads, so `key`
-/// (`EEZ_SEQUENCER_KEY`) is required.
+/// Binds `EEZ_COMPOSE_LISTEN`, with mutual TLS when the `EEZ_COMPOSE_TLS_*`
+/// files are set, and reads `EEZ_TICKET_TIMEOUT_MS`, which must be below
+/// `l2_block_time`, as a stuck composer costs every block that timeout, and
+/// at least [`MIN_TICKET_TIME`], the least time a ticket is given. Composers
+/// follow only signed heads, so `key` (`EEZ_SEQUENCER_KEY`) is required.
 ///
 /// # Errors
 ///
 /// A variable is unset or malformed, the ticket timeout is under
 /// [`MIN_TICKET_TIME`] or not below the L2 block time, the key is missing,
-/// or the address cannot be bound.
+/// some but not all TLS files are set or one is unusable, or the address
+/// cannot be bound.
 pub(crate) async fn bind_from_env(
     key: Option<&PrivateKeySigner>,
     l2_block_time: Duration,
@@ -79,7 +82,16 @@ pub(crate) async fn bind_from_env(
             l2_block_time.as_millis()
         );
     }
-    if !addr.ip().is_loopback() {
+    let tls = link_tls::files_from_env(link_tls::SEQUENCER)?
+        .map(|files| ServerTls::load(&files))
+        .transpose()
+        .map_err(|e| eyre::eyre!("compose.v1 TLS: {e}"))?;
+    let link = if tls.is_some() {
+        LinkSecurity::MutualTls
+    } else {
+        LinkSecurity::Plaintext
+    };
+    if tls.is_none() && !addr.ip().is_loopback() {
         event!(
             name: "eez.node.compose_listen.not_loopback",
             Level::WARN,
@@ -96,10 +108,12 @@ pub(crate) async fn bind_from_env(
         Level::INFO,
         event_name = "eez.node.compose_listen.bound",
         %addr,
-        "composers subscribe on {{addr}}",
+        %link,
+        "composers subscribe on {{addr}} over {{link}}",
     );
     Ok(ComposeListener {
         listener,
+        tls,
         sequencer,
         ticket_timeout,
         refused: RefusedTxs::default(),
@@ -151,11 +165,11 @@ impl ComposeListener {
             shared.provider.clone(),
             composers,
         );
-        let Self { listener, .. } = self;
+        let Self { listener, tls, .. } = self;
         shared
             .task_executor
             .spawn_critical_task("eez-compose-server", async move {
-                let result = server.serve(listener).await;
+                let result = server.serve(listener, tls).await;
                 event!(
                     name: "eez.node.compose_server.stopped",
                     Level::ERROR,

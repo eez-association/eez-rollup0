@@ -57,7 +57,7 @@ use tonic::{Streaming, transport::Channel};
 use crate::secret::Secret;
 use crate::{
     BlockProducer, ComposeConfig, ComposeServer, HeldPoolComposer, Refused, RemoteComposers,
-    Request, SequencerClient, SequencerEndpoint, Ticket,
+    Request, SequencerClient, SequencerEndpoint, ServerTls, Ticket,
 };
 
 pub(crate) const WAIT: Duration = Duration::from_secs(10);
@@ -512,11 +512,16 @@ pub(crate) struct Sequencer {
 
 impl Sequencer {
     pub(crate) async fn start(timeout: Duration) -> Self {
-        Self::start_with(timeout, Arc::new(eez_driver::SystemClock)).await
+        Self::start_with(timeout, Arc::new(eez_driver::SystemClock), None).await
     }
 
-    /// A sequencer whose wall clock is `clock`.
-    pub(crate) async fn start_with(timeout: Duration, clock: eez_driver::SharedClock) -> Self {
+    /// A sequencer whose wall clock is `clock`, serving with mutual TLS when
+    /// `tls` is set; its URL is `https` then.
+    pub(crate) async fn start_with(
+        timeout: Duration,
+        clock: eez_driver::SharedClock,
+        tls: Option<ServerTls>,
+    ) -> Self {
         let signer = signer(key(1), config().head_domain());
         let (heads, receiver) = watch::channel(None);
         let (engine, committer) = Engine::committer(&chain(2)[1].clone_sealed_header());
@@ -530,7 +535,8 @@ impl Sequencer {
             eez_driver::RefusedTxs::default(),
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
+        let scheme = if tls.is_some() { "https" } else { "http" };
+        let url = format!("{scheme}://{}", listener.local_addr().unwrap());
         let blocks = MockEthProvider::<EezPrimitives>::new();
         let server = ComposeServer::new(
             config(),
@@ -539,7 +545,7 @@ impl Sequencer {
             blocks.clone(),
             composer.clone(),
         );
-        tokio::spawn(async move { server.serve(listener).await.unwrap() });
+        tokio::spawn(async move { server.serve(listener, tls).await.unwrap() });
         Self {
             url,
             composer,
@@ -777,7 +783,7 @@ pub(crate) async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
 
 /// The sequencer at `url`, dialled in plaintext.
 pub(crate) fn plaintext(url: &str) -> SequencerEndpoint {
-    SequencerEndpoint::new(url).unwrap()
+    SequencerEndpoint::new(url, None).unwrap()
 }
 
 /// Starts `client.follow`; returns where its heads and requests arrive and

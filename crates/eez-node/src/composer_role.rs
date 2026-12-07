@@ -19,7 +19,8 @@ use std::{str::FromStr, sync::Arc};
 
 use alloy_primitives::Address;
 use eez_compose_rpc::{
-    BlockProducer, ComposeConfig, HeldPoolComposer, SequencerClient, SequencerEndpoint,
+    BlockProducer, ClientTls, ComposeConfig, EndpointError, HeldPoolComposer, SequencerClient,
+    SequencerEndpoint,
 };
 use eez_composer::RollupConfig;
 use eez_follower::{HeadFeed, HeadFeedContext, LaunchedNode, NodeParts};
@@ -29,7 +30,9 @@ use tokio::sync::mpsc;
 use tracing::{Level, event};
 
 use crate::composer::{ComposerSide, ComposerStart};
-use crate::{Shared, composer_rpc, contracts_from_env, l1_provider_from_env, optional_env};
+use crate::{
+    Shared, composer_rpc, contracts_from_env, l1_provider_from_env, link_tls, optional_env,
+};
 
 /// Heads queued between the stream and the unsafe-head follower; past it the
 /// client drops the newest and WARNs.
@@ -46,9 +49,10 @@ const REQUEST_BUFFER: usize = 64;
 ///
 /// # Errors
 ///
-/// `EEZ_SEQUENCER_ADDRESS` is missing or malformed, `url` is not an `http`
-/// URI, a composer-side variable is missing or malformed, the embedded L1
-/// fails to launch, or the follower launch fails.
+/// `EEZ_SEQUENCER_ADDRESS` is missing or malformed, `url` is not a URI, the
+/// TLS files and `url`'s scheme do not go together or a TLS file is unusable,
+/// a composer-side variable is missing or malformed, the embedded L1 fails to
+/// launch, or the follower launch fails.
 pub(crate) async fn launch(builder: L2NodeBuilder, url: String) -> eyre::Result<()> {
     event!(
         name: "eez.node.launching",
@@ -58,9 +62,16 @@ pub(crate) async fn launch(builder: L2NodeBuilder, url: String) -> eyre::Result<
         "launching eez composer following the sequencer at {{url}}",
     );
     let sequencer = sequencer_address_from_env()?;
-    let endpoint = SequencerEndpoint::new(&url)
-        .map_err(|error| eyre::eyre!("EEZ_SEQUENCER_URL={url:?}: {error}"))?;
+    let endpoint = sequencer_endpoint_from_env(&url)?;
     let name = composer_name_from_env()?;
+    event!(
+        name: "eez.node.sequencer_link",
+        Level::INFO,
+        event_name = "eez.node.sequencer_link",
+        %url,
+        link = %endpoint.security(),
+        "the link to the sequencer at {{url}} is {{link}}",
+    );
     let (eez_registry, eezl2_address) = contracts_from_env()?;
     let l2_chain_id = builder.config().chain.chain().id();
     // The same rollup config a single process composes with.
@@ -151,6 +162,22 @@ pub(crate) async fn launch(builder: L2NodeBuilder, url: String) -> eyre::Result<
         builder, parts, bind, feed,
     ))
     .await
+}
+
+/// The sequencer at `url`: plaintext for `http`, mutual TLS for `https`
+/// with the `EEZ_SEQUENCER_TLS_*` files.
+fn sequencer_endpoint_from_env(url: &str) -> eyre::Result<SequencerEndpoint> {
+    let tls = link_tls::files_from_env(link_tls::COMPOSER)?
+        .map(|files| ClientTls::load(&files))
+        .transpose()
+        .map_err(|e| eyre::eyre!("compose.v1 TLS: {e}"))?;
+    SequencerEndpoint::new(url, tls.as_ref()).map_err(|error| match error {
+        EndpointError::HttpsWithoutTls | EndpointError::TlsWithoutHttps => eyre::eyre!(
+            "EEZ_SEQUENCER_URL={url:?}: {error} ({})",
+            link_tls::COMPOSER.join(", ")
+        ),
+        error => eyre::eyre!("EEZ_SEQUENCER_URL={url:?}: {error}"),
+    })
 }
 
 /// `EEZ_COMPOSER_NAME`, this composer's name in its sequencer's logs; unset,

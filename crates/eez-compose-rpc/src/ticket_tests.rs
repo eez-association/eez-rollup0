@@ -188,7 +188,8 @@ async fn a_composer_answers_in_time_whatever_the_wall_clocks_say() {
     let deadline = Duration::from_millis(400);
     for offset in [-HOUR_MS, HOUR_MS] {
         let clock = SkewedClock(offset);
-        let mut sequencer = Sequencer::start_with(deadline, Arc::new(SkewedClock(offset))).await;
+        let mut sequencer =
+            Sequencer::start_with(deadline, Arc::new(SkewedClock(offset)), None).await;
         sequencer.publish(&blocks[0]);
         let composer = Composer::start(&sequencer, &blocks[0]).await;
         let slot = sync_ticket_due_soon(&blocks[0], &clock);
