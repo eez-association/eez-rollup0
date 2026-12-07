@@ -51,7 +51,7 @@ sequencer. The link adds or changes these:
 | `EEZ_L1_CHAIN_ID` | composer | required | the L1 chain id its L1 RPC must serve |
 | `EEZ_COMPOSE_LISTEN` | sequencer | required | socket address composers subscribe on |
 | `EEZ_SEQUENCER_KEY` | sequencer | required | the key that signs the heads |
-| `EEZ_TICKET_TIMEOUT_MS` | sequencer | 500 | wait for a Live, Future or plain Sync ticket, ms; below the L2 block time |
+| `EEZ_TICKET_TIMEOUT_MS` | sequencer | 500 | wait for a Live, Future or plain Sync ticket, ms; at least 100 and below the L2 block time; at a Sync trigger a ticket may get less, or none |
 | `EEZ_L1_CHAIN` | both | `testing` | `testing`, `devnet` or `chiado` |
 | `EEZ_L1_CHAIN_PATH` | both | reth's `dev` chain | L1 genesis JSON for `testing` and `devnet` |
 | `EEZ_L2_FEE_RECIPIENT` | both | genesis fee collector, or zero | beneficiary of its own blocks |
@@ -91,7 +91,7 @@ A composer process chooses a **secret** of 32 random bytes when it starts and ne
 **instance**, the first 16 bytes of the secret's keccak256, so only the holder of the secret can
 subscribe, answer or acknowledge as that process. Each process has its own **session**: its
 subscription, its outcome and dispose frames (the messages that tell it what became of its blocks
-and txs) with their numbering, whether it is behind, and its strike.
+and txs) with their numbering, whether it is behind on each kind of ticket, and its strike.
 
 - **Reconnect.** The same process subscribing again keeps its session and numbering, gets every
   frame it has not acknowledged again, in order, and its older subscription is ended.
@@ -112,21 +112,58 @@ timestamp). A **Future** ticket asks for a block between the Sync trigger and th
 **Sync** block is the last block of a postBatch's range, one per L1 slot: a **plain Sync** ticket
 asks for one without cross-chain effects, a **rich Sync** ticket for one with the cross-chain txs
 the composer can settle (next section). The sequencer asks for every block except its empty Sync
-blocks, which it builds itself.
+blocks and the blocks a Sync trigger leaves too little time for a ticket (below), which it builds
+itself.
 
 **Who gets it.** Every connected composer gets every ticket, right after the signed head of the
 ticket's parent. A composer answers once per ticket. `Accepted` means the sequencer received the
 answer, not that it chose it.
 
 **How long the sequencer waits.** A Live, Future or plain Sync ticket waits up to
-`EEZ_TICKET_TIMEOUT_MS` from when it is issued. A **usable** answer is a block that passes the
-checks below, or "nothing to compose". The ticket closes earlier when every composer has
-answered, or when every composer that is not **behind** has answered and one answer is usable.
-So when every connected composer is behind, or none of those it waits for gave a usable answer,
-it waits for the first usable answer from any composer, up to the deadline. A composer that has
-not adopted the parent 50 ms before the deadline answers "not ready".
+`EEZ_TICKET_TIMEOUT_MS` from when it is issued, or less at a Sync trigger (below). A rich Sync
+ticket waits until the Sync block's compose deadline, 200 ms before the slot's proof-start cutoff
+(next section). A **usable** answer is a block that passes the checks below, or "nothing to
+compose". The ticket closes earlier when every composer has answered, or when every composer that
+is not **behind** has answered and a block has arrived. "Nothing to compose" is a usable answer
+for the composer that gives it, which keeps it caught up, but it does not close a ticket that
+still waits for nothing else than composers that are behind. So when every connected composer is
+behind, or none of those it waits for sent a block, the ticket waits for the first block from any
+composer, up to the deadline. That is the cost of closing early only on a block: while a
+composer is behind on rich Sync tickets, a slot in which no composer has a block runs to the
+compose deadline, unless the composer behind answers first. A composer that has not adopted the
+parent 50 ms before the deadline answers "not ready". The INFO `eez.sequencer.ticket.answered`
+logs each answer the sequencer took, the time since it asked (`elapsed_ms`) and whether the
+ticket ran to its deadline (`ran_to_deadline`) or closed early on its answers.
 
-A composer falls behind, on a Live, Future or plain Sync ticket, when:
+**A Sync trigger's time.** At a Sync trigger the sequencer makes the blocks still missing before
+the Sync block, then the Sync block, whose composition must end by its **compose deadline**,
+200 ms before the slot's proof-start cutoff; the 200 ms are kept to import the chosen block and
+re-execute it before proving starts. The time left to the compose deadline is shared among the
+blocks still to make before the Sync block, the Sync block counting for two, and each share is
+taken from the time then left. A share bounds the wait for composers' answers only: the import
+and commit of each block come on top, and leave the blocks after it less. Each of those blocks'
+tickets waits at most its share, or the timeout if that is shorter. No ticket of either kind is
+issued with under 100 ms: too short to be worth a ticket, as a composer that has yet to adopt the
+parent could only answer that it is not ready. A block whose share is under 100 ms gets no
+ticket: the sequencer builds it itself, logs the INFO `eez.sequencer.block.built_without_ticket`
+and does not count it as a fallback. A rich Sync ticket with under 100 ms left to the compose
+deadline is not issued either: the slot logs the WARN `eez.sequencer.composer.unavailable` with
+the milliseconds left and gets the sequencer's empty Sync block. A trigger past its cutoff
+shortens nothing.
+
+For example, with 12 s L1 blocks, 2 s L2 blocks, `EEZ_PROOF_TIME_MS=2000` and
+`EEZ_SUBMISSION_SLACK_MS=1000`, the trigger fires 1 s before the cutoff, 800 ms before the
+compose deadline. With two blocks to make before the Sync block, the first ticket waits at most
+200 ms and the second a third of what is then left. With 500 ms from the trigger to the cutoff,
+300 ms to the compose deadline and three blocks to make, the shares are 60 ms, then at most 75 ms,
+then at most 100 ms of what is then left. The first two shares are under 100 ms, so the sequencer
+builds those blocks itself; the third gets a ticket only if a full 100 ms is left. The rich Sync
+ticket keeps what they leave: nearly all of the 300 ms, unless the third block's ticket waits its
+100 ms.
+
+**Pace.** A composer's pace is kept apart for block tickets (Live, Future and plain Sync) and
+rich Sync tickets, with the same rules for both. A composer falls behind on one kind when, on a
+ticket of that kind:
 
 - the deadline passes with no answer from it, also when the ticket never went out to it because
   the signed head of its parent had not gone out by the deadline (logged as the WARN
@@ -135,10 +172,13 @@ A composer falls behind, on a Live, Future or plain Sync ticket, when:
   ended);
 - it answers "not ready" or "failed", or its answer fails the checks.
 
-A composer that is behind still gets every ticket. It catches up when it gives a usable answer
-to any ticket before that ticket's deadline, even a ticket that has already closed on the others'
-answers. Such an answer is refused `LATE` but counts. A rich Sync ticket never puts a composer
-behind.
+A ticket a Sync trigger shortened puts a composer that misses it behind like any other. Falling
+behind is logged as the WARN `eez.sequencer.composer.slow`, which names the composer and the kind
+of ticket. A composer that is behind still gets every ticket, and a ticket of that kind waits for
+it only while no block has arrived. It catches up on a kind when it gives a usable answer,
+"nothing to compose" included, to a ticket of that kind before that ticket's deadline, even a
+ticket that has already closed early on another composer's block. Such an answer is refused
+`LATE` but counts.
 
 **The checks.** A block must decode, follow the header rule for the ticket's parent and
 timestamp (parent hash, number, timestamp, `mix_hash`, gas limit, parent beacon block root,
@@ -152,11 +192,12 @@ most gas used, then the earlier answer.
 
 **Strikes.** A composer gets a strike when its block was at fault before anything reached L1: the
 sequencer's reth refused it at import, the prover rejected it, or the sequencer could not build
-the postBatch of its rich Sync block. A prover that could not finish gives no strike. The same
-block from another composer gets the same verdict and strike, except for a postBatch that could
-not be built. An answer the sequencer did not take gets no strike. A strike
-ranks that composer's blocks last for the 32 tickets after the one it was given on. It never
-excludes them. A restart clears it.
+the postBatch of its rich Sync block. A prover that could not finish gives no strike; no answer
+from the prover because the transport failed during a proof counts as the prover unavailable.
+The same block from another composer gets the same verdict and strike, except for a postBatch
+that could not be built. An answer the sequencer did not take gets no strike. A strike ranks that
+composer's blocks last for the 32 tickets after the one it was given on. It never excludes them.
+A restart clears it.
 
 **The import.** The sequencer imports the blocks into its reth in rank order with `newPayload`
 and no forkchoice update, so its head stays on the parent. A block reth refuses gets a strike and
@@ -169,19 +210,30 @@ timestamp: the first composer's block reth accepts; else the sequencer's own blo
 its L2 pool by reth's payload service; else, when that build fails, the empty block, built from
 state alone. So with no composer connected, no answer in time, or only "not ready", "failed" or
 refused answers, the sequencer builds the block itself, and logs the WARN
-`eez.sequencer.block.fallback` with the reason (an ERROR from the third in a row). A late answer
-to that ticket is refused `LATE`; the composer follows the committed block like any other.
+`eez.sequencer.block.fallback` with the reason and the number of fallbacks in a row. A late
+answer to that ticket is refused `LATE`; the composer follows the committed block like any other.
+That number counts the fallbacks in a row among the blocks the sequencer asks composers for
+(Live, Future and plain Sync): a composer's block of those kinds resets it, a rich Sync block
+does not, and a block built without a ticket neither counts nor resets it. From as many
+fallbacks in a row as an L1 slot has blocks, the event is logged at ERROR. So a composer slower
+than a trigger's share that serves the other blocks it is asked for costs WARNs, not ERRORs (but
+see the limits for a layout with one Live block per slot).
 
 ## The Sync slot
 
 At a Sync slot where it may post composed content (not, for example, while an earlier batch is
 still unresolved on L1), the sequencer sends a rich Sync ticket; at any other it builds the empty
 Sync block itself. The ticket names the L1 parent the bundle is built on, the L1 block it targets,
-the batch budget and the L1-confirmed L2 height. Its deadline is 200 ms before the slot's
-proof-start cutoff: the Sync block's timestamp, minus `EEZ_SUBMISSION_SLACK_MS`, minus
-`EEZ_PROOF_TIME_MS`. A composer that holds txs to compose waits until its L1 node has reached
-the ticket's L1 parent; it answers with a **rich Sync block**, "nothing to compose", "not ready"
-or "failed".
+the batch budget and the L1-confirmed L2 height. Its deadline is the Sync block's compose
+deadline, 200 ms before the slot's proof-start cutoff, which is the Sync block's timestamp, minus
+`EEZ_SUBMISSION_SLACK_MS`, minus `EEZ_PROOF_TIME_MS`. A composer that holds txs to compose waits
+until its L1 node has reached the ticket's L1 parent; it answers with a **rich Sync block**,
+"nothing to compose", "not ready" or "failed". The ticket waits for the composers that are not
+behind on rich Sync tickets. One that gave no usable answer in time to an earlier rich Sync ticket
+is waited for only while no rich Sync block has arrived, and is waited for again after its next
+usable answer in time to one. Another composer's "nothing to compose" keeps that composer caught
+up but does not close a ticket that waits for nothing else than composers that are behind: it
+stays open for their blocks, up to its deadline.
 
 A rich Sync block follows the header rule too, and also:
 
@@ -203,10 +255,11 @@ the sequencer imports and proves the next answer it already holds. It never asks
 
 The slot ends when a block's postBatch is signed and staged, when the answers run out, or when the
 ticket's deadline passes. It ends at once when the prover could not finish (it was unavailable,
-ran out of time or aborted) or the postBatch cannot be built, because another block would fail the
-same way. A prover that could not finish gives no strike, and its composer hears the outcome as
-the batcher gave it, its txs charged as the single-process node charges them. A postBatch that
-cannot be built gives the chosen block's composer a strike: if that was not its fault, every
+gave no answer because the transport failed during the proof, ran out of time or aborted) or the
+postBatch cannot be built, because another block would fail the same way. A prover that could not
+finish gives no strike, and its composer hears the outcome as the batcher gave it, its txs
+charged as the single-process node charges them. A postBatch that cannot be built gives the
+chosen block's composer a strike: if that was not its fault, every
 composer would have failed alike, and the strike only ranks its blocks last for the next 32
 tickets of every kind. A slot without a staged rich block gets the sequencer's empty Sync block
 and a minimal batch. When a composer failed or every rich block was refused, and none said
@@ -222,7 +275,7 @@ What each composer hears about its rich Sync answer, in an outcome frame:
 | prover names a culprit | `Rejected`, culprit | yes | culprit and its later nonces evicted |
 | prover rejects, no culprit | `Rejected` | yes | each charged one attempt |
 | prover runs out of time or aborts | `ProverFailed`, charge | no | each charged one attempt |
-| prover unavailable | `ProverFailed`, no charge | no | re-queued uncharged |
+| prover unavailable, or no answer from the prover because the transport failed | `ProverFailed`, no charge | no | re-queued uncharged |
 | its postBatch cannot be built | `NotPosted` | yes | re-queued uncharged |
 | refused at `Submit` | none | no | re-queued uncharged on the refusal |
 | anything else | `NotPosted` | no | re-queued uncharged |
@@ -234,11 +287,13 @@ sequencer's own. After a culprit is named, the block's other txs re-queue unchar
 Sync slot. Charged txs re-queue and are evicted at the attempt bound.
 
 The sequencer records which composer built each staged batch. Recovery's later decisions on that
-batch's txs (release, re-queue, charge, forget) go in dispose frames to that composer only. A
-minimal batch carries no txs and needs none. The record is in memory and ends with the batch's
-last disposition. If that composer's session is gone, also when the composer has since come back in
-a new session, the frames are dropped with a WARN; so are the outcomes of answers given in a
-session that is gone.
+batch's txs (release, re-queue, charge, exclude, forget) go in dispose frames to that composer
+only. An exclude, for an accepted bundle that missed its target, counts one exclusion on the tx in
+that composer's pool, which keeps the count and evicts the tx at the exclusion bound, as the
+single-process node does. A minimal batch carries no txs and needs none. The record is in memory
+and ends with the batch's last disposition. If that composer's session is gone, also when the
+composer has since come back in a new session, the frames are dropped with a WARN; so are the
+outcomes of answers given in a session that is gone.
 
 ## Fee recipients
 
@@ -282,13 +337,17 @@ from its parent's, so a composer's choices never push a batch over the budget.
   time one is signed; a head replaced before it was sent is skipped. It fetches the blocks under
   a head it cannot place with `Blocks` (at most 64 per call). It gets tickets from its first
   subscription. Until it has adopted their parents it answers "not ready" and is behind; its
-  first block in time catches it up.
+  first usable answer in time to each kind of ticket catches it up on that kind.
 
 ## Limits and known gaps
 
 - **Numbers.** 8 composers at once; 1,024 unacknowledged frames per session; a strike lasts 32
-  tickets; 500 ms per Live, Future or plain Sync ticket by default; a rich Sync answer by 200 ms
-  before the proof-start cutoff; 16 MiB per message; 64 blocks per `Blocks` reply, and 8 `Blocks`
+  tickets; 500 ms per Live, Future or plain Sync ticket by default, at a Sync trigger at most its
+  share of the time to the compose deadline, the Sync block counting for two shares;
+  `EEZ_TICKET_TIMEOUT_MS` at least 100 ms; at least 100 ms per ticket of either kind, a block
+  given less getting none and a rich Sync ticket with less left not being issued; a rich Sync
+  answer by the compose deadline, 200 ms before the proof-start cutoff;
+  16 MiB per message; 64 blocks per `Blocks` reply, and 8 `Blocks`
   reads at once, any further call refused `RESOURCE_EXHAUSTED`. HTTP/2 keepalive pings every 1 s,
   so a dead peer is noticed in about 3 s. The sequencer's logs show at most 64 characters of a
   composer's name and 512 of the reason of its "not ready" or "failed" answer, control characters
@@ -304,6 +363,37 @@ from its parent's, so a composer's choices never push a batch over the budget.
   can wait with no bound.
 - **A lone composer that is stuck but connected** is waited for until the deadline on every
   ticket, so a catch-up burst behind it costs one timeout per block.
+- **A composer far from the sequencer.** A Sync trigger fires
+  `(future + 1) × L2 block time − EEZ_PROOF_TIME_MS − EEZ_SUBMISSION_SLACK_MS` before the slot's
+  proof-start cutoff, where `future` is the number of Future blocks per slot. That time lies
+  between 0 and one L2 block time, and `EEZ_SUBMISSION_SLACK_MS` moves it. A rich Sync answer is
+  due by the compose deadline, 200 ms before the cutoff, and a rich Sync ticket is not issued
+  with under 100 ms left to it, so with composers a trigger that fires less than 300 ms before the
+  cutoff never gives a rich Sync block; when `EEZ_PROOF_TIME_MS` plus `EEZ_SUBMISSION_SLACK_MS` is
+  a whole multiple of the L2 block time, that time is zero. The blocks the trigger makes before
+  the Sync block share the time to the compose deadline, the Sync block counting for two; a block
+  whose share is under 100 ms gets no ticket, and the rich Sync ticket gets what those blocks
+  leave, if that is 100 ms or more. A composer whose round trip is longer than a trigger's
+  share loses that trigger's block tickets and is logged as behind at most once per slot; one
+  whose round trip is longer than the time the rich Sync ticket gets loses the rich Sync block
+  too.
+- **A block ticket that runs into the Sync trigger.** A live tick's ticket waits up to
+  `EEZ_TICKET_TIMEOUT_MS` like any other. When it is still waiting at the trigger's instant, the
+  trigger starts that much later: its shares shrink, and its blocks left under 100 ms are built
+  by the sequencer. Take a live tick whose ticket is issued just before the trigger and waits its
+  whole timeout. With a trigger-to-cutoff time of `EEZ_TICKET_TIMEOUT_MS` + 200 ms + 100 ms, that
+  tick leaves the trigger about 100 ms before the compose deadline, less the import and commit of
+  the tick's own block, so at that bound the rich Sync ticket can still be missed; with more, the
+  trigger has as much more, shared between its own blocks and the rich Sync ticket. Below the
+  bound, a slow composer can take the rich Sync ticket's time in the slots where a tick falls just
+  before the trigger. With 1 s from the trigger to the cutoff and the 500 ms default, such a tick
+  leaves the trigger about 300 ms to the compose deadline, less the import and commit of its block.
+- **A lone composer slower than a trigger's share.** In a layout with one Live block per slot, the
+  trigger makes that block when no live tick has made it since the slot's L1 head arrived. A lone
+  composer slower than the trigger's share but inside `EEZ_TICKET_TIMEOUT_MS` can then have that
+  block fall back at every slot, with the Future blocks, which it misses too: every block it is
+  asked for falls back, so the fallbacks are logged at ERROR from the second slot on, although it
+  still builds every rich Sync block.
 - **A rolled-back cross-chain tx can be replayed as a plain tx.** Once the refusal window has
   passed, or on a node that never held the block or has restarted since, anyone can send the
   signed tx to a node's RPC. A builder that does not hold it mines it as a plain call, which
@@ -327,6 +417,17 @@ from its parent's, so a composer's choices never push a batch over the budget.
 - **A block handed to the prover too late is charged.** When the sequencer hands a block to the
   prover too late for it to finish, the block's txs are charged an attempt although its composer
   was not at fault, as in the single-process node; the third charged failure evicts them.
+- **A tx that makes the prover die is never evicted.** A prover process that dies during a proof
+  gives no answer, and the failed transport counts as the prover unavailable, which charges
+  nothing. So a tx whose batch makes the prover process die re-queues uncharged and is retried at
+  every Sync slot, never evicted, and the rich Sync block of the composer that holds it fails each
+  time it is chosen, ending that slot without another block tried. The single-process node
+  charges a prover failure the same way, so there too such a tx is retried uncharged at every
+  Sync slot and never evicted.
+- **A prover stream that ends without a status counts as a rejection.** No answer from the prover
+  because the transport failed during a proof counts as the prover unavailable. A stream that
+  ends with no status, as when a shutdown or a proxy closes it cleanly, counts as the prover's
+  rejection: the chosen block's composer gets a strike and its txs are charged.
 - **A batch that fails on L1 gives no strike.** A composer whose blocks pass every check but
   whose batches keep failing on L1 keeps winning rich slots.
 - **An outcome frame can be lost.** One the composer cannot decode is skipped, and the candidate
