@@ -398,10 +398,12 @@ L2 execution clients peer over devp2p (RLPx) with the `eth` protocol.
   Nodes that serve history keep full block history.
   - A peer that has just accepted a head may not have its block yet.
   - The sequencer, and every node that adopted the head, serves it.
-- **Transactions:** reference nodes don't gossip transactions.
-  - They neither send nor import transaction announcements or broadcasts, and
-    they don't disconnect a peer that sends them.
-  - A transaction reaches the sequencer only through the sequencer's own RPC.
+- **Transactions:** peered reference nodes gossip pure L2 transactions,
+  unless the operator passes `--disable-tx-gossip`.
+  - With it, a node neither sends nor imports transaction announcements or
+    broadcasts, and doesn't disconnect a peer that sends them.
+  - Cross-chain transactions are never gossiped: they are in no node's
+    normal pool.
   - Peers MUST NOT rely on transaction propagation.
 - **Blocks:** executing EEZ blocks requires the native `0x45` system
   transaction ([`native-system-transactions.md`](native-system-transactions.md)).
