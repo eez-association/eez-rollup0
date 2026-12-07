@@ -334,6 +334,8 @@ enum TxDisposition {
   TX_DISPOSITION_CHARGE = 3;
   // The ledger no longer holds it: drop its body, leave the pool.
   TX_DISPOSITION_FORGET = 4;
+  // Back to the pool, one exclusion counted: its bundle was accepted and
+  // missed its target.
   TX_DISPOSITION_EXCLUDE = 5;
 }
 

@@ -141,6 +141,7 @@ fn every_sync_path_value_round_trips() {
                 (TxHash::repeat_byte(2), TxDisposition::Requeue),
                 (TxHash::repeat_byte(3), TxDisposition::Charge),
                 (TxHash::repeat_byte(4), TxDisposition::Forget),
+                (TxHash::repeat_byte(5), TxDisposition::Exclude),
             ],
             keep_released: true,
         },
