@@ -56,6 +56,8 @@ pub(crate) struct Collected {
     pub(crate) answers: Vec<Received>,
     /// The name of each composer that gave no answer, and why.
     pub(crate) silent: Vec<(String, String)>,
+    /// It closed at its deadline, not early on its answers.
+    pub(crate) ran_to_deadline: bool,
 }
 
 /// The ticket open for answers, at most one: where each composer it went to
@@ -170,6 +172,8 @@ pub(crate) struct Sorted {
     pub(crate) blocks: VecDeque<Received>,
     /// Why each other composer gave no block.
     pub(crate) reasons: Vec<(String, String)>,
+    /// The ticket closed at its deadline, not early on its answers.
+    pub(crate) ran_to_deadline: bool,
 }
 
 /// Orders `answers` best first: those of composers with a strike last, then
@@ -339,6 +343,7 @@ impl RemoteComposers {
         let mut collected = Collected {
             answers: open.answers,
             silent: Vec::new(),
+            ran_to_deadline: expired,
         };
         let mut behind = Vec::new();
         for target in open.targets {
@@ -609,13 +614,15 @@ impl RemoteComposers {
         Sorted {
             blocks: blocks.into(),
             reasons,
+            ran_to_deadline: collected.ran_to_deadline,
         }
     }
 
     /// Imports the blocks of `answers` to `ticket`, asked at `asked`, best
     /// first, until this sequencer's reth accepts one; returns it, or why
     /// each was refused. A block reth refused gets that [`Verdict`] again,
-    /// without an import, for every other answer that carries it.
+    /// without an import, for every other answer that carries it. The line
+    /// logging the block taken says whether the ticket `ran_to_deadline`.
     ///
     /// # Errors
     ///
@@ -625,6 +632,7 @@ impl RemoteComposers {
         &self,
         ticket: &Ticket,
         mut answers: VecDeque<Received>,
+        ran_to_deadline: bool,
         asked: Instant,
     ) -> DriverResult<Result<Received, Vec<(String, String)>>> {
         let mut judged: HashMap<B256, Verdict> = HashMap::new();
@@ -638,8 +646,8 @@ impl RemoteComposers {
                 Some(verdict) => verdict.clone(),
                 None => match self.inner.committer.import(payload).await {
                     Ok(()) => {
-                        let elapsed = asked.elapsed();
-                        self.answered(ticket, &answer.name, "block", Some(block), elapsed, bytes);
+                        let waited = (asked.elapsed(), ran_to_deadline);
+                        self.answered(ticket, &answer.name, "block", Some(block), waited, bytes);
                         return Ok(Ok(answer));
                     }
                     Err(DriverError::InvalidPayload(error)) => {

@@ -89,7 +89,8 @@ pub(crate) struct Inner {
     pub(crate) rollup_id: u64,
     pub(crate) chain_spec: Arc<ChainSpec>,
     pub(crate) committer: BlockCommitterHandle<EezEngineTypes>,
-    /// How long a Live, Future or plain Sync ticket waits for its answers.
+    /// How long a Live, Future or plain Sync ticket waits for its answers,
+    /// or less when the Sync trigger gives its block less time.
     timeout: Duration,
     state: Mutex<State>,
 }
@@ -115,8 +116,9 @@ impl std::fmt::Debug for RemoteComposers {
 
 impl RemoteComposers {
     /// Asks for `rollup_id`'s blocks under the header rule of `chain_spec`:
-    /// each Live, Future and plain Sync block within `timeout`. Each block is
-    /// imported through `committer` before it is taken.
+    /// each Live, Future and plain Sync block within `timeout`, or less when
+    /// the Sync trigger says so. Each block is imported through `committer`
+    /// before it is taken.
     pub fn new(
         rollup_id: u64,
         chain_spec: Arc<ChainSpec>,
@@ -298,14 +300,15 @@ impl RemoteComposers {
         Ok(block)
     }
 
-    /// Logs an answer the sequencer took.
+    /// Logs an answer the sequencer took, `elapsed` after it asked, with
+    /// whether the ticket ran to its deadline.
     pub(crate) fn answered(
         &self,
         ticket: &Ticket,
         composer: &str,
         answer: &'static str,
         block: Option<BlockNumHash>,
-        elapsed: Duration,
+        (elapsed, ran_to_deadline): (Duration, bool),
         bytes: usize,
     ) {
         event!(
@@ -319,6 +322,7 @@ impl RemoteComposers {
             block.number = block.map(|block| block.number),
             block.hash = block.map(|block| block.hash.to_string()),
             elapsed_ms = millis(elapsed),
+            ran_to_deadline,
             bytes,
             "composer {{composer}} answered the {{kind}} ticket {{ticket}} with {{answer}}, which the sequencer took",
         );
@@ -349,18 +353,19 @@ impl RemoteComposers {
 
 #[async_trait]
 impl BlockBuilder<EezEngineTypes> for RemoteComposers {
+    /// The ticket waits `timeout`, or `within` when that is shorter.
     async fn build(
         &self,
         kind: SlotKind,
         parent: SealedHeader<Header>,
         timestamp: u64,
+        within: Option<Duration>,
     ) -> DriverResult<BuiltBlock<EezEngineTypes>> {
+        let allowed = within.map_or(self.inner.timeout, |within| within.min(self.inner.timeout));
         let started = Instant::now();
         let parent = parent.num_hash();
         let kind = TicketKind::Block(kind);
-        let (ticket, collected) = self
-            .collect(kind, parent, timestamp, self.inner.timeout)
-            .await;
+        let (ticket, collected) = self.collect(kind, parent, timestamp, allowed).await;
         let stale = |head| DriverError::StaleParent {
             expected: parent.hash,
             actual: head,
@@ -369,7 +374,9 @@ impl BlockBuilder<EezEngineTypes> for RemoteComposers {
             Ok(collected) => {
                 let mut sorted = self.sort(&ticket, collected);
                 let blocks = sorted.blocks;
-                let taken = self.take_best(&ticket, blocks, started).await;
+                let taken = self
+                    .take_best(&ticket, blocks, sorted.ran_to_deadline, started)
+                    .await;
                 match taken {
                     Ok(Ok(taken)) => {
                         return Ok(taken

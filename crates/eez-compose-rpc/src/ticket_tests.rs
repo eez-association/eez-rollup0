@@ -11,14 +11,16 @@ use reth_primitives_traits::SealedBlock;
 use tokio::time::Instant;
 
 use crate::support::{
-    FEE_RECIPIENT, NewPayloadAnswer, Sequencer, WAIT, block_with, chain, changed, ended,
-    is_accepted, refusal, system_tx, unavailable, user_tx,
+    AnsweredLines, FEE_RECIPIENT, NewPayloadAnswer, Sequencer, WAIT, block_with, chain, changed,
+    ended, is_accepted, next_ticket, refusal, several, system_tx, unavailable, user_tx,
 };
 use crate::{Ticket, TicketKind};
 
-/// A ticket goes out only after the head of its parent.
+/// A ticket goes out only after the head of its parent. It closes on its
+/// composer's block, before its deadline.
 #[tokio::test]
 async fn a_ticket_goes_out_only_after_the_head_of_its_parent() {
+    let answered = AnsweredLines::capture();
     let blocks = chain(3);
     let mut sequencer = Sequencer::start(WAIT).await;
     sequencer.publish(&blocks[0]);
@@ -43,6 +45,7 @@ async fn a_ticket_goes_out_only_after_the_head_of_its_parent() {
         &composer.submit_block(ticket.id, &blocks[2]).await
     ));
     assert_eq!(ended(build).await.unwrap().header.hash(), blocks[2].hash());
+    assert_eq!(answered.ran_to_deadline(), [false]);
 }
 
 /// With no composer the build fails at once. A lone composer silent past the
@@ -67,6 +70,28 @@ async fn without_a_block_the_build_fails_and_a_late_answer_is_refused() {
     assert!(started.elapsed() >= deadline);
     let late = composer.submit_block(ticket.id, &blocks[2]).await;
     assert_eq!(refusal(&late), SubmitRefusal::Late, "{late:?}");
+}
+
+/// The Sync trigger gives a block less time than the timeout: its ticket
+/// waits for a silent composer until then, takes the other's block and its
+/// answered line says it ran to its deadline; the silent one falls behind.
+#[tokio::test]
+async fn a_ticket_closes_within_the_time_the_sync_trigger_gives() {
+    let (timeout, within) = (Duration::from_millis(3_000), Duration::from_millis(300));
+    let answered = AnsweredLines::capture();
+    let (sequencer, mut composers, blocks) = several(timeout, &[0x1c, 0xb]).await;
+
+    let started = Instant::now();
+    let build = sequencer.build_within(SlotKind::Live, &blocks[1], Some(within));
+    let ticket = next_ticket(&mut composers).await;
+    assert!(is_accepted(
+        &composers[1].submit_block(ticket.id, &blocks[2]).await
+    ));
+    assert_eq!(ended(build).await.unwrap().header.hash(), blocks[2].hash());
+    let elapsed = started.elapsed();
+    assert!(within <= elapsed && elapsed < timeout, "{elapsed:?}");
+    assert_eq!(answered.ran_to_deadline(), [true]);
+    assert!(sequencer.behind(0x1c));
 }
 
 /// Each check refuses the block answer that fails it, naming what failed;

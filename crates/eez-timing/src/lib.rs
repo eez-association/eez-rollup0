@@ -3,7 +3,9 @@
 //! - [`timing`]: [`RollupTiming`], the per-rollup timing config, and the
 //!   per-trigger Live / Future / Sync split.
 //! - [`clock`]: the injected [`Clock`] that every slot-time read goes through.
-//! - [`deadline`]: the lateness check and the proof-start cutoff.
+//! - [`deadline`]: the lateness check, the proof-start cutoff, the Sync
+//!   block's compose deadline and the share of the time to it each block
+//!   before the Sync block may wait.
 //! - [`scheduler`]: [`SlotKind`] and [`SlotEvent`], the protocol between the
 //!   scheduler and the Sequencer, and [`SlotScheduler`], the scheduler's
 //!   sans-IO core.
