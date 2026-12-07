@@ -327,6 +327,7 @@ async fn a_recomposed_candidate_is_staged_with_only_its_survivors() {
         hash: alloy_primitives::keccak256(&raw_tx),
         raw_tx,
         attempts: 0,
+        exclusions: 0,
         max_fee_per_gas: 1,
         priority_fee_per_gas: 1,
         sender: signer.address(),
