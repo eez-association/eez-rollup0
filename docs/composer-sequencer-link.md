@@ -116,8 +116,20 @@ blocks and the blocks a Sync trigger leaves too little time for a ticket (below)
 itself.
 
 **Who gets it.** Every connected composer gets every ticket, right after the signed head of the
-ticket's parent. A composer answers once per ticket. `Accepted` means the sequencer received the
-answer, not that it chose it.
+ticket's parent. A composer answers at most once per ticket. `Accepted` means the sequencer
+received the answer, not that it chose it.
+
+**How a composer serves them.** A composer serves the tickets, outcome and dispose frames in the
+order they arrive, one at a time, and only the newest ticket: the sequencer has at most one
+ticket open, and issuing one closes the one before, so a ticket is superseded once a later one
+has arrived. A composer does not serve a ticket when a later one is already waiting, and stops
+waiting for a ticket's parent, or a rich Sync ticket's L1 parent, when a later one arrives; it
+answers neither and logs the INFO `eez.composer.ticket.superseded`. No outcome or dispose frame
+is skipped as superseded: only tickets are. It sends each answer without waiting for its reply
+and takes the next request at once. The reply is only logged, except that a refused rich Sync
+answer returns its block's txs to the pool, uncharged, as soon as the composer is not building
+or composing a block, unless a sequencer restart or the composer's next composition released
+them first.
 
 **How long the sequencer waits.** A Live, Future or plain Sync ticket waits up to
 `EEZ_TICKET_TIMEOUT_MS` from when it is issued, or less at a Sync trigger (below). A rich Sync
@@ -131,9 +143,10 @@ behind, or none of those it waits for sent a block, the ticket waits for the fir
 composer, up to the deadline. That is the cost of closing early only on a block: while a
 composer is behind on rich Sync tickets, a slot in which no composer has a block runs to the
 compose deadline, unless the composer behind answers first. A composer that has not adopted the
-parent 50 ms before the deadline answers "not ready". The INFO `eez.sequencer.ticket.answered`
-logs each answer the sequencer took, the time since it asked (`elapsed_ms`) and whether the
-ticket ran to its deadline (`ran_to_deadline`) or closed early on its answers.
+parent 50 ms before the deadline, as it counts it (see the limits), answers "not ready". The INFO
+`eez.sequencer.ticket.answered` logs each answer the sequencer took, the time since it asked
+(`elapsed_ms`) and whether the ticket ran to its deadline (`ran_to_deadline`) or closed early on
+its answers.
 
 **A Sync trigger's time.** At a Sync trigger the sequencer makes the blocks still missing before
 the Sync block, then the Sync block, whose composition must end by its **compose deadline**,
@@ -178,7 +191,8 @@ of ticket. A composer that is behind still gets every ticket, and a ticket of th
 it only while no block has arrived. It catches up on a kind when it gives a usable answer,
 "nothing to compose" included, to a ticket of that kind before that ticket's deadline, even a
 ticket that has already closed early on another composer's block. Such an answer is refused
-`LATE` but counts.
+`LATE` but counts. A ticket a later one superseded gets no answer, so it cannot count: a composer
+that is behind catches up with a usable answer in time to a later ticket.
 
 **The checks.** A block must decode, follow the header rule for the ticket's parent and
 timestamp (parent hash, number, timestamp, `mix_hash`, gas limit, parent beacon block root,
@@ -375,8 +389,18 @@ from its parent's, so a composer's choices never push a batch over the budget.
   whose share is under 100 ms gets no ticket, and the rich Sync ticket gets what those blocks
   leave, if that is 100 ms or more. A composer whose round trip is longer than a trigger's
   share loses that trigger's block tickets and is logged as behind at most once per slot; one
-  whose round trip is longer than the time the rich Sync ticket gets loses the rich Sync block
-  too.
+  whose round trip and composition take longer than the time the rich Sync ticket gets loses the
+  rich Sync block too. Its late answers to the block tickets do not hold up the rich Sync ticket:
+  it does not wait for their replies, and does not serve a block ticket whose build has not begun
+  when the rich one arrives; a build already running finishes and is answered first.
+  A composer counts a ticket's time from the ticket's arrival, so its deadline falls about one
+  one-way delay after the sequencer's, more when the ticket waited in the stream. Its "not ready",
+  sent 50 ms before its own deadline, reaches the sequencer in time only when the round trip is
+  under 50 ms; otherwise it arrives after the deadline, and a ticket still waiting for that
+  composer runs to its deadline instead of closing on the answer. Either way the composer is
+  behind on that kind of ticket until it answers one in time. A rich Sync block it finishes within
+  the last round trip of the ticket's time, as it counts it, arrives late: it is refused `LATE`
+  and returned to the composer's pool uncharged.
 - **A block ticket that runs into the Sync trigger.** A live tick's ticket waits up to
   `EEZ_TICKET_TIMEOUT_MS` like any other. When it is still waiting at the trigger's instant, the
   trigger starts that much later: its shares shrink, and its blocks left under 100 ms are built
@@ -432,6 +456,7 @@ from its parent's, so a composer's choices never push a batch over the budget.
   whose batches keep failing on L1 keeps winning rich slots.
 - **An outcome frame can be lost.** One the composer cannot decode is skipped, and the candidate
   stays held until the next Sync ticket the composer composes for, which releases its txs uncharged.
+  So does the block of an answer the sequencer refused when the reply is lost.
   A session evicted while its composer was away drops its frames; the composer releases the
   candidate, and every batch it holds in flight, uncharged when it subscribes again and finds its
   frames numbered afresh. A lost `Staged` does not have the txs composed again while their batch is
