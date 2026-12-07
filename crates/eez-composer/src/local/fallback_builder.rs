@@ -3,11 +3,12 @@
 use core::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use alloy_consensus::Header;
 use alloy_primitives::Address;
 use async_trait::async_trait;
-use eez_driver::{BlockBuilder, BuiltBlock, DriverError, DriverResult, SlotKind};
+use eez_driver::{BlockBuilder, BuiltBlock, DriverError, DriverResult, MIN_TICKET_TIME, SlotKind};
 use eez_engine::EezEngineTypes;
 use eez_evm::EezEvmConfig;
 use reth_primitives_traits::SealedHeader;
@@ -15,9 +16,6 @@ use reth_storage_api::StateProviderFactory;
 use tracing::{Level, event};
 
 use super::build::build_sync_block;
-
-/// From this many fallback blocks in a row, each is logged at ERROR.
-const FALLBACKS_LOGGED_AS_ERROR: u32 = 3;
 
 /// Whether the sequencer builds the empty block after its own build failed
 /// with `error`. A moved head, an engine still syncing or a stopped committer
@@ -39,7 +37,9 @@ fn falls_to_the_empty_block(error: &DriverError) -> bool {
 /// [`LocalBlockBuilder`](eez_driver::LocalBlockBuilder) whose block carries
 /// the txs in this node's pool. When that fails too, builds the empty block on
 /// `l2`'s state, as the Batcher builds an empty Sync block, so the chain keeps
-/// its cadence. Every other result passes through.
+/// its cadence. Every other result passes through. A block given less than
+/// [`MIN_TICKET_TIME`] is built the sequencer's way at once, and is no
+/// fallback.
 pub struct FallbackBuilder<B, F, L2> {
     composers: B,
     local: F,
@@ -49,11 +49,17 @@ pub struct FallbackBuilder<B, F, L2> {
     fee_recipient: Address,
     /// Fallback blocks since a composer's last block.
     fallbacks_in_a_row: AtomicU32,
+    /// A fallback is logged at ERROR once no composer has given a block for
+    /// this many asked blocks in a row. The node passes the number of blocks
+    /// in one L1 slot, so a composer that misses a Sync trigger's shorter
+    /// tickets but serves the other blocks does not raise it.
+    fallbacks_logged_as_error: u32,
 }
 
 impl<B, F, L2> FallbackBuilder<B, F, L2> {
     /// Asks `composers` first, then builds with `local`, then the empty block
-    /// on `l2`'s state with `evm_config`, paying `fee_recipient`.
+    /// on `l2`'s state with `evm_config`, paying `fee_recipient`. Logs a
+    /// fallback at ERROR from `fallbacks_logged_as_error` in a row.
     #[must_use]
     pub const fn new(
         composers: B,
@@ -61,6 +67,7 @@ impl<B, F, L2> FallbackBuilder<B, F, L2> {
         l2: Arc<L2>,
         evm_config: EezEvmConfig,
         fee_recipient: Address,
+        fallbacks_logged_as_error: u32,
     ) -> Self {
         Self {
             composers,
@@ -69,7 +76,14 @@ impl<B, F, L2> FallbackBuilder<B, F, L2> {
             evm_config,
             fee_recipient,
             fallbacks_in_a_row: AtomicU32::new(0),
+            fallbacks_logged_as_error,
         }
+    }
+
+    /// Whether the fallback that makes `in_a_row` fallbacks in a row is
+    /// logged at ERROR.
+    const fn logs_as_error(&self, in_a_row: u32) -> bool {
+        in_a_row >= self.fallbacks_logged_as_error
     }
 }
 
@@ -80,6 +94,7 @@ impl<B: fmt::Debug, F: fmt::Debug, L2> fmt::Debug for FallbackBuilder<B, F, L2> 
             .field("local", &self.local)
             .field("fee_recipient", &self.fee_recipient)
             .field("fallbacks_in_a_row", &self.fallbacks_in_a_row)
+            .field("fallbacks_logged_as_error", &self.fallbacks_logged_as_error)
             .finish_non_exhaustive()
     }
 }
@@ -91,13 +106,41 @@ where
     F: BlockBuilder<EezEngineTypes>,
     L2: StateProviderFactory + Send + Sync + 'static,
 {
+    /// Gives the composers `within`, unless it is under [`MIN_TICKET_TIME`];
+    /// its own build ignores it.
     async fn build(
         &self,
         kind: SlotKind,
         parent: SealedHeader<Header>,
         timestamp: u64,
+        within: Option<Duration>,
     ) -> DriverResult<BuiltBlock<EezEngineTypes>> {
-        let reason = match self.composers.build(kind, parent.clone(), timestamp).await {
+        if let Some(given) = within.filter(|given| *given < MIN_TICKET_TIME) {
+            let given_ms = given.as_millis();
+            let reason = format!("the Sync trigger left it {given_ms} ms, too little for a ticket");
+            let (built, source) = self.own_block(kind, &parent, timestamp, &reason).await?;
+            let block = built.header.num_hash();
+            event!(
+                name: "eez.sequencer.block.built_without_ticket",
+                Level::INFO,
+                event_name = "eez.sequencer.block.built_without_ticket",
+                %kind,
+                block.number = block.number,
+                block.hash = %block.hash,
+                parent.number = parent.number,
+                parent.hash = %parent.hash(),
+                timestamp,
+                source,
+                given_ms,
+                "the Sync trigger left the {{kind}} block {{block.number}} {{given_ms}} ms, too little for a ticket; built the {{source}} block itself",
+            );
+            return Ok(built);
+        }
+        let reason = match self
+            .composers
+            .build(kind, parent.clone(), timestamp, within)
+            .await
+        {
             Err(DriverError::ComposerUnavailable(reason)) => reason,
             built => {
                 if built.is_ok() {
@@ -106,31 +149,7 @@ where
                 return built;
             }
         };
-        let (built, source) = match self.local.build(kind, parent.clone(), timestamp).await {
-            Ok(built) => (built, "pool"),
-            Err(error) if !falls_to_the_empty_block(&error) => return Err(error),
-            Err(error) => {
-                event!(
-                    name: "eez.sequencer.block.own_build_failed",
-                    Level::WARN,
-                    event_name = "eez.sequencer.block.own_build_failed",
-                    %kind,
-                    parent.number = parent.number,
-                    parent.hash = %parent.hash(),
-                    timestamp,
-                    %reason,
-                    %error,
-                    "no {{kind}} block from a composer ({{reason}}), and the sequencer's own build failed: {{error}}; building the empty block",
-                );
-                let empty = self.empty_block(&parent, timestamp).map_err(|empty_error| {
-                    DriverError::Provider(format!(
-                        "no block from a composer ({reason}), the sequencer's own build failed ({error}), and the empty block on {} could not be built: {empty_error}",
-                        parent.hash()
-                    ))
-                })?;
-                (empty, "empty")
-            }
-        };
+        let (built, source) = self.own_block(kind, &parent, timestamp, &reason).await?;
         let in_a_row = self.fallbacks_in_a_row.fetch_add(1, Ordering::Relaxed) + 1;
         let block = built.header.num_hash();
         let txs = built.payload.payload.transactions().len();
@@ -156,7 +175,7 @@ where
                 )
             };
         }
-        if in_a_row >= FALLBACKS_LOGGED_AS_ERROR {
+        if self.logs_as_error(in_a_row) {
             fallback!(Level::ERROR);
         } else {
             fallback!(Level::WARN);
@@ -165,7 +184,52 @@ where
     }
 }
 
-impl<B, F, L2: StateProviderFactory> FallbackBuilder<B, F, L2> {
+impl<B, F, L2> FallbackBuilder<B, F, L2>
+where
+    F: BlockBuilder<EezEngineTypes>,
+    L2: StateProviderFactory,
+{
+    /// The sequencer's own `kind` child of `parent` at `timestamp`, which no
+    /// composer builds for `reason`, and its source: through `local`, else,
+    /// when that fails with an error that falls to it, the empty block.
+    async fn own_block(
+        &self,
+        kind: SlotKind,
+        parent: &SealedHeader<Header>,
+        timestamp: u64,
+        reason: &str,
+    ) -> DriverResult<(BuiltBlock<EezEngineTypes>, &'static str)> {
+        match self
+            .local
+            .build(kind, parent.clone(), timestamp, None)
+            .await
+        {
+            Ok(built) => Ok((built, "pool")),
+            Err(error) if !falls_to_the_empty_block(&error) => Err(error),
+            Err(error) => {
+                event!(
+                    name: "eez.sequencer.block.own_build_failed",
+                    Level::WARN,
+                    event_name = "eez.sequencer.block.own_build_failed",
+                    %kind,
+                    parent.number = parent.number,
+                    parent.hash = %parent.hash(),
+                    timestamp,
+                    %reason,
+                    %error,
+                    "no {{kind}} block from a composer ({{reason}}), and the sequencer's own build failed: {{error}}; building the empty block",
+                );
+                let empty = self.empty_block(parent, timestamp).map_err(|empty_error| {
+                    DriverError::Provider(format!(
+                        "no block from a composer ({reason}), the sequencer's own build failed ({error}), and the empty block on {} could not be built: {empty_error}",
+                        parent.hash()
+                    ))
+                })?;
+                Ok((empty, "empty"))
+            }
+        }
+    }
+
     /// The empty child of `parent` at `timestamp`, paying the sequencer.
     fn empty_block(
         &self,
@@ -213,6 +277,7 @@ mod tests {
             _kind: SlotKind,
             _parent: SealedHeader<Header>,
             _timestamp: u64,
+            _within: Option<Duration>,
         ) -> DriverResult<BuiltBlock<EezEngineTypes>> {
             self.0.lock().unwrap().take().expect("built twice")
         }
@@ -255,14 +320,20 @@ mod tests {
     }
 
     /// Asks `composers`, then `local`, then builds the empty block paying
-    /// [`SEQUENCER`].
-    fn fallback(composers: Once, local: Once) -> FallbackBuilder<Once, Once, MockEthProvider> {
+    /// [`SEQUENCER`]; logs a fallback at ERROR from `fallbacks_logged_as_error`
+    /// in a row.
+    fn fallback(
+        composers: Once,
+        local: Once,
+        fallbacks_logged_as_error: u32,
+    ) -> FallbackBuilder<Once, Once, MockEthProvider> {
         FallbackBuilder::new(
             composers,
             local,
             Arc::new(MockEthProvider::new()),
             evm_config(),
             SEQUENCER,
+            fallbacks_logged_as_error,
         )
     }
 
@@ -295,7 +366,10 @@ mod tests {
 
     /// A composer's block, else the sequencer's own, else, when its own
     /// build fails, the empty block; an error that means "not now" passes
-    /// through, from either builder.
+    /// through, from either builder. Each row starts at two fallbacks in a
+    /// row: a composer's block resets the count, a fallback makes it three,
+    /// logged at ERROR when that reaches the builder's threshold, and an error
+    /// leaves it.
     #[tokio::test]
     async fn a_composers_block_else_the_sequencers_else_the_empty_block() {
         let stale = || {
@@ -305,29 +379,60 @@ mod tests {
             })
         };
         let (composers, own) = (Address::repeat_byte(0xc0), Address::repeat_byte(0x5e));
-        let rows = [
+        // The ERROR threshold, the result, the count after it and whether a
+        // fallback at that count is logged at ERROR.
+        let rows = vec![
             (
+                3,
                 once(Ok(block(composers))),
                 never(),
                 Expected::Block(block(composers).header.hash()),
+                0,
+                false,
             ),
             (
+                3,
                 unavailable(),
                 once(Ok(block(own))),
                 Expected::Block(block(own).header.hash()),
+                3,
+                true,
             ),
             (
+                3,
                 unavailable(),
                 once(Err(DriverError::PayloadMissing)),
                 Expected::Empty,
+                3,
+                true,
             ),
-            (unavailable(), once(stale()), Expected::StaleParent),
-            (once(stale()), never(), Expected::StaleParent),
+            (
+                3,
+                unavailable(),
+                once(stale()),
+                Expected::StaleParent,
+                2,
+                false,
+            ),
+            (3, once(stale()), never(), Expected::StaleParent, 2, false),
+            (
+                4,
+                unavailable(),
+                once(Ok(block(own))),
+                Expected::Block(block(own).header.hash()),
+                3,
+                false,
+            ),
         ];
-        for (row, (inner, own, expected)) in rows.into_iter().enumerate() {
-            let builder = fallback(inner, own);
+        for (row, (threshold, inner, own, expected, in_a_row, error)) in
+            rows.into_iter().enumerate()
+        {
+            let builder = fallback(inner, own, threshold);
+            builder.fallbacks_in_a_row.store(2, Ordering::Relaxed);
             match (
-                builder.build(SlotKind::Live, parent(), TIMESTAMP).await,
+                builder
+                    .build(SlotKind::Live, parent(), TIMESTAMP, None)
+                    .await,
                 expected,
             ) {
                 (Ok(built), Expected::Block(hash)) => assert_eq!(built.header.hash(), hash),
@@ -347,6 +452,41 @@ mod tests {
                 (Err(DriverError::StaleParent { .. }), Expected::StaleParent) => {}
                 (other, _) => panic!("row {row}: got {other:?}"),
             }
+            let count = builder.fallbacks_in_a_row.load(Ordering::Relaxed);
+            assert_eq!(count, in_a_row, "row {row}");
+            assert_eq!(builder.logs_as_error(count), error, "row {row}");
         }
+        // A fallback on a block given a time limit counts like any other.
+        let builder = fallback(unavailable(), once(Ok(block(own))), 3);
+        let limit = Some(MIN_TICKET_TIME);
+        builder
+            .build(SlotKind::Live, parent(), TIMESTAMP, limit)
+            .await
+            .unwrap();
+        assert_eq!(builder.fallbacks_in_a_row.load(Ordering::Relaxed), 1);
+    }
+
+    /// A block given less than [`MIN_TICKET_TIME`] gets no ticket: the
+    /// sequencer builds it at once, and it leaves the fallback count alone.
+    /// At the floor the composers are asked.
+    #[tokio::test]
+    async fn a_block_given_too_little_time_gets_no_ticket() {
+        let (composers, own) = (Address::repeat_byte(0xc0), Address::repeat_byte(0x5e));
+        let short = MIN_TICKET_TIME.saturating_sub(Duration::from_millis(1));
+        let builder = fallback(never(), once(Ok(block(own))), 3);
+        builder.fallbacks_in_a_row.store(2, Ordering::Relaxed);
+        let built = builder
+            .build(SlotKind::Future, parent(), TIMESTAMP, Some(short))
+            .await
+            .unwrap();
+        assert_eq!(built.header.hash(), block(own).header.hash());
+        assert_eq!(builder.fallbacks_in_a_row.load(Ordering::Relaxed), 2);
+
+        let builder = fallback(once(Ok(block(composers))), never(), 3);
+        let built = builder
+            .build(SlotKind::Future, parent(), TIMESTAMP, Some(MIN_TICKET_TIME))
+            .await
+            .unwrap();
+        assert_eq!(built.header.hash(), block(composers).header.hash());
     }
 }

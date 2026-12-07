@@ -43,6 +43,8 @@ pub(crate) struct SyncAnswers {
     /// Another answer is taken only before it.
     deadline: Instant,
     asked: Instant,
+    /// The ticket closed at its deadline, not early on its answers.
+    ran_to_deadline: bool,
     /// The verdict on each block reth refused, by the block's hash, and on
     /// each answer the prover rejected, by the answer's digest; see
     /// [`verdict_on`].
@@ -193,7 +195,7 @@ impl RemoteComposers {
     /// the slot is decided; returns its block.
     fn hold(
         &self,
-        (ticket, deadline, asked): (Ticket, Instant, Instant),
+        (ticket, deadline, asked, ran_to_deadline): (Ticket, Instant, Instant, bool),
         judged: HashMap<B256, Verdict>,
         taken: Received,
         rest: VecDeque<Received>,
@@ -206,6 +208,7 @@ impl RemoteComposers {
             ticket,
             deadline,
             asked,
+            ran_to_deadline,
             judged,
             builder: taken.composer,
             numbering: taken.numbering,
@@ -239,12 +242,14 @@ impl RemoteComposers {
                 &mut judged,
                 Some(deadline),
                 true,
+                sorted.ran_to_deadline,
                 asked,
             )
             .await;
         match taken {
             Ok(Ok((taken, rest))) => {
-                let rich = self.hold((ticket, deadline, asked), judged, taken, rest);
+                let held = (ticket, deadline, asked, sorted.ran_to_deadline);
+                let rich = self.hold(held, judged, taken, rest);
                 return Ok(SyncDrain {
                     drained: rich.txs.len(),
                     block: Some(rich),
@@ -258,7 +263,8 @@ impl RemoteComposers {
             }
         }
         if let Some(name) = sorted.nothing {
-            self.answered(&ticket, &name, "nothing", None, asked.elapsed(), 0);
+            let waited = (asked.elapsed(), sorted.ran_to_deadline);
+            self.answered(&ticket, &name, "nothing", None, waited, 0);
             return Ok(SyncDrain {
                 drained: 0,
                 block: None,
@@ -376,6 +382,7 @@ impl Composer for RemoteComposers {
             ticket,
             deadline,
             asked,
+            ran_to_deadline,
             mut judged,
             builder,
             numbering,
@@ -420,13 +427,21 @@ impl Composer for RemoteComposers {
         };
         judged.insert(judged_as, verdict);
         let taken = self
-            .take_best(&ticket, rest, &mut judged, Some(deadline), false, asked)
+            .take_best(
+                &ticket,
+                rest,
+                &mut judged,
+                Some(deadline),
+                false,
+                ran_to_deadline,
+                asked,
+            )
             .await;
         let Ok(Ok((taken, rest))) = taken else {
             return Ok(None);
         };
         Ok(Some(self.hold(
-            (ticket, deadline, asked),
+            (ticket, deadline, asked, ran_to_deadline),
             judged,
             taken,
             rest,

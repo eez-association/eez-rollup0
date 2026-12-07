@@ -521,10 +521,21 @@ impl Sequencer {
         kind: SlotKind,
         parent: &SealedBlock<Block>,
     ) -> JoinHandle<DriverResult<BuiltBlock<EezEngineTypes>>> {
+        self.build_within(kind, parent, None)
+    }
+
+    /// [`Self::build`], given `within` as the most time the builder may wait
+    /// for the block from others.
+    pub(crate) fn build_within(
+        &self,
+        kind: SlotKind,
+        parent: &SealedBlock<Block>,
+        within: Option<Duration>,
+    ) -> JoinHandle<DriverResult<BuiltBlock<EezEngineTypes>>> {
         let composer = self.composer.clone();
         let parent = parent.clone_sealed_header();
         let timestamp = parent.timestamp + 2;
-        tokio::spawn(async move { composer.build(kind, parent, timestamp).await })
+        tokio::spawn(async move { composer.build(kind, parent, timestamp, within).await })
     }
 
     /// The Batcher's composition of `ticket`.
@@ -719,4 +730,58 @@ pub(crate) async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
         assert!(tokio::time::Instant::now() < deadline, "never: {what}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// The `ran_to_deadline` field of each `eez.sequencer.ticket.answered` line
+/// logged on this thread while it lives, in order.
+pub(crate) struct AnsweredLines {
+    lines: Arc<Mutex<Vec<bool>>>,
+    _guard: tracing::subscriber::DefaultGuard,
+}
+
+impl AnsweredLines {
+    /// Starts reading the answered lines this thread logs.
+    pub(crate) fn capture() -> Self {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let lines = Arc::default();
+        let layer = AnsweredLayer(Arc::clone(&lines));
+        let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+        Self {
+            lines,
+            _guard: guard,
+        }
+    }
+
+    /// Each answered line's `ran_to_deadline` so far.
+    pub(crate) fn ran_to_deadline(&self) -> Vec<bool> {
+        self.lines.lock().unwrap().clone()
+    }
+}
+
+struct AnsweredLayer(Arc<Mutex<Vec<bool>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for AnsweredLayer {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().name() != "eez.sequencer.ticket.answered" {
+            return;
+        }
+        let mut field = RanToDeadline(None);
+        event.record(&mut field);
+        let ran = field.0.expect("the answered line carries ran_to_deadline");
+        self.0.lock().unwrap().push(ran);
+    }
+}
+
+/// The `ran_to_deadline` field of an event.
+struct RanToDeadline(Option<bool>);
+
+impl tracing::field::Visit for RanToDeadline {
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+        if field.name() == "ran_to_deadline" {
+            self.0 = Some(value);
+        }
+    }
+
+    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
 }

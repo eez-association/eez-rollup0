@@ -62,6 +62,8 @@ pub(crate) struct Collected {
     pub(crate) answers: Vec<Received>,
     /// The name of each composer that gave no answer, and why.
     pub(crate) silent: Vec<(String, String)>,
+    /// It closed at its deadline, not early on its answers.
+    pub(crate) ran_to_deadline: bool,
 }
 
 /// The ticket open for answers, at most one: where each composer it went to
@@ -196,6 +198,8 @@ pub(crate) struct Sorted {
     pub(crate) failed: bool,
     /// Why each other composer gave no block.
     pub(crate) reasons: Vec<(String, String)>,
+    /// The ticket closed at its deadline, not early on its answers.
+    pub(crate) ran_to_deadline: bool,
 }
 
 /// Orders `answers` best first: those of composers with a strike last, then
@@ -372,6 +376,7 @@ impl RemoteComposers {
         let mut collected = Collected {
             answers: open.answers,
             silent: Vec::new(),
+            ran_to_deadline: expired,
         };
         let mut behind = Vec::new();
         for target in open.targets {
@@ -687,6 +692,7 @@ impl RemoteComposers {
             nothing,
             failed,
             reasons,
+            ran_to_deadline: collected.ran_to_deadline,
         }
     }
 
@@ -696,12 +702,14 @@ impl RemoteComposers {
     /// [`verdict_on`] it in `judged`, where each block reth refuses goes,
     /// gets that [`Verdict`] without an import. With `until`, no answer is
     /// tried once it has passed, but the first when `try_first`; the answers
-    /// left then are released, each refused for time.
+    /// left then are released, each refused for time. The line logging the
+    /// block taken says whether the ticket `ran_to_deadline`.
     ///
     /// # Errors
     ///
     /// This node could not import a block for another reason than reth
     /// refusing it; the answers left are released.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn take_best(
         &self,
         ticket: &Ticket,
@@ -709,6 +717,7 @@ impl RemoteComposers {
         judged: &mut HashMap<B256, Verdict>,
         until: Option<Instant>,
         try_first: bool,
+        ran_to_deadline: bool,
         asked: Instant,
     ) -> DriverResult<Result<(Received, VecDeque<Received>), Vec<(String, String)>>> {
         let rich = ticket.kind.is_rich();
@@ -744,8 +753,8 @@ impl RemoteComposers {
                 None => match self.import(ticket, payload, block).await {
                     Ok(()) => {
                         let label = if rich { "rich" } else { "block" };
-                        let elapsed = asked.elapsed();
-                        self.answered(ticket, &answer.name, label, Some(block), elapsed, bytes);
+                        let waited = (asked.elapsed(), ran_to_deadline);
+                        self.answered(ticket, &answer.name, label, Some(block), waited, bytes);
                         return Ok(Ok((answer, answers)));
                     }
                     Err(DriverError::InvalidPayload(error)) => {

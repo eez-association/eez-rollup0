@@ -15,12 +15,11 @@ use tracing::{Level, event};
 use crate::disposition::{BatchDisposition, TxDisposition};
 use crate::held_pool::{HeldPool, HeldTx};
 use crate::ingress::Direction;
+use crate::optimistic::AttemptCharge;
 
-/// Failed inclusion attempts before a held user_tx is evicted as probable
-/// poison. This covers funding deferrals, relay drops, and proof requests that
-/// still fail after their retry episode. After this many failures, the
-/// transaction and its nonce-dependent suffix are evicted so they cannot block
-/// the FIFO queue indefinitely.
+/// Settlement failures, funding deferrals and failed proof episodes allowed
+/// before a held user_tx is evicted as probable poison. Eviction also removes
+/// the nonce-dependent suffix so it cannot block the FIFO queue.
 ///
 /// Drain-time simulations are chained per chain in canonical order
 /// (`compose_crosschain` over the slot's L1 state and the Sync block under
@@ -29,6 +28,9 @@ use crate::ingress::Direction;
 /// backstops is the residual: L1 state that moves between compose time and the
 /// bundle's inclusion block.
 pub const MAX_BUNDLE_ATTEMPTS: u32 = 3;
+/// Accepted bundles that missed their target allowed before a held user_tx and
+/// its nonce suffix are evicted: about two minutes of 5 second Gnosis slots.
+pub const MAX_EXCLUSIONS: u32 = 24;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum SettlementFailureSource {
@@ -52,28 +54,56 @@ pub(crate) fn recover_settlement_failure(
     rollup_id: u64,
     txs: Vec<HeldTx>,
     source: SettlementFailureSource,
+    charge: AttemptCharge,
 ) -> SettlementFailureOutcome {
+    debug_assert_ne!(charge, AttemptCharge::None);
     let mut retry = Vec::with_capacity(txs.len());
     let mut evicted = Vec::new();
     let mut evicted_chains: Vec<(Address, Direction, u64)> = Vec::new();
 
     for mut tx in txs {
-        tx.attempts = tx.attempts.saturating_add(1);
-        if tx.attempts >= MAX_BUNDLE_ATTEMPTS {
+        let exhausted = match charge {
+            AttemptCharge::Settlement => {
+                tx.attempts = tx.attempts.saturating_add(1);
+                tx.attempts >= MAX_BUNDLE_ATTEMPTS
+            }
+            AttemptCharge::Excluded => {
+                tx.exclusions = tx.exclusions.saturating_add(1);
+                tx.exclusions >= MAX_EXCLUSIONS
+            }
+            AttemptCharge::None => false,
+        };
+        if exhausted {
             evicted_chains.push((tx.sender, tx.direction, tx.nonce));
-            event!(
-                name: "eez.composer.recovery.poison_evicted",
-                Level::ERROR,
-                event_name = "eez.composer.recovery.poison_evicted",
-                rollup_id,
-                source = ?source,
-                tx_hash = %tx.hash,
-                sender = %tx.sender,
-                direction = ?tx.direction,
-                nonce = tx.nonce,
-                attempts = tx.attempts,
-                "potentially valid user_tx evicted after MAX_BUNDLE_ATTEMPTS failed settlement episodes to preserve chain liveness; repeated component disagreement requires investigation; resubmit required",
-            );
+            if charge == AttemptCharge::Settlement {
+                event!(
+                    name: "eez.composer.recovery.poison_evicted",
+                    Level::ERROR,
+                    event_name = "eez.composer.recovery.poison_evicted",
+                    rollup_id,
+                    source = ?source,
+                    tx_hash = %tx.hash,
+                    sender = %tx.sender,
+                    direction = ?tx.direction,
+                    nonce = tx.nonce,
+                    attempts = tx.attempts,
+                    "potentially valid user_tx evicted after MAX_BUNDLE_ATTEMPTS failed settlement episodes to preserve chain liveness; repeated component disagreement requires investigation; resubmit required",
+                );
+            } else {
+                event!(
+                    name: "eez.composer.recovery.exclusion_evicted",
+                    Level::ERROR,
+                    event_name = "eez.composer.recovery.exclusion_evicted",
+                    rollup_id,
+                    tx_hash = %tx.hash,
+                    sender = %tx.sender,
+                    direction = ?tx.direction,
+                    nonce = tx.nonce,
+                    attempts = tx.attempts,
+                    exclusions = tx.exclusions,
+                    "user_tx evicted after MAX_EXCLUSIONS excluded bundles; resubmit required",
+                );
+            }
             evicted.push(tx);
         } else {
             retry.push(tx);
@@ -149,7 +179,13 @@ pub(crate) fn recover_prover_failure(
             evicted: 0,
         };
     }
-    recover_settlement_failure(pool, rollup_id, txs, SettlementFailureSource::Prover)
+    recover_settlement_failure(
+        pool,
+        rollup_id,
+        txs,
+        SettlementFailureSource::Prover,
+        AttemptCharge::Settlement,
+    )
 }
 
 /// The bodies of each in-flight batch's transactions, keyed by batch id (the
@@ -212,13 +248,14 @@ impl InFlightBatches {
 
 /// Carry out recovery's decisions on the held pool in one pass: refuse each
 /// batch's txs at its `refuse_at`, release the `Release` txs, re-queue the
-/// `Requeue` txs at the front in one push, then charge the `Charge` txs. A
-/// `Forget` tx only loses its body.
+/// `Requeue` txs at the front in one push, then charge the `Charge` txs an
+/// attempt and the `Exclude` txs an exclusion. A `Forget` tx only loses its
+/// body.
 ///
 /// A pass that refuses reports the txs it released (`nonce_burned`) and its
 /// totals (`re_pushed`); recovery hands such a pass one batch. A `Release`
-/// needs only the tx's hash. A `Requeue` or `Charge` tx with no body here (an
-/// unknown or already disposed batch) is left alone.
+/// needs only the tx's hash. A `Requeue`, `Charge` or `Exclude` tx with no
+/// body here (an unknown or already disposed batch) is left alone.
 pub(crate) fn dispose(
     rollup_id: u64,
     pool: &HeldPool,
@@ -230,6 +267,7 @@ pub(crate) fn dispose(
     let mut release = Vec::new();
     let mut requeue = Vec::new();
     let mut charge = Vec::new();
+    let mut exclude = Vec::new();
     for disposition in &dispositions {
         if let Some(sync_height) = disposition.refuse_at {
             // Releasing or evicting a tx can come before reth re-adds it from the
@@ -257,7 +295,9 @@ pub(crate) fn dispose(
         for (hash, fate) in missing {
             match fate {
                 TxDisposition::Release => release.push(hash),
-                TxDisposition::Requeue | TxDisposition::Charge => unknown += 1,
+                TxDisposition::Requeue | TxDisposition::Charge | TxDisposition::Exclude => {
+                    unknown += 1;
+                }
                 TxDisposition::Forget => {}
             }
         }
@@ -277,6 +317,7 @@ pub(crate) fn dispose(
                 TxDisposition::Release => release.push(tx.hash),
                 TxDisposition::Requeue => requeue.push(tx),
                 TxDisposition::Charge => charge.push(tx),
+                TxDisposition::Exclude => exclude.push(tx),
                 TxDisposition::Forget => {}
             }
         }
@@ -284,10 +325,22 @@ pub(crate) fn dispose(
     pool.release_by_hash(release);
     let requeued = requeue.len();
     pool.push_front_batch(requeue);
-    let charged =
-        recover_settlement_failure(pool, rollup_id, charge, SettlementFailureSource::Relay);
-    let re_pushed = requeued + charged.requeued;
-    dropped += charged.evicted;
+    let charged = recover_settlement_failure(
+        pool,
+        rollup_id,
+        charge,
+        SettlementFailureSource::Relay,
+        AttemptCharge::Settlement,
+    );
+    let excluded = recover_settlement_failure(
+        pool,
+        rollup_id,
+        exclude,
+        SettlementFailureSource::Relay,
+        AttemptCharge::Excluded,
+    );
+    let re_pushed = requeued + charged.requeued + excluded.requeued;
+    dropped += charged.evicted + excluded.evicted;
     if let Some(sync_height) = refused_at
         && (re_pushed > 0 || dropped > 0)
     {
@@ -378,8 +431,13 @@ mod tests {
         pool.push_contiguous(first.clone(), 0).unwrap();
         pool.push_contiguous(second.clone(), 0).unwrap();
 
-        let first_failure =
-            recover_settlement_failure(&pool, 1, pool.pop_all(), SettlementFailureSource::Prover);
+        let first_failure = recover_settlement_failure(
+            &pool,
+            1,
+            pool.pop_all(),
+            SettlementFailureSource::Prover,
+            AttemptCharge::Settlement,
+        );
         assert_eq!(
             first_failure,
             SettlementFailureOutcome {
@@ -394,8 +452,13 @@ mod tests {
         );
         assert!(after_first.iter().all(|tx| tx.attempts == 1));
 
-        let second_failure =
-            recover_settlement_failure(&pool, 1, after_first, SettlementFailureSource::Relay);
+        let second_failure = recover_settlement_failure(
+            &pool,
+            1,
+            after_first,
+            SettlementFailureSource::Relay,
+            AttemptCharge::Settlement,
+        );
         assert_eq!(
             second_failure,
             SettlementFailureOutcome {
@@ -508,10 +571,23 @@ mod tests {
 
     #[test]
     fn settlement_failure_limit_evicts_current_and_queued_nonce_suffix() {
+        assert_failure_limit_evicts_nonce_suffix(AttemptCharge::Settlement);
+    }
+
+    #[test]
+    fn exclusion_bound_evicts_with_nonce_suffix() {
+        assert_failure_limit_evicts_nonce_suffix(AttemptCharge::Excluded);
+    }
+
+    fn assert_failure_limit_evicts_nonce_suffix(charge: AttemptCharge) {
         let pool = HeldPool::new();
         let sender = Address::repeat_byte(0xa);
         let mut root = held(sender, Direction::Inbound, 0, 1);
-        root.attempts = MAX_BUNDLE_ATTEMPTS - 1;
+        match charge {
+            AttemptCharge::Settlement => root.attempts = MAX_BUNDLE_ATTEMPTS - 1,
+            AttemptCharge::Excluded => root.exclusions = MAX_EXCLUSIONS - 1,
+            AttemptCharge::None => unreachable!(),
+        }
         let in_flight_suffix = held(sender, Direction::Inbound, 1, 2);
         let queued_suffix = held(sender, Direction::Inbound, 2, 3);
         let opposite_direction = held(sender, Direction::Outbound, 0, 4);
@@ -524,7 +600,7 @@ mod tests {
         pool.push_contiguous(independent.clone(), 0).unwrap();
 
         let recovery =
-            recover_settlement_failure(&pool, 1, failed, SettlementFailureSource::Prover);
+            recover_settlement_failure(&pool, 1, failed, SettlementFailureSource::Prover, charge);
         assert_eq!(
             recovery,
             SettlementFailureOutcome {

@@ -488,6 +488,7 @@ impl Wire for TxDisposition {
             Self::Release => wire::TxDisposition::Release,
             Self::Requeue => wire::TxDisposition::Requeue,
             Self::Charge => wire::TxDisposition::Charge,
+            Self::Exclude => wire::TxDisposition::Exclude,
             Self::Forget => wire::TxDisposition::Forget,
         }
         .into()
@@ -498,6 +499,7 @@ impl Wire for TxDisposition {
             Ok(wire::TxDisposition::Release) => Ok(Self::Release),
             Ok(wire::TxDisposition::Requeue) => Ok(Self::Requeue),
             Ok(wire::TxDisposition::Charge) => Ok(Self::Charge),
+            Ok(wire::TxDisposition::Exclude) => Ok(Self::Exclude),
             Ok(wire::TxDisposition::Forget) => Ok(Self::Forget),
             Ok(wire::TxDisposition::Unspecified) => Err(WireError::Missing("disposition")),
             Err(e) => Err(invalid("disposition", e)),
