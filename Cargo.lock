@@ -3722,6 +3722,7 @@ dependencies = [
  "eez-prover",
  "eez-prover-client",
  "eez-seq-sig",
+ "eez-timing",
  "eyre",
  "http-body-util",
  "hyper",

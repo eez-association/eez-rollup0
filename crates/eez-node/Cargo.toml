@@ -23,6 +23,7 @@ eez-seq-sig.workspace       = true
 eez-p2p.workspace           = true
 eez-compose-rpc.workspace   = true
 eez-follower.workspace      = true
+eez-timing.workspace        = true
 
 # reth
 reth-chainspec.workspace                  = true
