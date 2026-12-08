@@ -530,9 +530,12 @@ certificate that does not name the URL's host, are all refused at the handshake:
   That time is at least `EEZ_COMPOSE_TIME_MS` and less than one L2 block time more. Without
   `EEZ_COMPOSE_TIME_MS` it is less than one L2 block time and `EEZ_SUBMISSION_SLACK_MS` moves it;
   when `EEZ_PROOF_TIME_MS` plus `EEZ_SUBMISSION_SLACK_MS` is a whole multiple of the L2 block time
-  it is zero. A rich Sync answer is due by the compose deadline, 200 ms before the cutoff, and a
-  rich Sync ticket is not issued with under 100 ms left to it, so the sequencer refuses to start
-  with a trigger that fires less than 300 ms before the cutoff. With 1 s L2 blocks, a 2500 ms
+  it would be zero: the trigger would fire at the cutoff and every Sync slot would be deferred as
+  late, posting no batch of its own, so every node refuses that timing at startup and asks for an
+  `EEZ_COMPOSE_TIME_MS` of 1 or more, or another proof time or slack. A rich Sync answer is due by
+  the compose deadline, 200 ms before the cutoff, and a
+  rich Sync ticket is not issued with under 100 ms left to it, so the sequencer also refuses to
+  start with a trigger that fires less than 300 ms before the cutoff. With 1 s L2 blocks, a 2500 ms
   proof time, 1300 ms of slack and no compose time fire the trigger 200 ms before the cutoff and
   are refused; 900 ms of slack fires it 600 ms before. The sequencer logs the trigger's time and
   what it leaves to the compose deadline at startup (`eez.node.timing`), and WARNs when that is
