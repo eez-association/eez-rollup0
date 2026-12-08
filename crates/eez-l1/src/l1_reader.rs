@@ -215,14 +215,25 @@ impl L1Reader {
             .get_block_number()
             .await
             .map_err(|e| L1Error::Provider(format!("get_block_number: {e}")))?;
-        let syncing = provider
-            .syncing()
-            .await
-            .is_ok_and(|s| !matches!(s, alloy_rpc_types_eth::SyncStatus::None));
+        let syncing = self.syncing().await.unwrap_or(false);
         Ok(L1Readiness {
             head_block_number: head,
             syncing,
         })
+    }
+
+    /// Whether L1 reports it is syncing.
+    ///
+    /// # Errors
+    ///
+    /// [`L1Error::Provider`] when `eth_syncing` fails.
+    pub async fn syncing(&self) -> L1Result<bool> {
+        let status = self
+            .build_provider()
+            .syncing()
+            .await
+            .map_err(|e| L1Error::Provider(format!("eth_syncing: {e}")))?;
+        Ok(!matches!(status, alloy_rpc_types_eth::SyncStatus::None))
     }
 
     /// The L1 source's finalized block `(number, hash)`, or `None` when the
@@ -253,8 +264,35 @@ impl L1Reader {
         let Some((l1_block, l1_hash)) = self.finalized_block().await? else {
             return Ok(None);
         };
+        let root = self.root_at(l1_block, l1_hash).await?;
+        Ok(Some(FinalizedCommitment {
+            l1_block,
+            l1_hash,
+            root,
+        }))
+    }
+
+    /// L1's latest block number, and whether the rollup is registered there.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::finalized_commitment`].
+    pub async fn registered_at_head(&self) -> L1Result<(u64, bool)> {
+        let head = self
+            .build_provider()
+            .get_block_by_number(BlockNumberOrTag::Latest)
+            .await
+            .map_err(|e| L1Error::Provider(format!("get_block(latest): {e}")))?
+            .ok_or_else(|| L1Error::Provider("get_block(latest) returned None".into()))?;
+        let root = self.root_at(head.header.number, head.header.hash).await?;
+        Ok((head.header.number, root.is_some()))
+    }
+
+    /// The rollup's committed root at L1 block `l1_block` (hash `l1_hash`), or
+    /// `None` when the rollup is not registered there.
+    async fn root_at(&self, l1_block: u64, l1_hash: B256) -> L1Result<Option<B256>> {
         let provider = self.build_provider();
-        // Pin both reads to F's hash so a reorg cannot mix two blocks.
+        // Pin both reads to the block's hash so a reorg cannot mix two blocks.
         let at = BlockId::Hash(RpcBlockHash {
             block_hash: l1_hash,
             require_canonical: Some(true),
@@ -287,23 +325,22 @@ impl L1Reader {
             })?;
             (r.rollupContract, r.root)
         };
-        let root = registered_root(code.is_empty(), rollup_contract, root, rollup_id, l1_block)?;
-        Ok(Some(FinalizedCommitment {
-            l1_block,
-            l1_hash,
-            root,
-        }))
+        registered_root(code.is_empty(), rollup_contract, root, rollup_id, l1_block)
     }
 
     pub(crate) fn rpc_url(&self) -> url::Url {
         self.config.rpc_url.clone()
     }
 
-    pub(crate) fn eez(&self) -> alloy_primitives::Address {
+    /// The EEZ registry's address.
+    #[must_use]
+    pub fn eez(&self) -> alloy_primitives::Address {
         self.config.eez
     }
 
-    pub(crate) fn rollup_id(&self) -> u64 {
+    /// This rollup's id in the registry.
+    #[must_use]
+    pub fn rollup_id(&self) -> u64 {
         self.config.rollup_id
     }
 

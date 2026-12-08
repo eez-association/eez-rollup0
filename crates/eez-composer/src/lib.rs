@@ -38,7 +38,9 @@
 
 pub mod attestation_quorum;
 pub mod composer;
+mod disposition;
 pub mod held_pool;
+mod in_flight;
 pub mod ingress;
 pub mod inspector;
 pub mod local;
@@ -52,9 +54,17 @@ pub use attestation_quorum::{
     AttestationQuorum, DEFAULT_ATTESTATION_GRACE, Prevalidation, QuorumConfigError, QuorumMember,
 };
 #[doc(inline)]
-pub use composer::{BlobPostingConfig, Composer, ComposerConfigError, CrossChainExecCtx};
+pub use composer::{
+    BatchBudget, Batcher, BlobBytes, BlobPostingConfig, CandidateOutcome, Composer,
+    ComposerConfigError, CrossChainExecCtx, L1Posting, LocalComposer, RichSyncBlock, SyncDrain,
+    SyncTicket,
+};
+#[doc(inline)]
+pub use disposition::{BatchDisposition, BatchTx, TxDisposition};
 #[doc(inline)]
 pub use held_pool::{AdmissionError, HeldPool, HeldTx};
+#[doc(inline)]
+pub use in_flight::InFlightBatches;
 #[doc(inline)]
 pub use ingress::Direction;
 #[doc(inline)]
@@ -71,4 +81,4 @@ pub use overlay::{
     OverlayChannel, OverlayChannelHandle, OverlayError, apply_overlay_writes, new_overlay_channel,
 };
 #[doc(inline)]
-pub use rollup::{RollupConfig, RollupState};
+pub use rollup::{RollupConfig, RollupPool, RollupState};
