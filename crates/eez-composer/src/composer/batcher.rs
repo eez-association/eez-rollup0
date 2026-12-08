@@ -1081,7 +1081,11 @@ where
                     .cursor()
                     .checked_add(1)
                     .ok_or("DA cursor overflow")?;
-                let mut blocks = self.committed_da_blocks(rollup, parent_header, from)?;
+                let mut blocks: Vec<_> = self
+                    .committed_da_blocks(rollup, parent_header, from)?
+                    .into_iter()
+                    .map(|(_, block)| block)
+                    .collect();
                 blocks.push(eez_payload_codec::SpanBlock {
                     beneficiary: suggested_fee_recipient.into_array(),
                     extra_data: eez_driver::BUILDER_EXTRA_DATA.to_vec(),
@@ -1121,7 +1125,7 @@ where
         rollup: &RollupState<L2>,
         parent_header: &reth_primitives_traits::SealedHeader<alloy_consensus::Header>,
         from: u64,
-    ) -> Result<Vec<eez_payload_codec::SpanBlock>, String> {
+    ) -> Result<Vec<(eez_prover::WitnessBlock, eez_payload_codec::SpanBlock)>, String> {
         let parent = parent_header.hash();
         let last = rollup
             .committed_da
@@ -1162,6 +1166,11 @@ where
                 .ok_or_else(|| {
                     format!("local L2 block hash {cursor_hash} (n={cursor_number}) missing")
                 })?;
+            let identity = eez_prover::WitnessBlock {
+                number: cursor_number,
+                hash: cursor_hash,
+                parent_hash: block.header().parent_hash,
+            };
             let tx_bytes: Vec<Vec<u8>> = block
                 .body()
                 .transactions()
@@ -1203,11 +1212,14 @@ where
             }
             // Beneficiary and extraData are per-block choices, so the DA
             // carries them rather than derivation assuming a constant.
-            blocks_rev.push(eez_payload_codec::SpanBlock {
-                beneficiary: block.header().beneficiary().into(),
-                extra_data: block.header().extra_data().to_vec(),
-                transactions: tx_bytes,
-            });
+            blocks_rev.push((
+                identity,
+                eez_payload_codec::SpanBlock {
+                    beneficiary: block.header().beneficiary().into(),
+                    extra_data: block.header().extra_data().to_vec(),
+                    transactions: tx_bytes,
+                },
+            ));
             if cursor_number == 0 {
                 break;
             }
@@ -1333,7 +1345,15 @@ where
             parent_header.number(),
             self.inner.emission.max_blocks,
         )?;
-        let committed = self.committed_da_blocks(rollup, parent_header, from)?;
+        let (mut ancestry, committed): (Vec<_>, Vec<_>) = self
+            .committed_da_blocks(rollup, parent_header, from)?
+            .into_iter()
+            .unzip();
+        ancestry.push(eez_prover::WitnessBlock {
+            number: sync_block_number,
+            hash: sync_block_hash,
+            parent_hash: terminal_header.parent_hash,
+        });
         let (blocks, actions) = build_da_payload(
             rollup_id,
             committed,
@@ -1381,45 +1401,65 @@ where
             return Ok(None);
         }
 
-        let (blobs, pending_sidecar) = start_blob_sidecar(&ctx.l1_provider, physical_blobs).await?;
         // Prove the assembled window (proofs[] empty — not part of the
         // publicInputsHash). Mock ignores the context; a remote prover re-executes
         // `blocks`. Settlement path, off block production.
-        // The manager's attestation settings are read while the witnesses build.
-        let (block_witnesses, round) = tokio::join!(
-            self.window_witnesses(rollup_id, from, sync_block_number, sync_block),
-            self.inner
-                .quorum
-                .round(&ctx.l1_provider, ctx.eez_registry, rollup_id),
-        );
-        let block_witnesses = block_witnesses?;
-        // Unreadable or unreachable attestation settings are not a candidate's
-        // fault: requeue without charging.
-        let round = round.map_err(|error| error.to_string())?;
-        let proving_ctx = ProvingContext {
-            rollup_id,
-            from_block: from,
-            to_block: sync_block_number,
-            anchor: eez_prover::ProvingAnchor {
-                number: posted,
-                hash: pre_block_hash,
-                state_root: pre_state_root,
-            },
-            batch: batch.clone(),
-            blocks: block_witnesses,
-            l1_context,
-            blobs,
-            verification_key: None,
+        let (writers, pending): (Vec<_>, Vec<_>) = ancestry
+            .iter()
+            .copied()
+            .filter(|_| self.inner.witness_source.is_some())
+            .map(eez_prover::PendingWitness::channel)
+            .unzip();
+        let preparation =
+            self.window_witnesses(rollup_id, sync_block_number, sync_block, writers, ancestry);
+        let attesting = async {
+            let (sidecar, round) = tokio::join!(
+                start_blob_sidecar(&ctx.l1_provider, physical_blobs),
+                self.inner
+                    .quorum
+                    .round(&ctx.l1_provider, ctx.eez_registry, rollup_id),
+            );
+            let (blobs, pending_sidecar) = sidecar?;
+            let round = round.map_err(|error| error.to_string())?;
+            let proving_ctx = ProvingContext {
+                rollup_id,
+                from_block: from,
+                to_block: sync_block_number,
+                anchor: eez_prover::ProvingAnchor {
+                    number: posted,
+                    hash: pre_block_hash,
+                    state_root: pre_state_root,
+                },
+                batch: batch.clone(),
+                blocks: Vec::new(),
+                l1_context,
+                blobs,
+                verification_key: None,
+            };
+            match round
+                .attest(
+                    &proving_ctx,
+                    self.inner.emission.timing,
+                    bundle_target,
+                    self.inner.clock.as_ref(),
+                    eez_prover::WindowPreparation {
+                        witnesses: &pending,
+                        blob_hashes: pending_sidecar.as_ref().map(|s| &s.hashes),
+                    },
+                )
+                .await
+            {
+                Ok(attestations) => Ok((attestations, pending_sidecar)),
+                Err(error) => {
+                    Err(
+                        attestation_error(rollup_id, error, &batch, sync_block, pending_sidecar)
+                            .await,
+                    )
+                }
+            }
         };
-        let attestations = round
-            .attest(
-                &proving_ctx,
-                self.inner.emission.timing,
-                bundle_target,
-                self.inner.clock.as_ref(),
-            )
-            .await
-            .map_err(|error| attestation_error(rollup_id, error, &batch, sync_block))?;
+        let ((), (attestations, pending_sidecar)) =
+            tokio::try_join!(biased; preparation, attesting)?;
         apply_attestations(&mut batch, rollup_id, attestations);
 
         let calldata = postAndVerifyBatchCall {
@@ -1460,17 +1500,17 @@ where
         .map(Some)?)
     }
 
-    /// The witnesses of blocks `from..=to` the attesters re-execute.
+    /// Publish witnesses in settlement order as they become available.
     async fn window_witnesses(
         &self,
         rollup_id: u64,
-        from: u64,
         to: u64,
         sync_block: Option<&reth_primitives_traits::RecoveredBlock<eez_primitives::Block>>,
-    ) -> Result<Vec<BlockWitness>, PreparePostBatchError> {
-        // Tests may use a lightweight prover without a witness source.
+        writers: Vec<tokio::sync::watch::Sender<Option<Arc<BlockWitness>>>>,
+        ancestry: Vec<eez_prover::WitnessBlock>,
+    ) -> Result<(), PreparePostBatchError> {
         let Some(src) = self.inner.witness_source.as_ref() else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         // Remote-prover mode. Intermediate blocks `[from..to)` are committed
         // (served by the witness store); a freshly-built endpoint isn't, so
@@ -1490,41 +1530,40 @@ where
         );
         let evm_config = self.inner.evm_config.clone();
         let terminal_block = sync_block.cloned();
-        let witnesses =
-            tokio::task::spawn_blocking(move || -> Result<Vec<BlockWitness>, String> {
-                let mut ws = (from..to)
-                    .map(|n| src.block_witness(n))
-                    .collect::<Result<Vec<_>, String>>()
-                    .map_err(|e| format!("witness_source: {e}"))?;
-                match terminal_block {
-                    // Just-built: nothing can serve an uncommitted block, and
-                    // its parent state is hot, so re-execute in-memory.
-                    Some(block) => ws.push(
-                        block_witness(
-                            l2_provider.as_ref(),
-                            &evm_config,
-                            &block,
-                            ExecutionWitnessMode::Legacy,
-                        )
-                        .map_err(|e| {
-                            format!(
-                                "terminal-block witness (block {}): {e}",
-                                block.header().number()
-                            )
-                        })?,
-                    ),
-                    // Committed (historical chunk): from the store — an
-                    // in-memory capture needs a possibly-pruned parent state.
-                    None => ws.push(
-                        src.block_witness(to)
-                            .map_err(|e| format!("witness_source: {e}"))?,
-                    ),
+        // Hold the senders until the join reports the local result, even if the
+        // worker panics. Attesters waiting on a witness must not see a closed channel first.
+        let writers = Arc::new(writers);
+        let worker_writers = Arc::clone(&writers);
+        let work = tokio::task::spawn_blocking(move || {
+            for (writer, expected) in worker_writers.iter().zip(ancestry) {
+                let number = expected.number;
+                if writer.is_closed() {
+                    break;
                 }
-                Ok(ws)
-            })
-            .await
-            .map_err(|e| format!("witness spawn_blocking join: {e}"))??;
-        Ok(witnesses)
+                let witness = match terminal_block.as_ref().filter(|_| number == to) {
+                    Some(block) => block_witness(
+                        l2_provider.as_ref(),
+                        &evm_config,
+                        block,
+                        ExecutionWitnessMode::Legacy,
+                    )
+                    .map_err(|e| format!("terminal-block witness (block {number}): {e}"))?,
+                    None => src
+                        .block_witness(number)
+                        .map_err(|e| format!("witness_source: {e}"))?,
+                };
+                if witness.identity() != expected {
+                    return Err(format!(
+                        "witness for block {number} differs from settlement ancestry"
+                    ));
+                }
+                writer.send_replace(Some(Arc::new(witness)));
+            }
+            Ok::<_, String>(())
+        });
+        work.await
+            .map_err(|error| format!("witness spawn_blocking join: {error}"))??;
+        Ok(())
     }
 }
 
@@ -1805,17 +1844,11 @@ async fn sign_post_batch_tx(
     use reth_ethereum_primitives::{Transaction, TransactionSigned};
 
     let from = signer.address();
-    let nonce = provider
-        .get_transaction_count(from)
-        .pending()
-        .await
-        .map_err(|e| format!("get_transaction_count({from}): {e}"))?;
-
-    // Dev-reth base fee is 0 in practice; pull it anyway so this
-    // path stays correct on non-dev chains.
-    let latest = provider
-        .get_block_by_number(BlockNumberOrTag::Latest)
-        .await
+    let nonce = provider.get_transaction_count(from).pending();
+    let latest = provider.get_block_by_number(BlockNumberOrTag::Latest);
+    let (nonce, latest) = tokio::join!(nonce, latest);
+    let nonce = nonce.map_err(|e| format!("get_transaction_count({from}): {e}"))?;
+    let latest = latest
         .map_err(|e| format!("get_block latest: {e}"))?
         .ok_or_else(|| "get_block latest: None".to_string())?;
     let base_fee = u128::from(latest.header.base_fee_per_gas.unwrap_or(0));
@@ -1844,22 +1877,27 @@ async fn sign_post_batch_tx(
     let required = U256::from(gas_limit)
         .saturating_mul(U256::from(max_fee_per_gas))
         .saturating_add(blob_reserve);
-    if let Ok(balance) = provider.get_balance(from).await
-        && balance < required
-    {
-        event!(
-            name: "eez.composer.postbatch.poster_underfunded",
-            Level::ERROR,
-            poster = %from,
-            balance = %balance,
-            required = %required,
-            gas_limit,
-            max_fee_per_gas,
-            "poster balance below postBatch gas reserve; fund the poster or the batch will not be included",
-        );
-    }
+    let provider = provider.clone();
+    tokio::spawn(async move {
+        if let Ok(Ok(balance)) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            provider.get_balance(from).into_future(),
+        )
+        .await
+            && balance < required
+        {
+            event!(
+                name: "eez.composer.postbatch.poster_underfunded",
+                Level::ERROR,
+                poster = %from, balance = %balance, required = %required,
+                gas_limit, max_fee_per_gas,
+                "poster balance below postBatch gas reserve; fund the poster or the batch will not be included",
+            );
+        }
+    });
 
     if let Some(BlobCarrier {
+        hashes,
         sidecar,
         max_fee_per_blob_gas,
     }) = blob
@@ -1873,7 +1911,7 @@ async fn sign_post_batch_tx(
             to: eez_address,
             value: U256::ZERO,
             access_list: alloy_eips::eip2930::AccessList::default(),
-            blob_versioned_hashes: sidecar.versioned_hashes().collect(),
+            blob_versioned_hashes: hashes.to_vec(),
             max_fee_per_blob_gas,
             input: calldata.into(),
         };
@@ -1950,6 +1988,7 @@ mod tests {
                 1,
                 DEFAULT_MAX_POSTBATCH_GAS,
                 Some(BlobCarrier {
+                    hashes: eez_blob::versioned_hashes(&blobs).unwrap().into(),
                     sidecar: eez_blob::prepare_blob_sidecar(&blobs, encoding).unwrap(),
                     max_fee_per_blob_gas: 1,
                 }),
