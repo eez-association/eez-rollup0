@@ -290,7 +290,7 @@ What each composer hears about its rich Sync answer, in an outcome frame:
 | prover rejects, no culprit | `Rejected` | yes | each charged one attempt |
 | prover runs out of time or aborts | `ProverFailed`, charge | no | each charged one attempt |
 | prover unavailable, or no answer from the prover because the transport failed | `ProverFailed`, no charge | no | re-queued uncharged |
-| its postBatch cannot be built | `NotPosted` | yes | re-queued uncharged |
+| its postBatch cannot be built (a local failure building the proof inputs included) | `NotPosted` | yes | re-queued uncharged |
 | refused at `Submit` | none | no | re-queued uncharged on the refusal |
 | anything else | `NotPosted` | no | re-queued uncharged |
 
@@ -448,6 +448,10 @@ from its parent's, so a composer's choices never push a batch over the budget.
   time it is chosen, ending that slot without another block tried. The single-process node
   charges a prover failure the same way, so there too such a tx is retried uncharged at every
   Sync slot and never evicted.
+- **A tx whose block makes local witness building fail is never evicted.** A local failure
+  building the proof inputs counts as a postBatch that cannot be built: the txs re-queue
+  uncharged, so a tx whose block fails witness building every time is retried at every Sync slot
+  and never evicted.
 - **A prover stream that ends without a status counts as a rejection.** No answer from the prover
   because the transport failed during a proof counts as the prover unavailable. A stream that
   ends with no status, as when a shutdown or a proxy closes it cleanly, counts as the prover's
