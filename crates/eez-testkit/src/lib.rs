@@ -2280,13 +2280,40 @@ impl NodeHandle {
         cfg: &NodeConfig<'_>,
         env: &[(&'static str, String)],
     ) -> Result<Self> {
+        Self::start_ready_on(name, datadir, cfg, env, signals::SEQUENCER_TICKET_ANSWERED).await
+    }
+
+    /// [`Self::start_with_datadir`] for a restart while L1 mines no blocks.
+    /// The restarted sequencer gives tickets only for the L1 heads already
+    /// mined, so a composer that joins after the last of them is asked for no
+    /// block: the pair is ready once its composer has joined.
+    pub async fn restart_while_l1_stopped(
+        name: &str,
+        datadir: &std::path::Path,
+        cfg: &NodeConfig<'_>,
+        env: &[(&'static str, String)],
+    ) -> Result<Self> {
+        Self::start_ready_on(name, datadir, cfg, env, signals::SEQUENCER_COMPOSER_JOINED).await
+    }
+
+    /// Starts the node on `datadir` and waits until each process serves its
+    /// RPC and, in pair topology, the sequencer has logged `ready`.
+    async fn start_ready_on(
+        name: &str,
+        datadir: &std::path::Path,
+        cfg: &NodeConfig<'_>,
+        env: &[(&'static str, String)],
+        ready: &str,
+    ) -> Result<Self> {
         let handle = Self::spawn_with(name, datadir, cfg, env).await?;
         for process in handle.processes() {
             process
                 .wait_for_rpc(&process.own_rpc_url(), Duration::from_mins(3), "L2 RPC")
                 .await?;
         }
-        handle.wait_for_pair_ready(PAIR_READY_TIMEOUT).await?;
+        handle
+            .wait_for_pair_signal(ready, PAIR_READY_TIMEOUT)
+            .await?;
         Ok(handle)
     }
 
@@ -2316,6 +2343,13 @@ impl NodeHandle {
     ///
     /// A process exits, or no answer is taken within `timeout`.
     pub async fn wait_for_pair_ready(&self, timeout: Duration) -> Result<()> {
+        self.wait_for_pair_signal(signals::SEQUENCER_TICKET_ANSWERED, timeout)
+            .await
+    }
+
+    /// In pair topology, waits until the sequencer, since it last started,
+    /// logged `signal`. Ok at once for a single process.
+    async fn wait_for_pair_signal(&self, signal: &str, timeout: Duration) -> Result<()> {
         if self.composers.is_empty() {
             return Ok(());
         }
@@ -2324,13 +2358,13 @@ impl NodeHandle {
             if let Some(status) = self.death() {
                 bail!("{status}");
             }
-            if self.own_count_signals(&[signals::SEQUENCER_TICKET_ANSWERED])? > 0 {
+            if self.own_count_signals(&[signal])? > 0 {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         bail!(
-            "{}: within {timeout:?} the sequencer took no answer from its composer; sequencer log:\n{}",
+            "{}: within {timeout:?} the sequencer logged no {signal}; sequencer log:\n{}",
             self.name,
             self.log_tail(40),
         )

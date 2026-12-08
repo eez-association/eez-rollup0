@@ -57,6 +57,8 @@ pub const TX_POISON_EVICTED: &str = "eez.composer.recovery.poison_evicted";
 pub const COMPOSER_EXCLUSION_CHARGED: &str = "eez.composer.recovery.exclusion_charged";
 pub const TX_EXCLUSION_EVICTED: &str = "eez.composer.recovery.exclusion_evicted";
 pub const COMPOSER_RECOVERY_SUBSTITUTED: &str = "eez.composer.recovery.substituted";
+/// A composer process subscribed to the sequencer in a new session.
+pub const SEQUENCER_COMPOSER_JOINED: &str = "eez.sequencer.composer.joined";
 /// The sequencer got a block for one of its tickets.
 pub const SEQUENCER_TICKET_ANSWERED: &str = "eez.sequencer.ticket.answered";
 /// No composer gave a block for a ticket; the sequencer built it itself.

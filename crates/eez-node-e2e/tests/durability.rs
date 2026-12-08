@@ -295,7 +295,7 @@ async fn l1_only_restart_restores_finalized() {
         .unwrap();
 
     let restarted =
-        NodeHandle::start_with_datadir("finalized-after-restart", datadir.path(), &cfg, &env)
+        NodeHandle::restart_while_l1_stopped("finalized-after-restart", datadir.path(), &cfg, &env)
             .await
             .unwrap();
     // Each process of a pair raises its own finalized; a single process serves both URLs.
@@ -459,7 +459,7 @@ async fn l1_only_restart_behind_finality_seeds_at_the_checkpoint() {
     chain.set_interval_mining(0).await.unwrap();
     let (_, root) = chain.finalized_commitment().await.unwrap();
 
-    let composer_a = NodeHandle::start_with_datadir("behind-a2", dir_a.path(), &cfg, &env_a)
+    let composer_a = NodeHandle::restart_while_l1_stopped("behind-a2", dir_a.path(), &cfg, &env_a)
         .await
         .unwrap();
     // Each process of a pair boots on its own, from its own checkpoint.
