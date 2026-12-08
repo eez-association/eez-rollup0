@@ -154,17 +154,76 @@ fn wire_block(block: &BlockWitness) -> WireBlockWitness {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Upload<'a> {
+    Ready(&'a [BlockWitness]),
+    Preparing(&'a [eez_prover::PendingWitness]),
+}
+
+impl Upload<'_> {
+    fn len(self) -> usize {
+        match self {
+            Self::Ready(b) => b.len(),
+            Self::Preparing(b) => b.len(),
+        }
+    }
+
+    fn suffix(self, skip: usize) -> Self {
+        match self {
+            Self::Ready(b) => Self::Ready(&b[skip..]),
+            Self::Preparing(b) => Self::Preparing(&b[skip..]),
+        }
+    }
+
+    fn get(self, index: usize) -> Option<eez_prover::WitnessBlock> {
+        match self {
+            Self::Ready(b) => b.get(index).map(BlockWitness::identity),
+            Self::Preparing(b) => b.get(index).map(|p| p.block),
+        }
+    }
+
+    fn iter(self) -> impl DoubleEndedIterator<Item = eez_prover::WitnessBlock> + ExactSizeIterator {
+        (0..self.len()).map(move |i| self.get(i).expect("index is in range"))
+    }
+
+    async fn next_frame<'a>(
+        self,
+        requests: &'a tokio::sync::mpsc::Sender<ClientFrame>,
+        index: usize,
+        finalize: Option<&StreamFinalize>,
+    ) -> ProverResult<
+        Option<(
+            tokio::sync::mpsc::Permit<'a, ClientFrame>,
+            client_frame::Kind,
+        )>,
+    > {
+        let Ok(permit) = requests.reserve().await else {
+            return Ok(None);
+        };
+        let kind = if index == self.len() {
+            client_frame::Kind::Finalize(finalize.expect("last frame is Finalize").clone())
+        } else {
+            let data = match self {
+                Self::Ready(blocks) => wire_block(&blocks[index]),
+                Self::Preparing(blocks) => wire_block(blocks[index].witness().await?.as_ref()),
+            };
+            client_frame::Kind::Block(StreamBlock { data: Some(data) })
+        };
+        Ok(Some((permit, kind)))
+    }
+}
+
 impl StreamingState {
     // All hints are verified by the signer. Only a proof may replace a suffix.
     fn known_checkpoint(
         &self,
         anchor: ProvingAnchor,
-        blocks: &[BlockWitness],
+        blocks: Upload<'_>,
         proving: bool,
     ) -> Option<(usize, u64, B256)> {
         if !proving {
             let &(height, hash) = self.proven.last()?;
-            let block = blocks.first()?;
+            let block = blocks.get(0)?;
             return (height.checked_add(1) == Some(block.number) && hash == block.parent_hash)
                 .then_some((0, height, hash));
         }
@@ -183,24 +242,17 @@ impl StreamingState {
             })
     }
 
-    fn window_frame(
+    // An interrupted capture becomes a checkpoint hint only once its frame is sent.
+    fn record_capture(
         &mut self,
-        blocks: &[BlockWitness],
+        blocks: Upload<'_>,
         index: usize,
         finalize: Option<&StreamFinalize>,
-    ) -> client_frame::Kind {
-        match blocks.get(index) {
-            Some(block) => {
-                if finalize.is_none() {
-                    self.pending_capture = Some((block.number, block.hash));
-                }
-                client_frame::Kind::Block(StreamBlock {
-                    data: Some(wire_block(block)),
-                })
-            }
-            None => {
-                client_frame::Kind::Finalize(finalize.expect("last request is Finalize").clone())
-            }
+    ) {
+        if finalize.is_none()
+            && let Some(block) = blocks.get(index)
+        {
+            self.pending_capture = Some((block.number, block.hash));
         }
     }
 
@@ -302,14 +354,13 @@ impl RemoteProver {
         ctx: &ProvingContext,
         public_inputs_hash: Vec<u8>,
         signature: Vec<u8>,
+        hashes: &[B256],
     ) -> ProverResult<Bytes> {
         let hash = verify_attestation(&signature, &public_inputs_hash, self.inner.attester)?;
-        let hashes = eez_blob::versioned_hashes(&ctx.blobs)
-            .map_err(|error| ProverError::Backend(format!("request blobs: {error}")))?;
         let expected = eez_protocol::public_inputs::public_inputs_hashes_with_blobs_and_context(
             &ctx.batch,
             ctx.verification_key.unwrap_or_else(|| self.vkey()),
-            &hashes,
+            hashes,
             ctx.l1_context,
         )
         .map_err(|error| {
@@ -337,7 +388,7 @@ impl RemoteProver {
         &self,
         state: &mut StreamingState,
         initial: client_frame::Kind,
-        early: (&[BlockWitness], Option<&StreamFinalize>),
+        early: (Upload<'_>, Option<&StreamFinalize>),
         range: (u64, u64),
     ) -> Result<
         (
@@ -385,34 +436,112 @@ impl RemoteProver {
             .await?;
             Ok::<_, ProverError>((responses, ready))
         };
+        let ((responses, ready), sent) =
+            Self::send_before_ready(state, &requests, early, opening).await?;
+        Ok((requests, responses, ready, sent))
+    }
+
+    async fn send_before_ready<T>(
+        state: &mut StreamingState,
+        requests: &tokio::sync::mpsc::Sender<ClientFrame>,
+        early: (Upload<'_>, Option<&StreamFinalize>),
+        opening: impl std::future::Future<Output = Result<T, ProverError>>,
+    ) -> Result<(T, usize), ProverError> {
         tokio::pin!(opening);
         let (blocks, finalize) = early;
         let total = blocks.len() + usize::from(finalize.is_some());
         let mut sent = 0;
-        let (responses, ready) = loop {
+        let ready = loop {
             tokio::select! {
                 biased;
                 result = &mut opening => break result?,
-                permit = requests.reserve(), if sent < total => {
-                    // A server can stop reading after rejecting the opener. Preserve its response.
-                    let Ok(permit) = permit else { break opening.await? };
+                frame = blocks.next_frame(requests, sent, finalize), if sent < total => {
+                    // A server can stop reading after rejecting the control. Preserve its response.
+                    let Some((permit, kind)) = frame? else { break opening.await? };
+                    state.record_capture(blocks, sent, finalize);
                     permit.send(ClientFrame {
                         request_id: state.next_id(),
-                        kind: Some(state.window_frame(blocks, sent, finalize)),
+                        kind: Some(kind),
                         ..Default::default()
                     });
                     sent += 1;
                 }
             }
         };
-        Ok((requests, responses, ready, sent))
+        Ok((ready, sent))
+    }
+
+    async fn prove_window(
+        &self,
+        ctx: &ProvingContext,
+        blocks: Upload<'_>,
+        shared: Option<&eez_prover::PendingBlobHashes>,
+    ) -> ProverResult<Bytes> {
+        self.inner.proving.send_modify(|count| *count += 1);
+        let _priority = ProofPriority(&self.inner.proving);
+        let abi_calldata = eez_protocol::abi::postAndVerifyBatchCall {
+            batch: ctx.batch.clone(),
+        }
+        .abi_encode();
+        let settlement = StreamSettlement {
+            abi_calldata,
+            blobs: ctx.blobs.iter().map(|bytes| bytes.to_vec()).collect(),
+            posting_context: ctx
+                .l1_context
+                .map(|context| eez_control_rpc::v1::L1PostingContext {
+                    parent_hash: context.parent_hash.to_vec(),
+                    target_timestamp: context.timestamp,
+                    chain_id: 0,
+                    parent_number: 0,
+                }),
+        };
+        // Computing KZG commitments only needs the locally supplied blobs.
+        let hashes = (shared.is_none() && !ctx.blobs.is_empty()).then(|| {
+            let blobs = ctx.blobs.clone();
+            tokio::task::spawn_blocking(move || eez_blob::versioned_hashes(&blobs))
+        });
+        match self
+            .stream_exchange(
+                ctx.rollup_id,
+                ctx.anchor,
+                blocks,
+                Some((ctx.from_block, ctx.to_block, settlement)),
+            )
+            .await
+        {
+            Ok(Some((hash, proof))) => {
+                if let Some(mut ready) = shared.cloned() {
+                    let hashes = ready.wait_for(Option::is_some).await.map_err(|_| {
+                        ProverError::Backend("local blob commitment task stopped".into())
+                    })?;
+                    return self.verify_proof(
+                        ctx,
+                        hash,
+                        proof,
+                        hashes.as_deref().expect("commitments ready"),
+                    );
+                }
+                let hashes = match hashes {
+                    Some(task) => task
+                        .await
+                        .map_err(|e| ProverError::Backend(format!("blob hash worker: {e}")))?
+                        .map_err(|e| ProverError::Backend(format!("request blobs: {e}")))?,
+                    None => Vec::new(),
+                };
+                self.verify_proof(ctx, hash, proof, &hashes)
+            }
+            Ok(None) => Err(ProverError::Backend(
+                "ProveStream Finalize returned no proof".into(),
+            )),
+            Err(error) => Err(error),
+        }
     }
 
     async fn stream_exchange(
         &self,
         rollup_id: u64,
         anchor: ProvingAnchor,
-        blocks: &[BlockWitness],
+        blocks: Upload<'_>,
         finalize: Option<(u64, u64, StreamSettlement)>,
     ) -> Result<Option<(Vec<u8>, Vec<u8>)>, ProverError> {
         // One deadline covers lock acquisition, connect, both stream directions and EOF.
@@ -431,8 +560,8 @@ impl RemoteProver {
         let range = finalize.as_ref().map_or_else(
             || {
                 (
-                    blocks.first().map_or(anchor.number, |block| block.number),
-                    blocks.last().map_or(anchor.number, |block| block.number),
+                    blocks.get(0).map_or(anchor.number, |block| block.number),
+                    blocks.iter().next_back().map_or(anchor.number, |block| block.number),
                 )
             },
             |(from, to, _)| (*from, *to),
@@ -477,11 +606,11 @@ impl RemoteProver {
                 state.proven.clear();
                 state.pending_capture = None;
             }
-            let (requests, mut responses, response, sent) = if let Some((requests, responses, cursor)) = state.connection.take() {
+            let (requests, mut responses, response, mut sent) = if let Some((requests, responses, cursor)) = state.connection.take() {
                 (requests, responses, cursor, 0)
             } else {
                 let mut target = None;
-                let mut early = (&[][..], None);
+                let mut early = (Upload::Ready(&[]), None);
                 if let Some((skip, n, h)) = checkpoint.filter(|&(skip, n, h)| {
                     blocks.get(skip).is_none_or(|b| n.checked_add(1) == Some(b.number) && b.parent_hash == h)
                 }) {
@@ -492,7 +621,7 @@ impl RemoteProver {
                         expected_cursor = Some((n, h));
                     }
                     early_skip = Some(skip);
-                    early = (&blocks[skip..], finalize.as_ref());
+                    early = (blocks.suffix(skip), finalize.as_ref());
                 }
                 let initial = if creating {
                     retry_at_anchor = false;
@@ -556,8 +685,8 @@ impl RemoteProver {
                         && block.hash.as_slice() == ready.validated_hash
                 })
                 .map_or(0, |index| index + 1));
-            let remaining = &blocks[skip..];
-            if let Some(first) = remaining.first()
+            let remaining = blocks.suffix(skip);
+            if let Some(first) = remaining.get(0)
                 && (ready.validated_through.checked_add(1) != Some(first.number)
                     || ready.validated_hash != first.parent_hash.as_slice())
             {
@@ -597,15 +726,13 @@ impl RemoteProver {
                     kind: RetryableProverError::Unavailable,
                     message: "ProveStream closed while sending Rewind".into(),
                 })?;
-                let response = next_stream_response(
-                    &mut responses,
-                    request_id,
-                    Some(&session.id),
-                    None,
-                    range.0,
-                    range.1,
-                )
-                .await?;
+                let session_id = session.id.clone();
+                let ready = next_stream_response(&mut responses, request_id, Some(&session_id), None, range.0, range.1);
+                let early = if self.inner.early_window && finalize.is_some() {
+                    (remaining, finalize.as_ref())
+                } else { (Upload::Ready(&[]), None) };
+                let (response, uploaded) = Self::send_before_ready(&mut state, &requests, early, ready).await?;
+                sent = uploaded;
                 if !creating
                     && matches!(&response.kind,
                         Some(server_frame::Kind::Rejected(rejected)) if matches!(Code::from_i32(rejected.code), Code::FailedPrecondition | Code::Unimplemented)
@@ -696,9 +823,9 @@ impl RemoteProver {
                         proof = Some((result.public_inputs_hash, result.proof));
                     }
                 }
-                permit = requests.reserve(), if sent < total && !write_closed => {
-                    if let Ok(permit) = permit {
-                        let kind = state.window_frame(remaining, sent, finalize.as_ref());
+                frame = remaining.next_frame(&requests, sent, finalize.as_ref()), if sent < total && !write_closed => {
+                    if let Some((permit, kind)) = frame? {
+                        state.record_capture(remaining, sent, finalize.as_ref());
                         let id = state.next_id();
                         let session = state.session.as_ref().expect("Ready established a session");
                         permit.send(ClientFrame { session_id: session.id.clone(), epoch: session.epoch, request_id: id, kind: Some(kind) });
@@ -765,7 +892,7 @@ impl Prover for RemoteProver {
                 // Skipping this optimization is success, not a validation acknowledgement.
                 return Ok(());
             }
-            result = self.stream_exchange(rollup_id, anchor, &blocks, None) => result,
+            result = self.stream_exchange(rollup_id, anchor, Upload::Ready(&blocks), None) => result,
         };
         match result {
             Ok(None) => Ok(()),
@@ -777,39 +904,22 @@ impl Prover for RemoteProver {
     }
 
     async fn prove(&self, ctx: ProvingContext) -> ProverResult<Bytes> {
-        self.inner.proving.send_modify(|count| *count += 1);
-        let _priority = ProofPriority(&self.inner.proving);
-        let abi_calldata = eez_protocol::abi::postAndVerifyBatchCall {
-            batch: ctx.batch.clone(),
-        }
-        .abi_encode();
-        let settlement = StreamSettlement {
-            abi_calldata,
-            blobs: ctx.blobs.iter().map(|bytes| bytes.to_vec()).collect(),
-            posting_context: ctx
-                .l1_context
-                .map(|context| eez_control_rpc::v1::L1PostingContext {
-                    parent_hash: context.parent_hash.to_vec(),
-                    target_timestamp: context.timestamp,
-                    chain_id: 0,
-                    parent_number: 0,
-                }),
-        };
-        match self
-            .stream_exchange(
-                ctx.rollup_id,
-                ctx.anchor,
-                &ctx.blocks,
-                Some((ctx.from_block, ctx.to_block, settlement)),
-            )
+        self.prove_window(&ctx, Upload::Ready(&ctx.blocks), None)
             .await
-        {
-            Ok(Some((hash, proof))) => self.verify_proof(&ctx, hash, proof),
-            Ok(None) => Err(ProverError::Backend(
-                "ProveStream Finalize returned no proof".into(),
-            )),
-            Err(error) => Err(error),
-        }
+    }
+
+    async fn prove_preparing(
+        &self,
+        ctx: ProvingContext,
+        preparation: eez_prover::WindowPreparation<'_>,
+    ) -> ProverResult<Bytes> {
+        let blocks = if preparation.witnesses.is_empty() {
+            Upload::Ready(&ctx.blocks)
+        } else {
+            Upload::Preparing(preparation.witnesses)
+        };
+        self.prove_window(&ctx, blocks, preparation.blob_hashes)
+            .await
     }
 
     fn vkey(&self) -> B256 {
@@ -1000,7 +1110,7 @@ mod tests {
                     anchor_hash: anchor.hash.to_vec(),
                     anchor_state_root: anchor.state_root.to_vec(),
                 }),
-                (&[], None),
+                (Upload::Ready(&[]), None),
                 (11, 11),
             )
             .await
@@ -1127,7 +1237,7 @@ mod tests {
                 .stream_exchange(
                     1,
                     test_anchor(),
-                    std::slice::from_ref(&input),
+                    Upload::Ready(std::slice::from_ref(&input)),
                     Some((11, 11, StreamSettlement::default())),
                 )
                 .await
@@ -1188,6 +1298,7 @@ mod tests {
             tokio::spawn(async move {
                 let mut anchor_number = None;
                 let mut attached = false;
+                let mut early_work = false;
                 while let Ok(Some(frame)) = input.message().await {
                     let request_id = frame.request_id;
                     let kind = match frame.kind {
@@ -1216,7 +1327,20 @@ mod tests {
                                 })
                             }
                         }
-                        Some(client_frame::Kind::Block(block)) if attached => {
+                        Some(client_frame::Kind::Block(block))
+                            if attached
+                                && block.data.as_ref().is_some_and(|b| b.rlp.is_empty()) =>
+                        {
+                            this.blocks.fetch_add(1, Ordering::SeqCst);
+                            server_frame::Kind::Rejected(eez_control_rpc::v1::Rejected {
+                                code: i32::from(Code::InvalidArgument),
+                                message: "missing block RLP".into(),
+                                ..Default::default()
+                            })
+                        }
+                        Some(client_frame::Kind::Block(block))
+                            if attached && (!frame.session_id.is_empty() || early_work) =>
+                        {
                             let block = block.data.unwrap();
                             let first = this.blocks.fetch_add(1, Ordering::SeqCst) == 0;
                             let hash = B256::from_slice(&block.hash);
@@ -1235,6 +1359,7 @@ mod tests {
                         }
                         Some(client_frame::Kind::Finalize(finalize))
                             if attached
+                                && (!frame.session_id.is_empty() || early_work)
                                 && (!this.baseline_only
                                     || anchor_number.and_then(|n| n.checked_add(1))
                                         == Some(finalize.from_block)) =>
@@ -1250,8 +1375,14 @@ mod tests {
                             ..Default::default()
                         }),
                     };
+                    if matches!(kind, server_frame::Kind::Rejected(_))
+                        || !frame.session_id.is_empty()
+                    {
+                        early_work = false;
+                    }
                     if matches!(kind, server_frame::Kind::Ready(_)) {
                         attached = true;
+                        early_work = true;
                         if matches!(this.stall_first_block, Some((_, true)))
                             && this.blocks.load(Ordering::SeqCst) == 0
                         {
@@ -2178,6 +2309,79 @@ mod tests {
                 if operation == "resume" { 4 } else { 3 },
                 "{operation}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_witnesses_stream_and_do_not_mask_an_earlier_rejection() {
+        for reject in [false, true] {
+            let key = test_key();
+            let attester = key.address();
+            let mut ctx = test_context();
+            let mut first = ctx.blocks.pop().unwrap();
+            if reject {
+                first.rlp = Bytes::new();
+            }
+            let second = test_block(12, first.hash, 0x23);
+            ctx.to_block = second.number;
+            let count = Arc::new(AtomicUsize::new(0));
+            let endpoint = spawn_streaming_stub(StreamingStub {
+                signer: key,
+                hash: eez_protocol::public_inputs::public_inputs_hashes(
+                    &ctx.batch,
+                    attester.into_word(),
+                )
+                .unwrap()[0],
+                cursor: Arc::new(Mutex::new((0, B256::ZERO))),
+                blocks: Arc::clone(&count),
+                begins: Arc::new(AtomicUsize::new(0)),
+                baseline_only: false,
+                cross_wire_block_response: false,
+                stall_first_block: None,
+            })
+            .await;
+            let prover = RemoteProver::new(endpoint, attester);
+            let (one, first_slot) = eez_prover::PendingWitness::channel(first.identity());
+            let (two, second_slot) = eez_prover::PendingWitness::channel(second.identity());
+            one.send_replace(Some(Arc::new(first)));
+            let pending = [first_slot, second_slot];
+            let proof = async {
+                prover
+                    .prove_preparing(
+                        ctx,
+                        eez_prover::WindowPreparation {
+                            witnesses: &pending,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+            };
+            let result = tokio::time::timeout(Duration::from_secs(1), async {
+                if reject {
+                    return proof.await;
+                }
+                let publish = async {
+                    while count.load(Ordering::SeqCst) == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                    two.send_replace(Some(Arc::new(second)));
+                };
+                tokio::join!(proof, publish).0
+            })
+            .await
+            .unwrap();
+            if reject {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("missing block RLP")
+                );
+                assert_eq!(count.load(Ordering::SeqCst), 1);
+            } else {
+                assert_eq!(result.unwrap().len(), 65);
+                assert_eq!(count.load(Ordering::SeqCst), 2);
+            }
         }
     }
 
