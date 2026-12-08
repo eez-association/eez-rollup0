@@ -72,13 +72,19 @@ service_container() { # <service> → its container in the selected enclave, the
         --filter "label=kurtosis_service_name=$1" || true; } | sed -n '1p'
 }
 
-# node_log_into <dest>: the node log. Where an eez-sequencer runs, the logs of
-# the sequencer and of the composer EEZ_DEVNET_COMPOSER selects, merged by
-# Docker timestamp; else the single process's, from its container or else
-# from Kurtosis (compose names that container eez-node-kurtosis).
+enclave_runs_sequencer() { # the selected enclave has an eez-sequencer service, as ports.sh or Kurtosis reports
+    [[ -n "${EEZ_DEVNET_SEQUENCER_RPC:-}" ]] \
+        || kurtosis service inspect "${KURTOSIS_ENCLAVE:-eez-ci}" eez-sequencer >/dev/null 2>&1
+}
+
+# node_log_into <dest>: the node log. Where the enclave runs an eez-sequencer,
+# the logs of the sequencer and of the composer EEZ_DEVNET_COMPOSER selects,
+# merged by Docker timestamp, and a failure naming the service when either has
+# no container; else the single process's, from its container or else from
+# Kurtosis (compose names that container eez-node-kurtosis).
 node_log_into() {
-    local dest="$1" svc c
-    if [[ -z "$(service_container eez-sequencer)" ]]; then
+    local dest="$1" svc c containers=()
+    if ! enclave_runs_sequencer; then
         c=$(docker ps --format "{{.Names}}" | grep -m1 -E "^eez-node(--|-)" || true)
         if [[ -n "$c" ]]; then docker logs "$c" >"$dest" 2>&1 || true
         else kurtosis service logs -a "${KURTOSIS_ENCLAVE:-eez-ci}" eez-node >"$dest" 2>&1 || true; fi
@@ -86,8 +92,14 @@ node_log_into() {
     fi
     for svc in eez-sequencer "eez-composer-${EEZ_DEVNET_COMPOSER:-1}"; do
         c="$(service_container "$svc")"
-        [[ -z "$c" ]] || docker logs -t "$c" 2>&1 || true
-    done | LC_ALL=C sort -s -k1,1 | cut -d' ' -f2- >"$dest"
+        [[ -n "$c" ]] || {
+            echo "node_log_into: enclave '${KURTOSIS_ENCLAVE:-eez-ci}' runs an eez-sequencer, but service $svc has no container" >&2
+            return 1
+        }
+        containers+=("$c")
+    done
+    for c in "${containers[@]}"; do docker logs -t "$c" 2>&1 || true; done \
+        | LC_ALL=C sort -s -k1,1 | cut -d' ' -f2- >"$dest"
 }
 
 grab_address() {
