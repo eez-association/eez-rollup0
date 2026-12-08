@@ -76,13 +76,14 @@ At subscription the sequencer compares the composer's `compose.v1` version, roll
 id, genesis hash, EEZ registry, `EEZL2` address, `EEZ_L1_BLOCK_TIME_MS`, `EEZ_L2_BLOCK_TIME_MS`,
 a digest of the L2 chain spec (genesis hash and every hardfork with its activation) and the
 block-rules version of the binary. Any difference refuses the composer with `FAILED_PRECONDITION`
-naming each field and both values; the composer then stops, because no retry can fix it. The
-composer checks the welcome in turn, and stops when it names another `compose.v1` version, rollup
-id or head signer (`EEZ_SEQUENCER_ADDRESS`) than its own. Only these stop it: a refusal with
-`FAILED_PRECONDITION` (this one, or the one for unacknowledged frames below) and such a welcome.
-A subscription refused with another code, `INVALID_ARGUMENT` for a request the sequencer cannot
-read among them, or a malformed welcome, counts as a lost link, and the composer tries again
-(250 ms, doubling to 5 s between tries).
+naming each field and both values; the version is compared first, so a composer of another version
+is refused for it alone, whatever other fields it sends. The composer then stops, because no retry
+can fix it. The composer checks the welcome in turn, and stops when it names another `compose.v1`
+version, rollup id or head signer (`EEZ_SEQUENCER_ADDRESS`) than its own. Only these stop it: a
+refusal with `FAILED_PRECONDITION` (this one, or the one for unacknowledged frames below) and such
+a welcome. A subscription refused with another code, `INVALID_ARGUMENT` for a request the
+sequencer cannot read among them, or a malformed welcome, counts as a lost link, and the composer
+tries again (250 ms, doubling to 5 s between tries).
 
 ## Sessions and identity
 
