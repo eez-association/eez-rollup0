@@ -7,6 +7,7 @@ use eez_driver::BLOCK_RULES_VERSION;
 use eez_seq_sig::HeadDomain;
 use eez_timing::{RollupTiming, millis};
 use reth_chainspec::{ChainSpec, ForkCondition, Hardforks as _};
+use tonic::Status;
 
 use crate::COMPOSE_VERSION;
 use crate::secret::Secret;
@@ -148,25 +149,33 @@ impl ComposeConfig {
         }
     }
 
-    /// The version and config a subscription carries.
-    pub(crate) fn from_request(request: &SubscribeRequest) -> Result<(u32, Self), WireError> {
-        let config = Self {
-            rollup_id: required(request.rollup_id, "rollup_id")?,
-            l2_chain_id: required(request.l2_chain_id, "l2_chain_id")?,
-            genesis_hash: hash(&request.genesis_hash, "genesis_hash")?,
-            registry: address(&request.registry, "registry")?,
-            eezl2_address: address(&request.eezl2, "eezl2")?,
-            l1_block_time_ms: required(request.l1_block_time_ms, "l1_block_time_ms")?,
-            l2_block_time_ms: required(request.l2_block_time_ms, "l2_block_time_ms")?,
-            chain_spec_digest: hash(&request.chain_spec_digest, "chain_spec_digest")?,
-            block_rules_version: required(request.block_rules_version, "block_rules_version")?,
+    /// The config a subscription carries. Its version is compared first: a
+    /// composer speaking another version need not send this version's fields,
+    /// and is refused FAILED_PRECONDITION for its version, not as malformed.
+    pub(crate) fn from_request(request: &SubscribeRequest) -> Result<Self, Status> {
+        let malformed = |e: WireError| Status::invalid_argument(e.to_string());
+        let version = required(request.version, "version").map_err(malformed)?;
+        if let Some(mismatch) = Mismatch::of("version", version, COMPOSE_VERSION) {
+            return Err(Status::failed_precondition(describe(&[mismatch])));
+        }
+        let config = || -> Result<Self, WireError> {
+            Ok(Self {
+                rollup_id: required(request.rollup_id, "rollup_id")?,
+                l2_chain_id: required(request.l2_chain_id, "l2_chain_id")?,
+                genesis_hash: hash(&request.genesis_hash, "genesis_hash")?,
+                registry: address(&request.registry, "registry")?,
+                eezl2_address: address(&request.eezl2, "eezl2")?,
+                l1_block_time_ms: required(request.l1_block_time_ms, "l1_block_time_ms")?,
+                l2_block_time_ms: required(request.l2_block_time_ms, "l2_block_time_ms")?,
+                chain_spec_digest: hash(&request.chain_spec_digest, "chain_spec_digest")?,
+                block_rules_version: required(request.block_rules_version, "block_rules_version")?,
+            })
         };
-        Ok((required(request.version, "version")?, config))
+        config().map_err(malformed)
     }
 
-    /// Every field where a composer speaking `version` with `composer` differs
-    /// from this, the sequencer's config.
-    pub(crate) fn mismatches(&self, version: u32, composer: &Self) -> Vec<Mismatch> {
+    /// Every field where `composer` differs from this, the sequencer's config.
+    pub(crate) fn mismatches(&self, composer: &Self) -> Vec<Mismatch> {
         let Self {
             rollup_id,
             l2_chain_id,
@@ -179,7 +188,6 @@ impl ComposeConfig {
             block_rules_version,
         } = *self;
         [
-            Mismatch::of("version", version, COMPOSE_VERSION),
             Mismatch::of("rollup_id", composer.rollup_id, rollup_id),
             Mismatch::of("l2_chain_id", composer.l2_chain_id, l2_chain_id),
             Mismatch::of("genesis_hash", composer.genesis_hash, genesis_hash),
@@ -272,12 +280,11 @@ mod tests {
             chain_spec_digest: B256::repeat_byte(8),
             block_rules_version: 9,
         };
-        let fields = |version: u32, theirs: &ComposeConfig| -> Vec<&str> {
-            let mismatches = ours.mismatches(version, theirs);
+        let fields = |theirs: &ComposeConfig| -> Vec<&str> {
+            let mismatches = ours.mismatches(theirs);
             mismatches.iter().map(|mismatch| mismatch.field).collect()
         };
-        assert!(fields(COMPOSE_VERSION, &ours).is_empty());
-        assert_eq!(fields(COMPOSE_VERSION + 1, &ours), ["version"]);
+        assert!(fields(&ours).is_empty());
         let rows: [(&str, fn(&mut ComposeConfig)); 9] = [
             ("rollup_id", |c| c.rollup_id += 10),
             ("l2_chain_id", |c| c.l2_chain_id += 10),
@@ -292,7 +299,24 @@ mod tests {
         for (field, change) in rows {
             let mut theirs = ours;
             change(&mut theirs);
-            assert_eq!(fields(COMPOSE_VERSION, &theirs), [field]);
+            assert_eq!(fields(&theirs), [field]);
         }
+    }
+
+    /// A subscription in another version is refused for its version, though
+    /// it leaves out a field this version requires.
+    #[test]
+    fn another_version_is_refused_before_its_fields_are_read() {
+        let request = SubscribeRequest {
+            version: Some(COMPOSE_VERSION + 1),
+            ..Default::default()
+        };
+        let status = ComposeConfig::from_request(&request).unwrap_err();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
+        let versions = format!(
+            "composer has {}, sequencer has {COMPOSE_VERSION}",
+            COMPOSE_VERSION + 1
+        );
+        assert!(status.message().contains(&versions), "{status:?}");
     }
 }

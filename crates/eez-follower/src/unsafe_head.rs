@@ -200,7 +200,7 @@ async fn peer_request<T>(
 /// What a target needs before import.
 #[derive(Debug)]
 pub(crate) struct Missing {
-    /// First locally known block on the target's ancestry.
+    /// First local canonical block on the target's ancestry.
     pub fork_point: SealedHeader,
     /// Unknown blocks, oldest first; empty if the target is local.
     pub blocks: Vec<SealedBlock<Block>>,
@@ -418,7 +418,7 @@ where
         let head = self.committer.last_header();
         // The fork point was read before the reconcile lock. A move onto one
         // that has left the canonical chain would drop blocks no refusal covers.
-        if !self.is_canonical(fork_point, &head)? {
+        if !is_canonical(&self.local, fork_point.num_hash(), head.num_hash())? {
             event!(
                 name: "eez.node.follower.head.fork_point_not_canonical",
                 Level::INFO,
@@ -451,23 +451,6 @@ where
                 .map_err(driver)?;
         }
         Ok(true)
-    }
-
-    /// Whether `block` is on the canonical chain, which ends at `head`. Read
-    /// by number: by hash, and by a number above the head, reth still serves a
-    /// header it reorged out until it has removed it from disk.
-    fn is_canonical(
-        &self,
-        block: &SealedHeader,
-        head: &SealedHeader,
-    ) -> Result<bool, FollowerError> {
-        if block.number >= head.number {
-            return Ok(block.hash() == head.hash());
-        }
-        let canonical = self.local.sealed_header(block.number).map_err(|e| {
-            FollowerError::Provider(format!("sealed_header({}): {e}", block.number))
-        })?;
-        Ok(canonical.is_some_and(|canonical| canonical.hash() == block.hash()))
     }
 
     /// Hands the cross-chain user txs of `blocks`, which the next head move
@@ -519,8 +502,28 @@ impl Rejections {
     }
 }
 
-/// Walks back from `target` to the first locally known block, fetching the
-/// unknown ancestors from `source` in batches.
+/// Whether `block` is on the canonical chain, which ends at `head`. Read
+/// by number: by hash, and by a number above the head, reth still serves a
+/// header it reorged out until it has removed it from disk.
+fn is_canonical<P>(
+    local: &P,
+    block: BlockNumHash,
+    head: BlockNumHash,
+) -> Result<bool, FollowerError>
+where
+    P: HeaderProvider<Header = Header>,
+{
+    if block.number >= head.number {
+        return Ok(block.hash == head.hash);
+    }
+    let canonical = local
+        .sealed_header(block.number)
+        .map_err(|e| FollowerError::Provider(format!("sealed_header({}): {e}", block.number)))?;
+    Ok(canonical.is_some_and(|canonical| canonical.hash() == block.hash))
+}
+
+/// Walks back from `target` to the first local canonical block, fetching the
+/// other ancestors from `source` in batches.
 async fn fetch_missing<P, S>(
     local: &P,
     source: &S,
@@ -530,14 +533,15 @@ where
     P: HeaderProvider<Header = Header> + BlockNumReader,
     S: BlockSource,
 {
+    let info = local
+        .chain_info()
+        .map_err(|e| FollowerError::Provider(format!("chain_info: {e}")))?;
+    let tip = BlockNumHash::new(info.best_number, info.best_hash);
     // The fork point is local, so at or below the local head: no walk could fit the cap.
-    let best = local
-        .best_block_number()
-        .map_err(|e| FollowerError::Provider(format!("best_block_number: {e}")))?;
-    if target.number > best.saturating_add(MAX_ANCESTRY_WALK) {
+    if target.number > tip.number.saturating_add(MAX_ANCESTRY_WALK) {
         return Err(FollowerError::Ahead {
             target: target.number,
-            local: best,
+            local: tip.number,
         });
     }
     let mut blocks = Vec::new();
@@ -547,9 +551,13 @@ where
         mut hash,
     } = target.num_hash();
     loop {
-        if let Some(header) = local
+        let stored = local
             .header(hash)
-            .map_err(|e| FollowerError::Provider(format!("header({hash}): {e}")))?
+            .map_err(|e| FollowerError::Provider(format!("header({hash}): {e}")))?;
+        // A stored header off the canonical chain is walked past like a missing
+        // one: a move onto it is refused, so no retry would progress.
+        if let Some(header) = stored
+            && is_canonical(local, BlockNumHash::new(header.number, hash), tip)?
         {
             blocks.reverse();
             return Ok(Missing {
@@ -565,7 +573,7 @@ where
             Some(block) => block,
             None => {
                 // Sized to the gap down to the local head, so one missed head costs one block.
-                let count = number.saturating_sub(best).clamp(1, FETCH_BATCH);
+                let count = number.saturating_sub(tip.number).clamp(1, FETCH_BATCH);
                 batch = source.blocks_back(hash, count).await?.into_iter();
                 batch.next().ok_or(FollowerError::NotServed(hash))?
             }
@@ -1144,5 +1152,25 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(100), follower.import(missing)).await;
         assert!(matches!(moved, Ok(Ok(false))), "{moved:?}");
         assert_eq!(refusal.lock().unwrap().take(), None);
+    }
+
+    /// The walk passes a stored header the node reorged out, so the fork
+    /// point is canonical and the import above can move.
+    #[tokio::test]
+    async fn fetch_walks_past_a_stored_header_off_the_canonical_chain() {
+        let b0 = block(0, B256::ZERO, 0);
+        let (a1, b1) = (block(1, b0.hash(), 0xa), block(1, b0.hash(), 0xb));
+        let a2 = block(2, a1.hash(), 0xa);
+        let mut local = MockLocal::default();
+        local.insert_canonical(b0.hash(), b0.header().clone());
+        local.insert_canonical(b1.hash(), b1.header().clone());
+        local.insert_known(a1.hash(), a1.header().clone());
+        let remote = serving(std::slice::from_ref(&a1));
+
+        let missing = fetch_missing(&local, &remote, &a2).await.unwrap();
+
+        assert_eq!(missing.fork_point.hash(), b0.hash());
+        let hashes: Vec<_> = missing.blocks.iter().map(SealedBlock::hash).collect();
+        assert_eq!(hashes, vec![a1.hash(), a2.hash()]);
     }
 }
