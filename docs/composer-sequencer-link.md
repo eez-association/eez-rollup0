@@ -182,7 +182,7 @@ ticket of that kind:
   the signed head of its parent had not gone out by the deadline (logged as the WARN
   `eez.sequencer.composer.ticket_withheld`);
 - the ticket could not be queued for it (its queue of 4 tickets was full, or its subscription had
-  ended);
+  ended) while another composer's queue took it;
 - it answers "not ready" or "failed", or its answer fails the checks.
 
 A ticket a Sync trigger shortened puts a composer that misses it behind like any other. Falling
@@ -452,10 +452,14 @@ from its parent's, so a composer's choices never push a batch over the budget.
   building the proof inputs counts as a postBatch that cannot be built: the txs re-queue
   uncharged, so a tx whose block fails witness building every time is retried at every Sync slot
   and never evicted.
-- **A prover stream that ends without a status counts as a rejection.** No answer from the prover
-  because the transport failed during a proof counts as the prover unavailable. A stream that
-  ends with no status, as when a shutdown or a proxy closes it cleanly, counts as the prover's
-  rejection: the chosen block's composer gets a strike and its txs are charged.
+- **A prover stream closed with no final status counts as a rejection.** A stream that ends
+  before its response counts as the prover unavailable, and so does a status the client's
+  transport made up from a transport error (a lost connection, an HTTP/2 reset or GOAWAY with an
+  error code, a cancelled request), whatever its code. A status with no transport error under it
+  counts by its code, also one the client made up: a stream cut inside a message is `INTERNAL`,
+  one closed with no final status, as when a shutdown or a proxy closes it cleanly, is `UNKNOWN`,
+  and a proxy's HTTP error status gives the code it maps to. An `INTERNAL` or `UNKNOWN` counts as
+  the prover's rejection: the chosen block's composer gets a strike and its txs are charged.
 - **A batch that fails on L1 gives no strike.** A composer whose blocks pass every check but
   whose batches keep failing on L1 keeps winning rich slots.
 - **An outcome frame can be lost.** One the composer cannot decode is skipped, and the candidate
