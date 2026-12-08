@@ -402,8 +402,11 @@ L2 execution clients peer over devp2p (RLPx) with the `eth` protocol.
   unless the operator passes `--disable-tx-gossip`.
   - With it, a node neither sends nor imports transaction announcements or
     broadcasts, and doesn't disconnect a peer that sends them.
-  - Cross-chain transactions are never gossiped: they are in no node's
-    normal pool.
+  - Cross-chain transactions sent to a composer's fronts are not gossiped:
+    they wait in its held pool, and its normal pool refuses a tx the held
+    pool holds. A cross-chain tx of a rolled-back Sync block can be sent
+    again as a plain tx to a node that does not refuse it; it then enters
+    that node's normal pool and is gossiped like any other.
   - Peers MUST NOT rely on transaction propagation.
 - **Blocks:** executing EEZ blocks requires the native `0x45` system
   transaction ([`native-system-transactions.md`](native-system-transactions.md)).

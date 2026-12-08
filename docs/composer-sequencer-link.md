@@ -588,7 +588,8 @@ certificate that does not name the URL's host, are all refused at the handshake:
   Once the window has passed, or after the sequencer restarts, whose refusals start empty, anyone
   can send the signed tx to a node's RPC, and a composer that does not hold it mines it as a plain
   call, which reverts and spends the nonce. So can a single-process node that never held the block
-  or has restarted since.
+  or has restarted since. With pure L2 tx gossip on, the node that takes it relays it, and so
+  does each peer that never refused it.
 - **Over-budget rich blocks are caught by the Batcher, not at the check.** The sequencer cannot
   tell from a rich block alone whether it fits the batch budget. One that does not fit cannot
   have its postBatch built, so the slot ends with a minimal batch and no other answer tried, and
