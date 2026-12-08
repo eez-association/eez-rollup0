@@ -1954,14 +1954,17 @@ fn paired_composer_env(
     fee_recipient: Address,
     name: &str,
 ) -> Result<Vec<(&'static str, String)>> {
+    // The child process takes the last value of a variable the list repeats.
     let key = env
         .iter()
+        .rev()
         .find(|(name, _)| *name == "EEZ_SEQUENCER_KEY")
         .map(|(_, key)| key.as_str())
         .context("a pair's sequencer signs its heads, so its env needs EEZ_SEQUENCER_KEY")?;
     let sequencer = signer_address(key)?;
     let log = env
         .iter()
+        .rev()
         .find(|(name, _)| *name == "RUST_LOG")
         .map_or("warn", |(_, log)| log.as_str());
     let log = format!("{log},eez_follower=info,eez_compose_rpc=info");
@@ -2428,9 +2431,7 @@ impl NodeHandle {
                     // below it at the match too, unless such a retreat came in
                     // between.
                     let safe = l2_block_by_tag(&composer_rpc, BlockNumberOrTag::Safe)
-                        .await
-                        .ok()
-                        .flatten()
+                        .await?
                         .map_or(0, |block| block.number);
                     if safe < awaited.number {
                         return Ok(());
