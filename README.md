@@ -196,7 +196,9 @@ cargo run -p eez-node -- node \
 
 `eez-sequencer`, from the same package and in the same node image, runs only the
 sequencer side, for `eez-composer` processes started with `EEZ_SEQUENCER_URL`
-([the composer-sequencer link](docs/composer-sequencer-link.md)).
+([the composer-sequencer link](docs/composer-sequencer-link.md)). The Dockerfile
+also builds an image with one node binary: `docker build --target sequencer`,
+`--target composer` or `--target follower`.
 
 Select the non-default follower role explicitly. `EEZ_L1_CHAIN_ID` must match
 the numeric chain ID served by `EEZ_L1_RPC_URL`. A follower requires only public
