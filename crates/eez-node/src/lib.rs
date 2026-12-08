@@ -20,7 +20,7 @@
 //! `eez_compose_rpc::RemoteComposers`, and builds the block itself, from its
 //! own pool, when none gives one it accepts.
 mod bundle_rpc;
-mod compose_server;
+mod compose_listener;
 mod composer;
 mod composer_role;
 mod composer_rpc;
@@ -51,7 +51,7 @@ use reth_chainspec::EthChainSpec as _;
 use reth_network::{NetworkInfo as _, PeersInfo as _};
 use tracing::{Level, event};
 
-use crate::compose_server::ComposeListener;
+use crate::compose_listener::ComposeListener;
 use crate::composer::{ComposerHandles, ComposerSide, ComposerStart};
 
 /// Launch a production composer node: the whole stack in one process, or with
@@ -290,7 +290,7 @@ async fn launch_stack(builder: L2NodeBuilder, role: Role) -> eyre::Result<()> {
             // would have no composer compose a cross-chain block.
             check_sync_compose_time(timing)?;
             Side::Remote(
-                compose_server::bind_from_env(sequencer_key.as_ref(), timing.l2_block_time())
+                compose_listener::bind_from_env(sequencer_key.as_ref(), timing.l2_block_time())
                     .await?,
             )
         }

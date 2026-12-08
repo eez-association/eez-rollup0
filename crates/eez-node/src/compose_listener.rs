@@ -182,9 +182,9 @@ impl ComposeListener {
             .spawn_critical_task("eez-compose-server", async move {
                 let result = server.serve(listener, tls).await;
                 event!(
-                    name: "eez.node.compose_server.stopped",
+                    name: "eez.node.compose_listen.stopped",
                     Level::ERROR,
-                    event_name = "eez.node.compose_server.stopped",
+                    event_name = "eez.node.compose_listen.stopped",
                     result = ?result,
                     "the compose.v1 server stopped",
                 );
