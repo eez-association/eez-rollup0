@@ -74,8 +74,8 @@ sequencer. The link adds or changes these:
   composer launches its embedded L1 from the same two variables.
 - A composer takes its heads from the link and refuses to start with `EEZ_P2P_LISTEN` or
   `EEZ_P2P_PEERS` set.
-- A composer refuses to start with `EEZ_SEQUENCER_KEY` or `EEZ_L1_POSTER_KEY` set: only the
-  sequencer holds them. An empty value counts as unset.
+- A composer refuses to start with `EEZ_SEQUENCER_KEY`, `EEZ_L1_POSTER_KEY` or
+  `EEZ_COMPOSE_TLS_KEY` set: only the sequencer holds them. An empty value counts as unset.
 - A composer boots like any node: unless `EEZ_SYNC_L1_ONLY=1`, it fetches the L2 history up to
   the block L1 finalized from its devp2p peers, and waits as long as no peer serves it. Run it
   with `EEZ_SYNC_L1_ONLY=1`, or with the sequencer's enode in `--trusted-peers`.
