@@ -43,6 +43,7 @@ use eez_protocol::{
 use eez_prover::{
     BlockWitness, Prover, ProverError, ProvingAnchor, ProvingContext, RetryableProverError,
 };
+use eez_timing::Clock;
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use tokio::{
     task::JoinSet,
@@ -429,14 +430,21 @@ impl AttestationRound<'_> {
         ctx: &ProvingContext,
         timing: RollupTiming,
         target: BundleTarget,
+        clock: &dyn Clock,
         preparation: eez_prover::WindowPreparation<'_>,
     ) -> Result<Vec<Attestation>, ProverError> {
         match self {
             Self::Alone(member) => {
                 let request = single_attester_context(ctx, member.proof_system);
-                let proof =
-                    prove_with_retry(member.prover.as_ref(), request, timing, target, preparation)
-                        .await?;
+                let proof = prove_with_retry(
+                    member.prover.as_ref(),
+                    request,
+                    timing,
+                    target,
+                    clock,
+                    preparation,
+                )
+                .await?;
                 Ok(vec![Attestation {
                     proof_system: member.proof_system,
                     proof,
@@ -447,7 +455,7 @@ impl AttestationRound<'_> {
                 registration,
             } => {
                 quorum
-                    .collect_proofs(ctx, registration, timing, target, preparation)
+                    .collect_proofs(ctx, registration, timing, target, clock, preparation)
                     .await
             }
         }
@@ -461,6 +469,7 @@ impl AttestationQuorum {
         registration: &QuorumRegistration,
         timing: RollupTiming,
         target: BundleTarget,
+        clock: &dyn Clock,
         preparation: eez_prover::WindowPreparation<'_>,
     ) -> Result<Vec<Attestation>, ProverError> {
         let threshold = registration.threshold;
@@ -479,6 +488,7 @@ impl AttestationQuorum {
                     request,
                     timing,
                     target,
+                    clock,
                     preparation,
                 ))
                 .catch_unwind()

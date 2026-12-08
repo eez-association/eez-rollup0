@@ -295,6 +295,7 @@ impl L1Watcher {
         event!(
             name: "eez.l1_watcher.started",
             Level::INFO,
+            event_name = "eez.l1_watcher.started",
             eez = %self.inner.config.eez,
             poll_interval_secs = POLL_INTERVAL.as_secs(),
             reorg_max_depth = self.inner.config.reorg_max_depth,

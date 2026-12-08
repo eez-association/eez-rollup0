@@ -10,18 +10,6 @@ pub struct BlobPostingConfig {
     pub max_fee_per_blob_gas: u128,
 }
 
-/// Bytes `blocks` and `actions` take in a blob stream, its closing
-/// CloseBlobStream byte included.
-pub(super) fn blob_stream_len(
-    rollup_id: u64,
-    blocks: &[eez_payload_codec::SpanBlock],
-    actions: &[eez_payload_codec::Action],
-) -> Result<usize, String> {
-    eez_payload_codec::encode_container(rollup_id, blocks, actions)
-        .map(|stream| stream.len().saturating_add(1))
-        .map_err(|e| format!("encode blob DA: {e}"))
-}
-
 /// Type-3 carrier of a blob post: its sidecar and blob-gas fee cap.
 pub(super) struct BlobCarrier {
     pub(super) hashes: std::sync::Arc<[alloy_primitives::B256]>,
@@ -174,6 +162,76 @@ fn offered_blob_fee(base_fee: u128, cap: u128) -> Option<u128> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_local_commitment_takes_precedence_over_attestation_failure() {
+        use crate::composer::{batcher::PreparePostBatchError, post_batch::attestation_error};
+        use alloy_provider::{ProviderBuilder, mock::Asserter};
+        use eez_prover::ProverError;
+
+        let rpc = Asserter::new();
+        rpc.push_success(&"0x1");
+        let provider = ProviderBuilder::default().connect_mocked_client(rpc);
+        let config = BlobPostingConfig {
+            chain_spec: reth_chainspec::ChainSpecBuilder::mainnet()
+                .cancun_activated()
+                .build()
+                .into(),
+            max_fee_per_blob_gas: 10,
+        };
+        let physical = PhysicalBlobs {
+            config: &config,
+            // A full blob containing non-canonical field elements fails commitment.
+            blobs: vec![vec![0xff; eez_blob::BYTES_PER_BLOB]],
+            limit: blob_limit_at(&config.chain_spec, 1).unwrap(),
+        };
+        let (_, sidecar) = start_blob_sidecar(&provider, Some(physical)).await.unwrap();
+        let mut hashes = sidecar.as_ref().unwrap().hashes.clone();
+        assert!(hashes.wait_for(Option::is_some).await.is_err());
+
+        let error = attestation_error(
+            1,
+            ProverError::Backend("local blob commitment task stopped".into()),
+            &Default::default(),
+            None,
+            sidecar,
+        )
+        .await;
+        assert!(
+            matches!(&error, PreparePostBatchError::Build(message) if message.contains("KZG commitment for blob 0 failed")),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn published_hashes_preserve_prover_rejection_while_cell_proofs_are_pending() {
+        use crate::composer::{batcher::PreparePostBatchError, post_batch::attestation_error};
+        use eez_prover::ProverError;
+        use futures_util::FutureExt as _;
+
+        let (_publish, hashes) =
+            tokio::sync::watch::channel(Some(std::sync::Arc::from([alloy_primitives::B256::ZERO])));
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            wait.await.unwrap();
+            Err(eez_blob::TransportError::Sidecar(
+                "cell proof failed".into(),
+            ))
+        });
+        let error = attestation_error(
+            1,
+            ProverError::Backend("invalid proof".into()),
+            &Default::default(),
+            None,
+            Some(PendingSidecar { hashes, task }),
+        )
+        .now_or_never()
+        .expect("a genuine rejection can return before cell proofs finish");
+        release.send(()).unwrap();
+        assert!(
+            matches!(error, PreparePostBatchError::Prover(ProverError::Backend(message)) if message == "invalid proof")
+        );
+    }
 
     #[test]
     fn a_blob_post_offers_headroom_under_the_cap() {

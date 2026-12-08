@@ -8,7 +8,7 @@ use alloy_primitives::B256;
 use eez_deriver::{Deriver, DeriverBoot, DeriverError};
 use eez_driver::{BlockCommitterHandle, ForkchoiceOutcome};
 use eez_engine::EezEngineTypes;
-use eez_l1::{BatchRecord, FinalizedCommitment, L1Error, L1Reader, L1Result, PostId};
+use eez_l1::{BatchRecord, FinalizedCommitment, L1Error, L1Reader, L1Result};
 use reth_primitives_traits::SealedHeader;
 use reth_provider::StateProviderFactory;
 use reth_storage_api::{
@@ -169,20 +169,6 @@ impl StatusEvery {
     }
 }
 
-/// The index record that marks every post at or before L1 block `l1_block`
-/// as processed (`log_index` past any real log), with L2 settled to `l2_block`.
-fn seed_record(l1_block: u64, l1_hash: B256, l2_block: u64) -> BatchRecord {
-    BatchRecord {
-        post: PostId {
-            l1_block,
-            l1_block_hash: l1_hash,
-            log_index: u64::MAX,
-        },
-        tx_hash: B256::ZERO,
-        last_l2_block: l2_block,
-    }
-}
-
 /// `hash`'s height when it is on the local canonical chain.
 fn canonical_number<P: BlockNumReader>(provider: &P, hash: B256) -> eyre::Result<Option<u64>> {
     let Some(number) = provider.block_number(hash)? else {
@@ -260,30 +246,11 @@ where
     match mode {
         SyncMode::Peers => {
             let seed = boot_from_peers(provider, committer, l1_reader, peer_count).await?;
-            deriver.seed(seed);
+            deriver.seed(seed, seed.last_l2_block).await?;
             boot_catch_up(deriver, l1_reader, mode, role).await
         }
-        SyncMode::L1Only => {
-            // Read before the scan: the scan must end up holding this root.
-            let before = match l1_reader.finalized_commitment().await {
-                Ok(before) => before,
-                Err(error) if error.is_retryable() => {
-                    event!(
-                        name: "eez.node.sync.history_check_skipped",
-                        Level::WARN,
-                        %error,
-                        "L1's finalized root is unreadable; boot skips checking that the local chain holds it",
-                    );
-                    None
-                }
-                Err(error) => {
-                    return Err(eyre::eyre!("reading the L1-finalized rollup root: {error}"));
-                }
-            };
-            let seed = boot_catch_up(deriver, l1_reader, mode, role).await?;
-            ensure_l1_history(provider, before)?;
-            Ok(seed)
-        }
+        // The Deriver picks its own seed from L1 and the local chain.
+        SyncMode::L1Only => boot_catch_up(deriver, l1_reader, mode, role).await,
     }
 }
 
@@ -335,11 +302,8 @@ where
                 l1_hash,
                 l2_block,
             } => {
-                // Safe and finalized start at H_F, block 0 if unregistered, like the Deriver's.
-                let header = header_by_number(provider, l2_block)?;
-                let hash = header.hash();
-                committer.advance_safe_finalized(header, hash).await?;
-                return Ok(seed_record(l1_block, l1_hash, l2_block));
+                // H_F, block 0 if unregistered; seeding moves safe and finalized there.
+                return Ok(BatchRecord::at_block_end(l1_block, l1_hash, l2_block));
             }
             BootStep::Sync { l1_block, root } => (l1_block, root),
         };
@@ -503,32 +467,9 @@ where
     }
 }
 
-/// Checks that the local chain holds the finalized root an L1-only scan passed.
-fn ensure_l1_history<P>(provider: &P, before: Option<FinalizedCommitment>) -> eyre::Result<()>
-where
-    P: BlockNumReader,
-{
-    let Some(FinalizedCommitment {
-        l1_block,
-        root: Some(root),
-        ..
-    }) = before
-    else {
-        return Ok(());
-    };
-    if canonical_number(provider, root)?.is_none() {
-        return Err(eyre::eyre!(
-            "L1 history incomplete: L1-only derivation passed L1 block {l1_block} but the local chain lacks its finalized root {root}"
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reth_chainspec::ChainInfo;
-    use reth_storage_api::{BlockHashReader, errors::ProviderResult};
 
     const L1_HASH: B256 = B256::repeat_byte(0xf1);
     const ROOT: B256 = B256::repeat_byte(0xa7);
@@ -612,58 +553,6 @@ mod tests {
         })
         .await;
         assert_eq!(polls.get(), 3);
-    }
-
-    /// Knows `block` at `number`; the canonical chain holds `canonical` there.
-    /// Not `MockEthProvider`: its `block_hash` scans a randomly seeded map, so
-    /// two headers at one height give a random answer.
-    struct Fork {
-        block: B256,
-        number: u64,
-        canonical: B256,
-    }
-
-    impl BlockHashReader for Fork {
-        fn block_hash(&self, number: u64) -> ProviderResult<Option<B256>> {
-            Ok((number == self.number).then_some(self.canonical))
-        }
-
-        fn canonical_hashes_range(&self, _start: u64, _end: u64) -> ProviderResult<Vec<B256>> {
-            unimplemented!()
-        }
-    }
-
-    impl BlockNumReader for Fork {
-        fn chain_info(&self) -> ProviderResult<ChainInfo> {
-            unimplemented!()
-        }
-
-        fn best_block_number(&self) -> ProviderResult<u64> {
-            unimplemented!()
-        }
-
-        fn last_block_number(&self) -> ProviderResult<u64> {
-            unimplemented!()
-        }
-
-        fn block_number(&self, hash: B256) -> ProviderResult<Option<u64>> {
-            Ok((hash == self.block).then_some(self.number))
-        }
-    }
-
-    #[test]
-    fn ensure_l1_history_needs_the_root_canonical() {
-        let fork = |canonical| Fork {
-            block: ROOT,
-            number: 5,
-            canonical,
-        };
-        let sibling = B256::repeat_byte(0x5b);
-
-        assert!(ensure_l1_history(&fork(sibling), None).is_ok());
-        assert!(ensure_l1_history(&fork(ROOT), Some(commitment(Some(ROOT)))).is_ok());
-        let err = ensure_l1_history(&fork(sibling), Some(commitment(Some(ROOT)))).unwrap_err();
-        assert!(err.to_string().contains("L1 history incomplete"), "{err}");
     }
 
     #[test]

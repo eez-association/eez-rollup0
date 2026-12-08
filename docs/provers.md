@@ -45,8 +45,9 @@ flowchart LR
 The Composer defaults to `EEZ_PROVER_EARLY_WINDOW=true`. When it knows the
 predecessor, it can send all available blocks and `Finalize` while the signer
 confirms the anchor or checkpoint. Background prevalidation requires an exact
-tip match. A proof that preempts background capture can reuse its last completed
-checkpoint. After an interrupted proof or when the checkpoint is unknown,
+tip match. A proof that interrupts capture can resume at the latest matching captured
+block, including a block whose acknowledgement was lost. After an interrupted
+proof or a rejected checkpoint,
 ordinary `Resume` discovers the retained prefix.
 
 Set `EEZ_PROVER_EARLY_WINDOW=false` to wait for `Ready` on each new attachment.

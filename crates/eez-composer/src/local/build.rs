@@ -145,11 +145,16 @@ fn open_draft_state(
 /// the Deriver uses for L1-derived blocks (single source of truth for
 /// `newPayload` + head-FCU).
 ///
+/// This is the build-on-parent primitive: it builds on any parent whose
+/// state reth serves, a canonical or persisted block. Its engine
+/// counterpart, [`BlockCommitterHandle::build`], builds only on the head.
+///
 /// # Errors
 ///
 /// See [`BuildError`].
 ///
 /// [`BlockCommitterHandle::commit_derived`]: eez_driver::BlockCommitterHandle::commit_derived
+/// [`BlockCommitterHandle::build`]: eez_driver::BlockCommitterHandle::build
 pub fn build_sync_block<P>(
     l2_provider: &P,
     evm_config: &EezEvmConfig,
