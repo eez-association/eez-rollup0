@@ -497,7 +497,8 @@ certificate that does not name the URL's host, are all refused at the handshake:
 - **A rolled-back cross-chain tx can be replayed as a plain tx.** Once the refusal window has
   passed, or on a node that never held the block or has restarted since, anyone can send the
   signed tx to a node's RPC. A builder that does not hold it mines it as a plain call, which
-  reverts and spends the nonce.
+  reverts and spends the nonce. With pure L2 tx gossip on, the node that takes it relays it, and
+  so does each peer that never refused it.
 - **Over-budget rich blocks are caught by the Batcher, not at the check.** The sequencer cannot
   tell from a rich block alone whether it fits the batch budget. One that does not fit cannot
   have its postBatch built, so the slot ends with a minimal batch and no other answer tried, and
