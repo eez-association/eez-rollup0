@@ -37,9 +37,10 @@ def count_from_args(eez):
     if count > 0:
         if eez.get("sequencer_key", "") in ["", "0xCHANGE_ME"]:
             fail("eez.composers needs eez.sequencer_key, the key that signs the heads")
-        if eez.get("compose_time_ms", 0) <= 0:
+        compose_ms = eez.get("compose_time_ms", 0)
+        if type(compose_ms) != "int" or compose_ms <= 0:
             fail(
-                "eez.composers needs eez.compose_time_ms, the composers' time per Sync slot"
+                "eez.composers needs eez.compose_time_ms, the composers' time per Sync slot, as a positive integer of milliseconds"
             )
     return count
 
