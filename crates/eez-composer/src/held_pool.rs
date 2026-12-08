@@ -25,6 +25,7 @@ use std::sync::Mutex;
 use alloy_primitives::{Address, Bytes, TxHash};
 use tracing::{Level, event};
 
+use crate::disposition::BatchTx;
 use crate::ingress::Direction;
 
 /// A cross-chain transaction held between submission and Sync-slot
@@ -36,13 +37,11 @@ pub struct HeldTx {
     pub raw_tx: Bytes,
     /// Cached hash of the signed envelope, used for queued/in-flight dedupe.
     pub hash: TxHash,
-    /// Failed inclusion attempts so far. A funding deferral, proof rejection,
-    /// or bundle drop may otherwise retain a transaction indefinitely. Retry
-    /// handling increments this once per failed episode and EVICTS the tx (loud
-    /// ERROR, user resubmits) at
-    /// [`MAX_BUNDLE_ATTEMPTS`](crate::composer::MAX_BUNDLE_ATTEMPTS),
-    /// so one candidate set cannot fail every postBatch forever.
+    /// Charged settlement failures, prover failures and funding deferrals.
     pub attempts: u32,
+    /// Accepted bundles that missed their target, counted apart from
+    /// `attempts`.
+    pub exclusions: u32,
     /// Recovered L1 sender. Together with `nonce`, lets the pool and
     /// the eviction path keep each sender's nonce chain CONTIGUOUS:
     /// ingress rejects out-of-sequence submissions, and evicting a tx
@@ -61,6 +60,17 @@ pub struct HeldTx {
     /// Effective priority fee (legacy/2930: `gas_price`, which is both cap
     /// and tip). Replacements must bump it alongside the cap (geth rule).
     pub priority_fee_per_gas: u128,
+}
+
+impl From<&HeldTx> for BatchTx {
+    fn from(tx: &HeldTx) -> Self {
+        Self {
+            hash: tx.hash,
+            sender: tx.sender,
+            direction: tx.direction,
+            nonce: tx.nonce,
+        }
+    }
 }
 
 /// Minimum bump (percent) a queued-nonce replacement must offer on BOTH
@@ -170,8 +180,8 @@ impl PoolState {
 
 /// Per-rollup pool of held cross-chain transactions.
 ///
-/// Every [`RollupState`](crate::RollupState) owned by a composer has one;
-/// follower and development binaries do not construct `RollupState`.
+/// Every [`RollupPool`](crate::RollupPool) owned by a composer has one;
+/// follower and development binaries do not construct `RollupPool`.
 #[derive(Debug, Default)]
 pub struct HeldPool {
     state: Mutex<PoolState>,
@@ -319,6 +329,15 @@ impl HeldPool {
         }
     }
 
+    /// Release the nonce reservations of `hashes`; a reservation is keyed by
+    /// hash, so no body is needed.
+    pub(crate) fn release_by_hash(&self, hashes: impl IntoIterator<Item = TxHash>) {
+        let mut state = self.state.lock().expect("held_pool mutex poisoned");
+        for hash in hashes {
+            state.in_flight.remove(&hash);
+        }
+    }
+
     /// Atomically evict every queued and in-flight reservation at or above
     /// `nonce` in one sender/direction chain. Returns queued transactions that
     /// were removed; callers already own any matching in-flight transactions.
@@ -425,6 +444,7 @@ mod tests {
             raw_tx: Bytes::from(vec![byte; 32]),
             hash: TxHash::from(B256::repeat_byte(byte)),
             attempts: 0,
+            exclusions: 0,
             max_fee_per_gas: u128::from(byte),
             priority_fee_per_gas: u128::from(byte),
             sender: Address::repeat_byte(byte),
@@ -465,6 +485,7 @@ mod tests {
                             raw_tx: Bytes::from(hash.as_slice().to_vec()),
                             hash,
                             attempts: 0,
+                            exclusions: 0,
                             max_fee_per_gas: 1_000,
                             priority_fee_per_gas: 100,
                             sender,
@@ -610,6 +631,7 @@ mod tests {
             raw_tx: Bytes::from(vec![h; 4]),
             hash: TxHash::from(B256::repeat_byte(h)),
             attempts: 0,
+            exclusions: 0,
             max_fee_per_gas: u128::from(h),
             priority_fee_per_gas: u128::from(h),
             sender,
@@ -651,6 +673,7 @@ mod tests {
             raw_tx: Bytes::from(vec![h; 4]),
             hash: TxHash::from(B256::repeat_byte(h)),
             attempts: 0,
+            exclusions: 0,
             max_fee_per_gas: u128::from(h),
             priority_fee_per_gas: u128::from(h),
             sender,
@@ -699,6 +722,7 @@ mod tests {
             raw_tx: Bytes::from(vec![h; 4]),
             hash: TxHash::from(B256::repeat_byte(h)),
             attempts: 0,
+            exclusions: 0,
             max_fee_per_gas: u128::from(h),
             priority_fee_per_gas: u128::from(h),
             sender,
@@ -735,6 +759,7 @@ mod tests {
             raw_tx: Bytes::from(vec![h; 4]),
             hash: TxHash::from(B256::repeat_byte(h)),
             attempts: 0,
+            exclusions: 0,
             max_fee_per_gas: u128::from(h),
             priority_fee_per_gas: u128::from(h),
             sender,
@@ -774,6 +799,7 @@ mod tests {
             raw_tx: Bytes::from(vec![h; 4]),
             hash: TxHash::from(B256::repeat_byte(h)),
             attempts: 0,
+            exclusions: 0,
             max_fee_per_gas: u128::from(h),
             priority_fee_per_gas: u128::from(h),
             sender,
@@ -802,6 +828,7 @@ mod tests {
             raw_tx: Bytes::from(vec![h; 4]),
             hash: TxHash::from(B256::repeat_byte(h)),
             attempts: 0,
+            exclusions: 0,
             max_fee_per_gas: u128::from(h),
             priority_fee_per_gas: u128::from(h),
             sender,
@@ -844,6 +871,7 @@ mod tests {
             raw_tx: Bytes::from(vec![h; 4]),
             hash: TxHash::from(B256::repeat_byte(h)),
             attempts: 0,
+            exclusions: 0,
             max_fee_per_gas: u128::from(h),
             priority_fee_per_gas: u128::from(h),
             sender,
@@ -893,6 +921,7 @@ mod tests {
             raw_tx: Bytes::from(vec![h; 4]),
             hash: TxHash::from(B256::repeat_byte(h)),
             attempts: 0,
+            exclusions: 0,
             max_fee_per_gas: u128::from(h),
             priority_fee_per_gas: u128::from(h),
             sender,

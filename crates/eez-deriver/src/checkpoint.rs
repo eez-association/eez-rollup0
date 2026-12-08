@@ -7,12 +7,14 @@
 //! state read tens of thousands of blocks below the head, and boot stops
 //! finishing at all (`docs/issues/deep-reverify-cost.md`).
 //!
-//! This records the last batch whose effects are committed locally. Boot seeds
-//! the index from it and scans forward, so the cost is O(gap) not O(history).
+//! A boot whose local chain holds L1's finalized root seeds the index there.
+//! This records the last batch whose effects are committed locally, for a node
+//! behind finality: once L1 has finalized it, boot seeds the index from it and
+//! scans forward, so the cost is O(gap) not O(history).
 //!
-//! Nothing here is trusted. The loader re-checks the root against local state;
-//! the seeded record's L1 hash is re-checked by `revalidate_index_tail`. Either
-//! check failing falls back to the full scan — slow, never wrong.
+//! Nothing here is trusted. Boot re-checks the L1 block and the root against
+//! live L1 and local state, and skips a checkpoint that fails; a node behind
+//! finality then scans from the deploy block — slow, never wrong.
 
 use std::fs;
 use std::io;
@@ -30,7 +32,7 @@ const VERSION: &str = "eez-reconcile-checkpoint v3";
 /// Last batch whose effects are committed to local L2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReconcileCheckpoint {
-    /// L1 block carrying the batch. The scan resumes here.
+    /// L1 block carrying the batch.
     pub l1_block: u64,
     /// Hash of that L1 block, so a reorg below it is detectable.
     pub l1_block_hash: B256,
@@ -73,7 +75,7 @@ impl ReconcileCheckpoint {
     }
 
     /// Load, or `None` if absent, unreadable, or not parseable. A bad file is
-    /// reported and ignored: the caller's fallback is a correct full scan.
+    /// reported and ignored, as if there were none.
     #[must_use]
     pub fn load(datadir: &Path) -> Option<Self> {
         let path = Self::path(datadir);
@@ -86,7 +88,7 @@ impl ReconcileCheckpoint {
                     Level::WARN,
                     path = %path.display(),
                     error = %err,
-                    "boot checkpoint unreadable; falling back to a full scan",
+                    "boot checkpoint unreadable; ignoring it",
                 );
                 return None;
             }
@@ -98,7 +100,7 @@ impl ReconcileCheckpoint {
                     name: "eez.deriver.checkpoint.malformed",
                     Level::WARN,
                     path = %path.display(),
-                    "boot checkpoint malformed; falling back to a full scan",
+                    "boot checkpoint malformed; ignoring it",
                 );
                 None
             }
@@ -107,7 +109,7 @@ impl ReconcileCheckpoint {
 
     /// Whether this checkpoint may seed the boot scan. It is only a cache, so
     /// both recorded facts are re-proved against live L1 and local L2; `Err`
-    /// names the reason and the caller rescans from the deploy block.
+    /// names the reason and the caller does not use it.
     ///
     /// Unknown counts as reject: an L1 that will not serve the block, or an L2
     /// missing that height, is exactly when trusting a stale cursor is unsafe.

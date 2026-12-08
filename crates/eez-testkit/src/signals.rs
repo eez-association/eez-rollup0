@@ -26,6 +26,8 @@ pub const DERIVER_CATCH_UP_START: &str = "eez.deriver.catch_up.start";
 /// A restarted composer rewinds to L1's cursor, dropping the blocks L1 never settled.
 pub const COMPOSER_UNSETTLED_TAIL_DROPPED: &str = "eez.node.composer.unsettled_tail.dropped";
 pub const COMPOSER_BUNDLE_DISPATCHED: &str = "eez.composer.bundle.dispatched";
+/// The observer's verdict on a bundle; `settled` says whether L1 reached its endpoint.
+pub const COMPOSER_BUNDLE_OBSERVED: &str = "eez.composer.bundle.observed";
 pub const COMPOSER_SYNC_SLOT_INVOKED: &str = "eez.composer.sync_slot.invoked";
 pub const COMPOSER_SYNC_SLOT_DRAIN: &str = "eez.composer.sync_slot.drain";
 pub const COMPOSER_PHASE1_BUNDLE_DISPATCHED: &str = "eez.composer.phase1.bundle.dispatched";
@@ -39,6 +41,10 @@ pub const FOLLOWER_HEAD_ADVANCED: &str = "eez.node.follower.head.advanced";
 pub const FOLLOWER_HEAD_REJECTED: &str = "eez.node.follower.head.rejected";
 pub const P2P_MESSAGE_REJECTS: &str = "eez.p2p.message.rejects";
 pub const L1_REORG_DETECTED: &str = "eez.l1_watcher.reorg.detected";
+/// Where an L1-only boot seeded its index; `case` names which seed.
+pub const DERIVER_L1_ONLY_SEED: &str = "eez.deriver.l1_only.seed";
+/// The L1 watcher holds its seed block and polls; boot is done.
+pub const L1_WATCHER_STARTED: &str = "eez.l1_watcher.started";
 pub const TX_NONCE_CHAIN_EVICTED: &str = "eez.composer.recovery.nonce_chain_evicted";
 /// L1 kept only some of a batch's entries — the composer's partial verdict.
 pub const COMPOSER_SETTLED_PARTIAL: &str = "eez.composer.recovery.settled_partial";
@@ -47,6 +53,9 @@ pub const COMPOSER_NONCE_BURNED: &str = "eez.composer.recovery.nonce_burned";
 /// The deriver rebuilt only the entries L1 ran.
 pub const DERIVER_PARTIAL_CONSUMPTION: &str = "eez.deriver.reconcile.partial_consumption";
 pub const TX_POISON_EVICTED: &str = "eez.composer.recovery.poison_evicted";
+/// Rollback charged an exclusion to at least one recovered user transaction.
+pub const COMPOSER_EXCLUSION_CHARGED: &str = "eez.composer.recovery.exclusion_charged";
+pub const TX_EXCLUSION_EVICTED: &str = "eez.composer.recovery.exclusion_evicted";
 pub const COMPOSER_RECOVERY_SUBSTITUTED: &str = "eez.composer.recovery.substituted";
 
 pub const FATAL: &[&str] = &[

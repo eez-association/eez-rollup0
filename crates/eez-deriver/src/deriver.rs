@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use alloy_eips::{Decodable2718, Encodable2718, Typed2718};
@@ -17,7 +17,7 @@ use alloy_rpc_types_engine::ExecutionData;
 use eez_driver::{BUILDER_GAS_LIMIT, BlockCommitterHandle, DeriveOutcome};
 use eez_engine::EezEngineTypes;
 use eez_evm::EezEvmConfig;
-use eez_l1::{BatchRecord, L1CanonicalHead, L1Event, L1Reader, Post, PostId};
+use eez_l1::{BatchRecord, FinalizedCommitment, L1CanonicalHead, L1Event, L1Reader, Post, PostId};
 use eez_primitives::EezTxEnvelope as TransactionSigned;
 use eez_primitives::SYSTEM_TX_TYPE;
 use eez_protocol::outbound_gate::OutboundCallObservation;
@@ -69,8 +69,10 @@ pub enum DeriverBoot {
     /// Peers sync the history; boot seeds the index at L1-finalized through
     /// [`Deriver::seed`]. No boot checkpoint, no deploy-block scan.
     Peers,
-    /// Derive everything from L1: the boot checkpoint in `checkpoint_dir`,
-    /// else the deploy block.
+    /// Derive from L1 alone. Boot seeds the index at L1's finalized root when
+    /// the local chain holds it, else at the boot checkpoint in
+    /// `checkpoint_dir` once L1 has finalized it, else scans from the deploy
+    /// block.
     L1Only {
         /// L2 datadir holding the boot checkpoint; `None` disables it.
         checkpoint_dir: Option<PathBuf>,
@@ -99,6 +101,97 @@ fn choose_seed(floor: u64, end: u64, finalized: Option<u64>) -> u64 {
     // `floor.min(end)` is load-bearing: `clamp` PANICS when min > max, which a
     // rewound L1 can produce.
     finalized.unwrap_or(floor).clamp(floor.min(end), end)
+}
+
+/// Where an L1-only boot starts. A seed is the index's floor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum L1OnlySeed {
+    /// L1's finalized root, on the local chain: safe and finalized move to it.
+    FinalizedRoot(BatchRecord),
+    /// A checkpoint at or below L1 finality, for a node behind it: safe moves
+    /// to its block, finalized stays at reth's own, at most `finalized_cap`.
+    Checkpoint {
+        record: BatchRecord,
+        finalized_cap: u64,
+    },
+    /// No seed: scan from the deploy block.
+    DeployBlock,
+}
+
+/// Why an L1-only boot has no seed while L1 knows the rollup nowhere, yet the
+/// local chain has history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoSeed {
+    /// L1 is synced and past the checkpoint's block: a wrong rollup id or
+    /// registry, or a datadir from another deployment or a reset L1.
+    UnknownRollup,
+    /// L1 is syncing or below the checkpoint's block: retry once it reaches
+    /// this block.
+    L1Behind(u64),
+}
+
+/// The boot checkpoint and L1's finalized commitment, read before an L1-only
+/// catch-up chooses its seed.
+type L1OnlyStart = (
+    Option<crate::checkpoint::ReconcileCheckpoint>,
+    Option<FinalizedCommitment>,
+);
+
+/// What an L1-only boot decides from.
+#[derive(Debug, Clone, Copy, Default)]
+struct BootFacts {
+    /// L1's finalized commitment; `None` before L1 finalizes.
+    finalized: Option<FinalizedCommitment>,
+    /// The local height of its root; `None` off the local chain.
+    root_height: Option<u64>,
+    /// The checkpoint's batch, if usable.
+    checkpoint: Option<BatchRecord>,
+    /// The L1 block a checkpoint file names, usable or not.
+    checkpoint_l1_block: Option<u64>,
+    registered_at_head: bool,
+    l1_head: u64,
+    l1_syncing: bool,
+    local_head: u64,
+}
+
+/// The L1-only boot's seed. Never seeds a rollup L1 does not know while the
+/// local chain has history: that would rewind it to genesis.
+fn choose_l1_only_seed(facts: BootFacts) -> Result<L1OnlySeed, NoSeed> {
+    if facts.finalized.is_none_or(|f| f.root.is_none())
+        && !facts.registered_at_head
+        && facts.local_head > 0
+    {
+        let below = facts
+            .checkpoint_l1_block
+            .filter(|&block| facts.l1_head < block);
+        return Err(if facts.l1_syncing || below.is_some() {
+            NoSeed::L1Behind(below.unwrap_or(facts.l1_head + 1))
+        } else {
+            NoSeed::UnknownRollup
+        });
+    }
+    let Some(f) = facts.finalized else {
+        return Ok(L1OnlySeed::DeployBlock);
+    };
+    let root_height = match f.root {
+        Some(_) => facts.root_height,
+        // Not registered at F: no post predates registration.
+        None => Some(0),
+    };
+    if let Some(l2_block) = root_height {
+        return Ok(L1OnlySeed::FinalizedRoot(BatchRecord::at_block_end(
+            f.l1_block, f.l1_hash, l2_block,
+        )));
+    }
+    Ok(match facts.checkpoint {
+        Some(record) if record.post.l1_block <= f.l1_block => L1OnlySeed::Checkpoint {
+            record,
+            // A later post can still resume the checkpoint's own block; it
+            // cannot rewrite the blocks below, so finalized stays below it.
+            finalized_cap: record.last_l2_block.saturating_sub(1),
+        },
+        _ => L1OnlySeed::DeployBlock,
+    })
 }
 
 /// L1-derived L2 consensus engine. Cheaply [`Clone`]able.
@@ -136,6 +229,9 @@ where
     /// used to compute the FCU when advancing finalized without
     /// disturbing safe (and vice versa).
     safe_l2_block: AtomicU64,
+    /// An L1 reorg lowered the cursor and L2 has not moved back to it yet.
+    /// Catch-up redoes the retreat while this is set.
+    l2_retreat_owed: AtomicBool,
     /// Cross-chain system-tx reconstruction config. `Some` enables
     /// L1-entries → L2 system-tx prepending in `reconcile_batch_blocks`;
     /// `None` falls back to pure-user-tx STF. See [`Deriver::new`] docs.
@@ -215,6 +311,7 @@ where
                 deploy_block,
                 l1_head,
                 safe_l2_block: AtomicU64::new(0),
+                l2_retreat_owed: AtomicBool::new(false),
                 system_tx_cfg,
                 boot,
                 refuse_txs,
@@ -222,22 +319,33 @@ where
         }
     }
 
-    /// Start the empty index at `record`, a floor no L1 reorg may cross, and
-    /// mirror its L2 block as safe. Boot has already moved reth's safe and
-    /// finalized there.
+    /// Start the empty index at `record`, an L1-finalized floor no L1 reorg may
+    /// cross; move safe to its L2 block and finalized to `finalized_l2`, at or
+    /// below it.
+    ///
+    /// # Errors
+    ///
+    /// `l2_provider` (no local block there) or a committer error.
     ///
     /// # Panics
     ///
     /// If the index is not empty.
-    pub fn seed(&self, record: BatchRecord) {
-        self.inner.l1_head.seed(record);
+    pub async fn seed(&self, record: BatchRecord, finalized_l2: u64) -> DeriverResult<()> {
+        let header = self.l2_sealed_header_at(record.last_l2_block)?;
+        let finalized_hash = self.l2_hash_at(finalized_l2)?;
+        self.inner
+            .committer
+            .advance_safe_finalized(header, finalized_hash)
+            .await?;
+        self.inner.l1_head.seed(record, finalized_l2);
         self.inner
             .safe_l2_block
             .store(record.last_l2_block, Ordering::Release);
+        Ok(())
     }
 
-    /// The boot checkpoint's directory. Peers mode has none: a checkpoint over
-    /// peer-synced history would let a later L1-only boot skip verifying it.
+    /// The boot checkpoint's directory; `None` in peers mode, which never
+    /// reads one.
     fn checkpoint_dir(&self) -> Option<&std::path::Path> {
         match &self.inner.boot {
             DeriverBoot::L1Only { checkpoint_dir } => checkpoint_dir.as_deref(),
@@ -283,7 +391,7 @@ where
                 Level::WARN,
                 dir = %dir.display(),
                 error = %err,
-                "boot checkpoint not written; the next boot rescans from the deploy block",
+                "boot checkpoint not written; a boot behind L1 finality rescans from the deploy block",
             );
         }
     }
@@ -307,23 +415,110 @@ where
         );
     }
 
-    /// Checkpoint to seed the boot scan from, or `None` to rescan from the
-    /// deploy block. [`ReconcileCheckpoint::usable_with`] decides.
-    async fn checkpoint_seed(&self) -> Option<crate::checkpoint::ReconcileCheckpoint> {
-        let checkpoint = crate::checkpoint::ReconcileCheckpoint::load(self.checkpoint_dir()?)?;
-        // The checkpoint names the tip we last indexed. A restart brings the L1
-        // back with us, so for a few seconds its head sits below that block and
-        // every hash read is `None` — discarding the checkpoint then is a
-        // verdict about timing, not canonicality. Once the head is level, a
-        // missing or different hash is real reorg evidence and still rejects.
-        self.await_l1_head(checkpoint.l1_block).await;
+    /// The boot checkpoint and L1's finalized commitment, read before an L1-only
+    /// seed is chosen. At boot, `wait` first gives an L1 restarting with the
+    /// node time to reach the checkpoint's block, so it is not read behind the
+    /// node's own history.
+    async fn l1_only_start(&self, wait: bool) -> DeriverResult<L1OnlyStart> {
+        let checkpoint = self
+            .checkpoint_dir()
+            .and_then(crate::checkpoint::ReconcileCheckpoint::load);
+        if wait && let Some(checkpoint) = &checkpoint {
+            self.await_l1_head(checkpoint.l1_block).await;
+        }
+        let finalized = self.inner.l1_reader.finalized_commitment().await;
+        Ok((checkpoint, finalized.map_err(DeriverError::L1Scan)?))
+    }
+
+    /// Reads what [`choose_l1_only_seed`] decides from, given L1's finalized
+    /// commitment and the boot checkpoint; returns its seed.
+    ///
+    /// # Errors
+    ///
+    /// `l1_scan` on an L1 read; for a rollup L1 does not know while the local
+    /// chain has history, a fatal config error, or a retryable one while L1
+    /// may still be syncing. `l2_provider`.
+    async fn l1_only_seed(
+        &self,
+        finalized: Option<FinalizedCommitment>,
+        checkpoint: Option<crate::checkpoint::ReconcileCheckpoint>,
+    ) -> DeriverResult<L1OnlySeed> {
+        let l1 = &self.inner.l1_reader;
+        let mut facts = BootFacts {
+            finalized,
+            checkpoint_l1_block: checkpoint.map(|c| c.l1_block),
+            registered_at_head: true,
+            local_head: self.inner.committer.last_header().number(),
+            ..BootFacts::default()
+        };
+        match finalized.and_then(|f| f.root) {
+            Some(root) => facts.root_height = self.local_height(root)?,
+            None => {
+                // Syncing first: once L1 is synced, its latest state is real. An
+                // L1 that has not started is below the deploy block boot waits for.
+                facts.l1_syncing = l1.syncing().await.map_err(DeriverError::L1Scan)?;
+                (facts.l1_head, facts.registered_at_head) = l1
+                    .registered_at_head()
+                    .await
+                    .map_err(DeriverError::L1Scan)?;
+            }
+        }
+        // Only a node behind finality seeds at the checkpoint.
+        if finalized.is_some_and(|f| f.root.is_some())
+            && facts.root_height.is_none()
+            && let Some(checkpoint) = checkpoint
+        {
+            facts.checkpoint = self.usable_checkpoint(checkpoint).await?;
+        }
+        let seed = choose_l1_only_seed(facts).map_err(|no_seed| {
+            let (rollup, registry) = (l1.rollup_id(), l1.eez());
+            let l1_head = facts.l1_head;
+            DeriverError::L1Scan(match no_seed {
+                NoSeed::UnknownRollup => eez_l1::L1Error::Config(format!(
+                    "L1, synced at block {l1_head}, does not know rollup {rollup} at registry \
+                     {registry} (EEZ_ROLLUP_ID, EEZ_REGISTRY_ADDRESS), yet the local chain has \
+                     history to block {}: the id or registry is wrong, or the datadir belongs to \
+                     another deployment or an L1 that was reset",
+                    facts.local_head,
+                )),
+                NoSeed::L1Behind(block) => eez_l1::L1Error::SourceIncomplete {
+                    block,
+                    detail: format!(
+                        "L1 at block {l1_head} does not know rollup {rollup} at registry \
+                         {registry} yet, while the local chain has history; waiting for L1"
+                    ),
+                },
+            })
+        })?;
+        let (case, from_l1_block) = match &seed {
+            L1OnlySeed::FinalizedRoot(record) => ("finalized_root", record.post.l1_block),
+            L1OnlySeed::Checkpoint { record, .. } => ("checkpoint", record.post.l1_block),
+            L1OnlySeed::DeployBlock => ("deploy_block", self.inner.deploy_block),
+        };
+        event!(
+            name: "eez.deriver.l1_only.seed",
+            Level::INFO,
+            event_name = "eez.deriver.l1_only.seed",
+            case,
+            from_l1_block,
+            finalized = ?finalized,
+            "empty index in L1-only mode: seeding and scanning from here",
+        );
+        Ok(seed)
+    }
+
+    /// The boot checkpoint's batch, if [`ReconcileCheckpoint::usable_with`]
+    /// accepts it against live L1 and the local chain.
+    async fn usable_checkpoint(
+        &self,
+        checkpoint: crate::checkpoint::ReconcileCheckpoint,
+    ) -> DeriverResult<Option<BatchRecord>> {
         let canonical = self
             .inner
             .l1_reader
             .canonical_l1_hash(checkpoint.l1_block)
             .await
-            .ok()
-            .flatten();
+            .map_err(DeriverError::L1Scan)?;
         let local_hash = self.l2_hash_at(checkpoint.l2_cursor).ok();
         if let Err(reason) = checkpoint.usable_with(canonical, local_hash) {
             event!(
@@ -334,19 +529,19 @@ where
                 canonical = ?canonical,
                 local_hash = ?local_hash,
                 reason,
-                "boot checkpoint rejected; rescanning from the deploy block",
+                "boot checkpoint rejected",
             );
-            return None;
+            return Ok(None);
         }
-        event!(
-            name: "eez.deriver.checkpoint.seeded",
-            Level::INFO,
-            l1_block = checkpoint.l1_block,
-            log_index = checkpoint.log_index,
-            l2_cursor = checkpoint.l2_cursor,
-            "boot seeded from checkpoint; scanning forward instead of from the deploy block",
-        );
-        Some(checkpoint)
+        Ok(Some(BatchRecord {
+            post: PostId {
+                l1_block: checkpoint.l1_block,
+                l1_block_hash: checkpoint.l1_block_hash,
+                log_index: checkpoint.log_index,
+            },
+            tx_hash: checkpoint.tx_hash,
+            last_l2_block: checkpoint.l2_cursor,
+        }))
     }
 
     /// Current cursor — highest L2 block confirmed by any L1-landed
@@ -357,8 +552,8 @@ where
     }
 
     /// Reorg-aware catch-up from the latest canonical L1 batch already
-    /// indexed locally, or, in L1-only mode with an empty index, from the
-    /// boot checkpoint or the registry deploy block. Scans historical
+    /// indexed locally, or, in L1-only mode with an empty index, from where
+    /// [`DeriverBoot::L1Only`] seeds it. Scans historical
     /// `BatchPosted` events in chunks, replaying non-matching L2 blocks and
     /// populating `L1CanonicalHead`.
     ///
@@ -373,19 +568,29 @@ where
     ///
     /// If the `batches` mutex is poisoned.
     pub async fn catch_up(&self) -> DeriverResult<()> {
-        self.catch_up_inner().await.map(|_| ())
+        self.catch_up_inner(None).await.map(|_| ())
     }
 
     /// [`Self::catch_up`], additionally returning the `L1Watcher::polling`
     /// seed: the finalized block, kept inside the range this scan read so
-    /// the seed is immutable and always servable. Boot-only.
+    /// the seed is immutable and always servable. Boot-only. In L1-only mode it
+    /// then checks and raises finalized from L1's finalized state.
     ///
     /// # Errors
     ///
     /// As [`Self::catch_up`]; additionally `SourceIncomplete` while the
-    /// L1 source cannot yet serve the seed block's hash.
+    /// L1 source cannot yet serve the seed block's hash, and `local_diverged`
+    /// when an L1-only scan passed L1's finalized block without its root.
     pub async fn catch_up_with_seed(&self) -> DeriverResult<(u64, B256)> {
-        let end = self.catch_up_inner().await?;
+        // An L1-only boot reads L1's finalized state before the scan, which then passes it.
+        let start = match &self.inner.boot {
+            DeriverBoot::L1Only { .. } => Some(self.l1_only_start(true).await?),
+            DeriverBoot::Peers => None,
+        };
+        let end = self.catch_up_inner(start).await?;
+        if let Some((_, Some(finalized))) = start {
+            self.finalize_to_l1_root(finalized).await?;
+        }
         // NOT canonicality-probed: at boot this tail is a batch THIS scan just
         // found, with a hash straight from `get_logs`. Cross-checked below.
         let indexed_tail = self.inner.l1_head.last_indexed().map(|t| t.post);
@@ -436,15 +641,33 @@ where
         Ok((seed, canonical))
     }
 
+    /// After an L1-only boot's scan, which passed `finalized`: the local chain
+    /// must hold its root, and finalized rises to it as at runtime.
+    async fn finalize_to_l1_root(&self, finalized: FinalizedCommitment) -> DeriverResult<()> {
+        if let Some(root) = finalized.root
+            && self.local_height(root)?.is_none()
+        {
+            return Err(DeriverError::LocalDiverged {
+                l2_block: self.cursor(),
+                detail: Some(format!(
+                    "the scan passed L1 finalized block {}, but the local chain lacks its root {root}",
+                    finalized.l1_block,
+                )),
+            });
+        }
+        self.on_l1_finalized(finalized.l1_block).await
+    }
+
     /// Shared body of [`Self::catch_up`] / [`Self::catch_up_with_seed`].
     /// Returns the inclusive L1 block covered: the scan's endpoint, or the
     /// tip when the range was empty (nothing below it can hold our events).
-    async fn catch_up_inner(&self) -> DeriverResult<u64> {
+    /// `start` is what an L1-only boot read first; an empty L1-only index
+    /// reads it here otherwise.
+    async fn catch_up_inner(&self, start: Option<L1OnlyStart>) -> DeriverResult<u64> {
         let _guard = self.inner.committer.begin_reconcile().await;
-        let old_cursor = self.inner.l1_head.cursor();
         let anchor = self.revalidate_index_tail().await?;
         let cursor = self.inner.l1_head.cursor();
-        if cursor < old_cursor {
+        if self.inner.l2_retreat_owed.load(Ordering::Acquire) {
             self.retreat_l2_to_cursor(cursor).await?;
         }
         match anchor {
@@ -452,35 +675,35 @@ where
             // Peers mode seeds before catch-up and no reorg drops the floor, so
             // an empty index is a boot bug, never a cue to scan from deploy.
             None if matches!(self.inner.boot, DeriverBoot::Peers) => Err(DeriverError::Unseeded),
-            // Every L1-only boot has an empty index. The checkpoint keeps the
-            // scan short (`docs/issues/deep-reverify-cost.md`).
-            None => match self.checkpoint_seed().await {
-                Some(seed) => {
-                    // The seed is the tail: its block's posts at or before it read as processed.
-                    self.inner.l1_head.append(BatchRecord {
-                        post: PostId {
-                            l1_block: seed.l1_block,
-                            l1_block_hash: seed.l1_block_hash,
-                            log_index: seed.log_index,
-                        },
-                        tx_hash: seed.tx_hash,
-                        last_l2_block: seed.l2_cursor,
-                    });
-                    // L1 finality below the seed maps to no indexed batch, so keep
-                    // reth's stored finalized; otherwise the tag drops to genesis.
-                    let finalized = self
-                        .inner
-                        .l2_provider
-                        .finalized_block_number()
-                        .map_err(|e| DeriverError::L2Provider(e.to_string()))?
-                        .unwrap_or(0);
-                    self.inner
-                        .l1_head
-                        .set_finalized_l2(finalized.min(seed.l2_cursor));
-                    self.sync_batches_inner(seed.l1_block, seed.l2_cursor).await
-                }
-                None => self.sync_batches_inner(self.inner.deploy_block, 0).await,
-            },
+            // Every L1-only boot has an empty index, as has a floorless one a
+            // reorg emptied. A seed keeps the scan short
+            // (`docs/issues/deep-reverify-cost.md`) and is the floor, as in peers mode.
+            None => {
+                let (checkpoint, finalized) = match start {
+                    Some(start) => start,
+                    None => self.l1_only_start(false).await?,
+                };
+                let (record, finalized_l2) = match self.l1_only_seed(finalized, checkpoint).await? {
+                    L1OnlySeed::FinalizedRoot(record) => (record, record.last_l2_block),
+                    L1OnlySeed::Checkpoint {
+                        record,
+                        finalized_cap,
+                    } => {
+                        let reth_finalized = self
+                            .inner
+                            .l2_provider
+                            .finalized_block_number()
+                            .map_err(|e| DeriverError::L2Provider(e.to_string()))?;
+                        (record, reth_finalized.unwrap_or(0).min(finalized_cap))
+                    }
+                    L1OnlySeed::DeployBlock => {
+                        return self.sync_batches_inner(self.inner.deploy_block, 0).await;
+                    }
+                };
+                self.seed(record, finalized_l2).await?;
+                self.sync_batches_inner(record.post.l1_block, record.last_l2_block)
+                    .await
+            }
         }
     }
 
@@ -1009,6 +1232,7 @@ where
     ///
     /// On a fatal error (`is_fatal`), to stop the node.
     pub async fn run(self, mut rx: broadcast::Receiver<L1Event>) {
+        let mut resync_pending = false;
         // Defensive re-anchor: a cheap no-op in the normal boot order;
         // load-bearing for any caller that subscribed rx late.
         if let Err(err) = self.catch_up().await {
@@ -1018,8 +1242,9 @@ where
                 Level::ERROR,
                 event_name = "eez.deriver.resync.failed",
                 error = %err,
-                "post-subscribe resync failed; deriver may have a gap",
+                "post-subscribe resync failed; will retry at the next L1 event",
             );
+            resync_pending = true;
         }
 
         event!(
@@ -1031,6 +1256,10 @@ where
         loop {
             match rx.recv().await {
                 Ok(event) => {
+                    // A pending resync runs before each event; NewHead comes once per L1 block.
+                    if resync_pending && !self.try_recover(&mut resync_pending).await {
+                        return;
+                    }
                     if let Err(err) = self.handle_event(event).await {
                         stop_if_fatal(&err);
                         if matches!(&err, DeriverError::CommitterClosed) {
@@ -1052,7 +1281,7 @@ where
                             error = %err,
                             "deriver failed to handle event; resyncing from L1",
                         );
-                        if !self.try_recover().await {
+                        if !self.try_recover(&mut resync_pending).await {
                             return;
                         }
                     }
@@ -1064,7 +1293,7 @@ where
                         skipped,
                         "L1 event stream lagged; resyncing from L1",
                     );
-                    if !self.try_recover().await {
+                    if !self.try_recover(&mut resync_pending).await {
                         return;
                     }
                 }
@@ -1080,11 +1309,14 @@ where
         }
     }
 
-    /// Post-failure recovery via [`Self::catch_up`]. Returns `false` only
-    /// when the committer is gone and the loop must exit; a failed resync is
-    /// logged and retried at the next L1 event. Panics on an [`is_fatal`] one.
-    async fn try_recover(&self) -> bool {
-        match self.catch_up().await {
+    /// Post-failure recovery via [`Self::catch_up`]. Sets `pending` while it
+    /// fails, so [`Self::run`] retries it at the next L1 event. Returns `false`
+    /// only when the committer is gone and the loop must exit. Panics on an
+    /// [`is_fatal`] error.
+    async fn try_recover(&self, pending: &mut bool) -> bool {
+        let result = self.catch_up().await;
+        *pending = result.is_err();
+        match result {
             Ok(()) => {
                 event!(
                     name: "eez.deriver.resync.recovered",
@@ -1112,7 +1344,7 @@ where
                     Level::ERROR,
                     event_name = "eez.deriver.resync.failed",
                     error = %err,
-                    "resync failed; will retry after the next L1 event",
+                    "resync failed; will retry at the next L1 event",
                 );
                 true
             }
@@ -1410,16 +1642,23 @@ where
         Ok(())
     }
 
-    /// Drop indexed batches above `common_ancestor`. Crossing the seed floor is
-    /// fatal: the floor is L1-finalized, so it never rewinds L2.
+    /// Drop indexed batches above `common_ancestor`, and owe an L2 retreat if
+    /// the cursor dropped. Crossing the seed floor is fatal: the floor is
+    /// L1-finalized, so it never rewinds L2.
     fn retreat_index(&self, common_ancestor: u64) -> DeriverResult<(u64, u64, usize)> {
-        self.inner
+        let old_cursor = self.inner.l1_head.cursor();
+        let retreat = self
+            .inner
             .l1_head
             .retreat_on_l1_reorg(common_ancestor)
             .map_err(|floor| DeriverError::BelowSeedFloor {
                 l1_block: common_ancestor,
                 floor_l1_block: floor.l1_block,
-            })
+            })?;
+        if retreat.0 < old_cursor {
+            self.inner.l2_retreat_owed.store(true, Ordering::Release);
+        }
+        Ok(retreat)
     }
 
     /// Retreat reth's safe/finalized anchors to the L1-derived cursor and drop
@@ -1447,6 +1686,7 @@ where
             self.inner.committer.reorg_to(safe_header).await?;
         }
         self.inner.safe_l2_block.store(cursor, Ordering::Release);
+        self.inner.l2_retreat_owed.store(false, Ordering::Release);
         Ok(safe_hash)
     }
 
@@ -1506,40 +1746,41 @@ where
     }
 
     async fn on_l1_finalized(&self, l1_finalized_block: u64) -> DeriverResult<()> {
-        // Find highest batch with l1_block <= l1_finalized_block.
-        // That batch's last_l2_block is the new L2 finalized head.
-        let new_finalized = self
+        // The highest batch at or below L1's finalized block names the L2 one.
+        let target = self
             .inner
             .l1_head
             .highest_l2_at_or_below_l1(l1_finalized_block)
             .unwrap_or(0);
-        let old_finalized = self.inner.l1_head.finalized_l2();
-        if new_finalized <= old_finalized {
-            return Ok(());
+        if let Some(l2_finalized) = self.raise_finalized(target).await? {
+            event!(
+                name: "eez.deriver.finalized.advanced",
+                Level::INFO,
+                event_name = "eez.deriver.finalized.advanced",
+                l1_finalized_block,
+                l2_finalized,
+                "advanced L2 finalized head from L1 finality",
+            );
         }
-        // Bound by safe — finalized never exceeds safe.
-        let current_safe = self.inner.safe_l2_block.load(Ordering::Acquire);
-        let bounded = new_finalized.min(current_safe);
-        if bounded <= old_finalized {
-            return Ok(());
-        }
+        Ok(())
+    }
 
+    /// Moves finalized up to `target`, never past safe and never down; returns
+    /// the new finalized block when it moved.
+    async fn raise_finalized(&self, target: u64) -> DeriverResult<Option<u64>> {
+        let current_safe = self.inner.safe_l2_block.load(Ordering::Acquire);
+        let finalized = target.min(current_safe);
+        if finalized <= self.inner.l1_head.finalized_l2() {
+            return Ok(None);
+        }
         let safe_header = self.l2_sealed_header_at(current_safe)?;
-        let finalized_hash = self.l2_hash_at(bounded)?;
+        let finalized_hash = self.l2_hash_at(finalized)?;
         self.inner
             .committer
             .advance_safe_finalized(safe_header, finalized_hash)
             .await?;
-        self.inner.l1_head.set_finalized_l2(bounded);
-        event!(
-            name: "eez.deriver.finalized.advanced",
-            Level::INFO,
-            event_name = "eez.deriver.finalized.advanced",
-            l1_finalized_block,
-            l2_finalized = bounded,
-            "advanced L2 finalized head from L1 finality",
-        );
-        Ok(())
+        self.inner.l1_head.set_finalized_l2(finalized);
+        Ok(Some(finalized))
     }
 
     fn l2_sealed_header_at(
@@ -1557,6 +1798,29 @@ where
 
     fn l2_hash_at(&self, l2_block: u64) -> DeriverResult<B256> {
         Ok(self.l2_sealed_header_at(l2_block)?.hash())
+    }
+
+    /// Whether height `number` is on the local chain, by [`on_local_chain`].
+    fn is_local(&self, number: u64) -> bool {
+        on_local_chain(number, self.inner.committer.last_header().number())
+    }
+
+    /// Height of the block with hash `hash` on the local chain, if it is there.
+    fn local_height(&self, hash: B256) -> DeriverResult<Option<u64>> {
+        Ok(self.block_at(hash)?.filter(|&n| self.is_local(n)))
+    }
+
+    /// The hash of the local chain's block `number`; `None` above its head.
+    fn local_hash(&self, number: u64) -> DeriverResult<Option<B256>> {
+        if !self.is_local(number) {
+            return Ok(None);
+        }
+        Ok(self
+            .inner
+            .l2_provider
+            .sealed_header(number)
+            .map_err(|e| DeriverError::L2Provider(e.to_string()))?
+            .map(|header| header.hash()))
     }
 
     /// Height of the canonical block with hash `commitment`, if we hold one.
@@ -1978,11 +2242,7 @@ where
             }
         } else if range_already_derived(
             stale_boundary,
-            self.inner
-                .l2_provider
-                .sealed_header(from_block + last_index as u64)
-                .map_err(|e| DeriverError::L2Provider(e.to_string()))?
-                .map(|header| header.hash()),
+            self.local_hash(from_block + last_index as u64)?,
             settlement.final_state,
         ) {
             event!(
@@ -2029,13 +2289,13 @@ where
                 // Skip only identical blocks: a needless rewrite wedges reth.
                 // Txs alone do not identify one; the header inputs seal in too.
                 let header_inputs = BlockHeaderInputs::from_span(decoded, i)?;
-                let local_matches =
-                    local_block_matches(&self.inner.l2_provider, l2_block, &block_txs)?
-                        && local_header_inputs_match(
-                            &self.inner.l2_provider,
-                            l2_block,
-                            &header_inputs,
-                        )?;
+                let local_matches = self.is_local(l2_block)
+                    && local_block_matches(&self.inner.l2_provider, l2_block, &block_txs)?
+                    && local_header_inputs_match(
+                        &self.inner.l2_provider,
+                        l2_block,
+                        &header_inputs,
+                    )?;
                 let should_replay = suffix_replay.required(local_matches);
                 event!(
                     name: "eez.deriver.reconcile.block",
@@ -2338,6 +2598,13 @@ mod header_inputs_tests {
         header.extra_data = Bytes::from_static(b"other");
         assert!(!header_inputs_match(&header, &expected), "extraData");
     }
+}
+
+/// Whether height `number` is on the local chain whose head is at `tip`. A
+/// block above the head is not, even where a read by number still returns
+/// one: a retreat leaves its blocks readable.
+const fn on_local_chain(number: u64, tip: u64) -> bool {
+    number <= tip
 }
 
 fn local_batch_boundary_matches<L2>(l2_provider: &Arc<L2>, from_block: u64) -> DeriverResult<bool>
@@ -3311,7 +3578,73 @@ mod cursor_guard_tests {
 
 #[cfg(test)]
 mod seed_tests {
-    use super::choose_seed;
+    use super::{B256, BatchRecord, FinalizedCommitment, PostId, choose_l1_only_seed, choose_seed};
+
+    /// Each L1-only boot case. L1 finality is at block 100, and the
+    /// checkpoint's L2 block is 30.
+    #[test]
+    fn choose_l1_only_seed_table() {
+        use super::{BootFacts as Facts, L1OnlySeed::*, NoSeed::*};
+        const L1_HASH: B256 = B256::repeat_byte(0xf1);
+        let at_f = |root| {
+            Some(FinalizedCommitment {
+                l1_block: 100,
+                l1_hash: L1_HASH,
+                root,
+            })
+        };
+        let cp = |l1_block| BatchRecord {
+            post: PostId {
+                l1_block,
+                l1_block_hash: B256::repeat_byte(0xc1),
+                log_index: 3,
+            },
+            tx_hash: B256::repeat_byte(0xc2),
+            last_l2_block: 30,
+        };
+        let known = Facts {
+            finalized: at_f(Some(B256::repeat_byte(0xa7))),
+            registered_at_head: true,
+            l1_head: 130,
+            local_head: 50,
+            ..Facts::default()
+        };
+        let unknown = Facts {
+            finalized: at_f(None),
+            registered_at_head: false,
+            checkpoint_l1_block: Some(90),
+            ..known
+        };
+        let root_at = |l2_block| {
+            Ok(FinalizedRoot(BatchRecord::at_block_end(
+                100, L1_HASH, l2_block,
+            )))
+        };
+        let behind = |record| {
+            Ok(Checkpoint {
+                record,
+                finalized_cap: 29,
+            })
+        };
+        #[rustfmt::skip]
+        let cases = [
+            ("no L1 finality", Facts { finalized: None, ..known }, Ok(DeployBlock)),
+            ("root on the local chain", Facts { root_height: Some(40), ..known }, root_at(40)),
+            ("behind finality", Facts { checkpoint: Some(cp(90)), ..known }, behind(cp(90))),
+            ("checkpoint at F", Facts { checkpoint: Some(cp(100)), ..known }, behind(cp(100))),
+            ("checkpoint above finality", Facts { checkpoint: Some(cp(120)), ..known }, Ok(DeployBlock)),
+            ("unknown at F, known at head", Facts { registered_at_head: true, ..unknown }, root_at(0)),
+            ("fresh chain, not registered yet", Facts { local_head: 0, ..unknown }, root_at(0)),
+            ("unknown rollup, L1 synced past the checkpoint", unknown, Err(UnknownRollup)),
+            ("no L1 finality, unknown rollup", Facts { finalized: None, ..unknown }, Err(UnknownRollup)),
+            ("unknown rollup, L1 below the checkpoint", Facts { l1_head: 80, ..unknown }, Err(L1Behind(90))),
+            ("unknown rollup, L1 syncing", Facts { l1_syncing: true, ..unknown }, Err(L1Behind(131))),
+            ("unknown rollup, no checkpoint", Facts { checkpoint_l1_block: None, ..unknown }, Err(UnknownRollup)),
+        ];
+        for (case, facts, seed) in cases {
+            assert_eq!(choose_l1_only_seed(facts), seed, "{case}");
+        }
+    }
 
     /// The seed must never leave `[floor, end]` — both bounds have been wrong
     /// in the field, wedging boot each time.
