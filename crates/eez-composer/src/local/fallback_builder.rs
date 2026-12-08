@@ -47,24 +47,29 @@ pub struct FallbackBuilder<B, F, L2> {
     evm_config: EezEvmConfig,
     /// The sequencer's fee recipient, which the empty block pays.
     fee_recipient: Address,
-    /// Fallback blocks since a composer's last block.
+    /// Fallback blocks since a composer's last block, or since the first
+    /// fallback after a composer first joined, whichever is later.
     fallbacks_in_a_row: AtomicU32,
     /// Set once a composer has joined this process.
     composer_has_joined: Arc<AtomicBool>,
+    /// Set by the first fallback after a composer joined, which starts the
+    /// count again.
+    counting_since_join: AtomicBool,
     /// A fallback is logged at ERROR once no composer has given a block for
-    /// this many asked blocks in a row, and never before a composer has
-    /// joined: the blocks a starting sequencer builds while its composers
-    /// connect are WARNs. The node passes the number of blocks in one L1
-    /// slot, so a composer that misses a Sync trigger's shorter tickets but
-    /// serves the other blocks does not raise it.
+    /// this many asked blocks in a row, counted from the first fallback after
+    /// a composer joined: the blocks a starting sequencer builds while its
+    /// composers connect are WARNs that do not count. The node passes the
+    /// number of blocks in one L1 slot, so a composer that misses a Sync
+    /// trigger's shorter tickets but serves the other blocks does not raise
+    /// it.
     fallbacks_logged_as_error: u32,
 }
 
 impl<B, F, L2> FallbackBuilder<B, F, L2> {
     /// Asks `composers` first, then builds with `local`, then the empty block
     /// on `l2`'s state with `evm_config`, paying `fee_recipient`. Logs a
-    /// fallback at ERROR from `fallbacks_logged_as_error` in a row, once
-    /// `composer_has_joined` is set.
+    /// fallback at ERROR from `fallbacks_logged_as_error` in a row, counted
+    /// from the first fallback after `composer_has_joined` is set.
     #[must_use]
     pub const fn new(
         composers: B,
@@ -83,15 +88,27 @@ impl<B, F, L2> FallbackBuilder<B, F, L2> {
             fee_recipient,
             fallbacks_in_a_row: AtomicU32::new(0),
             composer_has_joined,
+            counting_since_join: AtomicBool::new(false),
             fallbacks_logged_as_error,
         }
     }
 
+    /// Counts one more fallback and returns the fallbacks in a row. The first
+    /// fallback after a composer joined starts the count again.
+    fn count_fallback(&self) -> u32 {
+        if self.composer_has_joined.load(Ordering::Relaxed)
+            && !self.counting_since_join.swap(true, Ordering::Relaxed)
+        {
+            self.fallbacks_in_a_row.store(0, Ordering::Relaxed);
+        }
+        self.fallbacks_in_a_row.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
     /// Whether the fallback that makes `in_a_row` fallbacks in a row is
-    /// logged at ERROR.
+    /// logged at ERROR: only once the count runs from a composer's join.
     fn logs_as_error(&self, in_a_row: u32) -> bool {
         in_a_row >= self.fallbacks_logged_as_error
-            && self.composer_has_joined.load(Ordering::Relaxed)
+            && self.counting_since_join.load(Ordering::Relaxed)
     }
 }
 
@@ -103,6 +120,7 @@ impl<B: fmt::Debug, F: fmt::Debug, L2> fmt::Debug for FallbackBuilder<B, F, L2> 
             .field("fee_recipient", &self.fee_recipient)
             .field("fallbacks_in_a_row", &self.fallbacks_in_a_row)
             .field("composer_has_joined", &self.composer_has_joined)
+            .field("counting_since_join", &self.counting_since_join)
             .field("fallbacks_logged_as_error", &self.fallbacks_logged_as_error)
             .finish_non_exhaustive()
     }
@@ -159,7 +177,7 @@ where
             }
         };
         let (built, source) = self.own_block(kind, &parent, timestamp, &reason).await?;
-        let in_a_row = self.fallbacks_in_a_row.fetch_add(1, Ordering::Relaxed) + 1;
+        let in_a_row = self.count_fallback();
         let block = built.header.num_hash();
         let txs = built.payload.payload.transactions().len();
         // A tracing event's level is fixed where it is written: one event, at
@@ -377,9 +395,9 @@ mod tests {
     /// A composer's block, else the sequencer's own, else, when its own
     /// build fails, the empty block; an error that means "not now" passes
     /// through, from either builder. Each row starts at two fallbacks in a
-    /// row: a composer's block resets the count, a fallback makes it three,
-    /// logged at ERROR when that reaches the builder's threshold, and an error
-    /// leaves it.
+    /// row since a composer joined: a composer's block resets the count, a
+    /// fallback makes it three, logged at ERROR when that reaches the
+    /// builder's threshold, and an error leaves it.
     #[tokio::test]
     async fn a_composers_block_else_the_sequencers_else_the_empty_block() {
         let stale = || {
@@ -439,6 +457,7 @@ mod tests {
         {
             let builder = fallback(inner, own, threshold);
             builder.fallbacks_in_a_row.store(2, Ordering::Relaxed);
+            builder.counting_since_join.store(true, Ordering::Relaxed);
             match (
                 builder
                     .build(SlotKind::Live, parent(), TIMESTAMP, None)
@@ -474,10 +493,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(builder.fallbacks_in_a_row.load(Ordering::Relaxed), 1);
-        // Before a composer has joined no count of fallbacks is an ERROR.
-        assert!(builder.logs_as_error(3));
+        // Before a composer has joined no count of fallbacks is an ERROR, and
+        // the first fallback after the join counts from one.
+        let builder = fallback(never(), never(), 3);
         builder.composer_has_joined.store(false, Ordering::Relaxed);
+        let before: Vec<u32> = (0..3).map(|_| builder.count_fallback()).collect();
+        assert_eq!(before, [1, 2, 3]);
         assert!(!builder.logs_as_error(3));
+        builder.composer_has_joined.store(true, Ordering::Relaxed);
+        assert_eq!(builder.count_fallback(), 1);
+        assert!(builder.logs_as_error(3));
     }
 
     /// A block given less than [`MIN_TICKET_TIME`] gets no ticket: the
