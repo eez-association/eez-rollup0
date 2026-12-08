@@ -119,12 +119,11 @@ impl Compose for ComposeServer {
             );
             status
         };
-        let (version, composer) = ComposeConfig::from_request(request.get_ref())
-            .map_err(|e| refuse(Status::invalid_argument(e.to_string())))?;
+        let composer = ComposeConfig::from_request(request.get_ref()).map_err(refuse)?;
         let instance = Secret::from_wire(&request.get_ref().secret, "secret")
             .map_err(|e| refuse(Status::invalid_argument(e.to_string())))?
             .instance();
-        let mismatches = self.config.mismatches(version, &composer);
+        let mismatches = self.config.mismatches(&composer);
         if !mismatches.is_empty() {
             return Err(refuse(Status::failed_precondition(describe(&mismatches))));
         }
