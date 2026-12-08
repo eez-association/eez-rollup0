@@ -7,7 +7,6 @@
 
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,8 +30,6 @@ use tokio::sync::{Mutex, watch};
 use tonic::{Code, Status};
 use tracing::{Level, event};
 
-// Rollup0 clients require bounded pipelining support from the streaming server.
-const MAX_IN_FLIGHT: usize = eez_control_rpc::MAX_EARLY_FRAMES;
 // Leave room for rejection diagnostics without allocating witness-sized replies.
 const MAX_STREAMING_RESPONSE_BYTES: usize = 64 * 1024;
 
@@ -207,33 +204,6 @@ impl StreamingState {
         }
     }
 
-    async fn send(
-        &mut self,
-        requests: &tokio::sync::mpsc::Sender<ClientFrame>,
-        kind: client_frame::Kind,
-    ) -> ProverResult<u64> {
-        let message = match &kind {
-            client_frame::Kind::Rewind(_) => "ProveStream closed while sending Rewind",
-            client_frame::Kind::Block(_) => "ProveStream closed while sending a block",
-            client_frame::Kind::Finalize(_) => "ProveStream closed while sending Finalize",
-            _ => unreachable!("only bound block, rewind and finalize requests use this path"),
-        };
-        let request_id = self.next_id();
-        let session = self.session.as_ref().expect("ready session exists");
-        requests
-            .send(ClientFrame {
-                session_id: session.id.clone(),
-                request_id,
-                epoch: session.epoch,
-                kind: Some(kind),
-            })
-            .await
-            .map_err(|_| ProverError::Retryable {
-                kind: RetryableProverError::Unavailable,
-                message: message.into(),
-            })?;
-        Ok(request_id)
-    }
     async fn response(
         &mut self,
         responses: &mut tonic::Streaming<ServerFrame>,
@@ -253,9 +223,13 @@ impl StreamingState {
         Ok(response)
     }
     fn next_id(&mut self) -> u64 {
-        self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
+        self.next_request_id = next_request_id(self.next_request_id);
         self.next_request_id
     }
+}
+
+fn next_request_id(id: u64) -> u64 {
+    id.wrapping_add(1).max(1)
 }
 
 async fn next_stream_response(
@@ -358,18 +332,19 @@ impl RemoteProver {
         Ok(Bytes::from(signature))
     }
 
-    /// Queue the opener and its bounded first window before polling response headers.
+    /// Upload at transport speed while the peer resolves the opener. Encode one frame per permit.
     async fn open_stream(
         &self,
         state: &mut StreamingState,
         initial: client_frame::Kind,
-        early: Vec<ClientFrame>,
+        early: (&[BlockWitness], Option<&StreamFinalize>),
         range: (u64, u64),
     ) -> Result<
         (
             tokio::sync::mpsc::Sender<ClientFrame>,
             tonic::Streaming<ServerFrame>,
             ServerFrame,
+            usize,
         ),
         ProverError,
     > {
@@ -391,24 +366,46 @@ impl RemoteProver {
             kind: Some(initial),
         };
         let (requests, request_stream) = tokio::sync::mpsc::channel(1);
-        let first_window = tokio_stream::iter(std::iter::once(initial).chain(early));
-        let mut responses = client
-            .prove_stream(
-                first_window.chain(tokio_stream::wrappers::ReceiverStream::new(request_stream)),
+        let opening = async {
+            let input = tokio_stream::once(initial)
+                .chain(tokio_stream::wrappers::ReceiverStream::new(request_stream));
+            let mut responses = client
+                .prove_stream(input)
+                .await
+                .map_err(|status| map_rpc_status(range.0, range.1, status))?
+                .into_inner();
+            let ready = next_stream_response(
+                &mut responses,
+                request_id,
+                expected_session.as_deref(),
+                None,
+                range.0,
+                range.1,
             )
-            .await
-            .map_err(|status| map_rpc_status(range.0, range.1, status))?
-            .into_inner();
-        let ready = next_stream_response(
-            &mut responses,
-            request_id,
-            expected_session.as_deref(),
-            None,
-            range.0,
-            range.1,
-        )
-        .await?;
-        Ok((requests, responses, ready))
+            .await?;
+            Ok::<_, ProverError>((responses, ready))
+        };
+        tokio::pin!(opening);
+        let (blocks, finalize) = early;
+        let total = blocks.len() + usize::from(finalize.is_some());
+        let mut sent = 0;
+        let (responses, ready) = loop {
+            tokio::select! {
+                biased;
+                result = &mut opening => break result?,
+                permit = requests.reserve(), if sent < total => {
+                    // A server can stop reading after rejecting the opener. Preserve its response.
+                    let Ok(permit) = permit else { break opening.await? };
+                    permit.send(ClientFrame {
+                        request_id: state.next_id(),
+                        kind: Some(state.window_frame(blocks, sent, finalize)),
+                        ..Default::default()
+                    });
+                    sent += 1;
+                }
+            }
+        };
+        Ok((requests, responses, ready, sent))
     }
 
     async fn stream_exchange(
@@ -464,10 +461,10 @@ impl RemoteProver {
             && finalize.as_ref().is_some_and(|f| anchor.number.checked_add(1) == Some(f.from_block));
         'attempt: loop {
         // Ready always confirms the authoritative prefix, including after a lost ACK.
-        let (requests, mut responses, remaining, mut cursor, mut pending) = loop {
+        let (requests, mut responses, remaining, mut cursor, mut sent, mut last_reply) = loop {
             let creating = state.session.is_none();
-            let mut pending = VecDeque::new();
             let mut expected_cursor = creating.then_some((anchor.number, anchor.hash));
+            let mut early_skip = None;
             let checkpoint = if !self.inner.early_window || state.connection.is_some() {
                 None
             } else if creating {
@@ -480,11 +477,11 @@ impl RemoteProver {
                 state.proven.clear();
                 state.pending_capture = None;
             }
-            let (requests, mut responses, response) = if let Some(connection) = state.connection.take() {
-                connection
+            let (requests, mut responses, response, sent) = if let Some((requests, responses, cursor)) = state.connection.take() {
+                (requests, responses, cursor, 0)
             } else {
                 let mut target = None;
-                let mut early = Vec::new();
+                let mut early = (&[][..], None);
                 if let Some((skip, n, h)) = checkpoint.filter(|&(skip, n, h)| {
                     blocks.get(skip).is_none_or(|b| n.checked_add(1) == Some(b.number) && b.parent_hash == h)
                 }) {
@@ -494,14 +491,8 @@ impl RemoteProver {
                             else { resume::Target::ExpectedTip(cursor) });
                         expected_cursor = Some((n, h));
                     }
-                    let suffix = &blocks[skip..];
-                    let total = suffix.len() + usize::from(finalize.is_some());
-                    for index in 0..total.min(MAX_IN_FLIGHT) {
-                        let kind = state.window_frame(suffix, index, finalize.as_ref());
-                        let id = state.next_id();
-                        early.push(ClientFrame { request_id: id, kind: Some(kind), ..Default::default() });
-                        pending.push_back((id, index));
-                    }
+                    early_skip = Some(skip);
+                    early = (&blocks[skip..], finalize.as_ref());
                 }
                 let initial = if creating {
                     retry_at_anchor = false;
@@ -530,6 +521,7 @@ impl RemoteProver {
             {
                 state.session = None;
                 state.proven.clear();
+                state.pending_capture = None;
                 continue; // The server evicted the session or restarted; begin at the supplied anchor.
             }
             if let Some(error) = rejection_error(&response, range.0, range.1) {
@@ -557,13 +549,13 @@ impl RemoteProver {
                 epoch: response.epoch,
             });
 
-            let skip = blocks
+            let skip = early_skip.unwrap_or_else(|| blocks
                 .iter()
                 .position(|block| {
                     block.number == ready.validated_through
                         && block.hash.as_slice() == ready.validated_hash
                 })
-                .map_or(0, |index| index + 1);
+                .map_or(0, |index| index + 1));
             let remaining = &blocks[skip..];
             if let Some(first) = remaining.first()
                 && (ready.validated_through.checked_add(1) != Some(first.number)
@@ -592,15 +584,19 @@ impl RemoteProver {
                 }
                 // Without a matching cursor, let the server resolve the requested
                 // parent. Any resent blocks reuse the backend's validation cache.
-                let request_id = state
-                    .send(
-                        &requests,
-                        client_frame::Kind::Rewind(StreamRewind {
-                            ancestor_hash: first.parent_hash.to_vec(),
-                        }),
-                    )
-                    .await?;
+                let request_id = state.next_id();
                 let session = state.session.as_ref().expect("ready session exists");
+                requests.send(ClientFrame {
+                    request_id,
+                    session_id: session.id.clone(),
+                    epoch: session.epoch,
+                    kind: Some(client_frame::Kind::Rewind(StreamRewind {
+                        ancestor_hash: first.parent_hash.to_vec(),
+                    })),
+                }).await.map_err(|_| ProverError::Retryable {
+                    kind: RetryableProverError::Unavailable,
+                    message: "ProveStream closed while sending Rewind".into(),
+                })?;
                 let response = next_stream_response(
                     &mut responses,
                     request_id,
@@ -638,32 +634,26 @@ impl RemoteProver {
                 }
                 state.session.as_mut().expect("ready session exists").epoch = response.epoch;
             }
-            break (requests, responses, remaining, cursor, pending);
+            // Work IDs are consecutive on this stream. With early work, the opener is
+            // their predecessor. Otherwise any cursor discovery/rewind has already completed.
+            let last_reply = if sent == 0 { state.next_request_id } else { cursor.request_id };
+            break (requests, responses, remaining, cursor, sent, last_reply);
         };
 
-        // Poll both directions: a slow reader must not deadlock our request sender.
-        // Keep outstanding frames bounded while draining acknowledgements.
+        // A permit bounds encoding to transport capacity. ACKs correlate in order,
+        // so only the next reply ID and two counters are needed, regardless of batch length.
         let total = remaining.len() + usize::from(finalize.is_some());
-        let mut next = pending.len();
+        let mut received = 0;
         let mut proof = None;
-        while next < total || !pending.is_empty() {
-            let request_id = pending.front().map_or(0, |&(id, _)| id);
+        let mut write_closed = false;
+        while received < total {
             tokio::select! {
-                permit = requests.reserve(), if next < total && pending.len() < MAX_IN_FLIGHT => {
-                    let permit = permit.map_err(|_| ProverError::Retryable {
-                        kind: RetryableProverError::Unavailable,
-                        message: "ProveStream request stream closed".into(),
-                    })?;
-                    let kind = state.window_frame(remaining, next, finalize.as_ref());
-                    let id = state.next_id();
-                    let session = state.session.as_ref().expect("Ready established a session");
-                    permit.send(ClientFrame { session_id: session.id.clone(), epoch: session.epoch, request_id: id, kind: Some(kind) });
-                    pending.push_back((id, next));
-                    next += 1;
-                }
-                response = state.response(&mut responses, request_id, range), if !pending.is_empty() => {
+                biased;
+                response = state.response(&mut responses, next_request_id(last_reply), range), if received < sent => {
                     let response = response?;
-                    let (_, index) = pending.pop_front().expect("response has an outstanding request");
+                    last_reply = response.request_id;
+                    let index = received;
+                    received += 1;
                     if retry_at_anchor && !response.session_id.is_empty()
                         && matches!(&response.kind, Some(server_frame::Kind::Rejected(rejected))
                             if Code::from_i32(rejected.code) == Code::ResourceExhausted
@@ -706,6 +696,22 @@ impl RemoteProver {
                         proof = Some((result.public_inputs_hash, result.proof));
                     }
                 }
+                permit = requests.reserve(), if sent < total && !write_closed => {
+                    if let Ok(permit) = permit {
+                        let kind = state.window_frame(remaining, sent, finalize.as_ref());
+                        let id = state.next_id();
+                        let session = state.session.as_ref().expect("Ready established a session");
+                        permit.send(ClientFrame { session_id: session.id.clone(), epoch: session.epoch, request_id: id, kind: Some(kind) });
+                        sent += 1;
+                    } else {
+                        // Drain outstanding replies, including an actionable rejection.
+                        write_closed = true;
+                    }
+                }
+                else => return Err(ProverError::Retryable {
+                    kind: RetryableProverError::Unavailable,
+                    message: "ProveStream request stream closed".into(),
+                }),
             }
         }
         if proof.is_none() {
@@ -994,11 +1000,11 @@ mod tests {
                     anchor_hash: anchor.hash.to_vec(),
                     anchor_state_root: anchor.state_root.to_vec(),
                 }),
-                Vec::new(),
+                (&[], None),
                 (11, 11),
             )
             .await
-            .map(|(_, _, response)| response);
+            .map(|(_, _, response, _)| response);
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
         result
@@ -1291,6 +1297,7 @@ mod tests {
     #[derive(Clone)]
     struct PipeliningStub {
         case: PipelineCase,
+        reject_block: Option<u64>,
         capture_received: Arc<tokio::sync::Notify>,
         signer: PrivateKeySigner,
         hash: B256,
@@ -1342,19 +1349,19 @@ mod tests {
                     Some(client_frame::Kind::Resume(StreamResume {
                         target: Some(resume::Target::ExpectedTip(tip)),
                     })) => {
-                        assert_eq!(tip.validated_through, 12);
+                        assert_eq!(tip.validated_through, 34);
                         sender
                             .send(reply(begin.request_id, 2, server_frame::Kind::Ready(tip)))
                             .await
                             .unwrap();
-                        for number in 13..=15 {
+                        for number in 35..=37 {
                             let frame = input.message().await.unwrap().unwrap();
                             let Some(client_frame::Kind::Block(block)) = frame.kind else {
                                 panic!("expected capture");
                             };
                             let block = block.data.unwrap();
                             assert_eq!(block.number, number);
-                            if number == 15 {
+                            if number == 37 {
                                 this.capture_received.notify_one();
                                 sender.closed().await;
                                 break;
@@ -1369,12 +1376,9 @@ mod tests {
                     Some(client_frame::Kind::Resume(StreamResume {
                         target: Some(resume::Target::Checkpoint(tip)),
                     })) => {
-                        let expected = if this.case == ReplacedCapture { 14 } else { 15 };
+                        let expected = if this.case == ReplacedCapture { 36 } else { 37 };
                         assert_eq!(tip.validated_through, expected, "reuse matching captures");
-                        assert_eq!(
-                            tip.validated_hash,
-                            vec![if expected == 14 { 0x25 } else { 0x26 }; 32]
-                        );
+                        assert_eq!(tip.validated_hash, vec![expected as u8; 32]);
                         if this.case == MissingCapture {
                             sender
                                 .send(Ok(ServerFrame {
@@ -1397,8 +1401,8 @@ mod tests {
                         assert!(this.case == MissingCapture);
                         (
                             Ready {
-                                validated_through: 14,
-                                validated_hash: vec![0x25; 32],
+                                validated_through: 36,
+                                validated_hash: vec![36; 32],
                             },
                             3,
                             false,
@@ -1416,49 +1420,54 @@ mod tests {
                 if !early && sender.send(Ok(ready.clone())).await.is_err() {
                     return;
                 }
-                let Some(first) = input.message().await.ok().flatten() else {
-                    return;
-                };
-                let Ok(Ok(Some(second))) =
-                    tokio::time::timeout(std::time::Duration::from_millis(250), input.message())
-                        .await
-                else {
-                    let _ = sender
-                        .send(Err(Status::deadline_exceeded(
-                            "client waited for the first Validated response",
-                        )))
-                        .await;
-                    return;
-                };
-                let Some(finalize) = input.message().await.ok().flatten() else {
-                    return;
-                };
-                if early && sender.send(Ok(ready)).await.is_err() {
-                    return;
-                }
-                for frame in [&first, &second, &finalize] {
+                // Withhold every validation response until the entire upload arrives.
+                let mut blocks = Vec::new();
+                let finalize = loop {
+                    let Ok(Ok(Some(frame))) =
+                        tokio::time::timeout(Duration::from_secs(1), input.message()).await
+                    else {
+                        let _ = sender
+                            .send(Err(Status::deadline_exceeded(
+                                "upload waited for a response",
+                            )))
+                            .await;
+                        return;
+                    };
                     if early {
                         assert!(frame.session_id.is_empty() && frame.epoch == 0);
                     } else {
                         assert_eq!((&frame.session_id, frame.epoch), (&session_id, epoch));
                     }
+                    match frame.kind {
+                        Some(client_frame::Kind::Block(b)) => {
+                            blocks.push((frame.request_id, b.data.unwrap()))
+                        }
+                        Some(client_frame::Kind::Finalize(_)) => break frame.request_id,
+                        other => panic!("unexpected upload frame {other:?}"),
+                    }
+                };
+                if early && sender.send(Ok(ready)).await.is_err() {
+                    return;
                 }
-                let blocks = [first, second];
-                for (index, frame) in blocks.into_iter().enumerate() {
-                    let Some(client_frame::Kind::Block(block)) = frame.kind else {
-                        let _ = sender
-                            .send(Err(Status::invalid_argument("expected Block")))
-                            .await;
-                        return;
-                    };
-                    let block = block.data.expect("test block carries data");
+                let terminal = if number == 10 { 34 } else { 58 };
+                assert_eq!(blocks.len() as u64, terminal - number);
+                for (index, (request_id, block)) in blocks.into_iter().enumerate() {
                     assert_eq!(block.number, number + 1 + index as u64);
+                    let kind = if Some(block.number) == this.reject_block {
+                        server_frame::Kind::Rejected(eez_control_rpc::v1::Rejected {
+                            code: Code::InvalidArgument as i32,
+                            message: format!("invalid witness for block {}", block.number),
+                            ..Default::default()
+                        })
+                    } else {
+                        validated(block.number, block.hash)
+                    };
                     if sender
                         .send(Ok(ServerFrame {
                             session_id: session_id.clone(),
-                            request_id: frame.request_id,
+                            request_id,
                             epoch,
-                            kind: Some(validated(block.number, block.hash)),
+                            kind: Some(kind),
                         }))
                         .await
                         .is_err()
@@ -1466,16 +1475,10 @@ mod tests {
                         return;
                     }
                 }
-                if !matches!(finalize.kind, Some(client_frame::Kind::Finalize(_))) {
-                    let _ = sender
-                        .send(Err(Status::invalid_argument("expected Finalize")))
-                        .await;
-                    return;
-                }
                 let _ = sender
                     .send(Ok(ServerFrame {
                         session_id,
-                        request_id: finalize.request_id,
+                        request_id: finalize,
                         epoch,
                         kind: Some(server_frame::Kind::Proof(StreamProof {
                             public_inputs_hash: this.hash.to_vec(),
@@ -2181,11 +2184,13 @@ mod tests {
     #[tokio::test]
     async fn contiguous_blocks_and_finalize_are_pipelined_before_the_first_ack() {
         use PipelineCase::*;
-        for case in [
-            WaitForReady,
-            ReplacedCapture,
-            AcceptedCapture,
-            MissingCapture,
+        for (case, reject_block) in [
+            (WaitForReady, None),
+            (ReplacedCapture, None),
+            (AcceptedCapture, None),
+            (MissingCapture, None),
+            (ReplacedCapture, Some(19)),
+            (WaitForReady, Some(19)),
         ] {
             let early = case != WaitForReady;
             let key = test_key();
@@ -2203,6 +2208,7 @@ mod tests {
                 Server::builder()
                     .add_service(StreamingProverServer::new(PipeliningStub {
                         case,
+                        reject_block,
                         capture_received: signal,
                         signer: key,
                         hash: signed_hash,
@@ -2212,55 +2218,65 @@ mod tests {
                     .unwrap();
             });
             let anchor = test_anchor();
-            let block_11 = test_block(11, anchor.hash, 0x22);
-            let block_12 = test_block(12, block_11.hash, 0x23);
+            let mut parent = anchor.hash;
+            let blocks = (11..=34)
+                .map(|n| {
+                    let block = test_block(n, parent, n as u8);
+                    parent = block.hash;
+                    block
+                })
+                .collect();
             let prover = RemoteProver::with_early_window(format!("http://{addr}"), attester, early);
 
             let mut ctx = ProvingContext {
                 rollup_id: 1,
                 from_block: 11,
-                to_block: 12,
+                to_block: 34,
                 anchor,
                 batch: test_batch(),
-                blocks: vec![block_11, block_12.clone()],
+                blocks,
                 ..Default::default()
             };
+            if let Some(number) = reject_block {
+                let err = prover.prove(ctx).await.unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains(&format!("invalid witness for block {number}")),
+                    "{err}"
+                );
+                continue;
+            }
             assert_eq!(prover.prove(ctx.clone()).await.unwrap().len(), 65);
             if early {
-                // Capture two blocks beyond the completed proof, then interrupt the third.
+                // A proof interrupts capture after the first two blocks were acknowledged.
                 ctx.anchor = ProvingAnchor {
-                    number: 12,
-                    hash: block_12.hash,
+                    number: 34,
+                    hash: parent,
                     state_root: B256::repeat_byte(0x99),
                 };
-                ctx.from_block = 13;
-                ctx.to_block = 16;
-                let block_13 = test_block(13, block_12.hash, 0x24);
-                let block_14 = test_block(14, block_13.hash, 0x25);
-                let block_15 = test_block(15, block_14.hash, 0x26);
-                let capture_15 = test_block(
-                    15,
-                    block_14.hash,
-                    if case == ReplacedCapture { 0xff } else { 0x26 },
-                );
-                let block_16 = test_block(16, block_15.hash, 0x27);
-                prover
-                    .prevalidate(1, ctx.anchor, block_13.clone())
-                    .await
-                    .unwrap();
-                prover
-                    .prevalidate(1, ctx.anchor, block_14.clone())
-                    .await
-                    .unwrap();
-                ctx.blocks = vec![block_13, block_14, block_15, block_16.clone()];
-                if case == AcceptedCapture {
-                    ctx.blocks.push(test_block(17, block_16.hash, 0x28));
-                    ctx.to_block = 17;
+                ctx.from_block = 35;
+                ctx.to_block = 58;
+                ctx.blocks = (35..=58)
+                    .map(|n| {
+                        let block = test_block(n, parent, n as u8);
+                        parent = block.hash;
+                        block
+                    })
+                    .collect();
+                for block in &ctx.blocks[..2] {
+                    prover
+                        .prevalidate(1, ctx.anchor, block.clone())
+                        .await
+                        .unwrap();
+                }
+                let mut interrupted = ctx.blocks[2].clone();
+                if case == ReplacedCapture {
+                    interrupted.hash = B256::repeat_byte(0xff);
                 }
                 let capture = tokio::spawn({
                     let p = prover.clone();
                     let anchor = ctx.anchor;
-                    async move { p.prevalidate(1, anchor, capture_15).await }
+                    async move { p.prevalidate(1, anchor, interrupted).await }
                 });
                 tokio::time::timeout(Duration::from_secs(1), capture_received.notified())
                     .await
