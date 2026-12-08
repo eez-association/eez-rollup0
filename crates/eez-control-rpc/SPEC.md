@@ -435,9 +435,11 @@ not machine-readable control flow. details may contain the existing ProveFailure
 encoding when an actionable settlement candidate is known. Clients must bind
 such details to the exact request's index/hash before changing candidates.
 RPC transport errors and operation rejections never constitute proofs. A client
-treats a status that its own transport made up, which the prover did not send (a
-lost connection, an HTTP/2 reset or GOAWAY with an error code, a cancelled
-request), as UNAVAILABLE, whatever its code.
+treats a status that its own transport made up from a transport error, which the
+prover did not send (a lost connection, an HTTP/2 reset or GOAWAY with an error
+code, a cancelled request), as UNAVAILABLE, whatever its code. A status the
+client made up with no transport error under it (a stream that ends inside a
+message, a code inferred from a proxy's HTTP status) counts by its code.
 
 UNAVAILABLE, DEADLINE_EXCEEDED and ABORTED may permit bounded retries after
 reconciliation. NOT_FOUND permits session-loss recovery. UNIMPLEMENTED means
