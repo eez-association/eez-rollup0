@@ -22,7 +22,8 @@ jobs:
   lint:
     name: Lint
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # A cold cache takes over 20 minutes, and a cancelled job saves no cache.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -49,7 +50,8 @@ jobs:
   unit-tests:
     name: Unit Tests
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # A cold cache takes about 50 minutes, and a cancelled job saves no cache.
+    timeout-minutes: 90
     env:
       CARGO_BUILD_JOBS: 2
     steps:

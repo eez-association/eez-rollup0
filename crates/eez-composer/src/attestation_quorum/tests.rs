@@ -9,6 +9,7 @@ use eez_protocol::{
     public_inputs::{public_inputs_hashes, public_inputs_hashes_with_context},
 };
 use eez_prover::ActionableProverFailure;
+use eez_timing::TokioClock;
 
 use super::*;
 
@@ -234,6 +235,7 @@ async fn attest_with(
         &context(),
         timing(),
         BundleTarget::NextBlock,
+        &TokioClock::new(),
         Default::default(),
     )
     .await
@@ -335,6 +337,7 @@ async fn blob_quorum_members_reuse_the_same_commitments_on_retry() {
         &context(),
         timing(),
         BundleTarget::NextBlock,
+        &TokioClock::new(),
         eez_prover::WindowPreparation {
             blob_hashes: Some(&receiver),
             ..Default::default()
@@ -883,6 +886,7 @@ async fn a_lone_attester_reads_no_registration() {
             &context(),
             timing(),
             BundleTarget::NextBlock,
+            &TokioClock::new(),
             Default::default(),
         )
         .await
@@ -937,7 +941,13 @@ async fn each_attester_uses_the_registered_opaque_key_for_its_window() {
             quorum: &quorum,
             registration,
         }
-        .attest(&ctx, timing(), BundleTarget::NextBlock, Default::default())
+        .attest(
+            &ctx,
+            timing(),
+            BundleTarget::NextBlock,
+            &TokioClock::new(),
+            Default::default(),
+        )
         .await
         .unwrap();
 

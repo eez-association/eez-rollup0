@@ -10,18 +10,6 @@ pub struct BlobPostingConfig {
     pub max_fee_per_blob_gas: u128,
 }
 
-/// Bytes `blocks` and `actions` take in a blob stream, its closing
-/// CloseBlobStream byte included.
-pub(super) fn blob_stream_len(
-    rollup_id: u64,
-    blocks: &[eez_payload_codec::SpanBlock],
-    actions: &[eez_payload_codec::Action],
-) -> Result<usize, String> {
-    eez_payload_codec::encode_container(rollup_id, blocks, actions)
-        .map(|stream| stream.len().saturating_add(1))
-        .map_err(|e| format!("encode blob DA: {e}"))
-}
-
 /// Type-3 carrier of a blob post: its sidecar and blob-gas fee cap.
 pub(super) struct BlobCarrier {
     pub(super) hashes: std::sync::Arc<[alloy_primitives::B256]>,
@@ -177,8 +165,9 @@ mod tests {
 
     #[tokio::test]
     async fn failed_local_commitment_takes_precedence_over_attestation_failure() {
-        use super::super::{PreparePostBatchError, ProverError, attestation_error};
+        use crate::composer::{batcher::PreparePostBatchError, post_batch::attestation_error};
         use alloy_provider::{ProviderBuilder, mock::Asserter};
+        use eez_prover::ProverError;
 
         let rpc = Asserter::new();
         rpc.push_success(&"0x1");
@@ -216,7 +205,8 @@ mod tests {
 
     #[tokio::test]
     async fn published_hashes_preserve_prover_rejection_while_cell_proofs_are_pending() {
-        use super::super::{PreparePostBatchError, ProverError, attestation_error};
+        use crate::composer::{batcher::PreparePostBatchError, post_batch::attestation_error};
+        use eez_prover::ProverError;
         use futures_util::FutureExt as _;
 
         let (_publish, hashes) =
