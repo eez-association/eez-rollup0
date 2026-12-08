@@ -107,6 +107,8 @@ ENTRYPOINT ["/usr/local/bin/eez-proof-signer"]
 FROM debian:bookworm-slim AS stateful-prover
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+# Its follower allocates with mimalloc, as the nodes do (see node-base).
+ENV MIMALLOC_ALLOW_THP=0
 COPY --from=stateful-builder --chmod=0555 /build/eez-prover-stateful /usr/local/bin/eez-prover-stateful
 WORKDIR /app
 EXPOSE 50061/tcp
@@ -119,6 +121,9 @@ FROM debian:bookworm-slim AS node-base
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+# mimalloc, the nodes' allocator, would mark its reservations for transparent
+# huge pages, which makes each reth engine about 2 GB larger.
+ENV MIMALLOC_ALLOW_THP=0
 
 # ── one image per role: `--target sequencer`, `composer` or `follower` ──
 FROM node-base AS sequencer
