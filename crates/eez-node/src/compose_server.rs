@@ -59,10 +59,8 @@ pub(crate) async fn bind_from_env(
     let ticket_timeout = match optional_env("EEZ_TICKET_TIMEOUT_MS")? {
         None => DEFAULT_TICKET_TIMEOUT,
         Some(raw) => match raw.trim().parse::<u64>() {
-            Ok(ms) if ms > 0 => Duration::from_millis(ms),
-            _ => eyre::bail!(
-                "EEZ_TICKET_TIMEOUT_MS={raw:?} is not a number of milliseconds above zero"
-            ),
+            Ok(ms) => Duration::from_millis(ms),
+            Err(_) => eyre::bail!("EEZ_TICKET_TIMEOUT_MS={raw:?} is not a number of milliseconds"),
         },
     };
     if ticket_timeout < MIN_TICKET_TIME {
