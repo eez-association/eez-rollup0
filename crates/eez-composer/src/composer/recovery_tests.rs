@@ -265,6 +265,49 @@ impl Fixture {
     }
 }
 
+#[test]
+fn witness_worker_panic_is_a_build_error_even_if_the_attester_polls_first() {
+    #[derive(Debug)]
+    struct PanickingSource(std::sync::Barrier);
+    impl eez_prover::ProvingWitnessSource for PanickingSource {
+        fn block_witness(&self, _: u64) -> Result<BlockWitness, String> {
+            self.0.wait();
+            panic!("injected witness panic");
+        }
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let source = Arc::new(PanickingSource(std::sync::Barrier::new(2)));
+        let provider = ProviderBuilder::default().connect_mocked_client(Asserter::new());
+        let mut fixture = Fixture::new(provider);
+        Arc::get_mut(&mut fixture.composer.inner).unwrap().witness_source = Some(source.clone());
+        let block = eez_prover::WitnessBlock {
+            number: 1,
+            hash: BATCH,
+            parent_hash: B256::ZERO,
+        };
+        let (writer, pending) = eez_prover::PendingWitness::channel(block);
+        let prepare = fixture.composer.window_witnesses(1, 1, None, vec![writer], vec![block]);
+        tokio::pin!(prepare);
+        assert!(futures_util::poll!(prepare.as_mut()).is_pending());
+        source.0.wait();
+        // The sole blocking thread must finish unwinding before it can run this job.
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+
+        let attesting = async { pending.witness().await.map_err(PreparePostBatchError::Prover) };
+        let error = tokio::try_join!(biased; attesting, prepare).unwrap_err();
+        assert!(
+            matches!(&error, PreparePostBatchError::Build(message) if message.contains("injected witness panic")),
+            "{error}"
+        );
+    });
+}
+
 #[tokio::test]
 async fn deriver_first_retreat_preserves_inbound_at_retry_limit() {
     deriver_first_retreat(Direction::Inbound).await;

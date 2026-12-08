@@ -11,7 +11,7 @@ use eez_protocol::abi::ExecutionEntrySol;
 use reth_primitives_traits::AlloyBlockHeader;
 use tracing::{Level, event};
 
-use super::blob::PhysicalBlobs;
+use super::blob::{PendingSidecar, PhysicalBlobs, finish_blob_carrier};
 use super::{
     CrossChainExecCtx, MAX_PROOF_BYTES, PreparePostBatchError, ProverError, SyncCandidates,
     assign_proof_systems, attestation_gas, calldata_floor_gas, calldata_gas,
@@ -393,14 +393,22 @@ pub(super) fn postbatch_gas_with_floor(
     (projected_gas, projected.len())
 }
 
-/// Classify an attestation failure: an actionable rejection only when its
-/// details match this batch, else an opaque prover error.
-pub(super) fn attestation_error(
+/// Surface a failed local commitment before classifying the attester's error.
+pub(super) async fn attestation_error(
     rollup_id: u64,
     error: ProverError,
     batch: &eez_protocol::EvmBatch,
     sync_block: Option<&reth_primitives_traits::RecoveredBlock<eez_primitives::Block>>,
+    pending_sidecar: Option<PendingSidecar>,
 ) -> PreparePostBatchError {
+    if let Some(mut sidecar) = pending_sidecar {
+        // Hashes are published before cell proofs. Only join the sidecar worker
+        // on this error path if it exited without publishing them.
+        let missing_hashes = sidecar.hashes.wait_for(Option::is_some).await.is_err();
+        if missing_hashes && let Err(cause) = finish_blob_carrier(Some(sidecar)).await {
+            return PreparePostBatchError::Build(cause);
+        }
+    }
     let Some(failure) = error.actionable_failure() else {
         return PreparePostBatchError::Prover(error);
     };

@@ -3717,7 +3717,7 @@ where
                 blobs,
                 verification_key: None,
             };
-            let attestations = round
+            match round
                 .attest(
                     &proving_ctx,
                     self.inner.emission.timing,
@@ -3728,8 +3728,15 @@ where
                     },
                 )
                 .await
-                .map_err(|error| attestation_error(rollup_id, error, &batch, sync_block))?;
-            Ok::<_, PreparePostBatchError>((attestations, pending_sidecar))
+            {
+                Ok(attestations) => Ok((attestations, pending_sidecar)),
+                Err(error) => {
+                    Err(
+                        attestation_error(rollup_id, error, &batch, sync_block, pending_sidecar)
+                            .await,
+                    )
+                }
+            }
         };
         let ((), (attestations, pending_sidecar)) =
             tokio::try_join!(biased; preparation, attesting)?;
@@ -3803,41 +3810,40 @@ where
         );
         let evm_config = self.inner.evm_config.clone();
         let terminal_block = sync_block.cloned();
+        // Hold the senders until the join reports the local result, even if the
+        // worker panics. Attesters waiting on a witness must not see a closed channel first.
+        let writers = Arc::new(writers);
+        let worker_writers = Arc::clone(&writers);
         let work = tokio::task::spawn_blocking(move || {
-            let prepare = || -> Result<(), String> {
-                for (writer, expected) in writers.iter().zip(ancestry) {
-                    let number = expected.number;
-                    if writer.is_closed() {
-                        break;
-                    }
-                    let witness = match terminal_block.as_ref().filter(|_| number == to) {
-                        Some(block) => block_witness(
-                            l2_provider.as_ref(),
-                            &evm_config,
-                            block,
-                            ExecutionWitnessMode::Legacy,
-                        )
-                        .map_err(|e| format!("terminal-block witness (block {number}): {e}"))?,
-                        None => src
-                            .block_witness(number)
-                            .map_err(|e| format!("witness_source: {e}"))?,
-                    };
-                    if witness.identity() != expected {
-                        return Err(format!(
-                            "witness for block {number} differs from settlement ancestry"
-                        ));
-                    }
-                    writer.send_replace(Some(Arc::new(witness)));
+            for (writer, expected) in worker_writers.iter().zip(ancestry) {
+                let number = expected.number;
+                if writer.is_closed() {
+                    break;
                 }
-                Ok(())
-            };
-            // Keep senders alive until the caller can report a local preparation error.
-            (prepare(), writers)
+                let witness = match terminal_block.as_ref().filter(|_| number == to) {
+                    Some(block) => block_witness(
+                        l2_provider.as_ref(),
+                        &evm_config,
+                        block,
+                        ExecutionWitnessMode::Legacy,
+                    )
+                    .map_err(|e| format!("terminal-block witness (block {number}): {e}"))?,
+                    None => src
+                        .block_witness(number)
+                        .map_err(|e| format!("witness_source: {e}"))?,
+                };
+                if witness.identity() != expected {
+                    return Err(format!(
+                        "witness for block {number} differs from settlement ancestry"
+                    ));
+                }
+                writer.send_replace(Some(Arc::new(witness)));
+            }
+            Ok::<_, String>(())
         });
-        let (result, _writers) = work
-            .await
-            .map_err(|error| format!("witness spawn_blocking join: {error}"))?;
-        Ok(result?)
+        work.await
+            .map_err(|error| format!("witness spawn_blocking join: {error}"))??;
+        Ok(())
     }
 }
 
