@@ -50,9 +50,14 @@ const HEAD_BUFFER: usize = 64;
 /// producer has not taken.
 const REQUEST_BUFFER: usize = 64;
 
-/// The sequencer's private keys: the one that signs its heads and the one that
-/// signs its postBatches. A composer process reads neither.
-const SEQUENCER_KEYS: [&str; 2] = ["EEZ_SEQUENCER_KEY", "EEZ_L1_POSTER_KEY"];
+/// The sequencer's private keys: the one that signs its heads, the one that
+/// signs its postBatches and its TLS key on the link. A composer process
+/// reads none of them.
+const SEQUENCER_KEYS: [&str; 3] = [
+    "EEZ_SEQUENCER_KEY",
+    "EEZ_L1_POSTER_KEY",
+    "EEZ_COMPOSE_TLS_KEY",
+];
 
 /// Launches the composer role against the sequencer at `url`.
 ///
@@ -259,6 +264,7 @@ mod tests {
         for values in [
             &[("EEZ_SEQUENCER_KEY", "0x01")][..],
             &[("EEZ_L1_POSTER_KEY", "0x02")],
+            &[("EEZ_COMPOSE_TLS_KEY", "/tls/sequencer.key")],
             &[("EEZ_SEQUENCER_KEY", "0x01"), ("EEZ_L1_POSTER_KEY", "0x02")],
         ] {
             let err = no_sequencer_keys(env(values)).unwrap_err().to_string();
