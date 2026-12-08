@@ -1,9 +1,11 @@
-# Kurtosis local network: canonical L1, builder stack, and eez-node.
+# Kurtosis local network: canonical L1, builder stack, and eez-node, or an
+# eez-sequencer with eez.composers composers (composers.star).
 
 ethereum_package = import_module(
     "github.com/ethpandaops/ethereum-package/main.star@199620b24ac979c676010c5a68b2893c2bce4f1f"
 )
 blockscout = import_module("./blockscout.star")
+composers_star = import_module("./composers.star")
 
 # Pair A fixed ports inside the enclave.
 EMBEDDED_L1_RPC_PORT = 18545
@@ -47,6 +49,7 @@ def run(plan, args):
         fail(
             "set eez.poster_key, eez.proof_signer_key, and eez.recovery_address in the args file"
         )
+    composers = composers_star.count_from_args(eez)
 
     # Pair B: canonical L1, validators, and MEV stack.
     eth = ethereum_package.run(plan, eth_args)
@@ -82,6 +85,10 @@ def run(plan, args):
         run="mkdir -p /jwt && tr -dc 'a-f0-9' < /dev/urandom | head -c 64 > /jwt/jwtsecret",
         store=[StoreSpec(src="/jwt/jwtsecret", name="eez-jwt")],
     )
+
+    identity = {}
+    if composers > 0:
+        identity = composers_star.identities(plan, eez, composers, L2_P2P_PORT)
 
     # Deploy protocol contracts and emit /out/deployments.env + /out/l2-genesis.json.
     deploy = plan.run_sh(
@@ -235,6 +242,8 @@ def run(plan, args):
         "EEZ_PROVER_URL": "http://{}:{}".format(prover_service, PROOF_SIGNER_GRPC_PORT),
         "EEZ_WITNESS_DB_PATH": "/data/witnesses",
     }
+    if "compose_time_ms" in eez:
+        sequencer_side_env["EEZ_COMPOSE_TIME_MS"] = str(eez["compose_time_ms"])
 
     if settlement_profile == "blob":
         shared_env["EEZ_SETTLEMENT_PROFILE"] = "blob"
@@ -274,46 +283,136 @@ def run(plan, args):
             ),
         )
 
-    # Follower beacon drives eez-node's embedded reth over the engine API.
-    plan.add_service(
-        name="eez-node",
-        config=ServiceConfig(
-            image=eez.get("eez_node_image", "eez-node:dev"),
-            ports={
-                "l1-engine": PortSpec(
-                    number=EMBEDDED_L1_ENGINE_PORT, transport_protocol="TCP"
+    node_image = eez.get("eez_node_image", "eez-node:dev")
+    if composers > 0:
+        l2_service = composers_star.SEQUENCER
+        # The sequencer side alone, on the canonical L1: no embedded L1.
+        plan.add_service(
+            name=composers_star.SEQUENCER,
+            config=ServiceConfig(
+                image=node_image,
+                ports={
+                    "l2-rpc": PortSpec(
+                        number=L2_RPC_PORT,
+                        transport_protocol="TCP",
+                        application_protocol="http",
+                        wait=composers_star.PORT_WAIT,
+                    ),
+                    "compose": PortSpec(
+                        number=composers_star.COMPOSE_PORT,
+                        transport_protocol="TCP",
+                        wait=composers_star.PORT_WAIT,
+                    ),
+                },
+                files={
+                    "/out": deploy.files_artifacts[0],
+                    "/genesis": "el_cl_genesis_data",
+                    "/identity": identity[composers_star.SEQUENCER],
+                },
+                env_vars=merged(
+                    shared_env,
+                    sequencer_side_env,
+                    composers_star.sequencer_env(eez),
+                    {"EEZ_L1_RPC_URL": l1_el.rpc_http_url},
                 ),
-                "l2-rpc": PortSpec(
-                    number=L2_RPC_PORT,
+                entrypoint=["/bin/sh", "-c"],
+                cmd=[
+                    l2_node_cmd(
+                        "eez-sequencer",
+                        composers_star.PEER_SETUP,
+                        composers_star.PEER_FLAGS,
+                    )
+                ],
+            ),
+        )
+        for n in range(1, composers + 1):
+            name = composers_star.composer_service(n)
+            ports = {}
+            for port, number in [
+                ("l1-engine", EMBEDDED_L1_ENGINE_PORT),
+                ("l2-rpc", L2_RPC_PORT),
+                ("l1-xchain", L1_XCHAIN_PORT),
+                ("l2-xchain", L2_XCHAIN_PORT),
+            ]:
+                ports[port] = PortSpec(
+                    number=number,
                     transport_protocol="TCP",
-                    application_protocol="http",
+                    wait=composers_star.PORT_WAIT,
+                )
+            plan.add_service(
+                name=name,
+                config=ServiceConfig(
+                    image=node_image,
+                    ports=ports,
+                    files={
+                        "/out": deploy.files_artifacts[0],
+                        "/genesis": "el_cl_genesis_data",
+                        "/jwt": jwt.files_artifacts[0],
+                        "/identity": identity[name],
+                    },
+                    env_vars=merged(
+                        shared_env, composer_side_env, composers_star.composer_env(n)
+                    ),
+                    entrypoint=["/bin/sh", "-c"],
+                    cmd=[
+                        l2_node_cmd(
+                            "eez-composer",
+                            composers_star.composer_setup(n),
+                            composers_star.PEER_FLAGS,
+                        )
+                    ],
                 ),
-                "l1-xchain": PortSpec(
-                    number=L1_XCHAIN_PORT,
-                    transport_protocol="TCP",
-                    application_protocol="http",
+            )
+            plan.add_service(
+                name=name + "-lighthouse",
+                config=lighthouse_config(
+                    eez, jwt.files_artifacts[0], participants, name
                 ),
-                "l2-xchain": PortSpec(
-                    number=L2_XCHAIN_PORT,
-                    transport_protocol="TCP",
-                    application_protocol="http",
-                ),
-            },
-            files={
-                "/out": deploy.files_artifacts[0],
-                "/genesis": "el_cl_genesis_data",
-                "/jwt": jwt.files_artifacts[0],
-            },
-            env_vars=merged(shared_env, composer_side_env, sequencer_side_env),
-            entrypoint=["/bin/sh", "-c"],
-            cmd=[l2_node_cmd("eez-composer")],
-        ),
-    )
+            )
+    else:
+        l2_service = "eez-node"
+        # Follower beacon drives eez-node's embedded reth over the engine API.
+        plan.add_service(
+            name="eez-node",
+            config=ServiceConfig(
+                image=node_image,
+                ports={
+                    "l1-engine": PortSpec(
+                        number=EMBEDDED_L1_ENGINE_PORT, transport_protocol="TCP"
+                    ),
+                    "l2-rpc": PortSpec(
+                        number=L2_RPC_PORT,
+                        transport_protocol="TCP",
+                        application_protocol="http",
+                    ),
+                    "l1-xchain": PortSpec(
+                        number=L1_XCHAIN_PORT,
+                        transport_protocol="TCP",
+                        application_protocol="http",
+                    ),
+                    "l2-xchain": PortSpec(
+                        number=L2_XCHAIN_PORT,
+                        transport_protocol="TCP",
+                        application_protocol="http",
+                    ),
+                },
+                files={
+                    "/out": deploy.files_artifacts[0],
+                    "/genesis": "el_cl_genesis_data",
+                    "/jwt": jwt.files_artifacts[0],
+                },
+                env_vars=merged(shared_env, composer_side_env, sequencer_side_env),
+                entrypoint=["/bin/sh", "-c"],
+                cmd=[l2_node_cmd("eez-composer")],
+            ),
+        )
 
-    plan.add_service(
-        name="eez-follower",
-        config=lighthouse_config(eez, jwt.files_artifacts[0], participants, "eez-node"),
-    )
+        plan.add_service(
+            name="eez-follower",
+            config=lighthouse_config(
+                eez, jwt.files_artifacts[0], participants, "eez-node"
+            ),
+        )
 
     if enable_explorers:
         explorer_params = {
@@ -350,7 +449,7 @@ def run(plan, args):
             prefix="l2",
             network_name="EEZ L2",
             chain_id=l2_chain_id,
-            rpc_url="http://eez-node:{}/".format(L2_RPC_PORT),
+            rpc_url="http://{}:{}/".format(l2_service, L2_RPC_PORT),
             params=l2_explorer_params,
         )
 
