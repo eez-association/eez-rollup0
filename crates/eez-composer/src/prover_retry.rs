@@ -181,8 +181,9 @@ pub(crate) async fn prove_with_retry(
     timing: RollupTiming,
     target: BundleTarget,
     clock: &dyn Clock,
+    pending: eez_prover::WindowPreparation<'_>,
 ) -> Result<Bytes, ProverError> {
-    prove_with_retry_at(prover, ctx, timing, target, clock.now_unix_ms()).await
+    prove_with_retry_at(prover, ctx, timing, target, pending, clock.now_unix_ms()).await
 }
 
 async fn prove_with_retry_at(
@@ -190,10 +191,36 @@ async fn prove_with_retry_at(
     ctx: ProvingContext,
     timing: RollupTiming,
     target: BundleTarget,
+    pending: eez_prover::WindowPreparation<'_>,
     now_ms: u64,
 ) -> Result<Bytes, ProverError> {
-    let budget = retry_budget(timing, target, now_ms)?;
+    let started = Instant::now();
+    let prove = || prover.prove_preparing(ctx.clone(), pending);
+    let mut early = prove();
+    let prepared_result = if let Some(last) = pending.witnesses.last() {
+        retry_budget(timing, target, now_ms)?;
+        // Upload while local witnesses build. Once the last witness is ready the
+        // normal proof budget starts, subject to the original live-slot cutoff.
+        tokio::select! {
+            biased;
+            ready = last.witness() => { ready?; None }
+            result = &mut early => {
+                if result.as_ref().is_err_and(|error| error.retryable_kind().is_none()) { return result; }
+                last.witness().await?;
+                Some(result)
+            }
+        }
+    } else {
+        None
+    };
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let budget = retry_budget(timing, target, now_ms.saturating_add(elapsed_ms))?;
     let retry_deadline = Instant::now() + budget;
+    let mut first = match prepared_result {
+        Some(Ok(proof)) => return Ok(proof),
+        Some(Err(_)) => None, // Early transport failed during preparation. Retry with a complete window.
+        None => Some(early),
+    };
     let mut attempt = 1_u32;
 
     loop {
@@ -203,7 +230,8 @@ async fn prove_with_retry_at(
             }
             BundleTarget::Exact { .. } => timing.proof_time(),
         };
-        let result = match timeout(attempt_timeout, prover.prove(ctx.clone())).await {
+        let proving = first.take().unwrap_or_else(&prove);
+        let result = match timeout(attempt_timeout, proving).await {
             Ok(result) => result,
             Err(_) => Err(ProverError::Retryable {
                 kind: RetryableProverError::DeadlineExceeded,
@@ -551,6 +579,53 @@ mod tests {
     const TEST_NOW_MS: u64 = 1_700_000_000_000;
 
     #[tokio::test(start_paused = true)]
+    async fn slow_local_witness_keeps_the_proof_budget_and_live_slot_cutoff() {
+        for target in [
+            BundleTarget::NextBlock,
+            BundleTarget::Exact {
+                block: 1,
+                timestamp: TEST_NOW_MS / 1000 + 6,
+            },
+        ] {
+            let prover = ScriptedProver::new(vec![Ok(Bytes::from_static(b"proof"))]);
+            let block = eez_prover::BlockWitness {
+                number: 1,
+                hash: B256::repeat_byte(1),
+                parent_hash: B256::ZERO,
+                rlp: Bytes::new(),
+                witness: Default::default(),
+            };
+            let (writer, witness) = eez_prover::PendingWitness::channel(block.identity());
+            let pending = [witness];
+            let produce = async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                writer.send_replace(Some(std::sync::Arc::new(block)));
+            };
+            let prove = prove_with_retry_at(
+                &prover,
+                ProvingContext::default(),
+                test_timing(),
+                target,
+                eez_prover::WindowPreparation {
+                    witnesses: &pending,
+                    ..Default::default()
+                },
+                TEST_NOW_MS,
+            );
+            let ((), result) = tokio::join!(produce, prove);
+            if target == BundleTarget::NextBlock {
+                assert_eq!(result.unwrap().as_ref(), b"proof");
+            } else {
+                assert_eq!(
+                    result.unwrap_err().retryable_kind(),
+                    Some(RetryableProverError::DeadlineExceeded)
+                );
+                assert_eq!(prover.calls(), 0);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn retryable_prover_error_retries_the_complete_operation() {
         let prover = ScriptedProver::new(vec![
             Err(retryable(RetryableProverError::Unavailable)),
@@ -562,6 +637,7 @@ mod tests {
             ProvingContext::default(),
             test_timing(),
             BundleTarget::NextBlock,
+            Default::default(),
             TEST_NOW_MS,
         )
         .await
@@ -582,6 +658,7 @@ mod tests {
             ProvingContext::default(),
             test_timing(),
             BundleTarget::NextBlock,
+            Default::default(),
             TEST_NOW_MS,
         )
         .await
@@ -607,6 +684,7 @@ mod tests {
             ProvingContext::default(),
             test_timing(),
             BundleTarget::NextBlock,
+            Default::default(),
             TEST_NOW_MS,
         )
         .await
@@ -628,6 +706,7 @@ mod tests {
                 block: 1,
                 timestamp: 1,
             },
+            Default::default(),
             TEST_NOW_MS,
         )
         .await
@@ -657,6 +736,7 @@ mod tests {
             test_timing(),
             target,
             &clock,
+            Default::default(),
         )
         .await
         .unwrap();
@@ -670,6 +750,7 @@ mod tests {
             test_timing(),
             target,
             &clock,
+            Default::default(),
         )
         .await
         .unwrap_err();
@@ -689,6 +770,7 @@ mod tests {
             ProvingContext::default(),
             test_timing(),
             BundleTarget::NextBlock,
+            Default::default(),
             TEST_NOW_MS,
         )
         .await
@@ -712,6 +794,7 @@ mod tests {
             ProvingContext::default(),
             timing,
             BundleTarget::NextBlock,
+            Default::default(),
             TEST_NOW_MS,
         )
         .await
@@ -736,6 +819,7 @@ mod tests {
             ProvingContext::default(),
             timing,
             BundleTarget::NextBlock,
+            Default::default(),
             TEST_NOW_MS,
         )
         .await

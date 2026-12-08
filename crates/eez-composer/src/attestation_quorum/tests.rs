@@ -33,6 +33,7 @@ struct ScriptedAttester {
     delay: Duration,
     answer: Answer,
     seen: Mutex<Option<ProvingContext>>,
+    hash_attempts: Mutex<Vec<Arc<[B256]>>>,
     prevalidated: Mutex<Option<(u64, ProvingAnchor, B256)>>,
     prevalidation_dropped: AtomicBool,
     finished: AtomicBool,
@@ -45,6 +46,7 @@ impl ScriptedAttester {
             delay: Duration::from_millis(delay_ms),
             answer,
             seen: Mutex::new(None),
+            hash_attempts: Mutex::new(Vec::new()),
             prevalidated: Mutex::new(None),
             prevalidation_dropped: AtomicBool::new(false),
             finished: AtomicBool::new(false),
@@ -74,6 +76,27 @@ impl Prover for ScriptedAttester {
             }
             _ => Ok(()),
         }
+    }
+
+    async fn prove_preparing(
+        &self,
+        ctx: ProvingContext,
+        preparation: eez_prover::WindowPreparation<'_>,
+    ) -> Result<Bytes, ProverError> {
+        if let Some(mut receiver) = preparation.blob_hashes.cloned() {
+            let hashes = receiver
+                .wait_for(Option::is_some)
+                .await
+                .unwrap()
+                .clone()
+                .unwrap();
+            let mut attempts = self.hash_attempts.lock().unwrap();
+            attempts.push(hashes);
+            if attempts.len() == 1 {
+                return Err(unavailable());
+            }
+        }
+        self.prove(ctx).await
     }
 
     async fn prove(&self, ctx: ProvingContext) -> Result<Bytes, ProverError> {
@@ -213,6 +236,7 @@ async fn attest_with(
         timing(),
         BundleTarget::NextBlock,
         &TokioClock::new(),
+        Default::default(),
     )
     .await
 }
@@ -298,6 +322,35 @@ fn new_sorts_members_and_rejects_ambiguous_sets() {
             proof_system: proof_system(2)
         }
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn blob_quorum_members_reuse_the_same_commitments_on_retry() {
+    let (quorum, provers) = quorum(&[(0, SIGN), (0, SIGN), (0, SIGN)], 100);
+    let hashes: Arc<[B256]> = vec![B256::repeat_byte(7)].into();
+    let (_tx, receiver) = tokio::sync::watch::channel(Some(Arc::clone(&hashes)));
+    let proofs = AttestationRound::Quorum {
+        quorum: &quorum,
+        registration: registered(&provers, 2),
+    }
+    .attest(
+        &context(),
+        timing(),
+        BundleTarget::NextBlock,
+        &TokioClock::new(),
+        eez_prover::WindowPreparation {
+            blob_hashes: Some(&receiver),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(proofs.len(), 3);
+    for prover in provers {
+        let attempts = prover.hash_attempts.lock().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert!(attempts.iter().all(|seen| Arc::ptr_eq(seen, &hashes)));
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -834,6 +887,7 @@ async fn a_lone_attester_reads_no_registration() {
             timing(),
             BundleTarget::NextBlock,
             &TokioClock::new(),
+            Default::default(),
         )
         .await
         .unwrap();
@@ -887,7 +941,13 @@ async fn each_attester_uses_the_registered_opaque_key_for_its_window() {
             quorum: &quorum,
             registration,
         }
-        .attest(&ctx, timing(), BundleTarget::NextBlock, &TokioClock::new())
+        .attest(
+            &ctx,
+            timing(),
+            BundleTarget::NextBlock,
+            &TokioClock::new(),
+            Default::default(),
+        )
         .await
         .unwrap();
 

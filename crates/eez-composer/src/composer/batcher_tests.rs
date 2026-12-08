@@ -522,6 +522,48 @@ async fn a_rejection_naming_a_held_tx_prepares_the_recomposed_block() {
     assert_eq!(ledger, survivors, "the ledger keeps only the surviving tx");
 }
 
+#[test]
+fn witness_worker_panic_is_a_build_error_even_if_the_attester_polls_first() {
+    #[derive(Debug)]
+    struct PanickingSource(std::sync::Barrier);
+    impl eez_prover::ProvingWitnessSource for PanickingSource {
+        fn block_witness(&self, _: u64) -> Result<BlockWitness, String> {
+            self.0.wait();
+            panic!("injected witness panic");
+        }
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let source = Arc::new(PanickingSource(std::sync::Barrier::new(2)));
+        let mut fixture = Fixture::new(None, 0);
+        Arc::get_mut(&mut fixture.batcher.inner).unwrap().witness_source = Some(source.clone());
+        let block = eez_prover::WitnessBlock {
+            number: 1,
+            hash: B256::repeat_byte(1),
+            parent_hash: B256::ZERO,
+        };
+        let (writer, pending) = eez_prover::PendingWitness::channel(block);
+        let prepare = fixture.batcher.window_witnesses(1, 1, None, vec![writer], vec![block]);
+        tokio::pin!(prepare);
+        assert!(futures_util::poll!(prepare.as_mut()).is_pending());
+        source.0.wait();
+        // The sole blocking thread must finish unwinding before it can run this job.
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+
+        let attesting = async { pending.witness().await.map_err(PreparePostBatchError::Prover) };
+        let error = tokio::try_join!(biased; attesting, prepare).unwrap_err();
+        assert!(
+            matches!(&error, PreparePostBatchError::Build(message) if message.contains("injected witness panic")),
+            "{error}"
+        );
+    });
+}
+
 /// With nothing composed, the blob budget and the minimal post read the
 /// committed range once between them; a parent that has left the canonical
 /// chain is read afresh.
@@ -566,6 +608,21 @@ async fn an_empty_slot_reads_its_committed_range_once() {
         .unwrap();
     assert!(block.release.is_some(), "the minimal postBatch is staged");
     assert_eq!(reads(), 1, "the budget and the post read the block once");
+
+    let cached = fixture
+        .batcher
+        .committed_da_blocks(rollup, &committed, 1)
+        .unwrap();
+    assert_eq!(cached.len(), 1);
+    assert_eq!(
+        cached[0].0,
+        eez_prover::WitnessBlock {
+            number: 1,
+            hash: committed.hash(),
+            parent_hash: fixture.parent.hash(),
+        }
+    );
+    assert_eq!(reads(), 1, "a cache hit also supplies the witness ancestry");
 
     // Another block becomes canonical at the parent's height.
     let other = SealedHeader::seal_slow(Header {

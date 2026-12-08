@@ -12,6 +12,7 @@ eez-protocol.workspace       = true
 alloy-primitives.workspace   = true
 # ExecutionWitness carried per block in ProvingContext.
 alloy-rpc-types-debug.workspace = true
+tokio.workspace = true
 async-trait.workspace        = true
 thiserror.workspace          = true
 

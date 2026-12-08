@@ -431,13 +431,20 @@ impl AttestationRound<'_> {
         timing: RollupTiming,
         target: BundleTarget,
         clock: &dyn Clock,
+        preparation: eez_prover::WindowPreparation<'_>,
     ) -> Result<Vec<Attestation>, ProverError> {
         match self {
             Self::Alone(member) => {
                 let request = single_attester_context(ctx, member.proof_system);
-                let proof =
-                    prove_with_retry(member.prover.as_ref(), request, timing, target, clock)
-                        .await?;
+                let proof = prove_with_retry(
+                    member.prover.as_ref(),
+                    request,
+                    timing,
+                    target,
+                    clock,
+                    preparation,
+                )
+                .await?;
                 Ok(vec![Attestation {
                     proof_system: member.proof_system,
                     proof,
@@ -448,7 +455,7 @@ impl AttestationRound<'_> {
                 registration,
             } => {
                 quorum
-                    .collect_proofs(ctx, registration, timing, target, clock)
+                    .collect_proofs(ctx, registration, timing, target, clock, preparation)
                     .await
             }
         }
@@ -463,6 +470,7 @@ impl AttestationQuorum {
         timing: RollupTiming,
         target: BundleTarget,
         clock: &dyn Clock,
+        preparation: eez_prover::WindowPreparation<'_>,
     ) -> Result<Vec<Attestation>, ProverError> {
         let threshold = registration.threshold;
         let usable = registration.usable();
@@ -475,13 +483,17 @@ impl AttestationQuorum {
                 let mut request = single_attester_context(ctx, member.proof_system);
                 request.verification_key = Some(vkey);
                 let prover = member.prover.as_ref();
-                let proof =
-                    AssertUnwindSafe(prove_with_retry(prover, request, timing, target, clock))
-                        .catch_unwind()
-                        .await
-                        .unwrap_or_else(|_| {
-                            Err(ProverError::Backend("the attester panicked".to_owned()))
-                        });
+                let proof = AssertUnwindSafe(prove_with_retry(
+                    prover,
+                    request,
+                    timing,
+                    target,
+                    clock,
+                    preparation,
+                ))
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| Err(ProverError::Backend("the attester panicked".to_owned())));
                 (member.proof_system, proof)
             })
             .collect();
