@@ -621,7 +621,14 @@ where
         let block_hash = header.hash();
         let block_timestamp = header.timestamp();
         // Keep the payload-bearing production future out of each slot's stack.
-        let outcome = Box::pin(self.committer.commit_produced(payload, header)).await;
+        // Future blocks are committed back to back at the trigger; journaling each
+        // costs a quorum write inside the bundle's deadline. The Sync block's write
+        // (or its delivery's) journals them atomically as ancestors instead.
+        let outcome = if kind == SlotKind::Future {
+            Box::pin(self.committer.commit_produced_deferred(payload, header)).await
+        } else {
+            Box::pin(self.committer.commit_produced(payload, header)).await
+        };
         match (&outcome, release) {
             (Ok(imported), Some(release)) => release.committed(imported.block_hash),
             // Reth rejected the block; any other error drops the release.
