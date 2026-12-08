@@ -114,11 +114,30 @@ STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/local/bin/eez-prover-stateful"]
 CMD ["--help"]
 
-# ── runtime: slim image with just the binaries ──────────────────
-FROM debian:bookworm-slim AS runtime
+# ── node-base: what every node image starts from ────────────────
+FROM debian:bookworm-slim AS node-base
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+
+# ── one image per role: `--target sequencer`, `composer` or `follower` ──
+FROM node-base AS sequencer
+COPY --from=builder /build/eez-sequencer /usr/local/bin/eez-sequencer
+ENTRYPOINT ["eez-sequencer"]
+CMD ["--help"]
+
+FROM node-base AS composer
+COPY --from=builder /build/eez-composer /usr/local/bin/eez-composer
+ENTRYPOINT ["eez-composer"]
+CMD ["--help"]
+
+FROM node-base AS follower
+COPY --from=builder /build/eez-follower /usr/local/bin/eez-follower
+ENTRYPOINT ["eez-follower"]
+CMD ["--help"]
+
+# ── runtime (the default target): every node binary and the genesis tools ──
+FROM node-base AS runtime
 COPY --from=builder /build/eez-composer /usr/local/bin/eez-composer
 COPY --from=builder /build/eez-sequencer /usr/local/bin/eez-sequencer
 COPY --from=builder /build/eez-follower /usr/local/bin/eez-follower
