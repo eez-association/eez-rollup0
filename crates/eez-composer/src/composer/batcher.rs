@@ -2328,6 +2328,43 @@ mod tests {
         (url, server.start(module), sends)
     }
 
+    /// The postBatch and historical chunk targets of each slot mode.
+    #[test]
+    fn bundle_targets_follow_the_slot_mode() {
+        use BundleTarget::{Exact, ExactBlock, NextBlock};
+        let l1_parent = L1BlockRef {
+            number: 101,
+            hash: B256::repeat_byte(1),
+            timestamp: 1_700_000_000,
+        };
+        let timestamp = 1_700_000_012;
+        let child = 102;
+        // (mode, postBatch target, historical chunk target)
+        let rows = [
+            (
+                SyncSlotMode::Steady,
+                Exact {
+                    block: child,
+                    timestamp,
+                },
+                ExactBlock { block: child },
+            ),
+            (
+                SyncSlotMode::Catchup,
+                NextBlock,
+                ExactBlock { block: child },
+            ),
+            (SyncSlotMode::Empty, NextBlock, NextBlock),
+        ];
+        for (mode, bundle, historical) in rows {
+            assert_eq!(
+                bundle_targets_for_slot(l1_parent, timestamp, mode),
+                (bundle, historical),
+                "{mode:?}"
+            );
+        }
+    }
+
     /// Every row of the Sync-slot decision; the first check that holds decides.
     #[test]
     fn slot_emission_follows_the_decision_table() {
