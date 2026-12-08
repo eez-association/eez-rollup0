@@ -276,10 +276,11 @@ the committed block like any other. That number counts the fallbacks in a row am
 the sequencer asks composers for (Live, Future and plain Sync): a composer's block of those kinds
 resets it, a rich Sync block does not, and a block built without a ticket neither counts nor
 resets it. From as many fallbacks in a row as an L1 slot has blocks, the event is logged at
-ERROR, once a composer has joined this sequencer process: the blocks a starting sequencer builds
-while its composers connect are WARNs, and so are all the fallbacks of a sequencer no composer
-ever joins. So a composer slower than a trigger's share that serves the other blocks it is asked
-for costs WARNs, not ERRORs (but see the limits for a layout with one Live block per slot).
+ERROR, once a composer has joined this sequencer process and counting from the first fallback
+after that join: the blocks a starting sequencer builds while its composers connect are WARNs
+that do not count toward it, and so are all the fallbacks of a sequencer no composer ever joins.
+So a composer slower than a trigger's share that serves the other blocks it is asked for costs
+WARNs, not ERRORs (but see the limits for a layout with one Live block per slot).
 
 ## The Sync slot
 
