@@ -126,16 +126,15 @@ struct Shared<P> {
     task_executor: reth_tasks::TaskExecutor,
 }
 
-/// Logs the slot layout of `timing`, and WARNs when it leaves no time to
-/// compose a cross-chain block. In the sequencer role, whose block tickets
-/// wait up to `ticket_timeout` and whose composers answer a rich Sync ticket
-/// by the compose deadline, [`SYNC_PREPARE_MARGIN`] before the proof-start
-/// cutoff: when the trigger leaves under [`MIN_TICKET_TIME`] to that
-/// deadline, no rich Sync ticket can be issued; else, when it leaves under
-/// `ticket_timeout` more, a block ticket that takes its whole timeout just
-/// before the trigger can leave none. In the single process, with no
-/// `ticket_timeout`: when the trigger fires at the cutoff. Each WARN's `fix`
-/// comes from [`timing_fix`].
+/// Logs the slot layout of `timing`. In the sequencer role, whose block
+/// tickets wait up to `ticket_timeout` and whose composers answer a rich Sync
+/// ticket by the compose deadline, [`SYNC_PREPARE_MARGIN`] before the
+/// proof-start cutoff, also WARNs when it leaves no time to compose a
+/// cross-chain block: when the trigger leaves under [`MIN_TICKET_TIME`] to
+/// that deadline, no rich Sync ticket can be issued; else, when it leaves
+/// under `ticket_timeout` more, a block ticket that takes its whole timeout
+/// just before the trigger can leave none. Each WARN's `fix` comes from
+/// [`timing_fix`].
 fn log_timing(timing: RollupTiming, ticket_timeout: Option<Duration>) {
     let compose_window = timing.compose_window();
     let compose_window_ms = millis(compose_window);
@@ -162,20 +161,6 @@ fn log_timing(timing: RollupTiming, ticket_timeout: Option<Duration>) {
         timing!(
             "each slot has {{live}} Live and {{future}} Future blocks; the Sync trigger fires {{compose_window_ms}} ms before the proof-start cutoff",
         );
-        if compose_window.is_zero() {
-            // The window is zero only without a compose time, and any compose
-            // time moves the trigger one L2 block earlier.
-            let needed = Duration::from_millis(1);
-            let fix = timing_fix(timing, needed, false);
-            event!(
-                name: "eez.node.timing.no_compose_window",
-                Level::WARN,
-                event_name = "eez.node.timing.no_compose_window",
-                needed_compose_time_ms = millis(needed),
-                fix = fix.as_str(),
-                "the Sync trigger fires at the proof-start cutoff, so no cross-chain block can be composed; {{fix}}",
-            );
-        }
         return;
     };
     let composing = compose_window.saturating_sub(SYNC_PREPARE_MARGIN);
@@ -515,7 +500,7 @@ mod tests {
         let rich_sync = SYNC_PREPARE_MARGIN + MIN_TICKET_TIME;
         for (timing, needed, ticket_timeout, fix) in [
             (
-                RollupTiming::new(12_000, 2_000, 3_000, 1_000),
+                RollupTiming::new(12_000, 2_000, 3_000, 900),
                 rich_sync,
                 false,
                 "set EEZ_COMPOSE_TIME_MS to at least 300 ms, or change EEZ_PROOF_TIME_MS or EEZ_SUBMISSION_SLACK_MS",
