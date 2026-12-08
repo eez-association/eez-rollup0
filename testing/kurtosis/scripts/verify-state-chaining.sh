@@ -75,7 +75,7 @@ _logs_into() {
     if [[ -n "$c" ]]; then docker logs "$c" >"$dest" 2>&1 || true
     else kurtosis service logs -a "$ENCLAVE" "$svc" >"$dest" 2>&1 || true; fi
 }
-refresh_node_log() { _logs_into eez-node "$NODE_LOG"; }
+refresh_node_log() { node_log_into "$NODE_LOG"; }
 refresh_signer_log() { _logs_into eez-proof-signer "$SIGNER_LOG"; }
 
 wait_for_sync_boundary() {

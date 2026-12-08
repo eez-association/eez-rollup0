@@ -67,6 +67,29 @@ forge_deploy() { # <rpc> <key> <script:contract> <sig> <args...> → echoes forg
     printf '%s\n' "$output"
 }
 
+service_container() { # <service> → its container in the selected enclave, the newest first
+    { docker ps -aq --filter "label=kurtosis_enclave_name=${KURTOSIS_ENCLAVE:-eez-ci}" \
+        --filter "label=kurtosis_service_name=$1" || true; } | sed -n '1p'
+}
+
+# node_log_into <dest>: the node log. Where an eez-sequencer runs, the logs of
+# the sequencer and of the composer EEZ_DEVNET_COMPOSER selects, merged by
+# Docker timestamp; else the single process's, from its container or else
+# from Kurtosis (compose names that container eez-node-kurtosis).
+node_log_into() {
+    local dest="$1" svc c
+    if [[ -z "$(service_container eez-sequencer)" ]]; then
+        c=$(docker ps --format "{{.Names}}" | grep -m1 -E "^eez-node(--|-)" || true)
+        if [[ -n "$c" ]]; then docker logs "$c" >"$dest" 2>&1 || true
+        else kurtosis service logs -a "${KURTOSIS_ENCLAVE:-eez-ci}" eez-node >"$dest" 2>&1 || true; fi
+        return 0
+    fi
+    for svc in eez-sequencer "eez-composer-${EEZ_DEVNET_COMPOSER:-1}"; do
+        c="$(service_container "$svc")"
+        [[ -z "$c" ]] || docker logs -t "$c" 2>&1 || true
+    done | LC_ALL=C sort -s -k1,1 | cut -d' ' -f2- >"$dest"
+}
+
 grab_address() {
     grep -oE "$1=0x[0-9a-fA-F]{40}" | cut -d= -f2 | sed -n '1p'
 }
