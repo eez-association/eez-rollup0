@@ -4,7 +4,8 @@
 # - its timing line shows the args' compose time, and a Sync trigger that
 #   leaves a rich Sync ticket time after a block ticket's whole timeout;
 # - every L2 node has a devp2p peer per composer;
-# - a pure L2 tx sent to composer 1's RPC reaches composer 2;
+# - composer 2 holds a pure L2 tx sent to composer 1's RPC before the tx is in
+#   a block: its RPC returns it pending, or the tx lands in a block it built;
 # - after composer 1 restarts, the sequencer logs its join again and an
 #   outbound call held only by composer 1 lands;
 # - after the sequencer restarts, its safe block keeps its hash, it logs every
@@ -120,8 +121,9 @@ OUT_PROXY="$(create_l2_proxy "$L1_VALUE" "$DEPLOY_KEY" "${EEZ_L1_ROLLUP_ID:-0}")
 OUT_KEY="0x$(openssl rand -hex 32)"
 OUT_ADDR="$(cast wallet address --private-key "$OUT_KEY")"
 PURE_KEY="0x$(openssl rand -hex 32)"
+PURE_ADDR="$(cast wallet address --private-key "$PURE_KEY")"
 fund "$L2" "$DEPLOY_KEY" "$OUT_ADDR"
-fund "$L2" "$DEPLOY_KEY" "$(cast wallet address --private-key "$PURE_KEY")"
+fund "$L2" "$DEPLOY_KEY" "$PURE_ADDR"
 NEXT_VALUE=$(( $(date +%s) % 1000000 * 10 ))
 
 l1_value_is() { [[ "$(cast call "$L1_VALUE" 'value()(uint256)' --rpc-url "$L1" 2>/dev/null | cut -d' ' -f1)" == "$1" ]]; }
@@ -143,26 +145,63 @@ rich_slot() { # <composer> <label>: an outbound setValue held only by it lands a
     fi
 }
 
-if (( COMPOSERS >= 2 )); then
-    echo "==> a pure L2 tx sent to composer 1 reaches composer 2"
-    from="$(composer_port 1 l2-rpc)"
-    to="$(composer_port 2 l2-rpc)"
-    raw="$(cast mktx --chain-id "$L2_CHAIN_ID" --private-key "$PURE_KEY" --nonce 0 --gas-limit 21000 \
-        --gas-price "$(gas_price_for "$from")" --priority-gas-price "$PRIORITY_GAS_PRICE" \
-        --value 1 0x2222222222222222222222222222222222222222)"
-    hash="$(cast keccak "$raw")"
-    send_front "$from" "$raw" "$hash"
-    seen=""
-    for _ in $(seq 1 600); do # every 0.1 s, so a pending tx is seen before its block
-        seen="$(curl -s --max-time 3 -X POST "$to" -H 'Content-Type: application/json' \
-            -d "{\"jsonrpc\":\"2.0\",\"method\":\"eth_getTransactionByHash\",\"params\":[\"$hash\"],\"id\":1}" \
-            | jq -r 'if .result == null then "" elif .result.blockHash == null then "pending" else "mined" end' \
-            2>/dev/null || true)"
-        [[ -n "$seen" ]] && break
-        sleep 0.1
+fee_recipient_of() { printf '0x%036dc00%d' 0 "$1"; } # composer n's blocks pay 0x000…c00n (composers.star)
+rpc_result() { # <rpc> <method> <params JSON> → the result, empty when null or on no answer
+    curl -s --max-time 3 -X POST "$1" -H 'Content-Type: application/json' \
+        -d "{\"jsonrpc\":\"2.0\",\"method\":\"$2\",\"params\":$3,\"id\":1}" \
+        | jq -c '.result // empty' 2>/dev/null || true
+}
+# held_before_block <from rpc> <to rpc> <to name> <to fee recipient>: sends a
+# fresh pure L2 tx to <from rpc> and prints the evidence that <to name> held it
+# before it was in a block: its RPC returns it pending, or the tx lands in a
+# block it built. A block anyone else built proves nothing, since <to name>
+# imports that block with gossip broken too. Tries EEZ_GOSSIP_TRIES (3) txs,
+# each for up to EEZ_GOSSIP_WAIT_SECS (120); else prints what it saw and fails.
+held_before_block() {
+    local from="$1" to="$2" name="$3" recipient="${4,,}" wait="${EEZ_GOSSIP_WAIT_SECS:-120}"
+    local try nonce raw hash tx block miner deadline seen=""
+    for try in $(seq 1 "${EEZ_GOSSIP_TRIES:-3}"); do
+        if ! nonce="$(retry cast nonce "$PURE_ADDR" --block pending --rpc-url "$from")" \
+                || ! raw="$(cast mktx --chain-id "$L2_CHAIN_ID" --private-key "$PURE_KEY" --nonce "$nonce" \
+                    --gas-limit 21000 --gas-price "$(gas_price_for "$from")" \
+                    --priority-gas-price "$PRIORITY_GAS_PRICE" \
+                    --value 1 0x2222222222222222222222222222222222222222)" \
+                || ! hash="$(cast keccak "$raw")" || ! send_front "$from" "$raw" "$hash"; then
+            seen="$seen; try $try: no tx sent to $from"
+            break
+        fi
+        tx=""
+        deadline=$((SECONDS + wait))
+        while [[ -z "$tx" ]] && (( SECONDS < deadline )); do # every 0.1 s, so a pending tx is seen before its block
+            tx="$(rpc_result "$to" eth_getTransactionByHash "[\"$hash\"]")"
+            [[ -n "$tx" ]] || sleep 0.1
+        done
+        if [[ -z "$tx" ]]; then
+            seen="$seen; try $try: $hash not at $name within $wait s"
+            continue
+        fi
+        block="$(jq -r '.blockHash // empty' <<<"$tx")"
+        [[ -n "$block" ]] || { echo "$hash pending at $name"; return 0; }
+        miner="$(rpc_result "$to" eth_getBlockByHash "[\"$block\",false]" | jq -r '.miner // empty')"
+        block="$(($(jq -r '.blockNumber' <<<"$tx")))"
+        if [[ "${miner,,}" == "$recipient" ]]; then
+            echo "$hash first seen in block #$block, which $name built"
+            return 0
+        fi
+        seen="$seen; try $try: $hash first seen in block #$block, built by ${miner:-an unknown miner}"
     done
-    if [[ -n "$seen" ]]; then ok "composer-2 has $hash, sent to composer-1 ($seen when first seen)"
-    else bad "composer-2 never had $hash, sent to composer-1"; fi
+    echo "${seen#; }"
+    return 1
+}
+
+if (( COMPOSERS >= 2 )); then
+    echo "==> composer 2 holds a pure L2 tx sent to composer 1 before its block"
+    if evidence="$(held_before_block "$(composer_port 1 l2-rpc)" "$(composer_port 2 l2-rpc)" \
+            composer-2 "$(fee_recipient_of 2)")"; then
+        ok "composer-2 held a pure L2 tx sent to composer-1 before its block: $evidence"
+    else
+        bad "composer-2 never held a pure L2 tx sent to composer-1 before its block: ${evidence:-no tx sent}"
+    fi
 fi
 
 echo "==> composer restart: eez-composer-1"
