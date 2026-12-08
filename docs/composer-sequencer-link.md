@@ -74,8 +74,8 @@ sequencer. The link adds or changes these:
   composer launches its embedded L1 from the same two variables.
 - A composer takes its heads from the link and refuses to start with `EEZ_P2P_LISTEN` or
   `EEZ_P2P_PEERS` set.
-- A composer refuses to start with `EEZ_SEQUENCER_KEY` or `EEZ_L1_POSTER_KEY` set: only the
-  sequencer holds them. An empty value counts as unset.
+- A composer refuses to start with `EEZ_SEQUENCER_KEY`, `EEZ_L1_POSTER_KEY` or
+  `EEZ_COMPOSE_TLS_KEY` set: only the sequencer holds them. An empty value counts as unset.
 - The sequencer refuses to start when its Sync trigger leaves under 100 ms to the Sync block's
   compose deadline, 200 ms before the slot's proof-start cutoff, since no rich Sync ticket could
   then go out (see "A composer far from the sequencer" in the limits). The refusal names the
