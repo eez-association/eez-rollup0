@@ -88,6 +88,7 @@ if [[ -n "$PREBUILT_BIN_DIR" ]]; then
     PREBUILT_BIN_DIR="$(cd "$PREBUILT_BIN_DIR" && pwd)"
     for binary in \
         eez-composer \
+        eez-sequencer \
         eez-follower \
         eez-genesis-state-root \
         eez-genesis-block-hash \

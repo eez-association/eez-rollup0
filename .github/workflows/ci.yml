@@ -192,12 +192,13 @@ jobs:
       - name: Stage E2E runtime binaries
         run: |
           cp target/ci-e2e/eez-composer artifacts/e2e-build/
+          cp target/ci-e2e/eez-sequencer artifacts/e2e-build/
           cp target/ci-e2e/eez-follower artifacts/e2e-build/
           cp target/ci-e2e/eez-proof-signer artifacts/e2e-build/
           cp target/ci-e2e/eez-prover-stateful artifacts/e2e-build/
           cp target/ci-e2e/examples/genesis_state_root artifacts/e2e-build/eez-genesis-state-root
           cp target/ci-e2e/examples/genesis_block_hash artifacts/e2e-build/eez-genesis-block-hash
-          strip artifacts/e2e-build/eez-composer artifacts/e2e-build/eez-follower artifacts/e2e-build/eez-proof-signer artifacts/e2e-build/eez-prover-stateful artifacts/e2e-build/eez-genesis-state-root artifacts/e2e-build/eez-genesis-block-hash || true
+          strip artifacts/e2e-build/eez-composer artifacts/e2e-build/eez-sequencer artifacts/e2e-build/eez-follower artifacts/e2e-build/eez-proof-signer artifacts/e2e-build/eez-prover-stateful artifacts/e2e-build/eez-genesis-state-root artifacts/e2e-build/eez-genesis-block-hash || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: e2e-build
@@ -478,7 +479,7 @@ jobs:
           name: e2e-build
           path: artifacts/e2e-build
       - name: Restore runtime binary permissions
-        run: chmod +x artifacts/e2e-build/eez-composer artifacts/e2e-build/eez-follower artifacts/e2e-build/eez-proof-signer artifacts/e2e-build/eez-prover-stateful artifacts/e2e-build/eez-genesis-state-root artifacts/e2e-build/eez-genesis-block-hash
+        run: chmod +x artifacts/e2e-build/eez-composer artifacts/e2e-build/eez-sequencer artifacts/e2e-build/eez-follower artifacts/e2e-build/eez-proof-signer artifacts/e2e-build/eez-prover-stateful artifacts/e2e-build/eez-genesis-state-root artifacts/e2e-build/eez-genesis-block-hash
       - name: Reclaim runner disk space
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
