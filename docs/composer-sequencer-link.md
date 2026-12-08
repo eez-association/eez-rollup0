@@ -89,13 +89,14 @@ At subscription the sequencer compares the composer's `compose.v1` version, roll
 id, genesis hash, EEZ registry, `EEZL2` address, `EEZ_L1_BLOCK_TIME_MS`, `EEZ_L2_BLOCK_TIME_MS`,
 a digest of the L2 chain spec (genesis hash and every hardfork with its activation) and the
 block-rules version of the binary. Any difference refuses the composer with `FAILED_PRECONDITION`
-naming each field and both values; the composer then stops, because no retry can fix it. The
-composer checks the welcome in turn, and stops when it names another `compose.v1` version, rollup
-id or head signer (`EEZ_SEQUENCER_ADDRESS`) than its own. Only these stop it: a refusal with
-`FAILED_PRECONDITION` (this one, or the one for unacknowledged frames below) and such a welcome.
-A subscription refused with another code, `INVALID_ARGUMENT` for a request the sequencer cannot
-read among them, or a malformed welcome, counts as a lost link, and the composer tries again
-(250 ms, doubling to 5 s between tries).
+naming each field and both values; the version is compared first, so a composer of another version
+is refused for it alone, whatever other fields it sends. The composer then stops, because no retry
+can fix it. The composer checks the welcome in turn, and stops when it names another `compose.v1`
+version, rollup id or head signer (`EEZ_SEQUENCER_ADDRESS`) than its own. Only these stop it: a
+refusal with `FAILED_PRECONDITION` (this one, or the one for unacknowledged frames below) and such
+a welcome. A subscription refused with another code, `INVALID_ARGUMENT` for a request the
+sequencer cannot read among them, or a malformed welcome, counts as a lost link, and the composer
+tries again (250 ms, doubling to 5 s between tries).
 
 ## Sessions and identity
 
@@ -195,7 +196,7 @@ ticket of that kind:
   the signed head of its parent had not gone out by the deadline (logged as the WARN
   `eez.sequencer.composer.ticket_withheld`);
 - the ticket could not be queued for it (its queue of 4 tickets was full, or its subscription had
-  ended);
+  ended) while another composer's queue took it;
 - it answers "not ready" or "failed", or its answer fails the checks.
 
 A ticket a Sync trigger shortened puts a composer that misses it behind like any other. Falling
@@ -305,7 +306,7 @@ What each composer hears about its rich Sync answer, in an outcome frame:
 | prover rejects, no culprit | `Rejected` | yes | each charged one attempt |
 | prover runs out of time or aborts | `ProverFailed`, charge | no | each charged one attempt |
 | prover unavailable, or no answer from the prover because the transport failed | `ProverFailed`, no charge | no | re-queued uncharged |
-| its postBatch cannot be built | `NotPosted` | yes | re-queued uncharged |
+| its postBatch cannot be built (a local failure building the proof inputs included) | `NotPosted` | yes | re-queued uncharged |
 | refused at `Submit` | none | no | re-queued uncharged on the refusal |
 | anything else | `NotPosted` | no | re-queued uncharged |
 
@@ -519,10 +520,18 @@ certificate that does not name the URL's host, are all refused at the handshake:
   time it is chosen, ending that slot without another block tried. The single-process node
   charges a prover failure the same way, so there too such a tx is retried uncharged at every
   Sync slot and never evicted.
-- **A prover stream that ends without a status counts as a rejection.** No answer from the prover
-  because the transport failed during a proof counts as the prover unavailable. A stream that
-  ends with no status, as when a shutdown or a proxy closes it cleanly, counts as the prover's
-  rejection: the chosen block's composer gets a strike and its txs are charged.
+- **A tx whose block makes local witness building fail is never evicted.** A local failure
+  building the proof inputs counts as a postBatch that cannot be built: the txs re-queue
+  uncharged, so a tx whose block fails witness building every time is retried at every Sync slot
+  and never evicted.
+- **A prover stream closed with no final status counts as a rejection.** A stream that ends
+  before its response counts as the prover unavailable, and so does a status the client's
+  transport made up from a transport error (a lost connection, an HTTP/2 reset or GOAWAY with an
+  error code, a cancelled request), whatever its code. A status with no transport error under it
+  counts by its code, also one the client made up: a stream cut inside a message is `INTERNAL`,
+  one closed with no final status, as when a shutdown or a proxy closes it cleanly, is `UNKNOWN`,
+  and a proxy's HTTP error status gives the code it maps to. An `INTERNAL` or `UNKNOWN` counts as
+  the prover's rejection: the chosen block's composer gets a strike and its txs are charged.
 - **A batch that fails on L1 gives no strike.** A composer whose blocks pass every check but
   whose batches keep failing on L1 keeps winning rich slots. The operator can shut it out only by
   replacing `EEZ_COMPOSE_TLS_CLIENT_CA` with a new CA, reissuing the other composers'

@@ -127,6 +127,77 @@ pub struct BlockWitness {
     pub witness: ExecutionWitness,
 }
 
+/// Immutable identity of a block in the selected settlement ancestry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WitnessBlock {
+    /// L2 height.
+    pub number: u64,
+    /// Sealed block hash.
+    pub hash: B256,
+    /// Sealed execution predecessor.
+    pub parent_hash: B256,
+}
+
+impl BlockWitness {
+    /// Identity of the block this witness executes.
+    pub fn identity(&self) -> WitnessBlock {
+        WitnessBlock {
+            number: self.number,
+            hash: self.hash,
+            parent_hash: self.parent_hash,
+        }
+    }
+}
+
+/// One witness shared by all attesters and retries of this candidate.
+#[derive(Debug, Clone)]
+pub struct PendingWitness {
+    /// Identity known before witness generation starts.
+    pub block: WitnessBlock,
+    ready: tokio::sync::watch::Receiver<Option<std::sync::Arc<BlockWitness>>>,
+}
+
+impl PendingWitness {
+    /// Create a single producer slot for this exact block.
+    pub fn channel(
+        block: WitnessBlock,
+    ) -> (
+        tokio::sync::watch::Sender<Option<std::sync::Arc<BlockWitness>>>,
+        Self,
+    ) {
+        let (sender, ready) = tokio::sync::watch::channel(None);
+        (sender, Self { block, ready })
+    }
+
+    /// Wait for the selected block, including when another attester already consumed it.
+    pub async fn witness(&self) -> ProverResult<std::sync::Arc<BlockWitness>> {
+        let mut ready = self.ready.clone();
+        let value = ready
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| ProverError::Backend("witness preparation stopped".into()))?;
+        let witness = value.as_ref().expect("witness is ready");
+        if witness.identity() != self.block {
+            return Err(ProverError::Backend(
+                "prepared witness belongs to a different block".into(),
+            ));
+        }
+        Ok(std::sync::Arc::clone(witness))
+    }
+}
+
+/// Versioned hashes derived from the local posting sidecar's commitments.
+pub type PendingBlobHashes = tokio::sync::watch::Receiver<Option<std::sync::Arc<[B256]>>>;
+
+/// Inputs prepared once for a settlement candidate, shared across quorum members and retries.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WindowPreparation<'a> {
+    /// Ordered blocks currently being prepared. Empty when the context already has its blocks.
+    pub witnesses: &'a [PendingWitness],
+    /// Available once the Composer has committed the physical blobs to KZG.
+    pub blob_hashes: Option<&'a PendingBlobHashes>,
+}
+
 /// Exact L1-posted L2 block from which a proving session starts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ProvingAnchor {
@@ -195,6 +266,25 @@ pub trait Prover: Send + Sync + std::fmt::Debug {
         _block: BlockWitness,
     ) -> ProverResult<()> {
         Ok(())
+    }
+
+    /// Prove the candidate using the entire ordered window in `pending`.
+    /// Backends without a streaming transport receive a fully populated context.
+    async fn prove_preparing(
+        &self,
+        mut ctx: ProvingContext,
+        preparation: WindowPreparation<'_>,
+    ) -> ProverResult<Bytes> {
+        let pending = preparation.witnesses;
+        if pending.is_empty() {
+            return self.prove(ctx).await;
+        }
+        ctx.blocks.clear();
+        ctx.blocks.reserve(pending.len());
+        for block in pending {
+            ctx.blocks.push((*block.witness().await?).clone());
+        }
+        self.prove(ctx).await
     }
 
     /// Produce a proof.

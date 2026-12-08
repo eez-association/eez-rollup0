@@ -30,7 +30,9 @@ service Compose {
 }
 
 // The protocol version and the config both sides must agree on; any
-// difference is refused with FAILED_PRECONDITION naming it.
+// difference is refused with FAILED_PRECONDITION naming it. The version is
+// compared before the other fields are read, so a request in another version
+// is refused for it whatever fields it leaves out.
 message SubscribeRequest {
   optional uint32 version = 1;
   optional uint64 rollup_id = 2;
