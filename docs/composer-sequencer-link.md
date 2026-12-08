@@ -74,8 +74,8 @@ sequencer. The link adds or changes these:
   composer launches its embedded L1 from the same two variables.
 - A composer takes its heads from the link and refuses to start with `EEZ_P2P_LISTEN` or
   `EEZ_P2P_PEERS` set.
-- A composer refuses to start with `EEZ_SEQUENCER_KEY` or `EEZ_L1_POSTER_KEY` set: only the
-  sequencer holds them. An empty value counts as unset.
+- A composer refuses to start with `EEZ_SEQUENCER_KEY`, `EEZ_L1_POSTER_KEY` or
+  `EEZ_COMPOSE_TLS_KEY` set: only the sequencer holds them. An empty value counts as unset.
 - A composer boots like any node: unless `EEZ_SYNC_L1_ONLY=1`, it fetches the L2 history up to
   the block L1 finalized from its devp2p peers, and waits as long as no peer serves it. Run it
   with `EEZ_SYNC_L1_ONLY=1`, or with the sequencer's enode in `--trusted-peers`.
@@ -89,13 +89,14 @@ At subscription the sequencer compares the composer's `compose.v1` version, roll
 id, genesis hash, EEZ registry, `EEZL2` address, `EEZ_L1_BLOCK_TIME_MS`, `EEZ_L2_BLOCK_TIME_MS`,
 a digest of the L2 chain spec (genesis hash and every hardfork with its activation) and the
 block-rules version of the binary. Any difference refuses the composer with `FAILED_PRECONDITION`
-naming each field and both values; the composer then stops, because no retry can fix it. The
-composer checks the welcome in turn, and stops when it names another `compose.v1` version, rollup
-id or head signer (`EEZ_SEQUENCER_ADDRESS`) than its own. Only these stop it: a refusal with
-`FAILED_PRECONDITION` (this one, or the one for unacknowledged frames below) and such a welcome.
-A subscription refused with another code, `INVALID_ARGUMENT` for a request the sequencer cannot
-read among them, or a malformed welcome, counts as a lost link, and the composer tries again
-(250 ms, doubling to 5 s between tries).
+naming each field and both values; the version is compared first, so a composer of another version
+is refused for it alone, whatever other fields it sends. The composer then stops, because no retry
+can fix it. The composer checks the welcome in turn, and stops when it names another `compose.v1`
+version, rollup id or head signer (`EEZ_SEQUENCER_ADDRESS`) than its own. Only these stop it: a
+refusal with `FAILED_PRECONDITION` (this one, or the one for unacknowledged frames below) and such
+a welcome. A subscription refused with another code, `INVALID_ARGUMENT` for a request the
+sequencer cannot read among them, or a malformed welcome, counts as a lost link, and the composer
+tries again (250 ms, doubling to 5 s between tries).
 
 `testing/kurtosis/composers-args.yaml` runs one sequencer and two composers over mutual TLS on a
 local Kurtosis devnet.
@@ -198,7 +199,7 @@ ticket of that kind:
   the signed head of its parent had not gone out by the deadline (logged as the WARN
   `eez.sequencer.composer.ticket_withheld`);
 - the ticket could not be queued for it (its queue of 4 tickets was full, or its subscription had
-  ended);
+  ended) while another composer's queue took it;
 - it answers "not ready" or "failed", or its answer fails the checks.
 
 A ticket a Sync trigger shortened puts a composer that misses it behind like any other. Falling
@@ -246,8 +247,9 @@ That number counts the fallbacks in a row among the blocks the sequencer asks co
 (Live, Future and plain Sync): a composer's block of those kinds resets it, a rich Sync block
 does not, and a block built without a ticket neither counts nor resets it. From as many
 fallbacks in a row as an L1 slot has blocks, the event is logged at ERROR, once a composer has
-joined this sequencer process: the blocks a starting sequencer builds while its composers
-connect are WARNs, and so are all the fallbacks of a sequencer no composer ever joins. So a
+joined this sequencer process and counting from the first fallback after that join: the blocks a
+starting sequencer builds while its composers connect are WARNs that do not count toward it, and
+so are all the fallbacks of a sequencer no composer ever joins. So a
 composer slower than a trigger's share that serves the other blocks it is asked for costs WARNs,
 not ERRORs (but see the limits for a layout with one Live block per slot).
 
@@ -308,7 +310,7 @@ What each composer hears about its rich Sync answer, in an outcome frame:
 | prover rejects, no culprit | `Rejected` | yes | each charged one attempt |
 | prover runs out of time or aborts | `ProverFailed`, charge | no | each charged one attempt |
 | prover unavailable, or no answer from the prover because the transport failed | `ProverFailed`, no charge | no | re-queued uncharged |
-| its postBatch cannot be built | `NotPosted` | yes | re-queued uncharged |
+| its postBatch cannot be built (a local failure building the proof inputs included) | `NotPosted` | yes | re-queued uncharged |
 | refused at `Submit` | none | no | re-queued uncharged on the refusal |
 | anything else | `NotPosted` | no | re-queued uncharged |
 
@@ -445,7 +447,10 @@ certificate that does not name the URL's host, are all refused at the handshake:
   That time is at least `EEZ_COMPOSE_TIME_MS` and less than one L2 block time more. Without
   `EEZ_COMPOSE_TIME_MS` it is less than one L2 block time and `EEZ_SUBMISSION_SLACK_MS` moves it;
   when `EEZ_PROOF_TIME_MS` plus `EEZ_SUBMISSION_SLACK_MS` is a whole multiple of the L2 block time
-  it is zero. A rich Sync answer is due by the compose deadline, 200 ms before the cutoff, and a
+  it would be zero: the trigger would fire at the cutoff and every Sync slot would be deferred as
+  late, posting no batch of its own, so every node refuses that timing at startup and asks for an
+  `EEZ_COMPOSE_TIME_MS` of 1 or more, or another proof time or slack. A rich Sync answer is due by
+  the compose deadline, 200 ms before the cutoff, and a
   rich Sync ticket is not issued with under 100 ms left to it, so with composers a trigger that
   fires less than 300 ms before the cutoff never gives a rich Sync block. The sequencer logs the
   trigger's time and what it leaves to the compose deadline at startup (`eez.node.timing`), and
@@ -495,7 +500,8 @@ certificate that does not name the URL's host, are all refused at the handshake:
 - **A rolled-back cross-chain tx can be replayed as a plain tx.** Once the refusal window has
   passed, or on a node that never held the block or has restarted since, anyone can send the
   signed tx to a node's RPC. A builder that does not hold it mines it as a plain call, which
-  reverts and spends the nonce.
+  reverts and spends the nonce. With pure L2 tx gossip on, the node that takes it relays it, and
+  so does each peer that never refused it.
 - **Over-budget rich blocks are caught by the Batcher, not at the check.** The sequencer cannot
   tell from a rich block alone whether it fits the batch budget. One that does not fit cannot
   have its postBatch built, so the slot ends with a minimal batch and no other answer tried, and
@@ -522,10 +528,18 @@ certificate that does not name the URL's host, are all refused at the handshake:
   time it is chosen, ending that slot without another block tried. The single-process node
   charges a prover failure the same way, so there too such a tx is retried uncharged at every
   Sync slot and never evicted.
-- **A prover stream that ends without a status counts as a rejection.** No answer from the prover
-  because the transport failed during a proof counts as the prover unavailable. A stream that
-  ends with no status, as when a shutdown or a proxy closes it cleanly, counts as the prover's
-  rejection: the chosen block's composer gets a strike and its txs are charged.
+- **A tx whose block makes local witness building fail is never evicted.** A local failure
+  building the proof inputs counts as a postBatch that cannot be built: the txs re-queue
+  uncharged, so a tx whose block fails witness building every time is retried at every Sync slot
+  and never evicted.
+- **A prover stream closed with no final status counts as a rejection.** A stream that ends
+  before its response counts as the prover unavailable, and so does a status the client's
+  transport made up from a transport error (a lost connection, an HTTP/2 reset or GOAWAY with an
+  error code, a cancelled request), whatever its code. A status with no transport error under it
+  counts by its code, also one the client made up: a stream cut inside a message is `INTERNAL`,
+  one closed with no final status, as when a shutdown or a proxy closes it cleanly, is `UNKNOWN`,
+  and a proxy's HTTP error status gives the code it maps to. An `INTERNAL` or `UNKNOWN` counts as
+  the prover's rejection: the chosen block's composer gets a strike and its txs are charged.
 - **A batch that fails on L1 gives no strike.** A composer whose blocks pass every check but
   whose batches keep failing on L1 keeps winning rich slots. The operator can shut it out only by
   replacing `EEZ_COMPOSE_TLS_CLIENT_CA` with a new CA, reissuing the other composers'

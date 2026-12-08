@@ -627,14 +627,6 @@ fn check_txs(rich: &RichSyncBlock) -> Result<(), String> {
             "tx {missing} of the {expected} the answer carries is not listed"
         ));
     }
-    if let Some((_, held)) = rich.compositions.iter().find(|(_, held)| {
-        !rich
-            .txs
-            .iter()
-            .any(|tx| tx.hash == *held && tx.direction == Direction::Inbound)
-    }) {
-        return Err(format!("a composition names {held}, not an inbound tx"));
-    }
     let mut named = HashSet::new();
     if let Some((_, twice)) = rich
         .compositions
@@ -643,10 +635,24 @@ fn check_txs(rich: &RichSyncBlock) -> Result<(), String> {
     {
         return Err(format!("two compositions name the inbound tx {twice}"));
     }
-    if let Some(unnamed) = rich.txs.iter().find(|tx| {
-        tx.direction == Direction::Inbound
-            && !rich.compositions.iter().any(|(_, held)| *held == tx.hash)
-    }) {
+    let inbound: HashSet<TxHash> = rich
+        .txs
+        .iter()
+        .filter(|tx| tx.direction == Direction::Inbound)
+        .map(|tx| tx.hash)
+        .collect();
+    if let Some((_, held)) = rich
+        .compositions
+        .iter()
+        .find(|(_, held)| !inbound.contains(held))
+    {
+        return Err(format!("a composition names {held}, not an inbound tx"));
+    }
+    if let Some(unnamed) = rich
+        .txs
+        .iter()
+        .find(|tx| tx.direction == Direction::Inbound && !named.contains(&tx.hash))
+    {
         return Err(format!(
             "no composition names the inbound tx {}",
             unnamed.hash

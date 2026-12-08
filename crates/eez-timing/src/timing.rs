@@ -22,8 +22,11 @@
 //!
 //! Validation ([`RollupTiming::validate`]) refuses any of: non-integer K, K < 2,
 //! `proof_time + slack + compose_time ≥ l1_block_time`,
-//! `proof_time + slack + compose_time > (K-1) * l2_block_time`, or a zero L1
-//! block time, L2 block time or proof time. Hard error at startup per
+//! `proof_time + slack + compose_time > (K-1) * l2_block_time`, a zero L1
+//! block time, L2 block time or proof time, or a zero compose window (no
+//! compose time, with `proof_time + slack` a whole multiple of the L2 block
+//! time), which fires the Sync trigger at the proof-start cutoff so that
+//! every Sync slot is deferred as late. Hard error at startup per
 //! `invariant 7` — the Sequencer refuses to start on misconfig rather than
 //! producing surprising block patterns.
 //!
@@ -163,6 +166,9 @@ impl RollupTiming {
     /// - `proof_time + submission_slack + compose_time >= L1_block_time`
     /// - `proof_time + submission_slack + compose_time > (K - 1) *
     ///   L2_block_time` (no room for Future blocks before Sync)
+    /// - a zero [`Self::compose_window`]: the Sync trigger fires at the
+    ///   proof-start cutoff, so every Sync slot is deferred as late and
+    ///   posts no batch of its own
     pub fn validate(&self) -> Result<(), TimingError> {
         if self.l1_block_time_ms == 0 || self.l2_block_time_ms == 0 || self.proof_time_ms == 0 {
             return Err(TimingError(
@@ -209,6 +215,12 @@ impl RollupTiming {
                 k - 1,
                 self.l2_block_time_ms,
                 max_budget,
+            )));
+        }
+        if self.compose_window().is_zero() {
+            return Err(TimingError(format!(
+                "proof_time ({} ms) + submission_slack ({} ms) is a whole multiple of the L2 block time ({} ms) and compose_time is 0, so the Sync trigger fires at the proof-start cutoff and every Sync slot misses its L1 block; set EEZ_COMPOSE_TIME_MS to 1 or more, or change EEZ_PROOF_TIME_MS or EEZ_SUBMISSION_SLACK_MS",
+                self.proof_time_ms, self.submission_slack_ms, self.l2_block_time_ms,
             )));
         }
         Ok(())
@@ -581,7 +593,8 @@ mod tests {
 
     /// Each timing's layout, its compose time counted with proof and slack.
     /// Without a compose time a timing keeps the layout of proof and slack
-    /// alone; a sum with no room for a Future block is refused.
+    /// alone; a sum with no room for a Future block is refused, and so is a
+    /// timing whose trigger fires at the proof-start cutoff.
     #[test]
     fn layout_counts_the_compose_time() {
         let far = RollupTiming::new(12_000, 2_000, 1_500, 500).with_compose_time(5_000);
@@ -610,6 +623,15 @@ mod tests {
         }
         let err = mainnet().with_compose_time(5_000).validate().unwrap_err();
         assert!(err.to_string().contains("compose_time (5000 ms)"), "{err}");
+        // With proof and slack a whole number of L2 blocks, only a compose
+        // time leaves the trigger any time before the cutoff.
+        let at_the_cutoff = RollupTiming::new(12_000, 2_000, 1_900, 100);
+        let err = at_the_cutoff.validate().unwrap_err();
+        assert!(
+            err.to_string().contains("EEZ_COMPOSE_TIME_MS to 1"),
+            "{err}"
+        );
+        at_the_cutoff.with_compose_time(1).validate().unwrap();
     }
 
     #[test]
