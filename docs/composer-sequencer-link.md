@@ -86,17 +86,19 @@ sequencer. The link adds or changes these:
   once gossip carries it to a composer or a fallback block takes it.
 
 At subscription the sequencer compares the composer's `compose.v1` version, rollup id, L2 chain
-id, genesis hash, EEZ registry, `EEZL2` address, `EEZ_L1_BLOCK_TIME_MS`, `EEZ_L2_BLOCK_TIME_MS`,
-a digest of the L2 chain spec (genesis hash and every hardfork with its activation) and the
-block-rules version of the binary. Any difference refuses the composer with `FAILED_PRECONDITION`
-naming each field and both values; the version is compared first, so a composer of another version
-is refused for it alone, whatever other fields it sends. The composer then stops, because no retry
-can fix it. The composer checks the welcome in turn, and stops when it names another `compose.v1`
-version, rollup id or head signer (`EEZ_SEQUENCER_ADDRESS`) than its own. Only these stop it: a
-refusal with `FAILED_PRECONDITION` (this one, or the one for unacknowledged frames below) and such
-a welcome. A subscription refused with another code, `INVALID_ARGUMENT` for a request the
-sequencer cannot read among them, or a malformed welcome, counts as a lost link, and the composer
-tries again (250 ms, doubling to 5 s between tries).
+id, genesis hash, EEZ registry, `EEZL2` address, `EEZ_L1_BLOCK_TIME_MS`, `EEZ_L2_BLOCK_TIME_MS`, a
+digest of the L2 chain spec (genesis hash and every hardfork with its activation), the block-rules
+version of the binary and the fee collector of the L2 genesis config (`feeCollector`, which
+neither the genesis hash nor the digest covers; "none" when the config names none, which is not
+the zero address). Any difference refuses the composer with `FAILED_PRECONDITION` naming each
+field and both values; the version is compared first, so a composer of another version is refused
+for it alone, whatever other fields it sends. The composer then stops, because no retry can fix
+it. The composer checks the welcome in turn, and stops when it names another `compose.v1` version,
+rollup id or head signer (`EEZ_SEQUENCER_ADDRESS`) than its own. Only these stop it: a refusal
+with `FAILED_PRECONDITION` (this one, or the one for unacknowledged frames below) and such a
+welcome. A subscription refused with another code, `INVALID_ARGUMENT` for a request the sequencer
+cannot read among them, or a malformed welcome, counts as a lost link, and the composer tries
+again (250 ms, doubling to 5 s between tries).
 
 ## Sessions and identity
 
@@ -105,10 +107,14 @@ A composer process chooses a **secret** of 32 random bytes when it starts and ne
 **instance**, the first 16 bytes of the secret's keccak256, so only the holder of the secret can
 subscribe, answer or acknowledge as that process. Each process has its own **session**: its
 subscription, its outcome and dispose frames (the messages that tell it what became of its blocks
-and txs) with their numbering, whether it is behind on each kind of ticket, and its strike.
+and txs) with their numbering, whether it is behind on each kind of ticket, its strike, and its
+**first ticket**, the id of the next ticket when the session was created. The INFO
+`eez.sequencer.composer.joined` logs a new session with its first ticket and `established_from`,
+the first ticket for which it is established, 32 after it.
 
-- **Reconnect.** The same process subscribing again keeps its session and numbering, gets every
-  frame it has not acknowledged again, in order, and its older subscription is ended.
+- **Reconnect.** The same process subscribing again keeps its session, numbering and first
+  ticket, gets every frame it has not acknowledged again, in order, and its older subscription is
+  ended.
 - **A full table.** There are at most 8 sessions. A new process takes the place of the oldest
   disconnected one; when all 8 are connected it is refused with `RESOURCE_EXHAUSTED` and retries.
   A process whose session was dropped gets a new numbering when it comes back, and re-queues
@@ -215,40 +221,50 @@ withdrawals root, slot number), and carry no system tx. A block that fails a che
 choice, and the DA payload carries both. Extra data longer than the 32 bytes it can carry is
 refused by the sequencer's reth at the import.
 
-**Ranking.** The blocks that pass the checks are ordered: composers with a strike last, then the
-most gas used, then the earlier answer.
+**Ranking.** The blocks that pass the checks are ordered: composers with a strike last; before
+them, **newly joined** composers, those whose session's first ticket is one of the last 32
+tickets, or whose session was dropped after they answered; then the most gas used, as the composer
+claims it; then the earlier answer. So an established composer's block ranks before a newly joined
+one's, and both before a struck one's, whatever their gas. A lone composer, or composers that all
+joined together, rank by gas alone. Being newly joined is not a strike: a new session has none,
+and no strike is logged for it.
 
 **Strikes.** A composer gets a strike when its block was at fault before anything reached L1: the
 sequencer's reth refused it at import, the prover rejected it, or the sequencer could not build
 the postBatch of its rich Sync block. A prover that could not finish gives no strike; no answer
-from the prover because the transport failed during a proof counts as the prover unavailable.
-The same block from another composer gets the same verdict and strike, except for a postBatch
-that could not be built. An answer the sequencer did not take gets no strike. A strike ranks that
-composer's blocks last for the 32 tickets after the one it was given on. It never excludes them.
-A restart clears it.
+from the prover because the transport failed during a proof counts as the prover unavailable. The
+same block from another composer gets the same verdict and strike when its answer is tried, except
+for a postBatch that could not be built; a copy that a Live, Future or plain Sync ticket leaves
+untried when its deadline passes is refused for time and gets neither. An answer the sequencer did
+not take gets no strike. A strike ranks that composer's blocks last for the 32 tickets after the
+one it was given on. It never excludes them. A restart clears it.
 
-**The import.** The sequencer imports the blocks into its reth in rank order with `newPayload`
-and no forkchoice update, so its head stays on the parent. A block reth refuses gets a strike and
-the next one is tried; the same block from several composers is imported once. A composer whose
-Live, Future or plain Sync block is not taken needs no message: its pool keeps the txs and the
-next signed head says what was committed.
+**The import.** The sequencer imports the blocks into its reth in rank order with `newPayload` and
+no forkchoice update, so its head stays on the parent: the first always, each further one only
+before the ticket's deadline, the same instant that bounds the collection of its answers. A block
+reth refuses gets a strike and the next one is tried; the same block from several composers is
+imported once. The Live, Future or plain Sync blocks left when the deadline has passed are not
+imported and get no strike: each is refused for time, the sequencer logs the INFO
+`eez.sequencer.ticket.out_of_time` with how many were left, and builds the block itself (below). A
+composer whose Live, Future or plain Sync block is not taken needs no message: its pool keeps the
+txs and the next signed head says what was committed.
 
 **Which block is committed.** For a Live, Future or plain Sync ticket, on its parent and
 timestamp: the first composer's block reth accepts; else the sequencer's own block, built from
 its L2 pool by reth's payload service; else, when that build fails, the empty block, built from
-state alone. So with no composer connected, no answer in time, or only "not ready", "failed" or
-refused answers, the sequencer builds the block itself, and logs the WARN
-`eez.sequencer.block.fallback` with the reason and the number of fallbacks in a row. A late
-answer to that ticket is refused `LATE`; the composer follows the committed block like any other.
-That number counts the fallbacks in a row among the blocks the sequencer asks composers for
-(Live, Future and plain Sync): a composer's block of those kinds resets it, a rich Sync block
-does not, and a block built without a ticket neither counts nor resets it. From as many
-fallbacks in a row as an L1 slot has blocks, the event is logged at ERROR, once a composer has
-joined this sequencer process and counting from the first fallback after that join: the blocks a
-starting sequencer builds while its composers connect are WARNs that do not count toward it, and
-so are all the fallbacks of a sequencer no composer ever joins. So a
-composer slower than a trigger's share that serves the other blocks it is asked for costs WARNs,
-not ERRORs (but see the limits for a layout with one Live block per slot).
+state alone. So with no composer connected, no answer in time, only "not ready", "failed" or
+refused answers, or only blocks reth refused or left unimported at the deadline, the sequencer
+builds the block itself, and logs the WARN `eez.sequencer.block.fallback` with the reason and the
+number of fallbacks in a row. A late answer to that ticket is refused `LATE`; the composer follows
+the committed block like any other. That number counts the fallbacks in a row among the blocks
+the sequencer asks composers for (Live, Future and plain Sync): a composer's block of those kinds
+resets it, a rich Sync block does not, and a block built without a ticket neither counts nor
+resets it. From as many fallbacks in a row as an L1 slot has blocks, the event is logged at
+ERROR, once a composer has joined this sequencer process and counting from the first fallback
+after that join: the blocks a starting sequencer builds while its composers connect are WARNs
+that do not count toward it, and so are all the fallbacks of a sequencer no composer ever joins.
+So a composer slower than a trigger's share that serves the other blocks it is asked for costs
+WARNs, not ERRORs (but see the limits for a layout with one Live block per slot).
 
 ## The Sync slot
 
@@ -279,10 +295,11 @@ A rich Sync block follows the header rule too, and also:
   Nothing checks what an inbound L1 tx calls or that its composition is what it does on L1 (see
   the known gaps below).
 
-The rich blocks are ranked and imported as above: the first always, each further one only before
-the ticket's deadline. "Nothing to compose" ranks below every rich block. The first block reth
-accepts is proven. When the prover rejects it, its composer gets that outcome and a strike, and
-the sequencer imports and proves the next answer it already holds. It never asks a composer again.
+The rich blocks are ranked by the same key and imported as above: the first always, each further
+one only before the ticket's deadline. "Nothing to compose" ranks below every rich block. The
+first block reth accepts is proven. When the prover rejects it, its composer gets that outcome and
+a strike, and the sequencer imports and proves the next answer it already holds. It never asks a
+composer again.
 
 The slot ends when a block's postBatch is signed and staged, when the answers run out, or when the
 ticket's deadline passes. It ends at once when the prover could not finish (it was unavailable,
@@ -329,7 +346,9 @@ outcomes of answers given in a session that is gone.
 ## Fee recipients
 
 Each process builds its blocks to its own `EEZ_L2_FEE_RECIPIENT`. The header rule leaves the
-beneficiary and the extra data to the builder and the subscription does not compare them. The
+beneficiary and the extra data to the builder and the subscription does not compare them. It does
+compare the fee collector of the L2 genesis config, which execution credits the base fees to: a
+composer with another one would build blocks whose state root the sequencer's reth refuses. The
 sequencer's fallback blocks, empty Sync blocks and empty blocks pay the sequencer's. Every builder
 in this repository writes empty extra data. The DA payload records each block's beneficiary and
 extra data, and the Deriver rebuilds every block with them. The blob budget sizes a Sync block as
@@ -365,15 +384,18 @@ from its parent's, so a composer's choices never push a batch over the budget.
 - **The sequencer restarts.** It has a new instance, which its welcome names. Each composer
   reconnects (250 ms, doubling to 5 s between tries), sees the new instance, drops the rich Sync
   block awaiting an outcome and returns every tx in flight to its pool, uncharged. Sessions,
-  strikes, builder records and the sequencer's refusals start empty.
+  strikes, builder records and the sequencer's refusals start empty, so every session is newly
+  joined for the first 32 tickets.
 - **A composer restarts.** It has a new secret, a new session and an empty held pool. While it is
-  down the other composers build, or the sequencer when none answers. Frames for batches it
-  built stay in its old session until that session is dropped.
+  down the other composers build, or the sequencer when none answers. Its new session is newly
+  joined: for its first 32 tickets its blocks rank behind those of established composers. Frames
+  for batches it built stay in its old session until that session is dropped.
 - **A composer joins late.** It gets the current signed head and then the newest head each
   time one is signed; a head replaced before it was sent is skipped. It fetches the blocks under
   a head it cannot place with `Blocks` (at most 64 per call). It gets tickets from its first
   subscription. Until it has adopted their parents it answers "not ready" and is behind; its
-  first usable answer in time to each kind of ticket catches it up on that kind.
+  first usable answer in time to each kind of ticket catches it up on that kind. It is newly
+  joined for its first 32 tickets.
 
 ## Mutual TLS
 
@@ -413,12 +435,12 @@ certificate that does not name the URL's host, are all refused at the handshake:
 ## Limits and known gaps
 
 - **Numbers.** 8 composers at once; 1,024 unacknowledged frames per session; a strike lasts 32
-  tickets; 500 ms per Live, Future or plain Sync ticket by default, at a Sync trigger at most its
-  share of the time to the compose deadline, the Sync block counting for two shares;
-  `EEZ_TICKET_TIMEOUT_MS` at least 100 ms; at least 100 ms per ticket of either kind, a block
-  given less getting none and a rich Sync ticket with less left not being issued; a rich Sync
-  answer by the compose deadline, 200 ms before the proof-start cutoff;
-  16 MiB per message; 64 blocks per `Blocks` reply, and 8 `Blocks`
+  tickets; a new session ranks behind established ones for its first 32 tickets; 500 ms per Live,
+  Future or plain Sync ticket by default, at a Sync trigger at most its share of the time to the
+  compose deadline, the Sync block counting for two shares; `EEZ_TICKET_TIMEOUT_MS` at least 100
+  ms; at least 100 ms per ticket of either kind, a block given less getting none and a rich Sync
+  ticket with less left not being issued; a rich Sync answer by the compose deadline, 200 ms
+  before the proof-start cutoff; 16 MiB per message; 64 blocks per `Blocks` reply, and 8 `Blocks`
   reads at once, any further call refused `RESOURCE_EXHAUSTED`. HTTP/2 keepalive pings every 1 s,
   so a dead peer is noticed in about 3 s. The sequencer's logs show at most 64 characters of a
   composer's name and 512 of the reason of its "not ready" or "failed" answer, control characters
@@ -432,10 +454,31 @@ certificate that does not name the URL's host, are all refused at the handshake:
 - **A composer that keeps losing.** Its pure L2 txs still land through gossip in other blocks.
   Its cross-chain txs are only in its own held pool, so they land only in a rich Sync block it
   builds; each time it loses they re-queue uncharged, and they can wait with no bound.
+- **A restarted or new composer wins no block for about 32 tickets** while an established
+  composer answers with a block, whatever gas its own blocks use. Gossip carries the pure L2 txs
+  sent to it to the other composers, whose blocks take them and earn their tips; those sent only
+  to it wait that long when it is unpeered or the operator runs it with `--disable-tx-gossip`.
+- **A new session ranks behind established ones only while an established composer answers with a
+  block.** When none does (in the first 32 tickets after a sequencer restart, after a lone
+  composer restarts, or while the established composers are struck, behind or not ready), sessions
+  with fresh instance ids that claim a high gas use are imported first: the first always, further
+  ones until the ticket's deadline, up to 7 on a ticket. When the deadline passes first, the
+  honest block is not imported and the sequencer builds the block itself.
+- **The time bound can cost a good block.** The rank trusts an established session's claimed gas
+  until the import. A session that stays connected for 32 tickets, claims the most gas, answers
+  just before the deadline and sends a block reth refuses has its block imported first; the import
+  ends past the deadline, so the other answers are refused for time and the sequencer builds the
+  block itself. The session then has a strike for 32 tickets, after which it can do it again: one
+  block ticket in 33 per such session, about 7 in 33 with 7 sessions. The txs are not lost: they
+  stay in their composers' pools and, with gossip on and the nodes peered, in the sequencer's,
+  whose fallback block takes them.
+- **The first import is not bounded.** The first block of a ticket is imported even after the
+  deadline, so one block's execution can take the sequencer past it.
 - **A lone composer that is stuck but connected** is waited for until the deadline on every
   ticket, so a catch-up burst behind it costs one timeout per block.
 - **Shared pools give the block to the fastest composer.** Gossip gives every composer the same
-  pure L2 txs, so their blocks use the same gas and the earlier answer wins. Tips follow answer
+  pure L2 txs, so their blocks use the same gas and, among composers of the same standing (both
+  established or both newly joined, neither struck), the earlier answer wins. Tips follow answer
   speed, not which node the user sent the tx to.
 - **A composer far from the sequencer.** A Sync trigger fires
   `(future + 1) × L2 block time − EEZ_PROOF_TIME_MS − EEZ_SUBMISSION_SLACK_MS` before the slot's

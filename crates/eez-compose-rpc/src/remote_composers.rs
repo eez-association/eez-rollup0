@@ -38,7 +38,7 @@ use crate::outbox::MAX_UNACKNOWLEDGED;
 use crate::remote_sync::{SyncAnswers, check_rich};
 use crate::secret::Secret;
 use crate::selection::{Closed, Open, describe};
-use crate::sessions::{Joined, MAX_REASON_CHARS, Sessions, log_text};
+use crate::sessions::{Joined, MAX_REASON_CHARS, NEWLY_JOINED_TICKETS, Sessions, log_text};
 use crate::ticket::{Ticket, TicketKind};
 use crate::wire::Wire;
 
@@ -223,7 +223,8 @@ impl RemoteComposers {
     /// sessions is full.
     pub(crate) fn subscribe(&self, instance: B128, name: &str) -> Result<Joined, Status> {
         let mut state = self.lock();
-        let mut joined = state.sessions.subscribe(instance, name)?;
+        let next_ticket = state.last_ticket + 1;
+        let mut joined = state.sessions.subscribe(instance, name, next_ticket)?;
         self.inner
             .composer_has_joined
             .store(true, Ordering::Relaxed);
@@ -264,8 +265,10 @@ impl RemoteComposers {
                 %instance,
                 name,
                 numbering = joined.numbering,
+                first_ticket = joined.first_ticket,
+                established_from = joined.first_ticket + NEWLY_JOINED_TICKETS,
                 sessions,
-                "composer {{name}} joined; {{sessions}} composers are connected",
+                "composer {{name}} joined at its first ticket, {{first_ticket}}; its blocks rank behind those of established composers until it is established, from ticket {{established_from}}; {{sessions}} composers are connected",
             );
         }
         Ok(joined)
@@ -505,6 +508,20 @@ impl RemoteComposers {
         }
     }
 
+    /// Checks `rlp`, a block answering `ticket`, a Live, Future or plain Sync
+    /// ticket, before the block is ranked; returns it sealed, or the refusal
+    /// and its detail. The block must:
+    ///
+    /// - decode from its canonical consensus RLP, with a body that matches its
+    ///   header's roots (`MALFORMED` otherwise);
+    /// - follow [`check_next_header`] for the ticket's parent and timestamp:
+    ///   parent hash, number, timestamp, `mix_hash`, gas limit, parent beacon
+    ///   block root, withdrawals root and slot number (`INVALID` otherwise);
+    /// - carry no system tx (`INVALID` otherwise).
+    ///
+    /// The beneficiary and the extra data are the builder's choice. What
+    /// execution yields, the state root and the gas used among them, is
+    /// checked only by the import.
     fn check_block(
         &self,
         rlp: &[u8],
@@ -633,12 +650,13 @@ impl BlockBuilder<EezEngineTypes> for RemoteComposers {
             Ok(collected) => {
                 let mut sorted = self.sort(&ticket, collected);
                 let blocks = sorted.blocks;
+                let deadline = started + allowed;
                 let taken = self
                     .take_best(
                         &ticket,
                         blocks,
                         &mut HashMap::new(),
-                        None,
+                        deadline,
                         true,
                         sorted.ran_to_deadline,
                         started,

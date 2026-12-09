@@ -133,6 +133,7 @@ pub(crate) async fn launch(builder: L2NodeBuilder, url: String) -> eyre::Result<
             context.domain.registry,
             context.eezl2_address,
             context.timing,
+            eez_evm::fee_collector(&node.chain_spec.genesis().config)?,
         );
         let client = SequencerClient::new(&endpoint, sequencer, config);
         let client = match name {
