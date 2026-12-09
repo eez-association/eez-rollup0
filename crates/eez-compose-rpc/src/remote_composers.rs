@@ -641,7 +641,7 @@ impl BlockBuilder<EezEngineTypes> for RemoteComposers {
                         &ticket,
                         blocks,
                         &mut HashMap::new(),
-                        Some(deadline),
+                        deadline,
                         true,
                         sorted.ran_to_deadline,
                         started,

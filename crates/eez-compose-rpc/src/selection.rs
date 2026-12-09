@@ -720,11 +720,11 @@ impl RemoteComposers {
     /// first, until this sequencer's reth accepts one; returns it with the
     /// answers behind it, or why each was refused. An answer with a
     /// [`verdict_on`] it in `judged`, where each block reth refuses goes,
-    /// gets that [`Verdict`] without an import. With `until`, no answer is
-    /// tried once it has passed, but the first when `try_first`; the answers
-    /// left then are released, each refused for time, those of a block ticket
-    /// with no strike. The line logging the block taken says whether the
-    /// ticket `ran_to_deadline`.
+    /// gets that [`Verdict`] without an import. No answer is tried once
+    /// `until`, the ticket's deadline, has passed, but the first when
+    /// `try_first`; the answers left then are released, each refused for
+    /// time, those of a block ticket with no strike. The line logging the
+    /// block taken says whether the ticket `ran_to_deadline`.
     ///
     /// # Errors
     ///
@@ -736,7 +736,7 @@ impl RemoteComposers {
         ticket: &Ticket,
         mut answers: VecDeque<Received>,
         judged: &mut HashMap<B256, Verdict>,
-        until: Option<Instant>,
+        until: Instant,
         try_first: bool,
         ran_to_deadline: bool,
         asked: Instant,
@@ -747,7 +747,7 @@ impl RemoteComposers {
         while let Some(answer) = answers.pop_front() {
             let bound = !(try_first && first);
             first = false;
-            if bound && until.is_some_and(|until| Instant::now() >= until) {
+            if bound && Instant::now() >= until {
                 let reason = "the ticket's deadline passed before it was imported";
                 refusals.extend(
                     iter::once(&answer)
