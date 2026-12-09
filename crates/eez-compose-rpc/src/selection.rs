@@ -5,20 +5,27 @@
 //!
 //! `Submit` checks each answer ([`RemoteComposers::check`]): a block must
 //! decode, follow the header rule for the ticket's parent and timestamp and
-//! carry no system tx, or it is refused and never ranked. [`rank`] orders the
-//! blocks that pass: those of composers with a strike last; before them, those
-//! of sessions within their first [`crate::sessions::NEWLY_JOINED_TICKETS`]
-//! tickets; then the most gas used, as the composer claims it; then the
-//! earlier answer. [`RemoteComposers::take_best`] imports them into this
-//! sequencer's reth in that order, with no forkchoice update, and takes the
-//! first reth accepts: the first answer is tried always, each other one only
-//! before the ticket's deadline, and those left are refused for time, with no
-//! strike. The same block from several composers is imported once. A block
-//! reth refuses strikes the composer of each answer tried that carries it: its
-//! blocks rank last for the [`STRIKE_TICKETS`] tickets after, but a strike
-//! never excludes them. With no block taken, the build fails with
-//! [`DriverError::ComposerUnavailable`] and `eez_composer::FallbackBuilder`
-//! builds the block.
+//! carry no system tx, and a rich Sync block must also pass
+//! [`crate::remote_sync::check_rich`], or it is refused and never ranked.
+//! [`rank`] orders the blocks that pass, rich Sync ones alike: those of
+//! composers with a strike last; before them, those of sessions within their
+//! first [`crate::sessions::NEWLY_JOINED_TICKETS`] tickets; then the most gas
+//! used, as the composer claims it; then the earlier answer. "Nothing to
+//! compose" ranks below every rich Sync block. [`RemoteComposers::take_best`]
+//! imports them into this sequencer's reth in that order, with no forkchoice
+//! update, and takes the first reth accepts: the first answer is tried
+//! always, each other one only before the ticket's deadline, and those left
+//! are refused for time, with no strike unless a rich Sync one carries a
+//! block already judged. The same block from several composers is imported
+//! once. A block reth refuses strikes the composer of each answer tried that
+//! carries it: its blocks rank last for the [`STRIKE_TICKETS`] tickets after,
+//! but a strike never excludes them. The rich Sync block taken goes to the
+//! prover. A rejection strikes its composer, and the next answer held is
+//! imported and proven, only before the deadline; a postBatch that cannot be
+//! built strikes its composer and ends the slot. With no block taken, a block
+//! ticket's build fails with [`DriverError::ComposerUnavailable`] and
+//! `eez_composer::FallbackBuilder` builds the block; a rich Sync slot ends
+//! with no composer's block ([`crate::remote_sync`]).
 
 use std::{
     cmp::Reverse,
