@@ -4,6 +4,7 @@
 use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet, VecDeque},
+    iter,
     sync::Arc,
     time::Duration,
 };
@@ -202,14 +203,15 @@ pub(crate) fn describe(mut reasons: Vec<(String, String)>) -> String {
 
 impl RemoteComposers {
     /// Asks every connected composer for the `kind` child of `parent` at
-    /// `timestamp` and collects the answers for `allowed`, or until
-    /// [`Open::awaits`] no more. Returns the ticket with what came of it, or
-    /// why it went to no one.
+    /// `timestamp` and collects the answers until `allowed` after `asked`,
+    /// the ticket's deadline, or until [`Open::awaits`] no more. Returns the
+    /// ticket with what came of it, or why it went to no one.
     pub(crate) async fn collect(
         &self,
         kind: TicketKind,
         parent: BlockNumHash,
         timestamp: u64,
+        asked: Instant,
         allowed: Duration,
     ) -> (Ticket, Result<Collected, String>) {
         let mut ticket = Ticket {
@@ -219,7 +221,7 @@ impl RemoteComposers {
             parent,
             timestamp,
         };
-        match self.issue(&mut ticket, allowed) {
+        match self.issue(&mut ticket, asked, allowed) {
             Ok(pending) => {
                 let collected = self.gather(pending).await;
                 (ticket, Ok(collected))
@@ -235,9 +237,14 @@ impl RemoteComposers {
     }
 
     /// Queues `ticket` for every connected composer and opens it under the
-    /// next id.
-    fn issue(&self, ticket: &mut Ticket, allowed: Duration) -> Result<Pending, String> {
-        let deadline = Instant::now() + allowed;
+    /// next id, until `allowed` after `asked`.
+    fn issue(
+        &self,
+        ticket: &mut Ticket,
+        asked: Instant,
+        allowed: Duration,
+    ) -> Result<Pending, String> {
+        let deadline = asked + allowed;
         let mut state = self.lock();
         let mut issued = ticket.clone();
         issued.id = state.last_ticket + 1;
@@ -621,8 +628,11 @@ impl RemoteComposers {
     /// Imports the blocks of `answers` to `ticket`, asked at `asked`, best
     /// first, until this sequencer's reth accepts one; returns it, or why
     /// each was refused. A block reth refused gets that [`Verdict`] again,
-    /// without an import, for every other answer that carries it. The line
-    /// logging the block taken says whether the ticket `ran_to_deadline`.
+    /// without an import, for every other answer that carries it. The first
+    /// answer is tried always, each other one only before `until`, the
+    /// ticket's deadline; the answers left then get no strike, each refused
+    /// for time. The line logging the block taken says whether the ticket
+    /// `ran_to_deadline`.
     ///
     /// # Errors
     ///
@@ -632,12 +642,32 @@ impl RemoteComposers {
         &self,
         ticket: &Ticket,
         mut answers: VecDeque<Received>,
+        until: Instant,
         ran_to_deadline: bool,
         asked: Instant,
     ) -> DriverResult<Result<Received, Vec<(String, String)>>> {
         let mut judged: HashMap<B256, Verdict> = HashMap::new();
         let mut refusals = Vec::new();
+        let mut first = true;
         while let Some(answer) = answers.pop_front() {
+            if !std::mem::take(&mut first) && Instant::now() >= until {
+                let reason = "the ticket's deadline passed before it was imported";
+                refusals.extend(
+                    iter::once(&answer)
+                        .chain(&answers)
+                        .map(|left| (left.name.clone(), reason.to_owned())),
+                );
+                event!(
+                    name: "eez.sequencer.ticket.out_of_time",
+                    Level::INFO,
+                    event_name = "eez.sequencer.ticket.out_of_time",
+                    ticket = ticket.id,
+                    kind = %ticket.kind,
+                    left = answers.len() + 1,
+                    "the {{kind}} ticket {{ticket}} is past its deadline; none of the {{left}} blocks left is imported",
+                );
+                return Ok(Err(refusals));
+            }
             let Some((header, payload, bytes)) = answer.answer.block() else {
                 continue;
             };

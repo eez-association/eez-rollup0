@@ -53,6 +53,34 @@ async fn a_refused_block_is_imported_once_and_strikes_every_composer_that_sent_i
     }
 }
 
+/// A ticket that runs to its deadline still imports its best block, and no
+/// other: reth refuses A's, which strikes A, and B's behind it is refused for
+/// time, unimported and without a strike, so the build fails and the
+/// fallback builds the block. C, silent, keeps the ticket open to its
+/// deadline.
+#[tokio::test]
+async fn past_the_deadline_only_the_best_block_is_imported() {
+    let timeout = Duration::from_millis(500);
+    let (sequencer, mut composers, blocks) = several(timeout, &[0xa, 0xb, 0xc]).await;
+    let full = changed(&blocks[2], fuller);
+    sequencer.engine.reject_next();
+    let build = sequencer.build(SlotKind::Live, &blocks[1]);
+    let ticket = next_ticket(&mut composers).await;
+    for (composer, block) in composers.iter_mut().zip([&full, &blocks[2]]) {
+        assert!(is_accepted(&composer.submit_block(ticket.id, block).await));
+    }
+    let reason = unavailable(ended(build).await);
+    assert_eq!(
+        sequencer.engine.calls(),
+        [EngineCall::NewPayload(full.hash())]
+    );
+    assert!(sequencer.struck(0xa, &ticket) && !sequencer.struck(0xb, &ticket));
+    assert!(
+        reason.contains("the ticket's deadline passed before it was imported"),
+        "{reason}"
+    );
+}
+
 /// B gives no usable answer to a ticket: silent, not ready or failed. It
 /// falls behind, and the next tickets close at once on A's block. Its block
 /// in time to one of them, closed as it is, catches it up, and it is waited

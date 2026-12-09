@@ -379,7 +379,9 @@ impl BlockBuilder<EezEngineTypes> for RemoteComposers {
         let started = Instant::now();
         let parent = parent.num_hash();
         let kind = TicketKind::Block(kind);
-        let (ticket, collected) = self.collect(kind, parent, timestamp, allowed).await;
+        let (ticket, collected) = self
+            .collect(kind, parent, timestamp, started, allowed)
+            .await;
         let stale = |head| DriverError::StaleParent {
             expected: parent.hash,
             actual: head,
@@ -388,8 +390,9 @@ impl BlockBuilder<EezEngineTypes> for RemoteComposers {
             Ok(collected) => {
                 let mut sorted = self.sort(&ticket, collected);
                 let blocks = sorted.blocks;
+                let deadline = started + allowed;
                 let taken = self
-                    .take_best(&ticket, blocks, sorted.ran_to_deadline, started)
+                    .take_best(&ticket, blocks, deadline, sorted.ran_to_deadline, started)
                     .await;
                 match taken {
                     Ok(Ok(taken)) => {
