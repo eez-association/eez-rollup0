@@ -1,5 +1,24 @@
 //! Tickets out to the composer sessions, their answers back, and the choice
 //! of the block the sequencer takes among them.
+//!
+//! # How the sequencer chooses a ticket's block
+//!
+//! `Submit` checks each answer ([`RemoteComposers::check`]): a block must
+//! decode, follow the header rule for the ticket's parent and timestamp and
+//! carry no system tx, or it is refused and never ranked. [`rank`] orders the
+//! blocks that pass: those of composers with a strike last; before them, those
+//! of sessions within their first [`crate::sessions::NEWLY_JOINED_TICKETS`]
+//! tickets; then the most gas used, as the composer claims it; then the
+//! earlier answer. [`RemoteComposers::take_best`] imports them into this
+//! sequencer's reth in that order, with no forkchoice update, and takes the
+//! first reth accepts: the first answer is tried always, each other one only
+//! before the ticket's deadline, and those left are refused for time, with no
+//! strike. The same block from several composers is imported once. A block
+//! reth refuses strikes the composer of each answer tried that carries it: its
+//! blocks rank last for the [`STRIKE_TICKETS`] tickets after, but a strike
+//! never excludes them. With no block taken, the build fails with
+//! [`DriverError::ComposerUnavailable`] and `eez_composer::FallbackBuilder`
+//! builds the block.
 
 use std::{
     cmp::Reverse,
