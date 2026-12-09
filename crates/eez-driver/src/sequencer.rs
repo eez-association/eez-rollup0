@@ -49,6 +49,9 @@ use eez_timing::{RollupTiming, SharedClock, SlotComposition, SlotEvent, SlotKind
 /// miner uses.
 const FCU_REFRESH: Duration = Duration::from_secs(1);
 
+/// Most burst blocks one Raft write carries as unjournaled ancestors.
+const MAX_DEFERRED: usize = 16;
+
 /// Max speculative gap the Sequencer can run ahead of L1-confirmed
 /// cursor. Pauses beyond this so reth's state-retention
 /// window keeps recent ancestors alive for the Deriver's replay.
@@ -97,6 +100,8 @@ where
     /// Sync block journals it as an ancestor; a burst that ends before its Sync
     /// block journals it in [`Self::flush_deferred`].
     deferred: Option<(alloy_rpc_types_engine::ExecutionData, SealedHeader<Header>)>,
+    /// Blocks adopted since the last journaled one; bounds a write's branch.
+    deferred_count: usize,
 }
 
 impl<T> fmt::Debug for Sequencer<T>
@@ -152,6 +157,7 @@ where
             l1_head,
             off_grid_skips: 0,
             deferred: None,
+            deferred_count: 0,
         }
     }
 
@@ -355,9 +361,14 @@ where
         let Some((payload, header)) = self.deferred.take() else {
             return Ok(());
         };
-        if self.committer.journal().is_none()
-            || self.committer.last_header().hash() != header.hash()
-        {
+        self.deferred_count = 0;
+        if self.committer.journal().is_none() {
+            return Ok(());
+        }
+        // Under the lock, as in `commit_one_prebuilt`: a Deriver retreat between
+        // the check and the commit would otherwise be undone by its FCU.
+        let _reconcile_guard = self.committer.begin_reconcile().await;
+        if self.committer.last_header().hash() != header.hash() {
             return Ok(());
         }
         Box::pin(self.committer.commit_produced(payload, header))
@@ -661,15 +672,24 @@ where
         // A burst commits its blocks back to back; journaling each costs a quorum
         // write inside the bundle's deadline. The burst's Sync block write journals
         // the deferred ones atomically as ancestors instead.
-        let deferred = defer.then(|| (payload.clone(), header.clone()));
-        let outcome = if defer {
-            Box::pin(self.committer.commit_produced_deferred(payload, header)).await
+        // Bound the branch one write carries: a long Catchup journals every
+        // MAX_DEFERRED blocks instead of in one oversized Raft entry.
+        let outcome = if defer && self.deferred_count < MAX_DEFERRED {
+            let deferred = (payload.clone(), header.clone());
+            let outcome = Box::pin(self.committer.commit_produced_deferred(payload, header)).await;
+            if outcome.is_ok() {
+                self.deferred = Some(deferred);
+                self.deferred_count += 1;
+            }
+            outcome
         } else {
+            // Cleared even on failure: the write may have landed before the
+            // adopt failed, and flushing an ancestor would move the agreed head
+            // back. The error path reconciles instead.
+            self.deferred = None;
+            self.deferred_count = 0;
             Box::pin(self.committer.commit_produced(payload, header)).await
         };
-        if outcome.is_ok() {
-            self.deferred = deferred;
-        }
         match (&outcome, release) {
             (Ok(imported), Some(release)) => release.committed(imported.block_hash),
             // Reth rejected the block; any other error drops the release.
@@ -1181,7 +1201,7 @@ mod tests {
     /// Records each journaled head; delivery and checkpoint are not reached.
     struct RecordingJournal {
         conductor: eez_conductor::Conductor,
-        heads: Mutex<Vec<B256>>,
+        heads: Mutex<Vec<u64>>,
     }
 
     #[async_trait]
@@ -1195,7 +1215,7 @@ mod tests {
             _: &ExecutionData,
             header: &SealedHeader,
         ) -> DriverResult<()> {
-            self.heads.lock().unwrap().push(header.hash());
+            self.heads.lock().unwrap().push(header.number);
             Ok(())
         }
         async fn checkpoint(&self, _: eez_conductor::state::Session) -> DriverResult<()> {
@@ -1239,8 +1259,7 @@ mod tests {
         f.sync_slot(SYNC_TS).await;
 
         assert_eq!(f.head(), SYNC_HEIGHT);
-        let head = f.sequencer.committer.last_header().hash();
-        assert_eq!(*journal.heads.lock().unwrap(), vec![head]);
+        assert_eq!(*journal.heads.lock().unwrap(), vec![SYNC_HEIGHT]);
         cluster.shutdown().await;
     }
 
@@ -1265,8 +1284,30 @@ mod tests {
 
         // The cap holds the Sync block; the deferred head is journaled anyway.
         assert_eq!(f.head(), 4);
-        let head = f.sequencer.committer.last_header().hash();
-        assert_eq!(*journal.heads.lock().unwrap(), vec![head]);
+        assert_eq!(*journal.heads.lock().unwrap(), vec![4]);
+        cluster.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn long_catchup_journals_every_max_deferred_blocks() {
+        let mut f = Fixture::new(
+            TRIGGER_MS,
+            DEFAULT_MAX_SPECULATIVE_DEPTH,
+            L1CanonicalHead::default(),
+        );
+        let (cluster, journal) = journaled(&f, "catchup-bounded").await;
+        // Seven slots behind: one Catchup of 41 blocks, then its Sync block.
+        f.sequencer
+            .advance(SlotEvent::SyncSlot {
+                block_height: 42,
+                timestamp: GENESIS_TS + 84,
+                l1_head: L1_HEAD,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(f.head(), 42);
+        assert_eq!(*journal.heads.lock().unwrap(), vec![17, 34, 42]);
         cluster.shutdown().await;
     }
 }
