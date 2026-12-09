@@ -56,6 +56,11 @@ message SubscribeRequest {
   // keccak256's first 16 bytes are its instance, which keys its session.
   // Submit and Acknowledge carry it too. Neither side logs it.
   bytes secret = 12;
+  // Optional: the feeCollector of the L2 genesis config, which neither the
+  // genesis hash nor the chain spec digest covers. Empty when the config has
+  // none, so the base fees are burned; the zero address is a fee collector
+  // like any other. Compared like the other fields, absent included.
+  bytes fee_collector = 13;
 }
 
 // The first frame is the welcome; every later one is a head, a ticket, an

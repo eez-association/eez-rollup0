@@ -433,7 +433,7 @@ async fn launch_stack(builder: L2NodeBuilder, role: Role) -> eyre::Result<()> {
         Side::Local(local) => local.open_fronts(),
         Side::Remote((listener, remote)) => {
             let heads = signed_heads.expect("a sequencer serving composers has a key, so it signs");
-            listener.spawn(&shared, timing, heads, remote);
+            listener.spawn(&shared, timing, heads, remote)?;
         }
     }
 
