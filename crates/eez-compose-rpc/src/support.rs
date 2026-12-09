@@ -47,6 +47,7 @@ use tokio::{
 use tonic::{Streaming, transport::Channel};
 
 use crate::secret::Secret;
+use crate::sessions::Standing;
 use crate::{ComposeConfig, ComposeServer, RemoteComposers, Ticket};
 
 pub(crate) const WAIT: Duration = Duration::from_secs(10);
@@ -78,6 +79,7 @@ pub(crate) fn config() -> ComposeConfig {
         l2_block_time_ms: 2_000,
         chain_spec_digest: B256::repeat_byte(0x33),
         block_rules_version: 1,
+        fee_collector: Some(Address::repeat_byte(0xfc)),
     }
 }
 
@@ -573,9 +575,10 @@ impl Sequencer {
     /// ticket after `ticket`.
     pub(crate) fn struck(&self, byte: u8, ticket: &Ticket) -> bool {
         let state = self.composer.lock();
-        state
+        let standing = state
             .sessions
-            .has_strike(secret(byte).instance(), ticket.id + 1)
+            .standing(secret(byte).instance(), ticket.id + 1);
+        standing == Standing::Struck
     }
 
     /// Whether the composer process with `byte`'s secret is behind on block
