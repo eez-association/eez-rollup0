@@ -1,8 +1,12 @@
 use crate::{Conductor, Config, TypeConfig};
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{DefaultBodyLimit, Path, Request, State},
-    http::{HeaderMap, StatusCode},
+    http::{
+        HeaderMap, StatusCode,
+        header::{CONTENT_ENCODING, CONTENT_TYPE},
+    },
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -21,6 +25,13 @@ use openraft::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::time::Duration;
+
+/// Shared with the server's body limit: a compressed body may not inflate past it.
+const MAX_BODY: usize = 64 * 1024 * 1024;
+/// Every entry carries a full recovery checkpoint (100+ KiB of JSON). Uncompressed,
+/// it outgrows TCP's restart window after an idle gap between writes and costs
+/// several round trips; compressed, it usually fits in one.
+const COMPRESS_ABOVE: usize = 1024;
 
 #[derive(Clone)]
 pub(crate) struct Network {
@@ -72,17 +83,20 @@ impl Connection {
         timeout: Duration,
     ) -> Result<R, RPCError<TypeConfig>> {
         let result = async {
-            let response = self
+            let mut body = serde_json::to_vec(request)?;
+            let mut post = self
                 .network
                 .client
                 .post(format!("{}/rpc/{method}", self.address))
                 .bearer_auth(&self.network.token)
                 .header("x-eez-cluster", &self.network.cluster)
-                .timeout(timeout)
-                .json(request)
-                .send()
-                .await?
-                .error_for_status()?;
+                .header(CONTENT_TYPE, "application/json")
+                .timeout(timeout);
+            if body.len() > COMPRESS_ABOVE {
+                body = zstd::bulk::compress(&body, 3)?;
+                post = post.header(CONTENT_ENCODING, "zstd");
+            }
+            let response = post.body(body).send().await?.error_for_status()?;
             if response
                 .headers()
                 .get("x-eez-node-id")
@@ -194,11 +208,27 @@ async fn authenticate(
     next.run(request).await
 }
 
+/// The request body as JSON, inflating a zstd-encoded one up to [`MAX_BODY`].
+fn request_json(headers: &HeaderMap, body: &[u8]) -> eyre::Result<Value> {
+    match headers
+        .get(CONTENT_ENCODING)
+        .map(axum::http::HeaderValue::as_bytes)
+    {
+        None => Ok(serde_json::from_slice(body)?),
+        Some(b"zstd") => Ok(serde_json::from_slice(&zstd::bulk::decompress(
+            body, MAX_BODY,
+        )?)?),
+        Some(_) => eyre::bail!("unsupported content encoding"),
+    }
+}
+
 async fn rpc(
     State(conductor): State<Conductor>,
     Path(method): Path<String>,
-    Json(body): Json<Value>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Result<(HeaderMap, Json<Result<Value, String>>), StatusCode> {
+    let body = request_json(&headers, &body).map_err(|_| StatusCode::BAD_REQUEST)?;
     let result: eyre::Result<Value> = async {
         Ok(match method.as_str() {
             "append" => serde_json::to_value(
@@ -285,7 +315,7 @@ pub(crate) fn serve(listener: tokio::net::TcpListener, conductor: Conductor) {
         .route("/status", get(status))
         .route("/ready", get(ready))
         .route("/admin/transfer/{target}", post(transfer))
-        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn_with_state(
             conductor.clone(),
             authenticate,
@@ -302,4 +332,27 @@ pub(crate) fn serve(listener: tokio::net::TcpListener, conductor: Conductor) {
             tracing::error!(%error, "conductor RPC server stopped");
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encoded(encoding: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_ENCODING, encoding.parse().unwrap());
+        headers
+    }
+
+    #[test]
+    fn request_json_inflates_zstd_and_bounds_it() {
+        let json = serde_json::json!({"checkpoint": "a".repeat(4096)});
+        let body = zstd::bulk::compress(&serde_json::to_vec(&json).unwrap(), 3).unwrap();
+        assert_eq!(request_json(&encoded("zstd"), &body).unwrap(), json);
+        let plain = serde_json::to_vec(&json).unwrap();
+        assert_eq!(request_json(&HeaderMap::new(), &plain).unwrap(), json);
+        assert!(request_json(&encoded("gzip"), &plain).is_err());
+        let bomb = zstd::bulk::compress(&vec![b' '; MAX_BODY + 1], 3).unwrap();
+        assert!(request_json(&encoded("zstd"), &bomb).is_err());
+    }
 }

@@ -3519,6 +3519,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "zstd 0.13.3",
 ]
 
 [[package]]
