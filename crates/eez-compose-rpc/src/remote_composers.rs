@@ -270,6 +270,20 @@ impl RemoteComposers {
         }
     }
 
+    /// Checks `rlp`, a block answering `ticket`, a Live, Future or plain Sync
+    /// ticket, before the block is ranked; returns it sealed, or the refusal
+    /// and its detail. The block must:
+    ///
+    /// - decode from its canonical consensus RLP, with a body that matches its
+    ///   header's roots (`MALFORMED` otherwise);
+    /// - follow [`check_next_header`] for the ticket's parent and timestamp:
+    ///   parent hash, number, timestamp, `mix_hash`, gas limit, parent beacon
+    ///   block root, withdrawals root and slot number (`INVALID` otherwise);
+    /// - carry no system tx (`INVALID` otherwise).
+    ///
+    /// The beneficiary and the extra data are the builder's choice. What
+    /// execution yields, the state root and the gas used among them, is
+    /// checked only by the import.
     fn check_block(
         &self,
         rlp: &[u8],
