@@ -18,6 +18,10 @@ pub(crate) const MAX_COMPOSERS: usize = 8;
 /// Tickets after a strike for which its composer's blocks rank last.
 pub(crate) const STRIKE_TICKETS: u64 = 32;
 
+/// Tickets, from a session's first, for which its composer's blocks rank
+/// behind those of established sessions.
+pub(crate) const NEWLY_JOINED_TICKETS: u64 = 32;
+
 /// Tickets queued for one subscriber's writer.
 const TICKET_QUEUE: usize = 4;
 
@@ -42,6 +46,10 @@ pub(crate) struct Session {
     pub(crate) outbox: Outbox,
     /// The last ticket for which a strike ranks its blocks last.
     strike_until: u64,
+    /// The id of the next ticket when the session was created, its first:
+    /// its blocks rank behind those of established sessions for the
+    /// [`NEWLY_JOINED_TICKETS`] tickets from it. A reconnect keeps it.
+    first_ticket: u64,
     /// Its pace on Live, Future and plain Sync tickets.
     pub(crate) block_pace: Pace,
     /// Its pace on rich Sync tickets.
@@ -78,11 +86,26 @@ pub(crate) struct Sessions {
     last_numbering: u64,
 }
 
+/// Where a composer's blocks rank against the others', best first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Standing {
+    /// Its session joined over [`NEWLY_JOINED_TICKETS`] tickets ago and has
+    /// no strike.
+    Established,
+    /// Its session joined within the last [`NEWLY_JOINED_TICKETS`] tickets
+    /// and has no strike.
+    NewlyJoined,
+    /// A strike ranks its blocks last.
+    Struck,
+}
+
 /// A subscription [`Sessions::subscribe`] took.
 pub(crate) struct Joined {
     pub(crate) id: u64,
     pub(crate) name: String,
     pub(crate) numbering: u64,
+    /// The first ticket of its session.
+    pub(crate) first_ticket: u64,
     pub(crate) tickets: mpsc::Receiver<TicketOut>,
     pub(crate) ended: oneshot::Receiver<String>,
     /// The process got a new session.
@@ -139,16 +162,22 @@ impl Session {
 
 impl Sessions {
     /// Serves composer process `instance`, named `name`, on a new
-    /// subscription in its own session, which keeps its frames and numbering,
-    /// or in a new one, which takes the place of the oldest disconnected one
-    /// when the table is full.
+    /// subscription in its own session, which keeps its frames, numbering
+    /// and first ticket, or in a new one whose first ticket is `next_ticket`,
+    /// which takes the place of the oldest disconnected one when the table is
+    /// full.
     ///
     /// # Errors
     ///
     /// `instance` left too many frames unacknowledged (`FAILED_PRECONDITION`),
     /// or every one of [`MAX_COMPOSERS`] sessions is connected
     /// (`RESOURCE_EXHAUSTED`).
-    pub(crate) fn subscribe(&mut self, instance: B128, name: &str) -> Result<Joined, Status> {
+    pub(crate) fn subscribe(
+        &mut self,
+        instance: B128,
+        name: &str,
+        next_ticket: u64,
+    ) -> Result<Joined, Status> {
         if self.refused.contains(&instance) {
             return Err(Status::failed_precondition(format!(
                 "composer process {instance} left {MAX_UNACKNOWLEDGED} outcome and dispose frames unacknowledged and missed the ones after; restart it"
@@ -185,6 +214,7 @@ impl Sessions {
                 subscription: Some(subscription),
                 outbox: Outbox::new(self.last_numbering),
                 strike_until: 0,
+                first_ticket: next_ticket,
                 block_pace: Pace::default(),
                 rich_pace: Pace::default(),
             });
@@ -194,6 +224,7 @@ impl Sessions {
             id,
             name: session.name.clone(),
             numbering: session.outbox.numbering(),
+            first_ticket: session.first_ticket,
             tickets: ticket_queue,
             ended,
             new: existing.is_none(),
@@ -284,10 +315,20 @@ impl Sessions {
         }
     }
 
-    /// Whether a strike ranks the blocks of `instance` last for `ticket`.
-    pub(crate) fn has_strike(&self, instance: B128, ticket: u64) -> bool {
-        self.get(instance)
-            .is_some_and(|session| ticket <= session.strike_until)
+    /// Where the blocks of `instance` rank for `ticket`. A composer whose
+    /// session was dropped after it answered ranks as newly joined: nothing
+    /// records how long it has been served.
+    pub(crate) fn standing(&self, instance: B128, ticket: u64) -> Standing {
+        let Some(session) = self.get(instance) else {
+            return Standing::NewlyJoined;
+        };
+        if ticket <= session.strike_until {
+            Standing::Struck
+        } else if ticket < session.first_ticket + NEWLY_JOINED_TICKETS {
+            Standing::NewlyJoined
+        } else {
+            Standing::Established
+        }
     }
 
     /// Every session, oldest first.
@@ -332,11 +373,38 @@ mod tests {
     fn a_strike_ranks_last_for_the_next_tickets_and_no_longer() {
         let mut sessions = Sessions::default();
         let instance = B128::repeat_byte(1);
-        sessions.subscribe(instance, "").unwrap();
+        sessions.subscribe(instance, "", 1).unwrap();
         sessions.strike(instance, 10);
-        assert!(sessions.has_strike(instance, 11));
-        assert!(sessions.has_strike(instance, 10 + STRIKE_TICKETS));
-        assert!(!sessions.has_strike(instance, 11 + STRIKE_TICKETS));
+        let struck = |ticket| sessions.standing(instance, ticket) == Standing::Struck;
+        assert!(struck(11));
+        assert!(struck(10 + STRIKE_TICKETS));
+        assert!(!struck(11 + STRIKE_TICKETS));
+    }
+
+    /// A session ranks as newly joined for its first tickets. Its process
+    /// reconnecting keeps its first ticket; a new process starts its own, and
+    /// one without a session ranks as newly joined.
+    #[test]
+    fn a_reconnect_keeps_its_sessions_first_ticket() {
+        let mut sessions = Sessions::default();
+        let (first, second) = (B128::repeat_byte(1), B128::repeat_byte(2));
+        sessions.subscribe(first, "", 5).unwrap();
+        let last_new = 5 + NEWLY_JOINED_TICKETS - 1;
+        assert_eq!(sessions.standing(first, last_new), Standing::NewlyJoined);
+        assert_eq!(
+            sessions.standing(first, last_new + 1),
+            Standing::Established
+        );
+        sessions.subscribe(first, "", 50).unwrap();
+        sessions.subscribe(second, "", 50).unwrap();
+        assert_eq!(sessions.standing(first, 50), Standing::Established);
+        assert_eq!(sessions.standing(second, 50), Standing::NewlyJoined);
+        assert_eq!(
+            sessions.standing(second, 50 + NEWLY_JOINED_TICKETS),
+            Standing::Established
+        );
+        let gone = B128::repeat_byte(3);
+        assert_eq!(sessions.standing(gone, 90), Standing::NewlyJoined);
     }
 
     /// The result of an older ticket, landing after a newer ticket's, leaves
@@ -345,7 +413,7 @@ mod tests {
     fn an_older_tickets_result_does_not_change_the_pace() {
         let mut sessions = Sessions::default();
         let instance = B128::repeat_byte(1);
-        sessions.subscribe(instance, "").unwrap();
+        sessions.subscribe(instance, "", 1).unwrap();
         let live = |id| Ticket {
             sequencer_instance: B128::ZERO,
             id,

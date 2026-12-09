@@ -30,6 +30,10 @@ pub struct ComposeConfig {
     /// The version of the rules this binary builds and checks blocks by,
     /// [`eez_driver::BLOCK_RULES_VERSION`].
     pub block_rules_version: u32,
+    /// The `feeCollector` of the L2 genesis config, which the genesis hash
+    /// does not cover: execution credits the base fees to it, and burns them
+    /// when it is `None`.
+    pub fee_collector: Option<Address>,
 }
 
 /// A digest of `chain_spec`'s genesis hash and every hardfork with its
@@ -100,13 +104,16 @@ impl fmt::Display for Mismatch {
 impl ComposeConfig {
     /// The config of rollup `rollup_id` on the L2 `chain_spec`, with the EEZ
     /// `registry`, the `EEZL2` predeploy at `eezl2_address`, the block times
-    /// of `timing` and this binary's block rules.
+    /// of `timing`, `fee_collector`, the one the genesis config of
+    /// `chain_spec` names (`eez_evm::fee_collector`), and this binary's block
+    /// rules.
     pub fn new(
         rollup_id: u64,
         chain_spec: &ChainSpec,
         registry: Address,
         eezl2_address: Address,
         timing: RollupTiming,
+        fee_collector: Option<Address>,
     ) -> Self {
         Self {
             rollup_id,
@@ -118,6 +125,7 @@ impl ComposeConfig {
             l2_block_time_ms: millis(timing.l2_block_time()),
             chain_spec_digest: chain_spec_digest(chain_spec),
             block_rules_version: BLOCK_RULES_VERSION,
+            fee_collector,
         }
     }
 
@@ -146,6 +154,9 @@ impl ComposeConfig {
             block_rules_version: Some(self.block_rules_version),
             name: String::new(),
             secret: secret.to_vec(),
+            fee_collector: self
+                .fee_collector
+                .map_or_else(Vec::new, |fee_collector| fee_collector.to_vec()),
         }
     }
 
@@ -169,6 +180,9 @@ impl ComposeConfig {
                 l2_block_time_ms: required(request.l2_block_time_ms, "l2_block_time_ms")?,
                 chain_spec_digest: hash(&request.chain_spec_digest, "chain_spec_digest")?,
                 block_rules_version: required(request.block_rules_version, "block_rules_version")?,
+                fee_collector: (!request.fee_collector.is_empty())
+                    .then(|| address(&request.fee_collector, "fee_collector"))
+                    .transpose()?,
             })
         };
         config().map_err(malformed)
@@ -186,7 +200,11 @@ impl ComposeConfig {
             l2_block_time_ms,
             chain_spec_digest,
             block_rules_version,
+            fee_collector,
         } = *self;
+        let or_none = |address: Option<Address>| {
+            address.map_or_else(|| "none".to_owned(), |address| address.to_string())
+        };
         [
             Mismatch::of("rollup_id", composer.rollup_id, rollup_id),
             Mismatch::of("l2_chain_id", composer.l2_chain_id, l2_chain_id),
@@ -212,6 +230,11 @@ impl ComposeConfig {
                 "block_rules_version",
                 composer.block_rules_version,
                 block_rules_version,
+            ),
+            Mismatch::of(
+                "fee_collector",
+                or_none(composer.fee_collector),
+                or_none(fee_collector),
             ),
         ]
         .into_iter()
@@ -266,7 +289,10 @@ mod tests {
     }
 
     /// A composer whose config differs in one field alone mismatches on that
-    /// field alone, by its name; one that differs in none, on none.
+    /// field alone, by its name, once its subscription is read; one that
+    /// differs in none, on none. A composer without a fee collector mismatches
+    /// a sequencer whose fee collector is the zero address: absent on the wire
+    /// is not the zero address, and the refusal says "none".
     #[test]
     fn each_field_mismatches_by_its_own_name() {
         let ours = ComposeConfig {
@@ -279,13 +305,18 @@ mod tests {
             l2_block_time_ms: 7,
             chain_spec_digest: B256::repeat_byte(8),
             block_rules_version: 9,
+            fee_collector: Some(Address::ZERO),
+        };
+        let read = |theirs: &ComposeConfig| {
+            let request = theirs.subscribe_request(B256::repeat_byte(1).into());
+            ComposeConfig::from_request(&request).unwrap()
         };
         let fields = |theirs: &ComposeConfig| -> Vec<&str> {
-            let mismatches = ours.mismatches(theirs);
+            let mismatches = ours.mismatches(&read(theirs));
             mismatches.iter().map(|mismatch| mismatch.field).collect()
         };
         assert!(fields(&ours).is_empty());
-        let rows: [(&str, fn(&mut ComposeConfig)); 9] = [
+        let rows: [(&str, fn(&mut ComposeConfig)); 11] = [
             ("rollup_id", |c| c.rollup_id += 10),
             ("l2_chain_id", |c| c.l2_chain_id += 10),
             ("genesis_hash", |c| c.genesis_hash = B256::ZERO),
@@ -295,12 +326,27 @@ mod tests {
             ("l2_block_time_ms", |c| c.l2_block_time_ms += 10),
             ("chain_spec_digest", |c| c.chain_spec_digest = B256::ZERO),
             ("block_rules_version", |c| c.block_rules_version += 10),
+            ("fee_collector", |c| {
+                c.fee_collector = Some(Address::repeat_byte(10))
+            }),
+            ("fee_collector", |c| c.fee_collector = None),
         ];
         for (field, change) in rows {
             let mut theirs = ours;
             change(&mut theirs);
             assert_eq!(fields(&theirs), [field]);
         }
+        let without = ComposeConfig {
+            fee_collector: None,
+            ..ours
+        };
+        assert_eq!(
+            describe(&ours.mismatches(&read(&without))),
+            format!(
+                "config mismatch: fee_collector: composer has none, sequencer has {}",
+                Address::ZERO
+            )
+        );
     }
 
     /// A subscription in another version is refused for its version, though

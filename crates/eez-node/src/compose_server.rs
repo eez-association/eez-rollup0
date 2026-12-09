@@ -126,13 +126,18 @@ impl ComposeListener {
 
     /// Serves `compose.v1` for the signed heads in `heads`, sending the
     /// tickets of `composers`. The node stops if the server does.
+    ///
+    /// # Errors
+    ///
+    /// The L2 genesis config names a fee collector that is not an address.
     pub(crate) fn spawn<P>(
         self,
         shared: &Shared<P>,
         timing: RollupTiming,
         heads: watch::Receiver<Option<Envelope>>,
         composers: RemoteComposers,
-    ) where
+    ) -> eyre::Result<()>
+    where
         P: BlockReader<Block = eez_primitives::Block> + Clone + Send + Sync + 'static,
     {
         let config = ComposeConfig::new(
@@ -141,6 +146,7 @@ impl ComposeListener {
             shared.eez_registry,
             shared.eezl2_address,
             timing,
+            eez_evm::fee_collector(&shared.chain_spec.genesis().config)?,
         );
         let server = ComposeServer::new(
             config,
@@ -163,5 +169,6 @@ impl ComposeListener {
                 );
                 panic!("the compose.v1 server stopped: {result:?}");
             });
+        Ok(())
     }
 }

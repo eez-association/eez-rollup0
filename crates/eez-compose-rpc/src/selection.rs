@@ -1,9 +1,35 @@
 //! Tickets out to the composer sessions, their answers back, and the choice
 //! of the block the sequencer takes among them.
+//!
+//! # How the sequencer chooses a ticket's block
+//!
+//! `Submit` checks each answer ([`RemoteComposers::check`]): a block must
+//! decode, follow the header rule for the ticket's parent and timestamp and
+//! carry no system tx, and a rich Sync block must also pass
+//! [`crate::remote_sync::check_rich`], or it is refused and never ranked.
+//! [`rank`] orders the blocks that pass, rich Sync ones alike: those of
+//! composers with a strike last; before them, those of sessions within their
+//! first [`crate::sessions::NEWLY_JOINED_TICKETS`] tickets; then the most gas
+//! used, as the composer claims it; then the earlier answer. "Nothing to
+//! compose" ranks below every rich Sync block. [`RemoteComposers::take_best`]
+//! imports them into this sequencer's reth in that order, with no forkchoice
+//! update, and takes the first reth accepts: the first answer is tried
+//! always, each other one only before the ticket's deadline, and those left
+//! are refused for time, with no strike unless a rich Sync one carries a
+//! block already judged. The same block from several composers is imported
+//! once. A block reth refuses strikes the composer of each answer tried that
+//! carries it: its blocks rank last for the [`STRIKE_TICKETS`] tickets after,
+//! but a strike never excludes them. The rich Sync block taken goes to the
+//! prover. A rejection strikes its composer, and the next answer held is
+//! imported and proven, only before the deadline; a postBatch that cannot be
+//! built strikes its composer and ends the slot. With no block taken, a block
+//! ticket's build fails with [`DriverError::ComposerUnavailable`] and
+//! `eez_composer::FallbackBuilder` builds the block; a rich Sync slot ends
+//! with no composer's block ([`crate::remote_sync`]).
 
 use std::{
     cmp::Reverse,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     iter,
     sync::Arc,
     time::Duration,
@@ -24,7 +50,7 @@ use tracing::{Level, event};
 
 use crate::remote_composers::{CheckedAnswer, Payload, RemoteComposers, State, refused};
 use crate::secret::Secret;
-use crate::sessions::STRIKE_TICKETS;
+use crate::sessions::{STRIKE_TICKETS, Standing};
 use crate::ticket::{Ticket, TicketKind};
 use crate::wire::outcome_name;
 
@@ -204,12 +230,14 @@ pub(crate) struct Sorted {
     pub(crate) ran_to_deadline: bool,
 }
 
-/// Orders `answers` best first: those of composers with a strike last, then
-/// the most gas used, then the earlier answer.
-pub(crate) fn rank(answers: &mut [Received], has_strike: impl Fn(B128) -> bool) {
+/// Orders `answers` best first by the [`Standing`] of their composers: those
+/// with a strike last; before them, those that joined within the last
+/// [`crate::sessions::NEWLY_JOINED_TICKETS`] tickets. Then the most gas used,
+/// then the earlier answer.
+pub(crate) fn rank(answers: &mut [Received], standing: impl Fn(B128) -> Standing) {
     answers.sort_by_cached_key(|answer| {
         (
-            has_strike(answer.composer),
+            standing(answer.composer),
             Reverse(answer.gas_used),
             answer.arrival,
         )
@@ -675,15 +703,17 @@ impl RemoteComposers {
             reasons.push((received.name, reason));
         }
         reasons.extend(collected.silent);
-        let struck: HashSet<B128> = {
+        let standings: HashMap<B128, Standing> = {
             let state = self.lock();
             blocks
                 .iter()
-                .map(|received| received.composer)
-                .filter(|composer| state.sessions.has_strike(*composer, ticket.id))
+                .map(|received| {
+                    let composer = received.composer;
+                    (composer, state.sessions.standing(composer, ticket.id))
+                })
                 .collect()
         };
-        rank(&mut blocks, |composer| struck.contains(&composer));
+        rank(&mut blocks, |composer| standings[&composer]);
         Sorted {
             blocks: blocks.into(),
             nothing,
@@ -697,9 +727,10 @@ impl RemoteComposers {
     /// first, until this sequencer's reth accepts one; returns it with the
     /// answers behind it, or why each was refused. An answer with a
     /// [`verdict_on`] it in `judged`, where each block reth refuses goes,
-    /// gets that [`Verdict`] without an import. With `until`, no answer is
-    /// tried once it has passed, but the first when `try_first`; the answers
-    /// left then are released, each refused for time. The line logging the
+    /// gets that [`Verdict`] without an import. No answer is tried once
+    /// `until`, the ticket's deadline, has passed, but the first when
+    /// `try_first`; the answers left then are released, each refused for
+    /// time, those of a block ticket with no strike. The line logging the
     /// block taken says whether the ticket `ran_to_deadline`.
     ///
     /// # Errors
@@ -712,7 +743,7 @@ impl RemoteComposers {
         ticket: &Ticket,
         mut answers: VecDeque<Received>,
         judged: &mut HashMap<B256, Verdict>,
-        until: Option<Instant>,
+        until: Instant,
         try_first: bool,
         ran_to_deadline: bool,
         asked: Instant,
@@ -723,21 +754,34 @@ impl RemoteComposers {
         while let Some(answer) = answers.pop_front() {
             let bound = !(try_first && first);
             first = false;
-            if bound && until.is_some_and(|until| Instant::now() >= until) {
+            if bound && Instant::now() >= until {
                 let reason = "the ticket's deadline passed before it was imported";
                 refusals.extend(
                     iter::once(&answer)
                         .chain(&answers)
                         .map(|left| (left.name.clone(), reason.to_owned())),
                 );
-                event!(
-                    name: "eez.sequencer.rich_block.out_of_time",
-                    Level::INFO,
-                    event_name = "eez.sequencer.rich_block.out_of_time",
-                    ticket = ticket.id,
-                    left = answers.len() + 1,
-                    "the Sync ticket {{ticket}} is out of time; none of the {{left}} rich Sync blocks left is proven",
-                );
+                let left = answers.len() + 1;
+                if rich {
+                    event!(
+                        name: "eez.sequencer.rich_block.out_of_time",
+                        Level::INFO,
+                        event_name = "eez.sequencer.rich_block.out_of_time",
+                        ticket = ticket.id,
+                        left,
+                        "the Sync ticket {{ticket}} is out of time; none of the {{left}} rich Sync blocks left is proven",
+                    );
+                } else {
+                    event!(
+                        name: "eez.sequencer.ticket.out_of_time",
+                        Level::INFO,
+                        event_name = "eez.sequencer.ticket.out_of_time",
+                        ticket = ticket.id,
+                        kind = %ticket.kind,
+                        left,
+                        "the {{kind}} ticket {{ticket}} is past its deadline; none of the {{left}} blocks left is imported",
+                    );
+                }
                 self.release(ticket, iter::once(answer).chain(answers), judged);
                 return Ok(Err(refusals));
             }
@@ -917,24 +961,36 @@ impl State {
 mod tests {
     use super::*;
 
-    fn received(composer: u8, arrival: u32) -> Received {
+    fn received(composer: u8, arrival: u32, gas_used: u64) -> Received {
         Received {
             composer: B128::repeat_byte(composer),
             numbering: 1,
             name: composer.to_string(),
             arrival,
-            gas_used: 300,
+            gas_used,
             answer: CheckedAnswer::Nothing,
         }
     }
 
-    /// Answers alike in strike and gas rank by arrival, though their checks
-    /// recorded them in another order.
+    /// Established composers' blocks rank first, then newly joined ones',
+    /// then struck ones', whatever their gas. Within a standing the most gas
+    /// ranks first, then the earlier answer, though their checks recorded
+    /// them in another order.
     #[test]
-    fn answers_alike_rank_by_arrival() {
-        let mut answers = vec![received(3, 2), received(1, 0), received(2, 1)];
-        rank(&mut answers, |_| false);
+    fn answers_rank_by_standing_then_gas_then_arrival() {
+        let mut answers = vec![
+            received(5, 0, 900),
+            received(4, 1, 600),
+            received(3, 4, 300),
+            received(2, 3, 300),
+            received(1, 2, 400),
+        ];
+        rank(&mut answers, |composer| match composer[0] {
+            5 => Standing::Struck,
+            4 => Standing::NewlyJoined,
+            _ => Standing::Established,
+        });
         let order: Vec<u8> = answers.iter().map(|answer| answer.composer[0]).collect();
-        assert_eq!(order, [1, 2, 3]);
+        assert_eq!(order, [1, 2, 3, 4, 5]);
     }
 }
