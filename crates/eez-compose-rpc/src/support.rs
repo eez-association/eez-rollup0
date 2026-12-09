@@ -67,6 +67,7 @@ pub(crate) fn config() -> ComposeConfig {
         l2_block_time_ms: 2_000,
         chain_spec_digest: B256::repeat_byte(0x33),
         block_rules_version: 1,
+        fee_collector: Some(Address::repeat_byte(0xfc)),
     }
 }
 
