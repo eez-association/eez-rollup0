@@ -29,7 +29,7 @@ use tonic::Status;
 use tracing::{Level, event};
 
 use crate::selection::{Closed, Open, describe};
-use crate::sessions::{Joined, MAX_REASON_CHARS, Sessions, log_text};
+use crate::sessions::{Joined, MAX_REASON_CHARS, NEWLY_JOINED_TICKETS, Sessions, log_text};
 use crate::ticket::{Ticket, TicketKind};
 
 /// What `Submit` hands the ticket's collector: the answer, checked.
@@ -157,7 +157,8 @@ impl RemoteComposers {
     /// The table of sessions is full.
     pub(crate) fn subscribe(&self, instance: B128, name: &str) -> Result<Joined, Status> {
         let mut state = self.lock();
-        let mut joined = state.sessions.subscribe(instance, name)?;
+        let next_ticket = state.last_ticket + 1;
+        let mut joined = state.sessions.subscribe(instance, name, next_ticket)?;
         let (replaced, evicted) = (joined.replaced.take(), joined.evicted.take());
         let name = joined.name.as_str();
         let sessions = state.sessions.connected().count();
@@ -192,8 +193,10 @@ impl RemoteComposers {
                 event_name = "eez.sequencer.composer.joined",
                 %instance,
                 name,
+                first_ticket = joined.first_ticket,
+                established_from = joined.first_ticket + NEWLY_JOINED_TICKETS,
                 sessions,
-                "composer {{name}} joined; {{sessions}} composers are connected",
+                "composer {{name}} joined at its first ticket, {{first_ticket}}; its blocks rank behind those of established composers until it is established, from ticket {{established_from}}; {{sessions}} composers are connected",
             );
         }
         Ok(joined)

@@ -3,7 +3,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     iter,
     sync::Arc,
     time::Duration,
@@ -23,7 +23,7 @@ use tracing::{Level, event};
 
 use crate::remote_composers::{CheckedAnswer, RemoteComposers, State, refused};
 use crate::secret::Secret;
-use crate::sessions::STRIKE_TICKETS;
+use crate::sessions::{STRIKE_TICKETS, Standing};
 use crate::ticket::{Ticket, TicketKind};
 
 /// Closed tickets remembered at most, each until its deadline: an answer in
@@ -177,12 +177,14 @@ pub(crate) struct Sorted {
     pub(crate) ran_to_deadline: bool,
 }
 
-/// Orders `answers` best first: those of composers with a strike last, then
-/// the most gas used, then the earlier answer.
-pub(crate) fn rank(answers: &mut [Received], has_strike: impl Fn(B128) -> bool) {
+/// Orders `answers` best first by the [`Standing`] of their composers: those
+/// with a strike last; before them, those that joined within the last
+/// [`crate::sessions::NEWLY_JOINED_TICKETS`] tickets. Then the most gas used,
+/// then the earlier answer.
+pub(crate) fn rank(answers: &mut [Received], standing: impl Fn(B128) -> Standing) {
     answers.sort_by_cached_key(|answer| {
         (
-            has_strike(answer.composer),
+            standing(answer.composer),
             Reverse(answer.gas_used),
             answer.arrival,
         )
@@ -609,15 +611,17 @@ impl RemoteComposers {
             reasons.push((received.name, reason));
         }
         reasons.extend(collected.silent);
-        let struck: HashSet<B128> = {
+        let standings: HashMap<B128, Standing> = {
             let state = self.lock();
             blocks
                 .iter()
-                .map(|received| received.composer)
-                .filter(|composer| state.sessions.has_strike(*composer, ticket.id))
+                .map(|received| {
+                    let composer = received.composer;
+                    (composer, state.sessions.standing(composer, ticket.id))
+                })
                 .collect()
         };
-        rank(&mut blocks, |composer| struck.contains(&composer));
+        rank(&mut blocks, |composer| standings[&composer]);
         Sorted {
             blocks: blocks.into(),
             reasons,
@@ -756,23 +760,35 @@ impl State {
 mod tests {
     use super::*;
 
-    fn received(composer: u8, arrival: u32) -> Received {
+    fn received(composer: u8, arrival: u32, gas_used: u64) -> Received {
         Received {
             composer: B128::repeat_byte(composer),
             name: composer.to_string(),
             arrival,
-            gas_used: 300,
+            gas_used,
             answer: CheckedAnswer::NotReady(String::new()),
         }
     }
 
-    /// Answers alike in strike and gas rank by arrival, though their checks
-    /// recorded them in another order.
+    /// Established composers' blocks rank first, then newly joined ones',
+    /// then struck ones', whatever their gas. Within a standing the most gas
+    /// ranks first, then the earlier answer, though their checks recorded
+    /// them in another order.
     #[test]
-    fn answers_alike_rank_by_arrival() {
-        let mut answers = vec![received(3, 2), received(1, 0), received(2, 1)];
-        rank(&mut answers, |_| false);
+    fn answers_rank_by_standing_then_gas_then_arrival() {
+        let mut answers = vec![
+            received(5, 0, 900),
+            received(4, 1, 600),
+            received(3, 4, 300),
+            received(2, 3, 300),
+            received(1, 2, 400),
+        ];
+        rank(&mut answers, |composer| match composer[0] {
+            5 => Standing::Struck,
+            4 => Standing::NewlyJoined,
+            _ => Standing::Established,
+        });
         let order: Vec<u8> = answers.iter().map(|answer| answer.composer[0]).collect();
-        assert_eq!(order, [1, 2, 3]);
+        assert_eq!(order, [1, 2, 3, 4, 5]);
     }
 }
