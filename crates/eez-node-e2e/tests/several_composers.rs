@@ -73,6 +73,37 @@ async fn send_through(node: &NodeHandle, index: usize, key: &str) -> u64 {
     block
 }
 
+/// Waits until composer `index`, which joined after `cursor`, is established:
+/// the sequencer took an answer to the ticket its join line names as
+/// `established_from`, or a later one. Until then its blocks rank behind those
+/// of the composers established before it, whatever their gas.
+async fn wait_until_established(node: &NodeHandle, index: usize, cursor: SignalCursor) {
+    let name = node.composer(index).unwrap().compose_name().unwrap();
+    let established_from = wait_for(TIMEOUT, || async {
+        node.signals_since(cursor)?
+            .into_iter()
+            .find(|signal| {
+                signal.name == signals::SEQUENCER_COMPOSER_JOINED
+                    && signal.fields.get("name").and_then(|field| field.as_str()) == Some(name)
+            })
+            .map(|signal| signal.u64("established_from"))
+            .transpose()
+    })
+    .await
+    .unwrap_or_else(|err| panic!("the sequencer did not log composer {name} joining: {err:#}"));
+    wait_for(TIMEOUT, || async {
+        let established = node.signals_since(cursor)?.iter().any(|signal| {
+            signal.name == signals::SEQUENCER_TICKET_ANSWERED
+                && signal
+                    .u64("ticket")
+                    .is_ok_and(|ticket| ticket >= established_from)
+        });
+        Ok(established.then_some(()))
+    })
+    .await
+    .unwrap_or_else(|err| panic!("composer {name} stayed newly joined: {err:#}"));
+}
+
 /// The block of the sequencer's chain that holds `hash`, sent to composer
 /// `index`, once it landed.
 async fn landed(node: &NodeHandle, index: usize, hash: TxHash) -> u64 {
@@ -129,6 +160,8 @@ async fn pair_two_composers_share_one_sequencer() {
     node.wait_for_composer_served(second, start, TIMEOUT)
         .await
         .unwrap();
+    // Until then the first composer's block ranks before the second's.
+    wait_until_established(node, second, start).await;
     for (index, key) in [(0, ANVIL_KEY_1), (second, ANVIL_KEY_2)] {
         send_through(node, index, key).await;
     }
@@ -473,6 +506,7 @@ async fn pair_a_late_composer_is_waited_for_once_and_served_again() {
     node.wait_for_composer_served(slow, start, TIMEOUT)
         .await
         .unwrap();
+    wait_until_established(&node, slow, start).await;
     // Its block taken: it answers in time, so the tickets wait for it.
     send_through(&node, slow, ANVIL_KEY_2).await;
     // A tx a second to the other composer while the second one is late.
@@ -595,6 +629,7 @@ async fn pair_a_late_composer_is_waited_for_once_and_served_again() {
     node.wait_for_composer_served(late, joined, TIMEOUT)
         .await
         .unwrap();
+    wait_until_established(&node, late, joined).await;
     send_through(&node, late, ANVIL_KEY_3).await;
 
     // The slow one answers in time again: tickets wait for it and take its
