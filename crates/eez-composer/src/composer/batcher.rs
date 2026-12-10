@@ -485,9 +485,18 @@ where
                     );
                     CandidateOutcome::NotPosted
                 }
-                // Logged where it was found; the block went to the prover too
-                // late, which says nothing of its txs.
-                Err(PreparePostBatchError::CutoffMissed(_)) => CandidateOutcome::NotPosted,
+                // The block reached the prover too late, which says nothing of
+                // its txs.
+                Err(PreparePostBatchError::CutoffMissed(missed)) => {
+                    event!(
+                        name: "eez.composer.phase2.prepare_failed",
+                        Level::WARN,
+                        rollup_id,
+                        error = %missed,
+                        "the rich Sync block reached the prover after the proof-start cutoff; re-queueing survivors without charging a settlement attempt and degrading to minimal postBatch",
+                    );
+                    CandidateOutcome::NotPosted
+                }
             };
             let recompose = matches!(
                 outcome,
@@ -1469,9 +1478,10 @@ where
                         Level::WARN,
                         event_name = "eez.composer.prover.cutoff_missed",
                         rollup_id,
+                        from,
                         to = sync_block_number,
                         late_ms = millis(missed.late),
-                        "the proof-start cutoff passed {{late_ms}} ms before the proof of the batch through block {{to}} could start; its txs are not charged",
+                        "the proof-start cutoff had passed {{late_ms}} ms before the proof of the batch of blocks {{from}} to {{to}} could start; no proof started",
                     );
                     Err(PreparePostBatchError::CutoffMissed(missed))
                 }
