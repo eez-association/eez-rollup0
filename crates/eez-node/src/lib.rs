@@ -33,6 +33,7 @@ mod witness_source;
 use std::{env, str::FromStr, sync::Arc};
 
 use alloy_primitives::Address;
+use eez_compose_rpc::check_sync_compose_time;
 use eez_composer::{FallbackBuilder, RollupConfig};
 use eez_driver::{BlockCommitterHandle, EthAttributesBuilder, LocalBlockBuilder, RollupTiming};
 use eez_l1::{L1WatcherConfig, SubmitterConfig};
@@ -61,7 +62,8 @@ pub fn run_composer() -> eyre::Result<()> {
 
 /// Launch a sequencer node: the whole stack, serving `compose.v1` on
 /// `EEZ_COMPOSE_LISTEN` to the composers that follow it, which build its Live,
-/// Future and plain Sync blocks.
+/// Future and plain Sync blocks. It refuses to start with a timing whose Sync
+/// trigger leaves a rich Sync ticket under 100 ms ([`check_sync_compose_time`]).
 pub fn run_sequencer() -> eyre::Result<()> {
     node_cli::<NoRoleArgs>()?
         .run(|builder, _| async move { Box::pin(launch_stack(builder, Role::Sequencer)).await })
@@ -157,9 +159,15 @@ async fn launch_stack(builder: L2NodeBuilder, role: Role) -> eyre::Result<()> {
             l1.stop_with(builder.task_executor());
             Side::Local(start)
         }
-        Role::Sequencer => Side::Remote(
-            compose_server::bind_from_env(sequencer_key.as_ref(), timing.l2_block_time()).await?,
-        ),
+        Role::Sequencer => {
+            // A Sync trigger that leaves a rich Sync ticket too little time
+            // would have no composer compose a cross-chain block.
+            check_sync_compose_time(timing)?;
+            Side::Remote(
+                compose_server::bind_from_env(sequencer_key.as_ref(), timing.l2_block_time())
+                    .await?,
+            )
+        }
     };
     // The pool turns away the cross-chain user txs of the Sync blocks this
     // node drops: a composer side's held pool refuses them, else the
