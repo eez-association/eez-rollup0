@@ -38,7 +38,9 @@ use crate::support::{
     unavailable,
 };
 use crate::wire::{RichSyncTerms, TicketOutcome, Wire};
-use crate::{BlockProducer, FrameNumber, Request, SequencerClient, Ticket, TicketKind};
+use crate::{
+    BlockProducer, FrameNumber, NewestTicket, Request, SequencerClient, Ticket, TicketKind,
+};
 
 /// A sequencer whose head is `chain[1]`, and a composer process holding it.
 async fn pair() -> (Sequencer, Composer, SealedBlock<Block>) {
@@ -283,7 +285,10 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for RefusedLayer {
 /// holds every reply until the test gives it.
 struct HeldReplyProducer {
     blocks: Vec<SealedBlock<Block>>,
+    /// The client it answers through.
+    client: SequencerClient,
     requests: mpsc::Sender<Request>,
+    newest: Arc<NewestTicket>,
     composition: Arc<ScriptedComposition>,
     answers: mpsc::UnboundedReceiver<(Answer, oneshot::Sender<SubmitReply>)>,
     /// The frame each acknowledgement names, in order.
@@ -315,6 +320,7 @@ impl HeldReplyProducer {
         let (head, head_rx) = watch::channel(blocks[1].clone_sealed_header());
         let composition = Arc::new(ScriptedComposition::default());
         let (requests, request_rx) = mpsc::channel(64);
+        let newest = Arc::new(NewestTicket::default());
         let (hold_builds, held) = watch::channel(false);
         let refused: Arc<Mutex<Vec<(Vec<TxHash>, u64)>>> = Arc::default();
         let builder = HeldBuilds {
@@ -323,10 +329,11 @@ impl HeldReplyProducer {
         };
         let producer = BlockProducer::new(
             request_rx,
+            Arc::clone(&newest),
             head_rx,
             Arc::new(builder),
             composition.clone(),
-            client,
+            client.clone(),
             config().rollup_id,
             {
                 let refused = Arc::clone(&refused);
@@ -336,7 +343,9 @@ impl HeldReplyProducer {
         tokio::spawn(producer.run());
         Self {
             blocks,
+            client,
             requests,
+            newest,
             composition,
             answers,
             acknowledged,
@@ -350,11 +359,16 @@ impl HeldReplyProducer {
         self.requests.send(request).await.unwrap();
     }
 
-    /// Returns once the producer has taken every request sent. With nothing
-    /// to await between taking a ticket and starting its wait, it is then
-    /// waiting, or serving what it took.
+    /// Puts `ticket`, due by its deadline, in place of the one waiting.
+    fn put(&self, (ticket, deadline): (Ticket, Instant)) {
+        self.newest.put(ticket, deadline);
+    }
+
+    /// Returns once the producer has taken every frame and the ticket sent.
+    /// With nothing to await between taking a ticket and starting its wait,
+    /// it is then waiting, or serving what it took.
     async fn taken(&self) {
-        while self.requests.capacity() < self.requests.max_capacity() {
+        while self.requests.capacity() < self.requests.max_capacity() || !self.newest.is_empty() {
             tokio::task::yield_now().await;
         }
     }
@@ -402,9 +416,14 @@ impl HeldReplyProducer {
     }
 }
 
-/// Ticket `id` of [`SEQUENCER`] for the `kind` child of `parent`, due
-/// `within` from now.
-fn ticket(id: u64, kind: TicketKind, parent: &SealedBlock<Block>, within: Duration) -> Request {
+/// Ticket `id` of [`SEQUENCER`] for the `kind` child of `parent`, and its
+/// deadline, `within` from now.
+fn ticket(
+    id: u64,
+    kind: TicketKind,
+    parent: &SealedBlock<Block>,
+    within: Duration,
+) -> (Ticket, Instant) {
     let ticket = Ticket {
         sequencer_instance: SEQUENCER,
         id,
@@ -412,8 +431,7 @@ fn ticket(id: u64, kind: TicketKind, parent: &SealedBlock<Block>, within: Durati
         parent: parent.num_hash(),
         timestamp: parent.timestamp + 2,
     };
-    let deadline = Instant::now() + within;
-    Request::Ticket { ticket, deadline }
+    (ticket, Instant::now() + within)
 }
 
 const LIVE: TicketKind = TicketKind::Block(SlotKind::Live);
@@ -447,6 +465,14 @@ fn outcome_frame(seq: u64, id: u64, block: BlockNumHash, outcome: CandidateOutco
     Request::Outcome { frame, outcome }
 }
 
+/// Dispose frame `seq`, with no dispositions.
+fn dispose_frame(seq: u64) -> Request {
+    Request::Dispose {
+        frame: frame_number(seq),
+        dispositions: Vec::new(),
+    }
+}
+
 fn late() -> SubmitReply {
     refused(SubmitRefusal::Late, "the ticket closed")
 }
@@ -458,98 +484,107 @@ fn late() -> SubmitReply {
 async fn a_rich_ticket_is_answered_while_the_answer_before_awaits_its_reply() {
     let mut producer = HeldReplyProducer::start().await;
     let parent = producer.blocks[1].clone();
-    producer.send(ticket(1, LIVE, &parent, WAIT)).await;
+    producer.put(ticket(1, LIVE, &parent, WAIT));
     let (id, said, _held) = producer.next_answer().await;
     assert_eq!((id, said.as_str()), (1, "block"));
     let slot = sync_ticket(&parent);
     producer.will_compose(rich_for(&slot));
     // Due before the client gives up on the held reply.
-    producer
-        .send(ticket(2, rich(&slot), &parent, Duration::from_secs(1)))
-        .await;
+    producer.put(ticket(2, rich(&slot), &parent, Duration::from_secs(1)));
     let (id, said, _) = producer.next_answer().await;
     assert_eq!((id, said.as_str()), (2, "rich"));
 }
 
-/// A ticket taken with a later one already waiting is not served and gets
-/// no answer; the outcome and dispose frames between them are applied in
-/// order, and the later ticket is served.
+/// Tickets do not queue behind frames: the client hands over two tickets
+/// while the request queue is full of frames the producer, busy building, has
+/// not taken, and the newer takes the older's place. Once free, the producer
+/// applies the frames, then takes the newer ticket and answers it; the older
+/// one gets no answer.
 #[tokio::test]
-async fn a_superseded_ticket_gets_no_answer_and_the_frames_after_it_are_applied() {
-    let mut producer = HeldReplyProducer::start().await;
-    let parent = producer.blocks[1].clone();
-    let slot = sync_ticket(&parent);
-    let held = rich_for(&slot);
-    let block = held.header.num_hash();
-    producer.will_compose(held);
-    producer.send(ticket(1, rich(&slot), &parent, WAIT)).await;
-    let (id, said, reply) = producer.next_answer().await;
-    assert_eq!((id, said.as_str()), (1, "rich"));
-    reply.send(accepted()).unwrap();
-    // All of them arrive before the producer looks again.
-    let dispose = Request::Dispose {
-        frame: frame_number(2),
-        dispositions: Vec::new(),
-    };
-    for request in [
-        ticket(2, LIVE, &parent, WAIT),
-        outcome_frame(1, 1, block, CandidateOutcome::BlockRefused),
-        dispose,
-        ticket(3, LIVE, &parent, WAIT),
-    ] {
-        producer.requests.try_send(request).unwrap();
-    }
-    let (id, said, reply) = producer.next_answer().await;
-    assert_eq!((id, said.as_str()), (3, "block"));
-    reply.send(accepted()).unwrap();
-    producer.no_answer().await;
-    assert_eq!(producer.outcomes(), [CandidateOutcome::BlockRefused]);
-    // The newest frame applied is acknowledged last.
-    eventually("the dispose frame is acknowledged last", || {
-        producer.acknowledged.lock().unwrap().last() == Some(&2)
-    })
-    .await;
-}
-
-/// A ticket taken while only outcome and dispose frames wait behind it is
-/// served: it waits for its parent with the frames unapplied, is answered,
-/// and then the frames are applied and acknowledged in order.
-#[tokio::test]
-async fn a_ticket_with_only_frames_behind_it_is_served_before_them() {
+async fn the_newest_ticket_is_served_after_a_full_queue_of_frames() {
     let mut producer = HeldReplyProducer::start().await;
     let (head, parent) = (producer.blocks[1].clone(), producer.blocks[2].clone());
     let slot = sync_ticket(&head);
     let held = rich_for(&slot);
     let block = held.header.num_hash();
     producer.will_compose(held);
-    producer.send(ticket(1, rich(&slot), &head, WAIT)).await;
+    producer.put(ticket(1, rich(&slot), &head, WAIT));
+    let (_, _, reply) = producer.next_answer().await;
+    reply.send(accepted()).unwrap();
+    // Ticket 2's build is held while the frames fill the queue.
+    producer.hold_builds.send_replace(true);
+    producer.put(ticket(2, LIVE, &head, WAIT));
+    producer.taken().await;
+    let frames = producer.requests.max_capacity() as u64;
+    let outcome = outcome_frame(1, 1, block, CandidateOutcome::BlockRefused);
+    producer.requests.try_send(outcome).unwrap();
+    for seq in 2..=frames {
+        producer.requests.try_send(dispose_frame(seq)).unwrap();
+    }
+    assert_eq!(producer.requests.capacity(), 0, "the request queue is full");
+    for id in [3, 4] {
+        let (asked, _) = ticket(id, LIVE, &parent, WAIT);
+        let handed = producer.client.hand_over(
+            SEQUENCER,
+            &asked.to_wire(WAIT),
+            Instant::now(),
+            &producer.requests,
+            &producer.newest,
+        );
+        assert!(handed, "the producer is gone");
+    }
+    producer.hold_builds.send_replace(false);
+    let (id, said, _) = producer.next_answer().await;
+    assert_eq!((id, said.as_str()), (2, "block"));
+    // Ticket 4 is taken, and waits for its parent, once every frame is applied.
+    producer.taken().await;
+    assert_eq!(producer.outcomes(), [CandidateOutcome::BlockRefused]);
+    eventually("every frame is acknowledged", || {
+        producer.acknowledged.lock().unwrap().last() == Some(&frames)
+    })
+    .await;
+    producer.adopt(&parent);
+    let (id, said, _) = producer.next_answer().await;
+    assert_eq!((id, said.as_str()), (4, "block"));
+    producer.no_answer().await;
+}
+
+/// Outcome and dispose frames that arrive after a ticket, before the producer
+/// takes it, are applied first, in order: the ticket then waits for its
+/// parent with the frames applied, and is answered once the parent is
+/// adopted.
+#[tokio::test]
+async fn frames_that_arrive_behind_a_ticket_are_applied_before_it_is_served() {
+    let mut producer = HeldReplyProducer::start().await;
+    let (head, parent) = (producer.blocks[1].clone(), producer.blocks[2].clone());
+    let slot = sync_ticket(&head);
+    let held = rich_for(&slot);
+    let block = held.header.num_hash();
+    producer.will_compose(held);
+    producer.put(ticket(1, rich(&slot), &head, WAIT));
     let (_, _, reply) = producer.next_answer().await;
     reply.send(accepted()).unwrap();
     // All of them arrive before the producer looks again.
-    let dispose = Request::Dispose {
-        frame: frame_number(2),
-        dispositions: Vec::new(),
-    };
+    producer.put(ticket(2, LIVE, &parent, WAIT));
     for request in [
-        ticket(2, LIVE, &parent, WAIT),
         outcome_frame(1, 1, block, CandidateOutcome::BlockRefused),
-        dispose,
+        dispose_frame(2),
     ] {
         producer.requests.try_send(request).unwrap();
     }
     producer.taken().await;
-    assert!(
-        producer.outcomes().is_empty(),
-        "a frame was applied ahead of the ticket"
+    assert_eq!(
+        producer.outcomes(),
+        [CandidateOutcome::BlockRefused],
+        "the ticket was taken ahead of a frame"
     );
+    eventually("the frames are acknowledged in order", || {
+        producer.acknowledged.lock().unwrap().last() == Some(&2)
+    })
+    .await;
     producer.adopt(&parent);
     let (id, said, _) = producer.next_answer().await;
     assert_eq!((id, said.as_str()), (2, "block"));
-    eventually("the frames are applied and acknowledged in order", || {
-        producer.outcomes() == [CandidateOutcome::BlockRefused]
-            && producer.acknowledged.lock().unwrap().last() == Some(&2)
-    })
-    .await;
 }
 
 /// A later ticket ends the wait for an earlier ticket's parent, or for a
@@ -570,12 +605,12 @@ async fn a_later_ticket_ends_the_wait_for_an_earlier_tickets_parent() {
         } else {
             ticket(1, LIVE, &blocks[2], 2 * WAIT)
         };
-        producer.send(first).await;
+        producer.put(first);
         // The producer takes it and waits.
         producer.taken().await;
         // Ticket 2 asks for the child of ticket 1's block.
         let next_parent = &blocks[if l1_parent_missing { 2 } else { 3 }];
-        producer.send(ticket(2, LIVE, next_parent, WAIT)).await;
+        producer.put(ticket(2, LIVE, next_parent, WAIT));
         producer.adopt(next_parent);
         let (id, said, _) = producer.next_answer().await;
         assert_eq!(
@@ -600,9 +635,9 @@ async fn a_refused_rich_answer_returns_its_block_once() {
     let parent = producer.blocks[1].clone();
     let slot = sync_ticket(&parent);
     producer.will_compose(rich_for(&slot));
-    producer.send(ticket(1, rich(&slot), &parent, WAIT)).await;
+    producer.put(ticket(1, rich(&slot), &parent, WAIT));
     let (_, _, refuse_later) = producer.next_answer().await;
-    producer.send(ticket(2, LIVE, &parent, WAIT)).await;
+    producer.put(ticket(2, LIVE, &parent, WAIT));
     let (id, _, reply) = producer.next_answer().await;
     assert_eq!(id, 2);
     reply.send(accepted()).unwrap();
@@ -613,7 +648,7 @@ async fn a_refused_rich_answer_returns_its_block_once() {
     .await;
 
     producer.will_compose(rich_for(&slot));
-    producer.send(ticket(3, rich(&slot), &parent, WAIT)).await;
+    producer.put(ticket(3, rich(&slot), &parent, WAIT));
     let (_, _, refuse_later) = producer.next_answer().await;
     // The next Sync slot, on a later parent.
     let next_parent = producer.blocks[2].clone();
@@ -622,9 +657,7 @@ async fn a_refused_rich_answer_returns_its_block_once() {
     let held = rich_for(&next_slot);
     let block = held.header.num_hash();
     producer.will_compose(held);
-    producer
-        .send(ticket(4, rich(&next_slot), &next_parent, WAIT))
-        .await;
+    producer.put(ticket(4, rich(&next_slot), &next_parent, WAIT));
     let (id, said, reply) = producer.next_answer().await;
     assert_eq!((id, said.as_str()), (4, "rich"));
     reply.send(accepted()).unwrap();
@@ -653,9 +686,9 @@ async fn a_refusal_during_a_wait_returns_its_block_and_the_wait_goes_on() {
     let (head, parent) = (producer.blocks[1].clone(), producer.blocks[2].clone());
     let slot = sync_ticket(&head);
     producer.will_compose(rich_for(&slot));
-    producer.send(ticket(1, rich(&slot), &head, WAIT)).await;
+    producer.put(ticket(1, rich(&slot), &head, WAIT));
     let (_, _, refuse) = producer.next_answer().await;
-    producer.send(ticket(2, LIVE, &parent, WAIT)).await;
+    producer.put(ticket(2, LIVE, &parent, WAIT));
     producer.taken().await;
     refuse.send(late()).unwrap();
     eventually("the refused block is returned", || {
@@ -669,7 +702,7 @@ async fn a_refusal_during_a_wait_returns_its_block_and_the_wait_goes_on() {
 }
 
 /// A refusal that comes back while the producer builds a block is applied
-/// before the requests queued behind that block: the refused block is
+/// before the requests queued during that build: the refused block is
 /// returned before a restart drops it.
 #[tokio::test]
 async fn a_refusal_is_applied_before_the_requests_queued_with_it() {
@@ -678,17 +711,16 @@ async fn a_refusal_is_applied_before_the_requests_queued_with_it() {
     let parent = producer.blocks[1].clone();
     let slot = sync_ticket(&parent);
     producer.will_compose(rich_for(&slot));
-    producer.send(ticket(1, rich(&slot), &parent, WAIT)).await;
+    producer.put(ticket(1, rich(&slot), &parent, WAIT));
     let (_, _, refuse) = producer.next_answer().await;
-    // Ticket 2's build is held, with the restart queued behind it.
+    // Ticket 2's build is held, and the restart arrives during it.
     producer.hold_builds.send_replace(true);
+    producer.put(ticket(2, LIVE, &parent, WAIT));
+    producer.taken().await;
     let restarted = Request::Restarted {
         reason: "another sequencer process took over".to_owned(),
     };
-    for request in [ticket(2, LIVE, &parent, WAIT), restarted] {
-        producer.requests.try_send(request).unwrap();
-    }
-    producer.taken().await;
+    producer.requests.try_send(restarted).unwrap();
     refuse.send(late()).unwrap();
     eventually("the refusal reaches the producer", || refusals.count() == 1).await;
     producer.hold_builds.send_replace(false);
@@ -709,19 +741,15 @@ async fn frames_that_arrive_during_a_wait_are_kept_and_the_wait_goes_on() {
     let held = rich_for(&slot);
     let block = held.header.num_hash();
     producer.will_compose(held);
-    producer.send(ticket(1, rich(&slot), &head, WAIT)).await;
+    producer.put(ticket(1, rich(&slot), &head, WAIT));
     let (_, _, reply) = producer.next_answer().await;
     reply.send(accepted()).unwrap();
-    producer.send(ticket(2, LIVE, &parent, WAIT)).await;
+    producer.put(ticket(2, LIVE, &parent, WAIT));
     producer.taken().await;
-    let dispose = Request::Dispose {
-        frame: frame_number(2),
-        dispositions: Vec::new(),
-    };
     producer
         .send(outcome_frame(1, 1, block, CandidateOutcome::BlockRefused))
         .await;
-    producer.send(dispose).await;
+    producer.send(dispose_frame(2)).await;
     producer.taken().await;
     producer.adopt(&parent);
     let (id, said, _) = producer.next_answer().await;
@@ -740,17 +768,12 @@ async fn frames_that_arrive_during_a_wait_are_kept_and_the_wait_goes_on() {
 async fn a_later_ticket_wins_over_a_parent_adopted_in_the_same_poll() {
     let mut producer = HeldReplyProducer::start().await;
     let parent = producer.blocks[2].clone();
-    producer
-        .send(ticket(1, rich(&sync_ticket(&parent)), &parent, WAIT))
-        .await;
+    producer.put(ticket(1, rich(&sync_ticket(&parent)), &parent, WAIT));
     producer.taken().await;
     producer.adopt(&parent);
     // A plain Sync ticket follows a rich one on the same parent.
     let plain = TicketKind::Block(SlotKind::Sync);
-    producer
-        .requests
-        .try_send(ticket(2, plain, &parent, WAIT))
-        .unwrap();
+    producer.put(ticket(2, plain, &parent, WAIT));
     let (id, said, _) = producer.next_answer().await;
     assert_eq!((id, said.as_str()), (2, "block"));
     producer.no_answer().await;
@@ -785,7 +808,7 @@ async fn a_block_refused_for_a_refused_tx_has_the_composer_refuse_that_tx() {
 
     let mut producer = HeldReplyProducer::start().await;
     let parent = producer.blocks[1].clone();
-    producer.send(ticket(1, LIVE, &parent, WAIT)).await;
+    producer.put(ticket(1, LIVE, &parent, WAIT));
     let (_, _, reply) = producer.next_answer().await;
     let not_carried = TxHash::repeat_byte(0x77);
     let mut refusal = refused(SubmitRefusal::RefusedTxs, "refused txs");

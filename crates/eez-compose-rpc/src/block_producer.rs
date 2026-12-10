@@ -24,12 +24,13 @@ use eez_timing::millis;
 use reth_primitives_traits::{SealedBlock, SealedHeader};
 use reth_storage_api::{BlockReader, StateProviderFactory, TransactionsProvider};
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{mpsc, mpsc::error::TryRecvError, watch},
     time::Instant,
 };
 use tracing::{Level, event};
 
 use crate::client::{FrameNumber, Request};
+use crate::newest_ticket::{NewestTicket, superseded};
 use crate::ticket::TicketKind;
 use crate::wire::{RichSyncTerms, TicketOutcome, Wire, outcome_name};
 use crate::{SequencerClient, Ticket};
@@ -78,17 +79,21 @@ where
     }
 }
 
-/// Serves the sequencer's requests in the order they arrive, one at a time,
-/// and of its tickets only the newest.
+/// Serves the sequencer's requests one at a time: its outcome and dispose
+/// frames in the order they arrive, and of its tickets only the newest.
 ///
 /// The sequencer closes a ticket when it issues the next, so a ticket is
-/// superseded once a later one has arrived: a ticket taken while a later one
-/// waits is not served, and a later ticket ends the wait for a ticket's
-/// parent or L1 parent. A superseded ticket gets no answer.
+/// superseded once a later one has arrived. Tickets do not queue: the client
+/// puts each in a [`NewestTicket`] in place of the one not taken yet, and a
+/// later ticket ends the wait for a ticket's parent or L1 parent. A
+/// superseded ticket gets no answer. The ticket waiting is taken only when no
+/// frame waits, so every frame the client passed on before it is applied
+/// first.
 ///
-/// For any other ticket it waits until this composer's head is the ticket's
-/// parent, then builds a Live, Future or plain Sync block, or composes a rich
-/// Sync block once its L1 node holds the ticket's L1 parent, and submits it.
+/// For the ticket it takes it waits until this composer's head is the
+/// ticket's parent, then builds a Live, Future or plain Sync block, or
+/// composes a rich Sync block once its L1 node holds the ticket's L1 parent,
+/// and submits it.
 /// It never adopts the block itself: the sequencer's signed head says which
 /// block was taken. A parent or L1 parent not reached [`NOT_READY_MARGIN`]
 /// before the deadline is answered "not ready", a build error "failed"; the
@@ -96,10 +101,10 @@ where
 /// arrival. Each answer goes out on a task of its own, which logs the reply,
 /// so its round trip does not hold up the next request; the refusal of a rich
 /// Sync answer comes back to this loop, which applies it as soon as it sees
-/// it: ahead of the requests waiting, or during a wait, which goes on. A
-/// block refused for txs the sequencer refuses has those it carries refused
-/// here too, on the answer's task, so that a block built after is not built
-/// from them.
+/// it: ahead of the frames and the ticket waiting, or during a wait, which
+/// goes on. A block refused for txs the sequencer refuses has those it
+/// carries refused here too, on the answer's task, so that a block built
+/// after is not built from them.
 ///
 /// It applies each outcome and dispose frame to `composer` and acknowledges
 /// it; it skips none. An outcome for a block it does not hold is logged and
@@ -129,77 +134,94 @@ pub struct BlockProducer {
 /// What the producer serves next.
 enum Step {
     Request(Request),
+    /// Build or compose a ticket's block, answering by `deadline`: the time
+    /// left the ticket named, counted on this process's clock from when it
+    /// arrived.
+    Ticket {
+        ticket: Ticket,
+        deadline: Instant,
+    },
     /// The sequencer refused the answer that carried this rich Sync block.
     Refused(Answered),
 }
 
 /// What interrupts a wait for a ticket's parent or L1 parent.
 enum Arrival {
-    /// A later ticket, by id: it supersedes the ticket waited for.
+    /// A later ticket, by id: it supersedes the ticket waited for, and waits
+    /// to be taken.
     Ticket(u64),
     /// The sequencer refused the answer that carried this rich Sync block;
     /// the wait goes on once it is applied.
     Refused(Answered),
 }
 
-/// The requests that arrived and are not served yet, and the refusals of
-/// rich Sync answers, each served as soon as the producer sees it.
+/// What the producer has not served yet: the outcome and dispose frames that
+/// arrived, the newest ticket not taken yet, and the refusals of rich Sync
+/// answers, which it serves as soon as it sees them.
 struct Inbox {
     requests: mpsc::Receiver<Request>,
+    newest: Arc<NewestTicket>,
     refusals: mpsc::UnboundedReceiver<Answered>,
-    /// Oldest first.
+    /// Frames only, oldest first.
     waiting: VecDeque<Request>,
 }
 
 impl Inbox {
-    /// The next step: a refusal that came back, else the oldest request,
-    /// with every request that arrived meanwhile queued behind it. `None`
-    /// once the request feed is closed, every request is taken and no
-    /// refusal is waiting.
+    /// The next step: a refusal that came back, else the oldest frame, with
+    /// every frame that arrived meanwhile queued behind it, else, once no
+    /// frame waits, the ticket waiting. `None` once the request feed is
+    /// closed, every frame is taken and no refusal is waiting; a ticket left
+    /// waiting is then dropped.
+    ///
+    /// It notes which ticket waits before it empties the request queue and
+    /// takes only that ticket, since the client passes a frame on before it
+    /// puts the ticket that follows it: every frame sent before the noted
+    /// ticket is then in the queue. A ticket put after the note waits for the
+    /// next round.
     async fn next(&mut self) -> Option<Step> {
-        if self.waiting.is_empty() {
+        loop {
+            if let Ok(refused) = self.refusals.try_recv() {
+                return Some(Step::Refused(refused));
+            }
+            let noted = self.newest.waiting_identity();
+            let closed = loop {
+                match self.requests.try_recv() {
+                    Ok(request) => self.waiting.push_back(request),
+                    Err(TryRecvError::Empty) => break false,
+                    Err(TryRecvError::Disconnected) => break true,
+                }
+            };
+            if let Some(request) = self.waiting.pop_front() {
+                return Some(Step::Request(request));
+            }
+            if closed {
+                return None;
+            }
+            if let Some((ticket, deadline)) = noted.and_then(|noted| self.newest.take(noted)) {
+                return Some(Step::Ticket { ticket, deadline });
+            }
             tokio::select! {
                 biased;
                 Some(refused) = self.refusals.recv() => return Some(Step::Refused(refused)),
                 request = self.requests.recv() => self.waiting.push_back(request?),
+                _ = self.newest.waiting() => {}
             }
         }
-        if let Ok(refused) = self.refusals.try_recv() {
-            return Some(Step::Refused(refused));
-        }
-        while let Ok(request) = self.requests.try_recv() {
-            self.waiting.push_back(request);
-        }
-        self.waiting.pop_front().map(Step::Request)
     }
 
-    /// The id of the first ticket waiting.
-    fn later_ticket(&self) -> Option<u64> {
-        self.waiting.iter().find_map(|request| match request {
-            Request::Ticket { ticket, .. } => Some(ticket.id),
-            _ => None,
-        })
-    }
-
-    /// Queues every request that arrives until a ticket does, and returns
-    /// that ticket; returns a refusal as soon as it comes back. Completes
-    /// only when one of them arrives.
+    /// Returns a refusal as soon as it comes back, and the id of a ticket as
+    /// soon as one waits, which stays for [`Self::next`]; meanwhile moves each
+    /// frame that arrives to the waiting frames, unapplied. Completes only
+    /// when a refusal or a ticket arrives. Taking the frames keeps the
+    /// client's request queue from filling, so the client goes on reading the
+    /// stream that carries the signed heads the wait depends on.
     async fn arrival(&mut self) -> Arrival {
         loop {
             tokio::select! {
                 biased;
                 Some(refused) = self.refusals.recv() => return Arrival::Refused(refused),
-                Some(request) = self.requests.recv() => {
-                    let ticket = match &request {
-                        Request::Ticket { ticket, .. } => Some(ticket.id),
-                        _ => None,
-                    };
-                    self.waiting.push_back(request);
-                    if let Some(id) = ticket {
-                        return Arrival::Ticket(id);
-                    }
-                }
-                else => std::future::pending::<()>().await,
+                id = self.newest.waiting() => return Arrival::Ticket(id),
+                Some(request) = self.requests.recv() => self.waiting.push_back(request),
             }
         }
     }
@@ -234,13 +256,15 @@ impl std::fmt::Debug for BlockProducer {
 }
 
 impl BlockProducer {
-    /// A producer of `rollup_id`'s blocks for the `requests` of `sequencer`,
-    /// on the chain whose head `head` holds. When the sequencer refuses one
-    /// of its blocks for txs it refuses, `refuse_txs` takes those the block
-    /// carries with the head's height, to refuse them here too and drop them
-    /// from the L2 pool.
+    /// A producer of `rollup_id`'s blocks for the tickets `sequencer` puts in
+    /// `newest` and the frames it passes on in `requests`, on the chain whose
+    /// head `head` holds. When the sequencer refuses one of its blocks for
+    /// txs it refuses, `refuse_txs` takes those the block carries with the
+    /// head's height, to refuse them here too and drop them from the L2 pool.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         requests: mpsc::Receiver<Request>,
+        newest: Arc<NewestTicket>,
         head: watch::Receiver<SealedHeader<Header>>,
         builder: Arc<dyn BlockBuilder<EezEngineTypes>>,
         composer: Arc<dyn HeldPoolComposer>,
@@ -252,6 +276,7 @@ impl BlockProducer {
         Self {
             inbox: Inbox {
                 requests,
+                newest,
                 refusals: refused,
                 waiting: VecDeque::new(),
             },
@@ -281,16 +306,16 @@ impl BlockProducer {
         while let Some(step) = self.inbox.next().await {
             let request = match step {
                 Step::Request(request) => request,
+                Step::Ticket { ticket, deadline } => {
+                    self.produce(ticket, deadline).await;
+                    continue;
+                }
                 Step::Refused(refused) => {
                     self.release_refused(&refused);
                     continue;
                 }
             };
             match request {
-                Request::Ticket { ticket, deadline } => match self.inbox.later_ticket() {
-                    Some(later) => superseded(&ticket, later),
-                    None => self.produce(ticket, deadline).await,
-                },
                 Request::Outcome { frame, outcome } => {
                     self.apply_outcome(frame.sequencer_instance, outcome);
                     self.acknowledge(frame);
@@ -737,20 +762,6 @@ fn refused_txs(ticket: u64, txs: &[TxHash], head: u64) {
         txs = ?txs,
         until = head + REFUSED_BLOCKS,
         "the sequencer refused the block answering ticket {{ticket}} for {{count}} txs it refuses, cross-chain txs of a Sync block it dropped; this composer refuses them until its head passes {{until}} and drops them from its L2 pool",
-    );
-}
-
-/// Logs `ticket`, which gets no answer: ticket `later` arrived after it, so
-/// the sequencer has closed it.
-fn superseded(ticket: &Ticket, later: u64) {
-    event!(
-        name: "eez.composer.ticket.superseded",
-        Level::INFO,
-        event_name = "eez.composer.ticket.superseded",
-        ticket = ticket.id,
-        kind = %ticket.kind,
-        superseded_by = later,
-        "ticket {{ticket}} is superseded by ticket {{superseded_by}}, which arrived after it; not answered",
     );
 }
 
