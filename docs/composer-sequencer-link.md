@@ -131,14 +131,18 @@ itself.
 ticket's parent. A composer answers at most once per ticket. `Accepted` means the sequencer
 received the answer, not that it chose it.
 
-**How a composer serves them.** A composer serves the tickets, outcome and dispose frames in the
-order they arrive, one at a time, and only the newest ticket: the sequencer has at most one
-ticket open, and issuing one closes the one before, so a ticket is superseded once a later one
-has arrived. A composer does not serve a ticket when a later one is already waiting, and stops
-waiting for a ticket's parent, or a rich Sync ticket's L1 parent, when a later one arrives; it
-answers neither and logs the INFO `eez.composer.ticket.superseded`. No outcome or dispose frame
-is skipped as superseded: only tickets are. It sends each answer without waiting for its reply
-and takes the next request at once. The reply is only logged, except that a refused rich Sync
+**How a composer serves them.** A composer serves one request at a time: the outcome and dispose
+frames in the order they arrive, and of the tickets only the newest. The sequencer has at most
+one ticket open, and issuing one closes the one before, so a ticket is superseded once a later
+one has arrived. Tickets do not queue: a ticket the composer has not started on is replaced by
+the next one to arrive, and a later ticket ends the wait for a ticket's parent, or a rich Sync
+ticket's L1 parent; the composer answers neither and logs the INFO
+`eez.composer.ticket.superseded`. It starts on the ticket waiting only once it has applied every
+outcome and dispose frame that arrived before that ticket, and those that arrived after it while
+the composer was building or composing a block. Frames that arrive while it waits for a ticket's
+parent or L1 parent are applied after that ticket is answered or superseded. No outcome or dispose
+frame is skipped as superseded: only tickets are. It sends each answer without waiting for its
+reply and takes the next request at once. The reply is only logged, except that a refused rich Sync
 answer returns its block's txs to the pool, uncharged, as soon as the composer is not building
 or composing a block, unless a sequencer restart or the composer's next composition released
 them first, and that a block refused for txs the sequencer refuses has the composer refuse those
