@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use alloy_consensus::{Header, transaction::TxHashRef as _};
 use alloy_eips::BlockNumHash;
-use alloy_primitives::{Address, B128, B256};
+use alloy_primitives::{Address, B128, B256, TxHash};
 use async_trait::async_trait;
 use eez_composer::{CandidateOutcome, Composer as _, RichSyncBlock, SyncDrain, SyncTicket};
 use eez_control_rpc::compose::v1::{
@@ -291,6 +291,8 @@ struct HeldReplyProducer {
     head: watch::Sender<SealedHeader<Header>>,
     /// While true, each build waits until it is false again.
     hold_builds: watch::Sender<bool>,
+    /// Each set of txs the producer refused, with its head then.
+    refused: Arc<Mutex<Vec<(Vec<TxHash>, u64)>>>,
 }
 
 impl HeldReplyProducer {
@@ -314,6 +316,7 @@ impl HeldReplyProducer {
         let composition = Arc::new(ScriptedComposition::default());
         let (requests, request_rx) = mpsc::channel(64);
         let (hold_builds, held) = watch::channel(false);
+        let refused: Arc<Mutex<Vec<(Vec<TxHash>, u64)>>> = Arc::default();
         let builder = HeldBuilds {
             child: ChildBuilder::default(),
             held,
@@ -325,7 +328,10 @@ impl HeldReplyProducer {
             composition.clone(),
             client,
             config().rollup_id,
-            Arc::new(|_, _| {}),
+            {
+                let refused = Arc::clone(&refused);
+                Arc::new(move |txs, head| refused.lock().unwrap().push((txs, head)))
+            },
         );
         tokio::spawn(producer.run());
         Self {
@@ -336,6 +342,7 @@ impl HeldReplyProducer {
             acknowledged,
             head,
             hold_builds,
+            refused,
         }
     }
 
@@ -753,7 +760,8 @@ async fn a_later_ticket_wins_over_a_parent_adopted_in_the_same_poll() {
 /// The sequencer refuses this composer's block for a tx it refuses, a
 /// cross-chain tx of a Sync block it dropped: the reply names the tx, and
 /// the composer refuses it too, at its head, so that its next block is not
-/// built from it.
+/// built from it. A refusal that also names a tx the block does not carry
+/// has the composer refuse only the block's.
 #[tokio::test]
 async fn a_block_refused_for_a_refused_tx_has_the_composer_refuse_that_tx() {
     let (sequencer, composer, parent) = pair().await;
@@ -772,6 +780,23 @@ async fn a_block_refused_for_a_refused_tx_has_the_composer_refuse_that_tx() {
     .await;
     assert_eq!(
         *composer.refused.lock().unwrap(),
+        [(vec![refused_tx], parent.number)]
+    );
+
+    let mut producer = HeldReplyProducer::start().await;
+    let parent = producer.blocks[1].clone();
+    producer.send(ticket(1, LIVE, &parent, WAIT)).await;
+    let (_, _, reply) = producer.next_answer().await;
+    let not_carried = TxHash::repeat_byte(0x77);
+    let mut refusal = refused(SubmitRefusal::RefusedTxs, "refused txs");
+    refusal.refused_txs = vec![refused_tx.to_vec(), not_carried.to_vec()];
+    reply.send(refusal).unwrap();
+    eventually("the producer refuses the block's tx", || {
+        !producer.refused.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(
+        *producer.refused.lock().unwrap(),
         [(vec![refused_tx], parent.number)]
     );
 }

@@ -1,9 +1,13 @@
 //! The composer's loop that builds the blocks its sequencer asks for and
 //! carries out what the sequencer tells it about them.
 
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::Arc,
+    time::Duration,
+};
 
-use alloy_consensus::Header;
+use alloy_consensus::{Header, transaction::TxHashRef as _};
 use alloy_eips::{BlockNumHash, Encodable2718};
 use alloy_primitives::{B128, TxHash};
 use eez_composer::{
@@ -93,8 +97,9 @@ where
 /// so its round trip does not hold up the next request; the refusal of a rich
 /// Sync answer comes back to this loop, which applies it as soon as it sees
 /// it: ahead of the requests waiting, or during a wait, which goes on. A
-/// block refused for txs the sequencer refuses has them refused here too, on
-/// the answer's task, so that the next block is not built from them.
+/// block refused for txs the sequencer refuses has those it carries refused
+/// here too, on the answer's task, so that a block built after is not built
+/// from them.
 ///
 /// It applies each outcome and dispose frame to `composer` and acknowledges
 /// it; it skips none. An outcome for a block it does not hold is logged and
@@ -231,9 +236,9 @@ impl std::fmt::Debug for BlockProducer {
 impl BlockProducer {
     /// A producer of `rollup_id`'s blocks for the `requests` of `sequencer`,
     /// on the chain whose head `head` holds. When the sequencer refuses one
-    /// of its blocks for txs it refuses, `refuse_txs` takes them with the
-    /// head's height, to refuse them here too and drop them from the L2
-    /// pool.
+    /// of its blocks for txs it refuses, `refuse_txs` takes those the block
+    /// carries with the head's height, to refuse them here too and drop them
+    /// from the L2 pool.
     pub fn new(
         requests: mpsc::Receiver<Request>,
         head: watch::Receiver<SealedHeader<Header>>,
@@ -435,16 +440,30 @@ impl BlockProducer {
         };
         let (id, ticket_kind, num_hash) = (ticket.id, ticket.kind.clone(), block.num_hash());
         let tx_count = block.body().transactions.len();
+        let carried: HashSet<TxHash> = block
+            .body()
+            .transactions
+            .iter()
+            .map(|tx| *tx.tx_hash())
+            .collect();
         let rlp = alloy_rlp::encode(block.into_block());
         let (refuse_txs, head) = (Arc::clone(&self.refuse_txs), self.head.clone());
         self.answer(ticket, Kind::Block(rlp), move |reply| match reply {
             Reply::Accepted => {
                 built_block(id, &ticket_kind, num_hash, tx_count, wait_ms, build_ms);
             }
+            // Only a tx of this block: a refusal is no reason to drop any other.
             Reply::Refused(txs) if !txs.is_empty() => {
-                let head = head.borrow().number;
-                refused_txs(id, &txs, head);
-                refuse_txs(txs, head);
+                let (txs, others): (Vec<TxHash>, Vec<TxHash>) =
+                    txs.into_iter().partition(|hash| carried.contains(hash));
+                if !others.is_empty() {
+                    not_in_the_block(id, others.len());
+                }
+                if !txs.is_empty() {
+                    let head = head.borrow().number;
+                    refused_txs(id, &txs, head);
+                    refuse_txs(txs, head);
+                }
             }
             Reply::Refused(_) | Reply::Lost => {}
         });
@@ -690,6 +709,19 @@ fn refused_txs_of(reply: &SubmitReply) -> Result<Vec<TxHash>, WireError> {
         .iter()
         .map(|hash| presence::hash(hash, "refused_txs"))
         .collect()
+}
+
+/// Logs that the sequencer's refusal of the block answering `ticket` names
+/// `count` txs the block does not carry, which this composer does not refuse.
+fn not_in_the_block(ticket: u64, count: usize) {
+    event!(
+        name: "eez.composer.txs.refused_not_carried",
+        Level::WARN,
+        event_name = "eez.composer.txs.refused_not_carried",
+        ticket,
+        count,
+        "the sequencer refused the block answering ticket {{ticket}} for {{count}} txs the block does not carry; this composer does not refuse them",
+    );
 }
 
 /// Logs the txs the sequencer refused the block answering `ticket` for,
