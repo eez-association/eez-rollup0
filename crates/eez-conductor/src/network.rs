@@ -218,7 +218,18 @@ fn request_body(headers: &HeaderMap, body: Bytes) -> eyre::Result<Bytes> {
         .map(axum::http::HeaderValue::as_bytes)
     {
         None => Ok(body),
-        Some(b"zstd") => Ok(zstd::bulk::decompress(&body, MAX_BODY)?.into()),
+        Some(b"zstd") => {
+            // Sized from the frame header, which our sender always writes: the
+            // limit itself would reserve 64 MiB per request.
+            let size = zstd::zstd_safe::get_frame_content_size(&body)
+                .ok()
+                .flatten()
+                .ok_or_else(|| eyre::eyre!("zstd frame without a content size"))?;
+            if size > MAX_BODY as u64 {
+                eyre::bail!("inflated body exceeds {MAX_BODY} bytes");
+            }
+            Ok(zstd::bulk::decompress(&body, size as usize)?.into())
+        }
         Some(_) => eyre::bail!("unsupported content encoding"),
     }
 }
@@ -355,8 +366,13 @@ mod tests {
             request_body(&HeaderMap::new(), plain.clone()).unwrap(),
             plain
         );
-        assert!(request_body(&encoded("gzip"), plain).is_err());
+        assert!(request_body(&encoded("gzip"), plain.clone()).is_err());
         let bomb = Bytes::from(zstd::bulk::compress(&vec![b' '; MAX_BODY + 1], 3).unwrap());
         assert!(request_body(&encoded("zstd"), bomb).is_err());
+        let mut unsized_frame = Vec::new();
+        let mut encoder = zstd::stream::write::Encoder::new(&mut unsized_frame, 3).unwrap();
+        std::io::Write::write_all(&mut encoder, &plain).unwrap();
+        encoder.finish().unwrap();
+        assert!(request_body(&encoded("zstd"), unsized_frame.into()).is_err());
     }
 }
