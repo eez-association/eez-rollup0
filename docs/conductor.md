@@ -91,6 +91,14 @@ to another member. Ordinary Reth RPC reads remain available on replicas.
 2. Each production operation captures `(term, member ID)` before starting.
    The block committer first requires engine validation, then commits the complete
    execution payload and header through Raft before canonicalizing the block.
+   Blocks a trigger burst builds before its Sync block are the exception: the
+   leader canonicalizes them first, and the burst's next write carries them as
+   ancestors (at most 16 deferred blocks per write, and a catch-up's before its
+   Sync block). Until that write commits they are not signed, gossiped, or
+   referenced by an L1 bundle, but the leader's own RPC can serve them as
+   `latest`, and their witnesses already reach the prover. Any failure before
+   that write (lost quorum, a stale session, an engine error) pauses production,
+   and restore discards the whole burst.
    A head update also includes any missing parents adopted locally by the Deriver.
    The state machine checks a contiguous path to the L1-settled L2 base before
    accepting the head or its delivery. This also covers a produced child racing
@@ -174,8 +182,9 @@ HTTP peer RPCs and temporary redb databases. They cover leader death, snapshot
 installation after log compaction, restart, prepared-data survival, rewinds,
 quorum loss, and a suspended former leader resuming after takeover. Test children
 are killed/reaped and their temporary databases removed, including on failure.
-Driver tests check engine validation before durable authorization and quorum
-authorization before forkchoice publication, using a mocked engine. Composer
+Driver tests check engine validation before durable authorization, quorum
+authorization before forkchoice publication outside trigger bursts, and one
+write per burst, using a mocked engine. Composer
 tests restore queued/in-flight transactions and failed verdicts.
 HTTP relay tests check that HA never uses the mempool fallback or resubmits an
 expired target.
