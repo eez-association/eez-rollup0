@@ -13,7 +13,10 @@
 //! When this node drops a Sync block (the sequencer replaced it, or an L1 reorg
 //! did), reth hands the block's cross-chain user txs back to the pool. The
 //! follower and the Deriver refuse them first, into the held pool, whose
-//! filter keeps them out of the next block.
+//! filter keeps them out of the next block. When the sequencer refuses a
+//! block of this node's for txs it refuses, the cross-chain txs of a Sync
+//! block this node never held, they are refused into the same set and
+//! dropped from the L2 pool.
 
 use std::{str::FromStr, sync::Arc};
 
@@ -22,6 +25,7 @@ use eez_compose_rpc::{
     BlockProducer, ComposeConfig, HeldPoolComposer, SequencerClient, SequencerEndpoint,
 };
 use eez_composer::RollupConfig;
+use eez_driver::RefuseTxs;
 use eez_follower::{HeadFeed, HeadFeedContext, LaunchedNode, NodeParts};
 use eez_node_common::{EezNode, L2NodeBuilder};
 use reth_chainspec::EthChainSpec as _;
@@ -72,11 +76,17 @@ pub(crate) async fn launch(builder: L2NodeBuilder, url: String) -> eyre::Result<
     embedded_l1.stop_with(builder.task_executor());
     let rpc = composer_rpc::composer_rpc_module(start.info.clone())?;
     // The pool filter and the hook share the held pool's refused set.
+    let refusals = start.pool_refusals();
     let parts = NodeParts {
-        node: EezNode::new(start.pool_refusals()),
+        node: EezNode::new(refusals.clone()),
         refuse_txs: start.held_pool.refused().hook(),
         rpc: Some(rpc.into()),
     };
+    // The txs the sequencer refuses a block of this composer for: this
+    // composer refuses them too, and drops them from its L2 pool, which may
+    // hold them as plain txs, so its next block does not carry them.
+    let refused_by_sequencer: RefuseTxs =
+        Arc::new(move |hashes, head| refusals.refuse_pooled(hashes, head));
     // Bound before the sync and L1 waits, so a booting composer answers its
     // fronts' clients "starting up" instead of resetting the connection.
     let bind = move |node: &LaunchedNode| {
@@ -127,6 +137,7 @@ pub(crate) async fn launch(builder: L2NodeBuilder, url: String) -> eyre::Result<
             composer as Arc<dyn HeldPoolComposer>,
             client.clone(),
             config.rollup_id,
+            refused_by_sequencer,
         );
         node.task_executor
             .spawn_critical_task("eez-block-producer", producer.run());

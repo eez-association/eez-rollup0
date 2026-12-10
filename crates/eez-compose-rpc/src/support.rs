@@ -17,7 +17,7 @@ use alloy_consensus::{
 };
 use alloy_eips::{BlockNumHash, Encodable2718 as _};
 use alloy_network::TxSignerSync as _;
-use alloy_primitives::{Address, B128, B256, Bytes, Signature, TxKind, U256};
+use alloy_primitives::{Address, B128, B256, Bytes, Signature, TxHash, TxKind, U256};
 use alloy_rpc_types_engine::{PayloadStatus, PayloadStatusEnum};
 use alloy_signer_local::PrivateKeySigner;
 use async_trait::async_trait;
@@ -903,6 +903,9 @@ pub(crate) struct Composer {
     builder: Arc<ChildBuilder>,
     pub(crate) composition: Arc<ScriptedComposition>,
     pub(crate) requests: mpsc::Sender<Request>,
+    /// Each set of txs the sequencer refused a block of this composer for,
+    /// with the composer's head then.
+    pub(crate) refused: Arc<Mutex<Vec<(Vec<TxHash>, u64)>>>,
 }
 
 impl Composer {
@@ -917,6 +920,11 @@ impl Composer {
         let builder = Arc::new(ChildBuilder::default());
         let composition = Arc::new(ScriptedComposition::default());
         let (requests, request_rx) = mpsc::channel(64);
+        let refused: Arc<Mutex<Vec<(Vec<TxHash>, u64)>>> = Arc::default();
+        let refuse_txs = {
+            let refused = Arc::clone(&refused);
+            Arc::new(move |txs, head| refused.lock().unwrap().push((txs, head)))
+        };
         let producer = BlockProducer::new(
             request_rx,
             head_rx,
@@ -924,6 +932,7 @@ impl Composer {
             composition.clone(),
             client.clone(),
             config().rollup_id,
+            refuse_txs,
         );
         tokio::spawn(producer.run());
         let (heads, mut heads_rx) = mpsc::channel(64);
@@ -940,6 +949,7 @@ impl Composer {
             builder,
             composition,
             requests,
+            refused,
         }
     }
 
