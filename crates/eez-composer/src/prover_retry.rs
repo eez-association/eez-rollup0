@@ -64,6 +64,25 @@ pub(crate) fn partition_retryable<T: SenderNonce>(
     })
 }
 
+/// The slot's proof-start cutoff had passed, by `late`, when a proof was to
+/// start: the batch cannot be proven in time, whatever its txs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the proof-start cutoff passed {} ms before the proof could start", .late.as_millis())]
+pub(crate) struct CutoffMissed {
+    pub(crate) late: Duration,
+}
+
+/// Why a proving operation gave no proof.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ProofError {
+    /// The proof-start cutoff passed before the proof started.
+    #[error(transparent)]
+    CutoffMissed(#[from] CutoffMissed),
+    /// The prover failed.
+    #[error(transparent)]
+    Prover(#[from] ProverError),
+}
+
 /// Whether a failed proof counts an attempt against its candidates. An
 /// unavailable backend has not rejected them.
 pub(crate) fn charges_attempt(error: &ProverError) -> bool {
@@ -157,15 +176,16 @@ fn prover_retry_backoff_with_seed(failed_attempt: u32, jitter_seed: u64) -> Dura
     Duration::from_millis(base_ms - jitter + offset)
 }
 
+/// The time left at `now_ms` until the proof-start cutoff of `target`, or the
+/// proof time for a target with no cutoff.
 fn retry_budget(
     timing: RollupTiming,
     target: BundleTarget,
     now_ms: u64,
-) -> Result<Duration, ProverError> {
+) -> Result<Duration, CutoffMissed> {
     match proof_start_cutoff_ms(timing, target) {
-        Some(cutoff_ms) if now_ms > cutoff_ms => Err(ProverError::Retryable {
-            kind: RetryableProverError::DeadlineExceeded,
-            message: "Composer proof-attempt cutoff reached".to_owned(),
+        Some(cutoff_ms) if now_ms > cutoff_ms => Err(CutoffMissed {
+            late: Duration::from_millis(now_ms - cutoff_ms),
         }),
         Some(cutoff_ms) => Ok(Duration::from_millis(cutoff_ms - now_ms)),
         None => Ok(timing.proof_time()),
@@ -174,7 +194,9 @@ fn retry_budget(
 
 /// Run one complete proving operation with the Composer profile's closed
 /// retryable-error allowlist. Every attempt is independently bounded by the
-/// configured proof-time budget. The slot cutoff is checked against `clock`.
+/// configured proof-time budget. The slot cutoff is checked against `clock`
+/// before the witnesses are ready and once they are: past it, no proof
+/// starts and the error is [`ProofError::CutoffMissed`].
 pub(crate) async fn prove_with_retry(
     prover: &dyn Prover,
     ctx: ProvingContext,
@@ -182,7 +204,7 @@ pub(crate) async fn prove_with_retry(
     target: BundleTarget,
     clock: &dyn Clock,
     pending: eez_prover::WindowPreparation<'_>,
-) -> Result<Bytes, ProverError> {
+) -> Result<Bytes, ProofError> {
     prove_with_retry_at(prover, ctx, timing, target, pending, clock.now_unix_ms()).await
 }
 
@@ -193,7 +215,7 @@ async fn prove_with_retry_at(
     target: BundleTarget,
     pending: eez_prover::WindowPreparation<'_>,
     now_ms: u64,
-) -> Result<Bytes, ProverError> {
+) -> Result<Bytes, ProofError> {
     let started = Instant::now();
     let prove = || prover.prove_preparing(ctx.clone(), pending);
     let mut early = prove();
@@ -205,7 +227,7 @@ async fn prove_with_retry_at(
             biased;
             ready = last.witness() => { ready?; None }
             result = &mut early => {
-                if result.as_ref().is_err_and(|error| error.retryable_kind().is_none()) { return result; }
+                if result.as_ref().is_err_and(|error| error.retryable_kind().is_none()) { return result.map_err(ProofError::from); }
                 last.witness().await?;
                 Some(result)
             }
@@ -243,7 +265,7 @@ async fn prove_with_retry_at(
             Err(error) => error,
         };
         let Some(kind) = error.retryable_kind() else {
-            return Err(error);
+            return Err(error.into());
         };
 
         let wake_at = Instant::now() + prover_retry_backoff(attempt);
@@ -256,7 +278,7 @@ async fn prove_with_retry_at(
                 ?target,
                 "not retrying proof because its retry budget is exhausted",
             );
-            return Err(error);
+            return Err(error.into());
         }
 
         event!(
@@ -279,7 +301,7 @@ async fn prove_with_retry_at(
                 ?target,
                 "proof retry budget exhausted while waiting",
             );
-            return Err(error);
+            return Err(error.into());
         }
         attempt += 1;
     }
@@ -572,6 +594,22 @@ mod tests {
         }
     }
 
+    /// The prover's failure in `error`, which must not be a cutoff miss.
+    fn prover_error(error: ProofError) -> ProverError {
+        match error {
+            ProofError::Prover(error) => error,
+            ProofError::CutoffMissed(missed) => panic!("expected a prover failure: {missed}"),
+        }
+    }
+
+    /// How late the cutoff was missed in `error`, which must be a cutoff miss.
+    fn missed_by(error: ProofError) -> Duration {
+        match error {
+            ProofError::CutoffMissed(missed) => missed.late,
+            ProofError::Prover(error) => panic!("expected a cutoff miss: {error}"),
+        }
+    }
+
     fn test_timing() -> RollupTiming {
         RollupTiming::new(2_000, 1_000, 500, 100)
     }
@@ -616,10 +654,8 @@ mod tests {
             if target == BundleTarget::NextBlock {
                 assert_eq!(result.unwrap().as_ref(), b"proof");
             } else {
-                assert_eq!(
-                    result.unwrap_err().retryable_kind(),
-                    Some(RetryableProverError::DeadlineExceeded)
-                );
+                // The cutoff is 5.4 s away; the witness is ready after 10 s.
+                assert_eq!(missed_by(result.unwrap_err()), Duration::from_millis(4_600));
                 assert_eq!(prover.calls(), 0);
             }
         }
@@ -664,7 +700,7 @@ mod tests {
         .await
         .unwrap_err();
 
-        assert!(matches!(error, ProverError::Backend(_)));
+        assert!(matches!(prover_error(error), ProverError::Backend(_)));
         assert_eq!(prover.calls(), 1);
     }
 
@@ -690,7 +726,7 @@ mod tests {
         .await
         .unwrap_err();
 
-        assert_eq!(error.actionable_failure(), Some(failure));
+        assert_eq!(prover_error(error).actionable_failure(), Some(failure));
         assert_eq!(prover.calls(), 1);
     }
 
@@ -712,10 +748,8 @@ mod tests {
         .await
         .unwrap_err();
 
-        assert_eq!(
-            error.retryable_kind(),
-            Some(RetryableProverError::DeadlineExceeded)
-        );
+        // The cutoff of a block at 1 s is 600 ms before it.
+        assert_eq!(missed_by(error), Duration::from_millis(TEST_NOW_MS - 400));
         assert_eq!(prover.calls(), 0);
     }
 
@@ -754,10 +788,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(
-            error.retryable_kind(),
-            Some(RetryableProverError::DeadlineExceeded)
-        );
+        assert_eq!(missed_by(error), Duration::from_millis(1));
         assert_eq!(late.calls(), 0);
     }
 
@@ -777,7 +808,7 @@ mod tests {
         .unwrap_err();
 
         assert_eq!(
-            error.retryable_kind(),
+            prover_error(error).retryable_kind(),
             Some(RetryableProverError::DeadlineExceeded)
         );
         assert_eq!(prover.calls.load(Ordering::Relaxed), 1);
@@ -801,7 +832,7 @@ mod tests {
         .unwrap_err();
 
         assert_eq!(
-            error.retryable_kind(),
+            prover_error(error).retryable_kind(),
             Some(RetryableProverError::DeadlineExceeded)
         );
         assert_eq!(prover.calls.load(Ordering::Relaxed), 2);
@@ -826,7 +857,7 @@ mod tests {
         .unwrap_err();
 
         assert_eq!(
-            error.retryable_kind(),
+            prover_error(error).retryable_kind(),
             Some(RetryableProverError::Unavailable)
         );
         let elapsed = Instant::now().duration_since(started);

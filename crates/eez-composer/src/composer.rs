@@ -193,7 +193,8 @@ pub enum CandidateOutcome {
         /// Hash of the batch's postBatch L1 tx.
         batch_id: B256,
     },
-    /// No postBatch was built for it: its txs re-queue uncharged.
+    /// No postBatch was built for it, also when the proof-start cutoff had
+    /// passed before its proof could start: its txs re-queue uncharged.
     NotPosted,
     /// The sequencer's reth refused the block when it imported it: each tx is
     /// charged an attempt and re-queues, and one that reaches

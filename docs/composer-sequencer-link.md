@@ -76,6 +76,11 @@ sequencer. The link adds or changes these:
   `EEZ_P2P_PEERS` set.
 - A composer refuses to start with `EEZ_SEQUENCER_KEY`, `EEZ_L1_POSTER_KEY` or
   `EEZ_COMPOSE_TLS_KEY` set: only the sequencer holds them. An empty value counts as unset.
+- The sequencer refuses to start when its Sync trigger leaves under 100 ms to the Sync block's
+  compose deadline, 200 ms before the slot's proof-start cutoff, since no rich Sync ticket could
+  then go out (see "A composer far from the sequencer" in the limits). The refusal names the
+  times and a sum of `EEZ_PROOF_TIME_MS` and `EEZ_SUBMISSION_SLACK_MS` that clears it. A composer
+  process and the single process do not check this.
 - A composer boots like any node: unless `EEZ_SYNC_L1_ONLY=1`, it fetches the L2 history up to
   the block L1 finalized from its devp2p peers, and waits as long as no peer serves it. Run it
   with `EEZ_SYNC_L1_ONLY=1`, or with the sequencer's enode in `--trusted-peers`.
@@ -149,7 +154,8 @@ is skipped as superseded: only tickets are. It sends each answer without waiting
 and takes the next request at once. The reply is only logged, except that a refused rich Sync
 answer returns its block's txs to the pool, uncharged, as soon as the composer is not building
 or composing a block, unless a sequencer restart or the composer's next composition released
-them first.
+them first, and that a block refused for txs the sequencer refuses has the composer refuse them
+too (see "Transactions: fronts and refusals").
 
 **How long the sequencer waits.** A Live, Future or plain Sync ticket waits up to
 `EEZ_TICKET_TIMEOUT_MS` from when it is issued, or less at a Sync trigger (below). A rich Sync
@@ -216,10 +222,12 @@ that is behind catches up with a usable answer in time to a later ticket.
 
 **The checks.** A block must decode, follow the header rule for the ticket's parent and
 timestamp (parent hash, number, timestamp, `mix_hash`, gas limit, parent beacon block root,
-withdrawals root, slot number), and carry no system tx. A block that fails a check is refused
-`INVALID`, the detail naming the check. The beneficiary and the extra data are the builder's
-choice, and the DA payload carries both. Extra data longer than the 32 bytes it can carry is
-refused by the sequencer's reth at the import.
+withdrawals root, slot number), carry no system tx, and carry no tx the sequencer refuses, a
+cross-chain user tx of a Sync block it dropped (see "Transactions: fronts and refusals"). A
+block that fails one of the first checks is refused `INVALID`, the detail naming the check; one
+that carries refused txs is refused `REFUSED_TXS`, the reply's `refused_txs` naming each. The
+beneficiary and the extra data are the builder's choice, and the DA payload carries both. Extra
+data longer than the 32 bytes it can carry is refused by the sequencer's reth at the import.
 
 **Ranking.** The blocks that pass the checks are ordered: composers with a strike last; before
 them, **newly joined** composers, those whose session's first ticket is one of the last 32
@@ -229,15 +237,19 @@ one's, and both before a struck one's, whatever their gas. A lone composer, or c
 joined together, rank by gas alone. Being newly joined is not a strike: a new session has none,
 and no strike is logged for it.
 
-**Strikes.** A composer gets a strike when its block was at fault before anything reached L1: the
-sequencer's reth refused it at import, the prover rejected it, or the sequencer could not build
-the postBatch of its rich Sync block. A prover that could not finish gives no strike; no answer
+**Strikes.** A composer gets a strike when its block was at fault: the sequencer's reth refused it
+at import, the prover rejected it, the sequencer could not build the postBatch of its rich Sync
+block (as when the block reached the prover after the proof-start cutoff), or its staged batch
+then failed on L1 or was not included. A prover that could not finish gives no strike; no answer
 from the prover because the transport failed during a proof counts as the prover unavailable. The
 same block from another composer gets the same verdict and strike when its answer is tried, except
 for a postBatch that could not be built; a copy that a Live, Future or plain Sync ticket leaves
 untried when its deadline passes is refused for time and gets neither. An answer the sequencer did
-not take gets no strike. A strike ranks that composer's blocks last for the 32 tickets after the
-one it was given on. It never excludes them. A restart clears it.
+not take gets no strike. A batch that fails on L1 or is not included strikes its builder when
+recovery charges or excludes one of its txs (see the Sync slot), once per batch, from the latest
+ticket issued, and not when the session the composer answered in is gone. A strike ranks that
+composer's blocks last for the 32 tickets after the one it was given on. It never excludes them.
+A restart clears it.
 
 **The import.** The sequencer imports the blocks into its reth in rank order with `newPayload` and
 no forkchoice update, so its head stays on the parent: the first always, each further one only
@@ -288,12 +300,15 @@ A rich Sync block follows the header rule too, and also:
 - its txs form execution groups, and every user tx in it directly follows a table load (a system
   tx that loads the cross-chain execution table);
 - its outbound user txs are the block's user txs in order; each inbound L1 tx decodes, its signer
-  recovers, and no other inbound tx or block user tx has its hash;
+  recovers, it names no chain id or the L1's, the one `EEZ_L1_RPC_URL` serves, and no other
+  inbound tx or block user tx has its hash;
 - its list of txs names each tx it carries once, with the hash, sender, direction and nonce of
   its bytes;
-- every composition names an inbound tx, and every inbound tx is named by a composition, by hash.
-  Nothing checks what an inbound L1 tx calls or that its composition is what it does on L1 (see
-  the known gaps below).
+- the compositions name the inbound L1 txs by hash, one each and in their order: the batch chains
+  the inbound entries in the compositions' order, the bundle carries the inbound L1 txs in
+  theirs, and EEZ.sol applies an inbound entry only when the proxy call that matches it comes
+  next. Nothing checks what an inbound L1 tx calls, that its composition is what it does on L1,
+  or its gas (see the known gaps below).
 
 The rich blocks are ranked by the same key and imported as above: the first always, each further
 one only before the ticket's deadline. "Nothing to compose" ranks below every rich block. The
@@ -309,10 +324,12 @@ finish gives no strike, and its composer hears the outcome as the batcher gave i
 charged as the single-process node charges them. A postBatch that cannot be built gives the
 chosen block's composer a strike: if that was not its fault, every
 composer would have failed alike, and the strike only ranks its blocks last for the next 32
-tickets of every kind. A slot without a staged rich block gets the sequencer's empty Sync block
-and a minimal batch. When a composer failed or every rich block was refused, and none said
-"nothing to compose", the slot posts nothing and the sequencer asks for a plain Sync block
-instead.
+tickets of every kind. A block that reaches the prover after the proof-start cutoff, too slow to
+import and prepare in the 200 ms after the compose deadline, is such a postBatch: no proof
+starts, and its txs are not charged. A slot without a staged rich block gets the sequencer's
+empty Sync block and a minimal batch. When a composer failed or every rich block was refused,
+and none said "nothing to compose", the slot posts nothing and the sequencer asks for a plain
+Sync block instead.
 
 What each composer hears about its rich Sync answer, in an outcome frame:
 
@@ -324,7 +341,7 @@ What each composer hears about its rich Sync answer, in an outcome frame:
 | prover rejects, no culprit | `Rejected` | yes | each charged one attempt |
 | prover runs out of time or aborts | `ProverFailed`, charge | no | each charged one attempt |
 | prover unavailable, or no answer from the prover because the transport failed | `ProverFailed`, no charge | no | re-queued uncharged |
-| its postBatch cannot be built (a local failure building the proof inputs included) | `NotPosted` | yes | re-queued uncharged |
+| its postBatch cannot be built (a local failure building the proof inputs, or the proof-start cutoff passed before its proof could start, included) | `NotPosted` | yes | re-queued uncharged |
 | refused at `Submit` | none | no | re-queued uncharged on the refusal |
 | anything else | `NotPosted` | no | re-queued uncharged |
 
@@ -338,8 +355,11 @@ The sequencer records which composer built each staged batch. Recovery's later d
 batch's txs (release, re-queue, charge, exclude, forget) go in dispose frames to that composer
 only. An exclude, for an accepted bundle that missed its target, counts one exclusion on the tx in
 that composer's pool, which keeps the count and evicts the tx at the exclusion bound, as the
-single-process node does. A minimal batch carries no txs and needs none. The record is in memory
-and ends with the batch's last disposition. If that composer's session is gone, also when the
+single-process node does. A disposition that charges a tx (L1 ran none or only part of the
+batch, or the sequencer's reth refused its Sync block at the commit) or excludes one also strikes
+that composer, once per batch (see "Strikes"); a release, re-queue or forget does not. A minimal
+batch carries no txs and needs none. The record is in memory and ends with the batch's last
+disposition. If that composer's session is gone, also when the
 composer has since come back in a new session, the frames are dropped with a WARN; so are the
 outcomes of answers given in a session that is gone.
 
@@ -377,7 +397,16 @@ from its parent's, so a composer's choices never push a batch over the budget.
   moves), it first refuses their cross-chain user txs: each user tx that directly follows a table
   load. Its L2 pool turns them away, so it neither mines nor gossips them as plain L2 calls. The
   refusal lasts until the node's head is 64 blocks above the last height it dropped, or until
-  the node restarts. A node that never held the block does not refuse them.
+  the node restarts. A node that never held the block does not refuse them, except a composer
+  whose block the sequencer refuses for them (next entry).
+- **The sequencer refuses a block that carries a tx it refuses.** A Live, Future or plain Sync
+  block runs every tx as a plain L2 call, so one that carries a tx the sequencer refuses is
+  refused at `Submit` with `REFUSED_TXS`, the reply naming each such tx. This holds for every
+  composer, also one that never held the dropped block, as after its restart or when it joined
+  later. The composer then refuses those txs too, until its head is 64 blocks above its head at
+  the reply, drops them from its L2 pool, so its next block does not carry them, and logs the
+  WARN `eez.composer.txs.refused`. The refusal gives no strike. A rich Sync block can carry the
+  same tx, following a table load: that is its cross-chain retry, which is not refused.
 
 ## Restarts
 
@@ -490,17 +519,17 @@ certificate that does not name the URL's host, are all refused at the handshake:
   it would be zero: the trigger would fire at the cutoff and every Sync slot would be deferred as
   late, posting no batch of its own, so every node refuses that timing at startup and asks for an
   `EEZ_COMPOSE_TIME_MS` of 1 or more, or another proof time or slack. A rich Sync answer is due by
-  the compose deadline, 200 ms before the cutoff, and a
-  rich Sync ticket is not issued with under 100 ms left to it, so with composers a trigger that
-  fires less than 300 ms before the cutoff never gives a rich Sync block. The sequencer logs the
-  trigger's time and what it leaves to the compose deadline at startup (`eez.node.timing`), and
-  WARNs when it leaves under 100 ms (`eez.node.timing.no_compose_window`) or, failing that, under
-  `EEZ_TICKET_TIMEOUT_MS` + 100 ms (`eez.node.timing.ticket_timeout_over_compose_window`; next
-  entry). The blocks the trigger makes
-  before the Sync block share the time to the compose deadline, the Sync block counting for two; a
-  block whose share is under 100 ms gets no ticket, and the rich Sync ticket gets what those
-  blocks leave, if that is 100 ms or more. A composer whose round trip is longer than a trigger's
-  share loses that trigger's block tickets and is logged as behind at most once per slot; one
+  the compose deadline, 200 ms before the cutoff, and a rich Sync ticket is not issued with
+  under 100 ms left to it, so the sequencer also refuses to start with a trigger that fires less
+  than 300 ms before the cutoff. With 1 s L2 blocks, a 2500 ms proof time, 1300 ms of slack and no
+  compose time fire the trigger 200 ms before the cutoff and are refused; 900 ms of slack fires
+  it 600 ms before. The sequencer logs the trigger's time and what it leaves to the compose
+  deadline at startup (`eez.node.timing`), and WARNs when that is under `EEZ_TICKET_TIMEOUT_MS` +
+  100 ms (`eez.node.timing.ticket_timeout_over_compose_window`; next entry). The blocks the
+  trigger makes before the Sync block share the time to the compose deadline, the Sync block
+  counting for two; a block whose share is under 100 ms gets no ticket, and the rich Sync ticket
+  gets what those blocks leave, if that is 100 ms or more. A composer whose round trip is longer
+  than a trigger's share loses that trigger's block tickets and is logged as behind at most once per slot; one
   whose round trip and composition take longer than the time the rich Sync ticket gets loses the
   rich Sync block too. Its late answers to the block tickets do not hold up the rich Sync ticket:
   it does not wait for their replies, and does not serve a block ticket whose build has not begun
@@ -537,11 +566,14 @@ certificate that does not name the URL's host, are all refused at the handshake:
   block fall back at every slot, with the Future blocks, which it misses too: every block it is
   asked for falls back, so the fallbacks are logged at ERROR from the second slot on, although it
   still builds every rich Sync block.
-- **A rolled-back cross-chain tx can be replayed as a plain tx.** Once the refusal window has
-  passed, or on a node that never held the block or has restarted since, anyone can send the
-  signed tx to a node's RPC. A builder that does not hold it mines it as a plain call, which
-  reverts and spends the nonce. With pure L2 tx gossip on, the node that takes it relays it, and
-  so does each peer that never refused it.
+- **A rolled-back cross-chain tx can be replayed as a plain tx.** Within the sequencer's refusal
+  window, the sequencer refuses any composer's Live, Future or plain Sync block that carries it,
+  also from a composer that never held the dropped block, and that composer refuses it in turn.
+  Once the window has passed, or after the sequencer restarts, whose refusals start empty, anyone
+  can send the signed tx to a node's RPC, and a composer that does not hold it mines it as a plain
+  call, which reverts and spends the nonce. So can a single-process node that never held the block
+  or has restarted since. With pure L2 tx gossip on, the node that takes it relays it, and so
+  does each peer that never refused it.
 - **Over-budget rich blocks are caught by the Batcher, not at the check.** The sequencer cannot
   tell from a rich block alone whether it fits the batch budget. One that does not fit cannot
   have its postBatch built, so the slot ends with a minimal batch and no other answer tried, and
@@ -550,17 +582,29 @@ certificate that does not name the URL's host, are all refused at the handshake:
 - **A composer chooses the L1 txs of its bundle.** The sequencer appends a rich block's inbound
   L1 txs to its bundle after the postBatch. While `EEZ_PARTIAL_CONSUMPTION` is on, the default,
   the relay may drop each of them on revert; with it off, one that reverts fails the whole
-  bundle. The sequencer checks only that they decode, are carried once, match the listed hash,
-  sender and nonce, and are named by a composition; the sender is matched only against the
-  answer's own list, and the proof signer never sees them. So a composer can land any validly
-  signed L1 tx it holds right after the postBatch, paired with a composition that has no
-  entries, and the batch settles in full. A composition that does not match its tx cannot change
-  state: EEZ.sol applies an inbound entry only when a proxy call in that L1 block matches it, so
-  the batch settles partially, with no strike. A tx the relay counts as invalid can make it drop
-  the bundle.
-- **A block handed to the prover too late is charged.** When the sequencer hands a block to the
-  prover too late for it to finish, the block's txs are charged an attempt although its composer
-  was not at fault, as in the single-process node; the third charged failure evicts them.
+  bundle. The sequencer checks that they decode, name no chain or the L1's, are carried once,
+  match the listed hash, sender and nonce, and are named by the compositions, one each and in
+  their order; the sender is matched only against the answer's own list, and the proof signer
+  never sees them. It does not check what a tx calls, that its composition is what it does on L1,
+  or the gas the answer says its outbound target calls take, which only feeds the postBatch's gas
+  check: these need L1 execution, and the sequencer runs no L1 node. Nor does it check a tx's gas
+  limit against the L1's per-tx cap (EIP-7825). A bundle any of these makes fail strikes the
+  composer (see below). So a composer can land any validly signed L1 tx it holds right after
+  the postBatch, paired with a composition that has no entries, and the batch settles in full. A
+  composition that does not match its tx cannot change state: EEZ.sol applies an inbound entry
+  only when a proxy call in that L1 block matches it, so the batch settles partially, and
+  recovery's charge of the tx where L1 stopped strikes the composer. A tx the relay counts as
+  invalid can make it drop the bundle, and the exclusion that follows strikes the composer too.
+- **A block handed to the prover too late is not charged.** A block the sequencer has not
+  imported and prepared by the proof-start cutoff gets no proof: the slot posts a minimal batch,
+  its txs re-queue uncharged, and its composer gets the strike of a postBatch that cannot be
+  built, so a block too slow to import and prepare does not win the next slots. The single-process
+  node does not charge such a block either. A proof that runs out of time once started is still
+  charged.
+- **A tx whose block cannot be prepared in time is never evicted.** A block that the sequencer
+  cannot import and prepare in the 200 ms between the compose deadline and the proof-start cutoff
+  has its txs retried uncharged at every Sync slot, never evicted, like the two entries below. A
+  lone composer holding such a tx loses every rich slot.
 - **A tx that makes the prover die is never evicted.** A prover process that dies during a proof
   gives no answer, and the failed transport counts as the prover unavailable, which charges
   nothing. So a tx whose batch makes the prover process die re-queues uncharged and is retried at
@@ -580,10 +624,15 @@ certificate that does not name the URL's host, are all refused at the handshake:
   one closed with no final status, as when a shutdown or a proxy closes it cleanly, is `UNKNOWN`,
   and a proxy's HTTP error status gives the code it maps to. An `INTERNAL` or `UNKNOWN` counts as
   the prover's rejection: the chosen block's composer gets a strike and its txs are charged.
-- **A batch that fails on L1 gives no strike.** A composer whose blocks pass every check but
-  whose batches keep failing on L1 keeps winning rich slots. The operator can shut it out only by
-  replacing `EEZ_COMPOSE_TLS_CLIENT_CA` with a new CA, reissuing the other composers'
-  certificates under it and restarting the sequencer and those composers.
+- **A batch that fails on L1 strikes its builder only afterwards.** A composer whose blocks pass
+  every check but whose batch then fails on L1 or is not included is struck once recovery
+  charges or excludes one of the batch's txs. While another composer answers with a rich Sync
+  block, such a composer then wins about one rich slot per 32 tickets. An honest composer is
+  struck too after a slot its bundle missed for a reason not its own, such as an L1 block built
+  without the relay's bundle; with every composer struck, the rank is as it was before the
+  strikes. A strike never excludes a composer: the operator can shut one out only by replacing
+  `EEZ_COMPOSE_TLS_CLIENT_CA` with a new CA, reissuing the other composers' certificates under it
+  and restarting the sequencer and those composers.
 - **An outcome frame can be lost.** One the composer cannot decode is skipped, and the candidate
   stays held until the next Sync ticket the composer composes for, which releases its txs uncharged.
   So does the block of an answer the sequencer refused when the reply is lost.

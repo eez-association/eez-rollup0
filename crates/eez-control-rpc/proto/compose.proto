@@ -380,6 +380,11 @@ enum SubmitRefusal {
   // kind, a header field the header rule fixes, a system tx, the txs of a
   // rich Sync block, or its L1 context.
   SUBMIT_REFUSAL_INVALID = 7;
+  // A Live, Future or plain Sync block carries txs the sequencer refuses:
+  // cross-chain user txs of Sync blocks it dropped, which a plain block
+  // would run as plain L2 calls, spending the nonces their cross-chain retry
+  // needs. SubmitReply.refused_txs names them.
+  SUBMIT_REFUSAL_REFUSED_TXS = 8;
 }
 
 message SubmitReply {
@@ -391,6 +396,10 @@ message SubmitReply {
   }
   // Optional: what was wrong, for the logs.
   string detail = 3;
+  // With SUBMIT_REFUSAL_REFUSED_TXS: the hash of each tx of the block the
+  // sequencer refuses, in block order, 32 bytes each; empty otherwise. The
+  // composer refuses them too and drops them from its L2 pool.
+  repeated bytes refused_txs = 4;
 }
 
 message BlocksRequest {

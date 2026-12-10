@@ -49,6 +49,7 @@ pub use client::{
 };
 pub use config::{ComposeConfig, Mismatch, chain_spec_digest};
 pub use remote_composers::RemoteComposers;
+pub use remote_sync::{check_sync_compose_time, sync_compose_time};
 pub use server::ComposeServer;
 pub use ticket::{Ticket, TicketKind};
 pub use tls::{ClientTls, LinkSecurity, ServerTls, TlsError, TlsFiles};

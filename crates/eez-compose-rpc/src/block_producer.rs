@@ -5,12 +5,15 @@ use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use alloy_consensus::Header;
 use alloy_eips::{BlockNumHash, Encodable2718};
-use alloy_primitives::B128;
+use alloy_primitives::{B128, TxHash};
 use eez_composer::{
     CandidateOutcome, Composer, InFlightRequeued, LocalComposer, SyncDrain, SyncTicket,
 };
-use eez_control_rpc::compose::v1::{Answer, SubmitRefusal, Unit, answer::Kind, submit_reply};
-use eez_driver::{BlockBuilder, BuiltBlock, L1BlockRef, SlotKind};
+use eez_control_rpc::compose::v1::{
+    Answer, SubmitRefusal, SubmitReply, Unit, answer::Kind, submit_reply,
+};
+use eez_control_rpc::presence::{self, WireError};
+use eez_driver::{BlockBuilder, BuiltBlock, L1BlockRef, REFUSED_BLOCKS, RefuseTxs, SlotKind};
 use eez_engine::EezEngineTypes;
 use eez_primitives::EezTxEnvelope;
 use eez_timing::millis;
@@ -89,7 +92,9 @@ where
 /// arrival. Each answer goes out on a task of its own, which logs the reply,
 /// so its round trip does not hold up the next request; the refusal of a rich
 /// Sync answer comes back to this loop, which applies it as soon as it sees
-/// it: ahead of the requests waiting, or during a wait, which goes on.
+/// it: ahead of the requests waiting, or during a wait, which goes on. A
+/// block refused for txs the sequencer refuses has them refused here too, on
+/// the answer's task, so that the next block is not built from them.
 ///
 /// It applies each outcome and dispose frame to `composer` and acknowledges
 /// it; it skips none. An outcome for a block it does not hold is logged and
@@ -109,6 +114,9 @@ pub struct BlockProducer {
     /// outcome, the refusal of its answer or the next Sync ticket this
     /// composer composes for releases it.
     candidate: Option<Answered>,
+    /// Refuses the txs the sequencer refused a block of this composer for,
+    /// with this composer's head, and drops them from its L2 pool.
+    refuse_txs: RefuseTxs,
     /// The newest frame applied, for the acknowledging task.
     applied: watch::Sender<Option<FrameNumber>>,
 }
@@ -193,10 +201,11 @@ impl Inbox {
 }
 
 /// The sequencer's reply to an answer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Reply {
     Accepted,
-    Refused,
+    /// Refused, with the txs of the answer the sequencer refuses.
+    Refused(Vec<TxHash>),
     /// The call failed: the sequencer may have taken the answer.
     Lost,
 }
@@ -221,7 +230,10 @@ impl std::fmt::Debug for BlockProducer {
 
 impl BlockProducer {
     /// A producer of `rollup_id`'s blocks for the `requests` of `sequencer`,
-    /// on the chain whose head `head` holds.
+    /// on the chain whose head `head` holds. When the sequencer refuses one
+    /// of its blocks for txs it refuses, `refuse_txs` takes them with the
+    /// head's height, to refuse them here too and drop them from the L2
+    /// pool.
     pub fn new(
         requests: mpsc::Receiver<Request>,
         head: watch::Receiver<SealedHeader<Header>>,
@@ -229,6 +241,7 @@ impl BlockProducer {
         composer: Arc<dyn HeldPoolComposer>,
         sequencer: SequencerClient,
         rollup_id: u64,
+        refuse_txs: RefuseTxs,
     ) -> Self {
         let (refusals, refused) = mpsc::unbounded_channel();
         Self {
@@ -244,6 +257,7 @@ impl BlockProducer {
             sequencer,
             rollup_id,
             candidate: None,
+            refuse_txs,
             applied: watch::Sender::new(None),
         }
     }
@@ -422,10 +436,17 @@ impl BlockProducer {
         let (id, ticket_kind, num_hash) = (ticket.id, ticket.kind.clone(), block.num_hash());
         let tx_count = block.body().transactions.len();
         let rlp = alloy_rlp::encode(block.into_block());
-        self.answer(ticket, Kind::Block(rlp), move |reply| {
-            if reply == Reply::Accepted {
+        let (refuse_txs, head) = (Arc::clone(&self.refuse_txs), self.head.clone());
+        self.answer(ticket, Kind::Block(rlp), move |reply| match reply {
+            Reply::Accepted => {
                 built_block(id, &ticket_kind, num_hash, tx_count, wait_ms, build_ms);
             }
+            Reply::Refused(txs) if !txs.is_empty() => {
+                let head = head.borrow().number;
+                refused_txs(id, &txs, head);
+                refuse_txs(txs, head);
+            }
+            Reply::Refused(_) | Reply::Lost => {}
         });
     }
 
@@ -506,7 +527,7 @@ impl BlockProducer {
                         }
                         // A refused answer gets no outcome: the loop releases
                         // the block.
-                        Reply::Refused => {
+                        Reply::Refused(_) => {
                             let _ = refusals.send(answered);
                         }
                         Reply::Lost => {}
@@ -644,9 +665,47 @@ async fn submit(client: &SequencerClient, sequencer: B128, ticket: u64, kind: Ki
                 detail = %reply.detail,
                 "the sequencer refused the answer to ticket {{ticket}}: {{refusal}}: {{detail}}",
             );
-            Reply::Refused
+            match refused_txs_of(&reply) {
+                Ok(txs) => Reply::Refused(txs),
+                Err(error) => {
+                    event!(
+                        name: "eez.composer.ticket.reply_malformed",
+                        Level::WARN,
+                        event_name = "eez.composer.ticket.reply_malformed",
+                        ticket,
+                        %error,
+                        "the refusal of the answer to ticket {{ticket}} names the txs the sequencer refuses malformed; refusing none of them: {{error}}",
+                    );
+                    Reply::Refused(Vec::new())
+                }
+            }
         }
     }
+}
+
+/// The txs of an answer the sequencer refuses, as its refusal names them.
+fn refused_txs_of(reply: &SubmitReply) -> Result<Vec<TxHash>, WireError> {
+    reply
+        .refused_txs
+        .iter()
+        .map(|hash| presence::hash(hash, "refused_txs"))
+        .collect()
+}
+
+/// Logs the txs the sequencer refused the block answering `ticket` for,
+/// which this composer refuses until its head passes `head` by
+/// [`REFUSED_BLOCKS`] and drops from its L2 pool.
+fn refused_txs(ticket: u64, txs: &[TxHash], head: u64) {
+    event!(
+        name: "eez.composer.txs.refused",
+        Level::WARN,
+        event_name = "eez.composer.txs.refused",
+        ticket,
+        count = txs.len(),
+        txs = ?txs,
+        until = head + REFUSED_BLOCKS,
+        "the sequencer refused the block answering ticket {{ticket}} for {{count}} txs it refuses, cross-chain txs of a Sync block it dropped; this composer refuses them until its head passes {{until}} and drops them from its L2 pool",
+    );
 }
 
 /// Logs `ticket`, which gets no answer: ticket `later` arrived after it, so
