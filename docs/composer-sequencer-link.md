@@ -156,7 +156,7 @@ and takes the next request at once. The reply is only logged, except that a refu
 answer returns its block's txs to the pool, uncharged, as soon as the composer is not building
 or composing a block, unless a sequencer restart or the composer's next composition released
 them first, and that a block refused for txs the sequencer refuses has the composer refuse those
-of its txs too (see "Transactions: fronts and refusals").
+of its txs too (see "Transactions: gossip, fronts and refusals").
 
 **How long the sequencer waits.** A Live, Future or plain Sync ticket waits up to
 `EEZ_TICKET_TIMEOUT_MS` from when it is issued, or less at a Sync trigger (below). A rich Sync
@@ -224,11 +224,12 @@ that is behind catches up with a usable answer in time to a later ticket.
 **The checks.** A block must decode, follow the header rule for the ticket's parent and
 timestamp (parent hash, number, timestamp, `mix_hash`, gas limit, parent beacon block root,
 withdrawals root, slot number), carry no system tx, and carry no tx the sequencer refuses, a
-cross-chain user tx of a Sync block it dropped (see "Transactions: fronts and refusals"). A
-block that fails one of the first checks is refused `INVALID`, the detail naming the check; one
-that carries refused txs is refused `REFUSED_TXS`, the reply's `refused_txs` naming each. The
-beneficiary and the extra data are the builder's choice, and the DA payload carries both. Extra
-data longer than the 32 bytes it can carry is refused by the sequencer's reth at the import.
+cross-chain user tx of a Sync block it dropped (see "Transactions: gossip, fronts and
+refusals"). A block that fails one of the first checks is refused `INVALID`, the detail naming
+the check; one that carries refused txs is refused `REFUSED_TXS`, the reply's `refused_txs`
+naming each. The beneficiary and the extra data are the builder's choice, and the DA payload
+carries both. Extra data longer than the 32 bytes it can carry is refused by the sequencer's reth
+at the import.
 
 **Ranking.** The blocks that pass the checks are ordered: composers with a strike last; before
 them, **newly joined** composers, those whose session's first ticket is one of the last 32
