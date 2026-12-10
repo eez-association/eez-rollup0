@@ -9,7 +9,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use alloy_consensus::Header;
+use alloy_consensus::{Header, transaction::TxHashRef as _};
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, B128, B256};
 use async_trait::async_trait;
@@ -33,8 +33,9 @@ use tonic::{Status, transport::server::TcpIncoming};
 
 use crate::remote_composers::{accepted, refused};
 use crate::support::{
-    ChildBuilder, Composer, FEE_RECIPIENT, ScriptedComposition, Sequencer, WAIT, chain, config,
-    ended, eventually, l1_parent, plaintext, rich_block, sync_ticket, sync_ticket_due_soon,
+    ChildBuilder, Composer, FEE_RECIPIENT, ScriptedComposition, Sequencer, WAIT, chain, child,
+    config, ended, eventually, l1_parent, plaintext, rich_block, sync_ticket, sync_ticket_due_soon,
+    unavailable,
 };
 use crate::wire::{RichSyncTerms, TicketOutcome, Wire};
 use crate::{BlockProducer, FrameNumber, Request, SequencerClient, Ticket, TicketKind};
@@ -324,6 +325,7 @@ impl HeldReplyProducer {
             composition.clone(),
             client,
             config().rollup_id,
+            Arc::new(|_, _| {}),
         );
         tokio::spawn(producer.run());
         Self {
@@ -746,4 +748,30 @@ async fn a_later_ticket_wins_over_a_parent_adopted_in_the_same_poll() {
     assert_eq!((id, said.as_str()), (2, "block"));
     producer.no_answer().await;
     assert!(producer.composition.composed.lock().unwrap().is_empty());
+}
+
+/// The sequencer refuses this composer's block for a tx it refuses, a
+/// cross-chain tx of a Sync block it dropped: the reply names the tx, and
+/// the composer refuses it too, at its head, so that its next block is not
+/// built from it.
+#[tokio::test]
+async fn a_block_refused_for_a_refused_tx_has_the_composer_refuse_that_tx() {
+    let (sequencer, composer, parent) = pair().await;
+    // The tx the composer's builder puts in every block.
+    let refused_tx = *child(&parent).body().transactions[0].tx_hash();
+    sequencer
+        .composer
+        .inner
+        .refused
+        .refuse([refused_tx], parent.number);
+    let reason = unavailable(ended(sequencer.build(SlotKind::Live, &parent)).await);
+    assert!(reason.contains("REFUSED_TXS"), "{reason}");
+    eventually("the composer refuses the tx", || {
+        !composer.refused.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(
+        *composer.refused.lock().unwrap(),
+        [(vec![refused_tx], parent.number)]
+    );
 }

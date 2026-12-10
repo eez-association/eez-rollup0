@@ -6,7 +6,11 @@
 //! Pool setup adapted from reth's `EthereumPoolBuilder` at the pinned revision:
 //! <https://github.com/paradigmxyz/reth/blob/v2.7.0/crates/ethereum/node/src/node.rs>.
 
-use std::{any::Any, fmt, sync::Arc};
+use std::{
+    any::Any,
+    fmt,
+    sync::{Arc, OnceLock},
+};
 
 use crate::pool_transaction::EezPooledTransaction;
 use alloy_primitives::{Address, TxHash};
@@ -22,8 +26,8 @@ use reth_node_builder::{
 };
 use reth_primitives_traits::{AlloyBlockHeader as _, SealedBlock};
 use reth_transaction_pool::{
-    CoinbaseTipOrdering, Pool, PoolTransaction, TransactionOrigin, TransactionValidationOutcome,
-    TransactionValidationTaskExecutor, TransactionValidator,
+    CoinbaseTipOrdering, Pool, PoolTransaction, TransactionOrigin, TransactionPool as _,
+    TransactionValidationOutcome, TransactionValidationTaskExecutor, TransactionValidator,
     blobstore::NoopBlobStore,
     error::{InvalidPoolTransactionError, PoolTransactionError},
     validate::EthTransactionValidator,
@@ -46,7 +50,12 @@ pub type EezTransactionPool<Client, S, Evm> = Pool<
 pub struct PoolRefusals {
     refused: RefusedTxs,
     held: Option<Arc<dyn Fn(&TxHash) -> bool + Send + Sync>>,
+    /// Drops txs from the pool these refusals gate, once it is built.
+    drop_pooled: Arc<OnceLock<DropPooled>>,
 }
+
+/// Drops txs from an L2 pool.
+type DropPooled = Box<dyn Fn(Vec<TxHash>) + Send + Sync>;
 
 impl PoolRefusals {
     /// Turns away what `refused` holds; its refusals expire as the head moves.
@@ -55,6 +64,19 @@ impl PoolRefusals {
         Self {
             refused,
             held: None,
+            drop_pooled: Arc::default(),
+        }
+    }
+
+    /// Refuses `hashes` until the head passes `head` by
+    /// [`eez_driver::REFUSED_BLOCKS`], then drops them from the pool these
+    /// refusals gate. A dropped block's txs come back to the pool only after
+    /// they are refused; these may be in it already, as on a composer whose
+    /// sequencer refused its block for them.
+    pub fn refuse_pooled(&self, hashes: Vec<TxHash>, head: u64) {
+        self.refused.refuse(hashes.iter().copied(), head);
+        if let Some(drop_pooled) = self.drop_pooled.get() {
+            drop_pooled(hashes);
         }
     }
 
@@ -286,6 +308,11 @@ where
             let transaction_pool = TxPoolBuilder::new(ctx)
                 .with_validator(validator)
                 .build_and_spawn_maintenance_task(blob_store, pool_config)?;
+            // One node builds one pool from its refusals.
+            let pool = transaction_pool.clone();
+            let _ = self.refusals.drop_pooled.set(Box::new(move |hashes| {
+                pool.remove_transactions(hashes);
+            }));
 
             event!(
                 name: "eez.node.pool.ready",

@@ -34,6 +34,7 @@ mod witness_source;
 use std::{env, str::FromStr, sync::Arc, time::Duration};
 
 use alloy_primitives::Address;
+use eez_compose_rpc::{check_sync_compose_time, sync_compose_time};
 use eez_composer::{FallbackBuilder, RollupConfig};
 use eez_driver::{
     BlockCommitterHandle, EthAttributesBuilder, LocalBlockBuilder, MIN_TICKET_TIME, RollupTiming,
@@ -66,7 +67,8 @@ pub fn run_composer() -> eyre::Result<()> {
 
 /// Launch a sequencer node: the whole stack, serving `compose.v1` on
 /// `EEZ_COMPOSE_LISTEN` to the composers that follow it, which build its Live,
-/// Future and plain Sync blocks.
+/// Future and plain Sync blocks. It refuses to start with a timing whose Sync
+/// trigger leaves a rich Sync ticket under 100 ms ([`check_sync_compose_time`]).
 pub fn run_sequencer() -> eyre::Result<()> {
     node_cli::<NoRoleArgs>()?
         .run(|builder, _| async move { Box::pin(launch_stack(builder, Role::Sequencer)).await })
@@ -127,12 +129,12 @@ struct Shared<P> {
 /// Logs the slot layout of `timing`. In the sequencer role, whose block
 /// tickets wait up to `ticket_timeout` and whose composers answer a rich Sync
 /// ticket by the compose deadline, [`SYNC_PREPARE_MARGIN`] before the
-/// proof-start cutoff, also WARNs when it leaves no time to compose a
-/// cross-chain block: when the trigger leaves under [`MIN_TICKET_TIME`] to
-/// that deadline, no rich Sync ticket can be issued; else, when it leaves
-/// under `ticket_timeout` more, a block ticket that takes its whole timeout
-/// just before the trigger can leave none. Each WARN's `fix` comes from
-/// [`timing_fix`].
+/// proof-start cutoff, also WARNs when the trigger leaves under
+/// `ticket_timeout` plus [`MIN_TICKET_TIME`] to that deadline: a block ticket
+/// that takes its whole timeout just before the trigger can then leave no
+/// time for a rich Sync ticket. The WARN's `fix` comes from [`timing_fix`].
+/// With under [`MIN_TICKET_TIME`] the sequencer does not start
+/// ([`check_sync_compose_time`]).
 fn log_timing(timing: RollupTiming, ticket_timeout: Option<Duration>) {
     let compose_window = timing.compose_window();
     let compose_window_ms = millis(compose_window);
@@ -161,7 +163,7 @@ fn log_timing(timing: RollupTiming, ticket_timeout: Option<Duration>) {
         );
         return;
     };
-    let composing = compose_window.saturating_sub(SYNC_PREPARE_MARGIN);
+    let composing = sync_compose_time(timing);
     let composing_ms = millis(composing);
     let min_ticket_ms = millis(MIN_TICKET_TIME);
     let ticket_timeout_ms = millis(ticket_timeout);
@@ -172,21 +174,8 @@ fn log_timing(timing: RollupTiming, ticket_timeout: Option<Duration>) {
     );
     // A compose time of `needed` leaves the trigger at least that long before
     // the cutoff, which clears the WARN.
-    let needed = SYNC_PREPARE_MARGIN + MIN_TICKET_TIME;
-    if composing < MIN_TICKET_TIME {
-        let fix = timing_fix(timing, needed, false);
-        event!(
-            name: "eez.node.timing.no_compose_window",
-            Level::WARN,
-            event_name = "eez.node.timing.no_compose_window",
-            composing_ms,
-            min_ticket_ms,
-            needed_compose_time_ms = millis(needed),
-            fix = fix.as_str(),
-            "the Sync trigger leaves {{composing_ms}} ms to the Sync block's compose deadline, under the {{min_ticket_ms}} ms a rich Sync ticket needs, so no cross-chain block can be composed; {{fix}}",
-        );
-    } else if composing < ticket_timeout.saturating_add(MIN_TICKET_TIME) {
-        let needed = needed.saturating_add(ticket_timeout);
+    if composing < ticket_timeout.saturating_add(MIN_TICKET_TIME) {
+        let needed = SYNC_PREPARE_MARGIN + MIN_TICKET_TIME + ticket_timeout;
         let fix = timing_fix(timing, needed, true);
         event!(
             name: "eez.node.timing.ticket_timeout_over_compose_window",
@@ -202,10 +191,10 @@ fn log_timing(timing: RollupTiming, ticket_timeout: Option<Duration>) {
     }
 }
 
-/// How to clear a timing WARN that a compose time of `needed` clears: set
-/// `EEZ_COMPOSE_TIME_MS` to at least that when `timing` validates with it,
-/// else lower what leaves it no room. With `ticket_timeout`, lowering
-/// `EEZ_TICKET_TIMEOUT_MS` comes first.
+/// How to clear what a compose time of `needed` clears, the sequencer's
+/// refusal of `timing` or its WARN: set `EEZ_COMPOSE_TIME_MS` to at least
+/// that when `timing` validates with it, else lower what leaves it no room.
+/// With `ticket_timeout`, lowering `EEZ_TICKET_TIMEOUT_MS` comes first.
 fn timing_fix(timing: RollupTiming, needed: Duration, ticket_timeout: bool) -> String {
     let needed_ms = millis(needed);
     let fits =
@@ -268,9 +257,18 @@ async fn launch_stack(builder: L2NodeBuilder, role: Role) -> eyre::Result<()> {
             l1.stop_with(builder.task_executor());
             Side::Local(start)
         }
-        Role::Sequencer => Side::Remote(
-            compose_listener::bind_from_env(sequencer_key.as_ref(), timing.l2_block_time()).await?,
-        ),
+        Role::Sequencer => {
+            // A Sync trigger that leaves a rich Sync ticket too little time
+            // would have no composer compose a cross-chain block.
+            check_sync_compose_time(timing).map_err(|error| {
+                let fix = timing_fix(timing, SYNC_PREPARE_MARGIN + MIN_TICKET_TIME, false);
+                eyre::eyre!("{error}; {fix}")
+            })?;
+            Side::Remote(
+                compose_listener::bind_from_env(sequencer_key.as_ref(), timing.l2_block_time())
+                    .await?,
+            )
+        }
     };
     log_timing(
         timing,

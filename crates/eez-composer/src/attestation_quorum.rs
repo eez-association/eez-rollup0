@@ -51,7 +51,8 @@ use tokio::{
 };
 use tracing::{Level, event};
 
-use crate::{prover_retry::prove_with_retry, rollup::read_registered_rollup};
+use crate::prover_retry::{CutoffMissed, ProofError, prove_with_retry};
+use crate::rollup::read_registered_rollup;
 
 /// Upper bound on the attester set. Every proof system is a verify call the
 /// batch pays for, and the gas floor the composer accepts is sized for this
@@ -420,8 +421,10 @@ impl AttestationRound<'_> {
     ///
     /// # Errors
     ///
-    /// When the threshold can no longer be met: an actionable failure if
-    /// enough usable attesters to block the quorum on their own
+    /// [`ProofError::CutoffMissed`] as soon as an attester finds the slot's
+    /// proof-start cutoff passed before its proof starts: the cutoff is every
+    /// attester's. When the threshold can no longer be met: an actionable
+    /// failure if enough usable attesters to block the quorum on their own
     /// (`usable - threshold + 1`) report the same one; otherwise a retryable
     /// error if every failure was retryable, else a backend error naming each
     /// failure.
@@ -432,7 +435,7 @@ impl AttestationRound<'_> {
         target: BundleTarget,
         clock: &dyn Clock,
         preparation: eez_prover::WindowPreparation<'_>,
-    ) -> Result<Vec<Attestation>, ProverError> {
+    ) -> Result<Vec<Attestation>, ProofError> {
         match self {
             Self::Alone(member) => {
                 let request = single_attester_context(ctx, member.proof_system);
@@ -471,7 +474,7 @@ impl AttestationQuorum {
         target: BundleTarget,
         clock: &dyn Clock,
         preparation: eez_prover::WindowPreparation<'_>,
-    ) -> Result<Vec<Attestation>, ProverError> {
+    ) -> Result<Vec<Attestation>, ProofError> {
         let threshold = registration.threshold;
         let usable = registration.usable();
         let mut pending: FuturesUnordered<_> = self
@@ -493,7 +496,9 @@ impl AttestationQuorum {
                 ))
                 .catch_unwind()
                 .await
-                .unwrap_or_else(|_| Err(ProverError::Backend("the attester panicked".to_owned())));
+                .unwrap_or_else(|_| {
+                    Err(ProverError::Backend("the attester panicked".to_owned()).into())
+                });
                 (member.proof_system, proof)
             })
             .collect();
@@ -503,14 +508,17 @@ impl AttestationQuorum {
         // so nothing is awaited once every attester has answered.
         while tally.attestations.len() < threshold {
             if let Some(error) = tally.verdict(pending.len()) {
-                return Err(error);
+                return Err(error.into());
             }
             if let Some((proof_system, proof)) = pending.next().await {
-                tally.record(proof_system, proof);
+                tally.record(proof_system, before_cutoff(proof)?);
             }
         }
         let deadline = Instant::now() + self.grace;
         while let Ok(Some((proof_system, proof))) = timeout_at(deadline, pending.next()).await {
+            let Ok(proof) = before_cutoff(proof) else {
+                break;
+            };
             tally.record(proof_system, proof);
         }
         // Attesters still running are cancelled here, so none outlives its window.
@@ -677,6 +685,18 @@ fn single_attester_context(ctx: &ProvingContext, proof_system: Address) -> Provi
     let mut request = ctx.clone();
     assign_proof_systems(&mut request.batch, ctx.rollup_id, vec![proof_system]);
     request
+}
+
+/// An attester's proof or prover failure, or the cutoff miss it found, which
+/// is every attester's: no other attester's proof can start either.
+fn before_cutoff(
+    proof: Result<Bytes, ProofError>,
+) -> Result<Result<Bytes, ProverError>, CutoffMissed> {
+    match proof {
+        Ok(proof) => Ok(Ok(proof)),
+        Err(ProofError::Prover(error)) => Ok(Err(error)),
+        Err(ProofError::CutoffMissed(missed)) => Err(missed),
+    }
 }
 
 /// Proofs and failures collected so far for one window.

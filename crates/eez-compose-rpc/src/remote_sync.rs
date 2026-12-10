@@ -5,7 +5,7 @@
 //! that built the batch.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     time::Duration,
 };
 
@@ -16,20 +16,59 @@ use alloy_primitives::{B128, B256, TxHash};
 use async_trait::async_trait;
 use eez_composer::{
     BatchDisposition, BatchTx, CandidateOutcome, Composer, Direction, RichSyncBlock, SyncDrain,
-    SyncTicket,
+    SyncTicket, TxDisposition,
 };
 use eez_control_rpc::compose::v1::frame;
-use eez_driver::{MIN_TICKET_TIME, check_next_header};
+use eez_driver::{MIN_TICKET_TIME, RollupTiming, check_next_header};
 use eez_primitives::{EezTxEnvelope, SYSTEM_TX_TYPE, execution_group_end_positions};
-use eez_timing::{deadline::sync_compose_deadline_ms, millis};
+use eez_timing::{
+    TimingError,
+    deadline::{SYNC_PREPARE_MARGIN, sync_compose_deadline_ms},
+    millis,
+};
 use reth_chainspec::ChainSpec;
 use tokio::time::Instant;
 use tracing::{Level, event};
 
-use crate::remote_composers::{RemoteComposers, unavailable};
-use crate::selection::{Collected, Received, Verdict, describe, verdict_on};
+use crate::remote_composers::{BatchBuilder, RemoteComposers, State, unavailable};
+use crate::selection::{Collected, Received, Verdict, describe, log_strike, verdict_on};
 use crate::ticket::{Ticket, TicketKind};
 use crate::wire::{RichSyncTerms, TicketOutcome, Wire};
+
+/// The time from the Sync trigger to the Sync block's compose deadline under
+/// `timing`: [`RollupTiming::compose_window`], the time from the trigger to
+/// the proof-start cutoff, less [`SYNC_PREPARE_MARGIN`]. Zero when the margin
+/// takes all of it.
+#[must_use]
+pub fn sync_compose_time(timing: RollupTiming) -> Duration {
+    timing.compose_window().saturating_sub(SYNC_PREPARE_MARGIN)
+}
+
+/// [`sync_compose_time`], unless it is under [`MIN_TICKET_TIME`]: with less,
+/// no rich Sync ticket is issued at any Sync slot, so no composer composes a
+/// cross-chain block.
+///
+/// # Errors
+///
+/// The time is under [`MIN_TICKET_TIME`]; the error states the timing and the
+/// times it gives, and the caller how to clear it.
+pub fn check_sync_compose_time(timing: RollupTiming) -> Result<Duration, TimingError> {
+    let left = sync_compose_time(timing);
+    if left >= MIN_TICKET_TIME {
+        return Ok(left);
+    }
+    Err(TimingError(format!(
+        "EEZ_PROOF_TIME_MS={}, EEZ_SUBMISSION_SLACK_MS={} and EEZ_COMPOSE_TIME_MS={} on {} ms L2 blocks fire the Sync trigger {} ms before the proof-start cutoff, which leaves {} ms to the Sync block's compose deadline, {} ms before the cutoff, under the {} ms a rich Sync ticket needs, so no composer can compose a cross-chain block",
+        millis(timing.proof_time()),
+        millis(timing.submission_slack()),
+        millis(timing.compose_time()),
+        millis(timing.l2_block_time()),
+        millis(timing.compose_window()),
+        millis(left),
+        millis(SYNC_PREPARE_MARGIN),
+        millis(MIN_TICKET_TIME),
+    )))
+}
 
 /// The rich Sync answers to one ticket while the batcher decides its slot:
 /// the composer of the block it holds, and the other answers, best first.
@@ -349,13 +388,15 @@ impl Composer for RemoteComposers {
         }
     }
 
-    /// `Staged` records the held block's composer as the batch's builder. A
-    /// prover that could not finish, or a postBatch that could not be built,
-    /// would fail any block: the slot ends, the latter striking the held
-    /// block's composer; the outcome reaches it as the batcher gave it. A
-    /// rejection or a refused block strikes its composer, and the next answer
-    /// takes its place before the ticket's deadline. A rejection turns down
-    /// an identical answer too, and a refused block every answer carrying it.
+    /// `Staged` records the held block's composer as the batch's builder,
+    /// whom the batch's dispositions strike if it fails on L1 or is not
+    /// included ([`Composer::dispose`]). A prover that could not finish, or a
+    /// postBatch that could not be built, would fail any block: the slot ends,
+    /// the latter striking the held block's composer; the outcome reaches it
+    /// as the batcher gave it. A rejection or a refused block strikes its
+    /// composer, and the next answer takes its place before the ticket's
+    /// deadline. A rejection turns down an identical answer too, and a
+    /// refused block every answer carrying it.
     async fn candidate_outcome(
         &self,
         rollup_id: u64,
@@ -389,7 +430,12 @@ impl Composer for RemoteComposers {
         } = answers;
         let ends = match &outcome {
             CandidateOutcome::Staged { batch_id } => {
-                let built = (builder, numbering);
+                let built = BatchBuilder {
+                    composer: builder,
+                    numbering,
+                    block,
+                    struck: false,
+                };
                 self.lock().batch_builder.insert(*batch_id, built);
                 true
             }
@@ -446,18 +492,28 @@ impl Composer for RemoteComposers {
 
     /// Each disposition that names a tx goes to the composer that built its
     /// batch, in the session it answered in, and the builder is forgotten
-    /// with the batch's last disposition.
+    /// with the batch's last disposition. A disposition that charges or
+    /// excludes a tx says the batch failed on L1 or was not included: it
+    /// strikes the batch's builder, once per batch, unless the session the
+    /// builder answered in is gone.
     fn dispose(&self, rollup_id: u64, dispositions: Vec<BatchDisposition>) {
         if self.serves(rollup_id).is_err() {
             return;
         }
         let mut frames: Vec<((B128, u64), Vec<BatchDisposition>)> = Vec::new();
         let mut unknown = Vec::new();
+        let mut struck = Vec::new();
         {
             let mut state = self.lock();
+            for disposition in &dispositions {
+                struck.extend(strike_builder(&mut state, disposition));
+            }
             let builders: Vec<Option<(B128, u64)>> = dispositions
                 .iter()
-                .map(|disposition| state.batch_builder.get(&disposition.batch_id).copied())
+                .map(|disposition| {
+                    let builder = state.batch_builder.get(&disposition.batch_id);
+                    builder.map(|builder| (builder.composer, builder.numbering))
+                })
                 .collect();
             for disposition in dispositions.iter().filter(|d| !d.keep_released) {
                 state.batch_builder.remove(&disposition.batch_id);
@@ -474,6 +530,16 @@ impl Composer for RemoteComposers {
                     },
                 }
             }
+        }
+        for (builder, name, ticket, (outcome, reason)) in struck {
+            log_strike(
+                builder.composer,
+                &name,
+                ticket,
+                builder.block,
+                outcome,
+                &reason,
+            );
         }
         if !unknown.is_empty() {
             event!(
@@ -507,13 +573,58 @@ impl RemoteComposers {
     }
 }
 
+/// Strikes the builder of `disposition`'s batch at the last ticket issued
+/// when the disposition charges or excludes a tx, unless a disposition of the
+/// batch struck it already or the session it answered in is gone. Returns the
+/// builder, its name, the ticket and what to log.
+fn strike_builder(
+    state: &mut State,
+    disposition: &BatchDisposition,
+) -> Option<(BatchBuilder, String, u64, (&'static str, String))> {
+    let failure = failure_on_l1(disposition)?;
+    let ticket = state.last_ticket;
+    let builder = state.batch_builder.get_mut(&disposition.batch_id)?;
+    if std::mem::replace(&mut builder.struck, true) {
+        return None;
+    }
+    let builder = *builder;
+    let name = state
+        .sessions
+        .get(builder.composer)
+        .filter(|session| session.outbox.numbering() == builder.numbering)?
+        .name
+        .clone();
+    state.sessions.strike(builder.composer, ticket);
+    Some((builder, name, ticket, failure))
+}
+
+/// What a disposition says of its batch on L1, and why, when it charges or
+/// excludes a tx. Recovery charges a tx only when this node's own batch
+/// failed: L1 ran none or only part of its post, or reth refused its Sync
+/// block at the commit; and excludes one only for a bundle the relay took
+/// that its target L1 block was built without.
+fn failure_on_l1(disposition: &BatchDisposition) -> Option<(&'static str, String)> {
+    let batch = disposition.batch_id;
+    let charged = |fate| disposition.txs.iter().any(|(_, tx_fate)| *tx_fate == fate);
+    if charged(TxDisposition::Charge) {
+        Some(("failed_on_l1", format!("its batch {batch} failed on L1")))
+    } else if charged(TxDisposition::Exclude) {
+        let reason = format!("its batch {batch} was not included at its L1 target");
+        Some(("not_included", reason))
+    } else {
+        None
+    }
+}
+
 /// A rich Sync block's header against the header rule, its L1 context
-/// against the ticket's, and what it says of its txs against their bytes.
+/// against the ticket's, and what it says of its txs against their bytes and
+/// `l1_chain_id`, the L1's chain id.
 pub(crate) fn check_rich(
     rich: &RichSyncBlock,
     ticket: &Ticket,
     terms: &RichSyncTerms,
     chain_spec: &ChainSpec,
+    l1_chain_id: u64,
 ) -> Result<(), String> {
     check_next_header(
         chain_spec,
@@ -533,22 +644,27 @@ pub(crate) fn check_rich(
             ticket.timestamp
         ));
     }
-    check_txs(rich)
+    check_txs(rich, l1_chain_id)
 }
 
 /// The block's txs form execution groups and each user tx follows a table
 /// load, as the prover requires; the outbound user txs are the block's, in
-/// order; each inbound L1 tx decodes, its signer recovers, and no other
-/// inbound tx or block user tx has its hash; `rich.txs` lists each tx the
-/// answer carries once, with the hash, sender, direction and nonce of its
-/// bytes, which recovery reads; and each composition names an inbound tx by
-/// hash, each inbound tx named by exactly one. Neither this check nor the
-/// proof signer, which never sees the L1 txs, checks what an inbound L1 tx
-/// calls or that its composition is what it does on L1: the bundle's tail is
-/// the composer's choice. EEZ.sol applies an inbound entry only when a proxy call
-/// in that L1 block matches it, and leaves it and every later entry unapplied
-/// otherwise.
-fn check_txs(rich: &RichSyncBlock) -> Result<(), String> {
+/// order; each inbound L1 tx decodes, its signer recovers, it names no chain
+/// or `l1_chain_id`, and no other inbound tx or block user tx has its hash;
+/// `rich.txs` lists each tx the answer carries once, with the hash, sender,
+/// direction and nonce of its bytes, which recovery reads; and the
+/// compositions name the inbound L1 txs by hash, one each, in their order.
+/// The batcher chains the inbound entries in the compositions' order and the
+/// bundle carries the inbound L1 txs in theirs, and EEZ.sol applies an
+/// inbound entry only when the proxy call that matches it comes next.
+///
+/// Neither this check nor the proof signer, which never sees the L1 txs,
+/// checks what an inbound L1 tx calls, that its composition is what it does
+/// on L1, its gas limit against the L1's cap, or the gas the answer says its
+/// outbound target calls take: each needs L1 execution, and this sequencer
+/// runs no L1 node. A bundle that then fails on L1, or is not included,
+/// strikes the block's composer ([`Composer::dispose`]).
+fn check_txs(rich: &RichSyncBlock, l1_chain_id: u64) -> Result<(), String> {
     let txs = &rich.block.body().transactions;
     let group_ends = execution_group_end_positions(txs)
         .map_err(|e| format!("the block's txs are not execution groups: {e}"))?;
@@ -587,6 +703,7 @@ fn check_txs(rich: &RichSyncBlock) -> Result<(), String> {
     {
         return Err("the outbound user txs are not the block's user txs".to_owned());
     }
+    let mut inbound = Vec::with_capacity(rich.inbound_l1_txs.len());
     for (index, raw) in rich.inbound_l1_txs.iter().enumerate() {
         let tx = TxEnvelope::decode_2718_exact(raw)
             .map_err(|e| format!("inbound L1 tx {index}: {e}"))?;
@@ -594,15 +711,23 @@ fn check_txs(rich: &RichSyncBlock) -> Result<(), String> {
             .recover_signer()
             .map_err(|e| format!("inbound L1 tx {index}: {e}"))?;
         let hash = *tx.tx_hash();
-        let inbound = BatchTx {
+        if let Some(chain_id) = tx.chain_id()
+            && chain_id != l1_chain_id
+        {
+            return Err(format!(
+                "inbound L1 tx {index}, {hash}, is signed for chain {chain_id}, not the L1's, {l1_chain_id}"
+            ));
+        }
+        let batch_tx = BatchTx {
             hash,
             sender,
             direction: Direction::Inbound,
             nonce: tx.nonce(),
         };
-        if carried.insert(hash, inbound).is_some() {
+        if carried.insert(hash, batch_tx).is_some() {
             return Err(format!("inbound L1 tx {index}, {hash}, is carried twice"));
         }
+        inbound.push(hash);
     }
     let expected = carried.len();
     for tx in &rich.txs {
@@ -627,36 +752,26 @@ fn check_txs(rich: &RichSyncBlock) -> Result<(), String> {
             "tx {missing} of the {expected} the answer carries is not listed"
         ));
     }
-    let mut named = HashSet::new();
-    if let Some((_, twice)) = rich
-        .compositions
-        .iter()
-        .find(|(_, held)| !named.insert(*held))
-    {
-        return Err(format!("two compositions name the inbound tx {twice}"));
+    let named: Vec<TxHash> = rich.compositions.iter().map(|(_, held)| *held).collect();
+    if named == inbound {
+        return Ok(());
     }
-    let inbound: HashSet<TxHash> = rich
-        .txs
+    let index = named
         .iter()
-        .filter(|tx| tx.direction == Direction::Inbound)
-        .map(|tx| tx.hash)
-        .collect();
-    if let Some((_, held)) = rich
-        .compositions
-        .iter()
-        .find(|(_, held)| !inbound.contains(held))
-    {
-        return Err(format!("a composition names {held}, not an inbound tx"));
-    }
-    if let Some(unnamed) = rich
-        .txs
-        .iter()
-        .find(|tx| tx.direction == Direction::Inbound && !named.contains(&tx.hash))
-    {
-        return Err(format!(
-            "no composition names the inbound tx {}",
-            unnamed.hash
-        ));
-    }
-    Ok(())
+        .zip(&inbound)
+        .position(|(named, tx)| named != tx)
+        .unwrap_or(named.len().min(inbound.len()));
+    let detail = match (named.get(index), inbound.get(index)) {
+        (Some(named), Some(tx)) => {
+            format!("composition {index} names {named}, inbound L1 tx {index} is {tx}")
+        }
+        (Some(named), None) => {
+            format!("composition {index} names {named}, and there is no inbound L1 tx {index}")
+        }
+        (None, Some(tx)) => format!("inbound L1 tx {index}, {tx}, has no composition"),
+        (None, None) => unreachable!("lists that differ differ at a position"),
+    };
+    Err(format!(
+        "the compositions do not name the inbound L1 txs in their order: {detail}"
+    ))
 }

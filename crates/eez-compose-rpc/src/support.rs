@@ -17,7 +17,7 @@ use alloy_consensus::{
 };
 use alloy_eips::{BlockNumHash, Encodable2718 as _};
 use alloy_network::TxSignerSync as _;
-use alloy_primitives::{Address, B128, B256, Bytes, Signature, TxKind, U256};
+use alloy_primitives::{Address, B128, B256, Bytes, Signature, TxHash, TxKind, U256};
 use alloy_rpc_types_engine::{PayloadStatus, PayloadStatusEnum};
 use alloy_signer_local::PrivateKeySigner;
 use async_trait::async_trait;
@@ -65,6 +65,9 @@ pub(crate) const WAIT: Duration = Duration::from_secs(10);
 
 /// The beneficiary of the tests' blocks.
 pub(crate) const FEE_RECIPIENT: Address = Address::repeat_byte(0xfe);
+
+/// The chain id of the tests' L1, which inbound L1 txs are signed on.
+pub(crate) const L1_CHAIN_ID: u64 = 10_200;
 
 /// The gas limit of [`chain_spec`]'s genesis and so of every L2 block.
 pub(crate) const GAS_LIMIT: u64 = 30_000_000;
@@ -308,7 +311,7 @@ pub(crate) fn rich_block(
     l1_parent: B256,
 ) -> RichSyncBlock {
     let outbound = signed(5, 6290, 3);
-    let inbound = signed(6, 1337, 11);
+    let inbound = signed(6, L1_CHAIN_ID, 11);
     let load = system_tx(&eez_primitives::LOAD_EXECUTION_TABLE_SELECTOR);
     let sealed = block_with(
         parent.hash,
@@ -530,6 +533,7 @@ impl Sequencer {
         let composer = RemoteComposers::new(
             config().rollup_id,
             chain_spec(),
+            L1_CHAIN_ID,
             committer.clone(),
             timeout,
             timing(),
@@ -905,6 +909,9 @@ pub(crate) struct Composer {
     builder: Arc<ChildBuilder>,
     pub(crate) composition: Arc<ScriptedComposition>,
     pub(crate) requests: mpsc::Sender<Request>,
+    /// Each set of txs the sequencer refused a block of this composer for,
+    /// with the composer's head then.
+    pub(crate) refused: Arc<Mutex<Vec<(Vec<TxHash>, u64)>>>,
 }
 
 impl Composer {
@@ -919,6 +926,11 @@ impl Composer {
         let builder = Arc::new(ChildBuilder::default());
         let composition = Arc::new(ScriptedComposition::default());
         let (requests, request_rx) = mpsc::channel(64);
+        let refused: Arc<Mutex<Vec<(Vec<TxHash>, u64)>>> = Arc::default();
+        let refuse_txs = {
+            let refused = Arc::clone(&refused);
+            Arc::new(move |txs, head| refused.lock().unwrap().push((txs, head)))
+        };
         let producer = BlockProducer::new(
             request_rx,
             head_rx,
@@ -926,6 +938,7 @@ impl Composer {
             composition.clone(),
             client.clone(),
             config().rollup_id,
+            refuse_txs,
         );
         tokio::spawn(producer.run());
         let (heads, mut heads_rx) = mpsc::channel(64);
@@ -942,6 +955,7 @@ impl Composer {
             builder,
             composition,
             requests,
+            refused,
         }
     }
 
