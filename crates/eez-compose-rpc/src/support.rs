@@ -66,6 +66,9 @@ pub(crate) const WAIT: Duration = Duration::from_secs(10);
 /// The beneficiary of the tests' blocks.
 pub(crate) const FEE_RECIPIENT: Address = Address::repeat_byte(0xfe);
 
+/// The chain id of the tests' L1, which inbound L1 txs are signed on.
+pub(crate) const L1_CHAIN_ID: u64 = 10_200;
+
 /// The gas limit of [`chain_spec`]'s genesis and so of every L2 block.
 pub(crate) const GAS_LIMIT: u64 = 30_000_000;
 
@@ -308,7 +311,7 @@ pub(crate) fn rich_block(
     l1_parent: B256,
 ) -> RichSyncBlock {
     let outbound = signed(5, 6290, 3);
-    let inbound = signed(6, 1337, 11);
+    let inbound = signed(6, L1_CHAIN_ID, 11);
     let load = system_tx(&eez_primitives::LOAD_EXECUTION_TABLE_SELECTOR);
     let sealed = block_with(
         parent.hash,
@@ -525,6 +528,7 @@ impl Sequencer {
         let composer = RemoteComposers::new(
             config().rollup_id,
             chain_spec(),
+            L1_CHAIN_ID,
             committer.clone(),
             timeout,
             timing(),

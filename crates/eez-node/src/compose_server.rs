@@ -106,7 +106,8 @@ pub(crate) async fn bind_from_env(
 
 impl ComposeListener {
     /// The composers this sequencer asks for its blocks, whose answers it
-    /// imports through `block_committer`.
+    /// imports through `block_committer`. Their inbound L1 txs must name no
+    /// chain or the one the readiness gate holds `EEZ_L1_RPC_URL` to.
     pub(crate) fn remote_composers<P>(
         &self,
         shared: &Shared<P>,
@@ -116,6 +117,7 @@ impl ComposeListener {
         RemoteComposers::new(
             shared.rollup_config.rollup_id,
             Arc::clone(&shared.chain_spec),
+            shared.l1_source_chain_id,
             block_committer.clone(),
             self.ticket_timeout,
             timing,

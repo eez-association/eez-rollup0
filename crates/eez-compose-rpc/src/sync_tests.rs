@@ -21,11 +21,13 @@ use reth_payload_primitives::PayloadTypes as _;
 use reth_primitives_traits::{RecoveredBlock, SealedBlock};
 use tokio::task::JoinHandle;
 
+use crate::check_sync_compose_time;
 use crate::remote_sync::check_rich;
+use crate::sessions::STRIKE_TICKETS;
 use crate::support::{
-    EngineCall, FEE_RECIPIENT, NewPayloadAnswer, Sequencer, Subscriber, WAIT, block_with, chain,
-    chain_spec, ended, eventually, fuller, is_accepted, key, l1_parent, next_ticket, refusal,
-    rich_of, secret, several, signed, sync_ticket, sync_ticket_due_soon,
+    EngineCall, FEE_RECIPIENT, L1_CHAIN_ID, NewPayloadAnswer, Sequencer, Subscriber, WAIT,
+    block_with, chain, chain_spec, ended, eventually, fuller, is_accepted, key, l1_parent,
+    next_ticket, refusal, rich_of, secret, several, signed, sync_ticket, sync_ticket_due_soon,
 };
 use crate::wire::{NO_BUDGET, RichSyncTerms, TicketOutcome, Wire};
 use crate::{Ticket, TicketKind};
@@ -209,6 +211,32 @@ async fn a_sync_ticket_is_not_issued_with_under_100_ms_to_compose() {
     subscribers[0].no_frame().await;
 }
 
+/// On 5 s L1 and 1 s L2 blocks with a 2.5 s proof, the slack decides the time
+/// from the Sync trigger to the compose deadline: 1300 ms leaves none, 1201
+/// ms leaves 99, under the 100 a rich Sync ticket needs; 1200 ms leaves 100
+/// and 900 ms leaves 400.
+#[test]
+fn a_timing_must_leave_a_rich_sync_ticket_its_least_time() {
+    let rows = [
+        (1_300, None),
+        (1_201, None),
+        (1_200, Some(100)),
+        (900, Some(400)),
+    ];
+    for (slack, left_ms) in rows {
+        let timing = eez_driver::RollupTiming::new(5_000, 1_000, 2_500, slack);
+        timing.validate().unwrap();
+        match (check_sync_compose_time(timing), left_ms) {
+            (Ok(left), Some(left_ms)) => assert_eq!(left, Duration::from_millis(left_ms)),
+            (Err(error), None) => {
+                let error = error.to_string();
+                assert!(error.contains("EEZ_SUBMISSION_SLACK_MS"), "{error}");
+            }
+            (checked, _) => panic!("slack {slack}: {checked:?}"),
+        }
+    }
+}
+
 /// Whether `task` is still running a while later.
 async fn still_running<T>(task: &mut JoinHandle<T>) -> bool {
     tokio::time::timeout(Duration::from_millis(300), task)
@@ -333,6 +361,22 @@ fn with_an_unpaired_user_tx(rich: &mut RichSyncBlock) {
     });
 }
 
+/// A rich block whose second inbound L1 tx its compositions name first: the
+/// batch would chain its entries in an order the bundle does not call them.
+fn with_inbound_txs_named_out_of_order(rich: &mut RichSyncBlock) {
+    let second = signed(8, L1_CHAIN_ID, 0);
+    rich.inbound_l1_txs.push(Bytes::from(second.encoded_2718()));
+    rich.txs.push(BatchTx {
+        hash: *second.tx_hash(),
+        sender: key(8).address(),
+        direction: Direction::Inbound,
+        nonce: 0,
+    });
+    let composition = rich.compositions[0].0.clone();
+    rich.compositions
+        .insert(0, (composition, *second.tx_hash()));
+}
+
 /// A rich block is checked against its ticket and against its txs' bytes, so
 /// a composer cannot misstate the txs its block and its bundle carry.
 #[test]
@@ -345,9 +389,10 @@ fn every_rich_block_check_refuses_its_block() {
         parent: BlockNumHash::new(80, B256::repeat_byte(0x80)),
         timestamp: 1_700_000_212,
     };
-    let check = |rich: &RichSyncBlock| check_rich(rich, &ticket, &terms, &chain_spec());
+    let check =
+        |rich: &RichSyncBlock| check_rich(rich, &ticket, &terms, &chain_spec(), L1_CHAIN_ID);
     assert_eq!(check(&rich_of(&ticket, 0xfe)), Ok(()));
-    let rows: [(fn(&mut RichSyncBlock), &str); 14] = [
+    let rows: [(fn(&mut RichSyncBlock), &str); 16] = [
         // One field stands for every field of a listed tx: they are compared
         // whole.
         (
@@ -374,16 +419,23 @@ fn every_rich_block_check_refuses_its_block() {
             "is carried twice",
         ),
         (
-            |rich| rich.compositions[0].1 = TxHash::repeat_byte(7),
-            "a composition names",
+            |rich| {
+                let other_chain = signed(6, L1_CHAIN_ID + 1, 11);
+                rich.inbound_l1_txs[0] = Bytes::from(other_chain.encoded_2718());
+                rich.txs[0].hash = *other_chain.tx_hash();
+                rich.compositions[0].1 = *other_chain.tx_hash();
+            },
+            "is signed for chain",
         ),
         (
-            |rich| rich.compositions.clear(),
-            "no composition names the inbound tx",
+            |rich| rich.compositions[0].1 = TxHash::repeat_byte(7),
+            "composition 0 names",
         ),
+        (with_inbound_txs_named_out_of_order, "inbound L1 tx 0 is"),
+        (|rich| rich.compositions.clear(), "has no composition"),
         (
             |rich| rich.compositions.push(rich.compositions[0].clone()),
-            "two compositions name the inbound tx",
+            "there is no inbound L1 tx 1",
         ),
         (with_an_unpaired_user_tx, "follows no table load"),
         (
@@ -764,4 +816,46 @@ async fn outcomes_and_dispositions_reach_only_the_batchs_builder() {
         .dispose(1, vec![disposition(0xb1, false)]);
     a.no_frame().await;
     b.no_frame().await;
+}
+
+/// A batch's dispositions strike its builder once they say the batch failed
+/// on L1 or was not included, and only once: a re-queue or a release strikes
+/// no one, a charge does, and the exclusion after it strikes no more.
+#[tokio::test]
+async fn a_batch_that_fails_on_l1_strikes_its_builder_once() {
+    let (sequencer, mut subscribers, blocks) = several(WAIT, &[0xa]).await;
+    let task = sequencer.compose(sync_ticket(&blocks[1]));
+    let ticket = next_ticket(&mut subscribers).await;
+    let answer = rich_answer(rich_of(&ticket, 0xa));
+    assert!(is_accepted(&subscribers[0].submit(ticket.id, answer).await));
+    assert!(ended(task).await.unwrap().block.is_some());
+    let staged = CandidateOutcome::Staged {
+        batch_id: B256::repeat_byte(0xb1),
+    };
+    let next = sequencer.composer.candidate_outcome(1, staged).await;
+    assert!(next.unwrap().is_none());
+    let of_the_batch = |fate, keep_released| BatchDisposition {
+        txs: vec![(TxHash::repeat_byte(0xb1), fate)],
+        ..disposition(0xb1, keep_released)
+    };
+    for fate in [TxDisposition::Requeue, TxDisposition::Release] {
+        sequencer
+            .composer
+            .dispose(1, vec![of_the_batch(fate, true)]);
+        assert!(!sequencer.struck(0xa, &ticket), "{fate:?}");
+    }
+    sequencer
+        .composer
+        .dispose(1, vec![of_the_batch(TxDisposition::Charge, true)]);
+    assert!(sequencer.struck(0xa, &ticket));
+    // A second strike, at a ticket this much later, would outlast the first.
+    let later = Ticket {
+        id: ticket.id + STRIKE_TICKETS,
+        ..ticket.clone()
+    };
+    sequencer.composer.lock().last_ticket = later.id;
+    sequencer
+        .composer
+        .dispose(1, vec![of_the_batch(TxDisposition::Exclude, false)]);
+    assert!(!sequencer.struck(0xa, &later));
 }
