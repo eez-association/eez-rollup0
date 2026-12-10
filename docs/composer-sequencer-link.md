@@ -79,8 +79,9 @@ sequencer. The link adds or changes these:
 - The sequencer refuses to start when its Sync trigger leaves under 100 ms to the Sync block's
   compose deadline, 200 ms before the slot's proof-start cutoff, since no rich Sync ticket could
   then go out (see "A composer far from the sequencer" in the limits). The refusal names the
-  times and a sum of `EEZ_PROOF_TIME_MS` and `EEZ_SUBMISSION_SLACK_MS` that clears it. A composer
-  process and the single process do not check this.
+  times and asks for an `EEZ_COMPOSE_TIME_MS` of at least 300 ms, or, when none fits the timing,
+  a lower `EEZ_PROOF_TIME_MS` or `EEZ_SUBMISSION_SLACK_MS`. A composer process and the single
+  process do not check this.
 - A composer boots like any node: unless `EEZ_SYNC_L1_ONLY=1`, it fetches the L2 history up to
   the block L1 finalized from its devp2p peers, and waits as long as no peer serves it. Run it
   with `EEZ_SYNC_L1_ONLY=1`, or with the sequencer's enode in `--trusted-peers`.
@@ -403,9 +404,10 @@ from its parent's, so a composer's choices never push a batch over the budget.
   block runs every tx as a plain L2 call, so one that carries a tx the sequencer refuses is
   refused at `Submit` with `REFUSED_TXS`, the reply naming each such tx. This holds for every
   composer, also one that never held the dropped block, as after its restart or when it joined
-  later. The composer then refuses those txs too, until its head is 64 blocks above its head at
-  the reply, drops them from its L2 pool, so its next block does not carry them, and logs the
-  WARN `eez.composer.txs.refused`. The refusal gives no strike. A rich Sync block can carry the
+  later, and took the tx by RPC or gossip. The composer then refuses those txs too, until its
+  head is 64 blocks above its head at the reply, drops them from its L2 pool, so that its next
+  block does not carry them and it gossips them no further, and logs the WARN
+  `eez.composer.txs.refused`. The refusal gives no strike. A rich Sync block can carry the
   same tx, following a table load: that is its cross-chain retry, which is not refused.
 
 ## Restarts
@@ -521,19 +523,22 @@ certificate that does not name the URL's host, are all refused at the handshake:
   `EEZ_COMPOSE_TIME_MS` of 1 or more, or another proof time or slack. A rich Sync answer is due by
   the compose deadline, 200 ms before the cutoff, and a rich Sync ticket is not issued with
   under 100 ms left to it, so the sequencer also refuses to start with a trigger that fires less
-  than 300 ms before the cutoff. With 1 s L2 blocks, a 2500 ms proof time, 1300 ms of slack and no
-  compose time fire the trigger 200 ms before the cutoff and are refused; 900 ms of slack fires
-  it 600 ms before. The sequencer logs the trigger's time and what it leaves to the compose
+  than 300 ms before the cutoff, and asks for an `EEZ_COMPOSE_TIME_MS` of at least 300 ms, which
+  clears it, or, when none fits the timing, a lower proof time or slack. With 5 s L1 and 1 s L2
+  blocks, a 2500 ms proof time, 1300 ms of slack and no compose time fire the trigger 200 ms
+  before the cutoff and are refused, with no room for a compose time; 900 ms of slack fires it
+  600 ms before. The sequencer logs the trigger's time and what it leaves to the compose
   deadline at startup (`eez.node.timing`), and WARNs when that is under `EEZ_TICKET_TIMEOUT_MS` +
   100 ms (`eez.node.timing.ticket_timeout_over_compose_window`; next entry). The blocks the
   trigger makes before the Sync block share the time to the compose deadline, the Sync block
   counting for two; a block whose share is under 100 ms gets no ticket, and the rich Sync ticket
   gets what those blocks leave, if that is 100 ms or more. A composer whose round trip is longer
-  than a trigger's share loses that trigger's block tickets and is logged as behind at most once per slot; one
-  whose round trip and composition take longer than the time the rich Sync ticket gets loses the
-  rich Sync block too. Its late answers to the block tickets do not hold up the rich Sync ticket:
-  it does not wait for their replies, and does not serve a block ticket whose build has not begun
-  when the rich one arrives; a build already running finishes and is answered first.
+  than a trigger's share loses that trigger's block tickets and is logged as behind at most once
+  per slot; one whose round trip and composition take longer than the time the rich Sync ticket
+  gets loses the rich Sync block too. Its late answers to the block tickets do not hold up the
+  rich Sync ticket: it does not wait for their replies, and does not serve a block ticket whose
+  build has not begun when the rich one arrives; a build already running finishes and is
+  answered first.
   A composer counts a ticket's time from the ticket's arrival, so its deadline falls about one
   one-way delay after the sequencer's, more when the ticket waited in the stream. Its "not ready",
   sent 50 ms before its own deadline, reaches the sequencer in time only when the round trip is
