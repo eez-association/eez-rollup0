@@ -583,9 +583,14 @@ from its parent's, so a composer's choices never push a batch over the budget.
   So does the block of an answer the sequencer refused when the reply is lost.
   A session evicted while its composer was away drops its frames; the composer releases the
   candidate, and every batch it holds in flight, uncharged when it subscribes again and finds its
-  frames numbered afresh. A lost `Staged` does not have the txs composed again while their batch is
-  on L1, since no rich Sync ticket goes out while a batch is in flight; those the batch spent are
-  evicted as stale when they are next drained.
+  frames numbered afresh. A batch L1 has already confirmed is not re-queued: its nonce
+  reservations were released at the confirmation, so the composer drops the tx bodies it was
+  keeping until L1 finality for an L1 reorg to return, and the sequencer drops any later
+  disposition for the old numbering. So when a composer's frames are numbered afresh, or the
+  sequencer restarts, and an L1 reorg then removes such a batch before finality, its cross-chain
+  txs do not return to the held pool: their users send them again. A lost `Staged` does not have
+  the txs composed again while their batch is on L1, since no rich Sync ticket goes out while a
+  batch is in flight; those the batch spent are evicted as stale when they are next drained.
 - **No allowlist of composers.** The link is plaintext, for loopback or a private network: anyone
   who reaches the port can subscribe as a composer. A sequencer bound beyond loopback logs the
   WARN `eez.node.compose_listen.not_loopback`. Sessions, strikes and builder records are in
