@@ -22,10 +22,12 @@
 //! but a strike never excludes them. The rich Sync block taken goes to the
 //! prover. A rejection strikes its composer, and the next answer held is
 //! imported and proven, only before the deadline; a postBatch that cannot be
-//! built strikes its composer and ends the slot. With no block taken, a block
-//! ticket's build fails with [`DriverError::ComposerUnavailable`] and
-//! `eez_composer::FallbackBuilder` builds the block; a rich Sync slot ends
-//! with no composer's block ([`crate::remote_sync`]).
+//! built strikes its composer and ends the slot. A staged batch that fails
+//! on L1 or is not included strikes its composer once recovery disposes of
+//! its txs. With no block taken, a block ticket's build fails with
+//! [`DriverError::ComposerUnavailable`] and `eez_composer::FallbackBuilder`
+//! builds the block; a rich Sync slot ends with no composer's block
+//! ([`crate::remote_sync`]).
 
 use std::{
     cmp::Reverse,
@@ -855,21 +857,7 @@ impl RemoteComposers {
         }
         self.lock().sessions.strike(composer, ticket.id);
         let outcome = outcome_name(&verdict.outcome);
-        let reason = &verdict.reason;
-        event!(
-            name: "eez.sequencer.composer.strike",
-            Level::WARN,
-            event_name = "eez.sequencer.composer.strike",
-            %composer,
-            name,
-            ticket = ticket.id,
-            block.number = block.number,
-            block.hash = %block.hash,
-            outcome,
-            strike_tickets = STRIKE_TICKETS,
-            %reason,
-            "composer {{name}} sent block {{block.number}}, which is at fault ({{outcome}}); its blocks rank last for {{strike_tickets}} tickets: {{reason}}",
-        );
+        log_strike(composer, name, ticket.id, block, outcome, &verdict.reason);
     }
 
     /// Imports `payload`, the block `block` answering `ticket`, into this
@@ -920,6 +908,32 @@ impl RemoteComposers {
         }
         imported
     }
+}
+
+/// Logs the strike `composer`, named `name`, got at `ticket` for `block`,
+/// which is at fault as `outcome` says, for `reason`.
+pub(crate) fn log_strike(
+    composer: B128,
+    name: &str,
+    ticket: u64,
+    block: BlockNumHash,
+    outcome: &str,
+    reason: &str,
+) {
+    event!(
+        name: "eez.sequencer.composer.strike",
+        Level::WARN,
+        event_name = "eez.sequencer.composer.strike",
+        %composer,
+        name,
+        ticket,
+        block.number = block.number,
+        block.hash = %block.hash,
+        outcome,
+        strike_tickets = STRIKE_TICKETS,
+        %reason,
+        "composer {{name}} sent block {{block.number}}, which is at fault ({{outcome}}); its blocks rank last for {{strike_tickets}} tickets: {{reason}}",
+    );
 }
 
 /// Logs that `composer`, named `name`, fell behind on tickets of `ticket`'s
