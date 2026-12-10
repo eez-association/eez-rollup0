@@ -23,7 +23,7 @@ use openraft::{
     network::{RPCOption, RaftNetworkFactory, RaftNetworkV2},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use std::time::Duration;
 
 /// Shared with the server's body limit: a compressed body may not inflate past it.
@@ -120,7 +120,7 @@ impl Connection {
 struct SnapshotRequest {
     vote: VoteOf<TypeConfig>,
     meta: SnapshotMetaOf<TypeConfig>,
-    data: Value,
+    data: Box<RawValue>,
 }
 
 impl RaftNetworkV2<TypeConfig> for Connection {
@@ -174,8 +174,11 @@ impl RaftNetworkV2<TypeConfig> for Connection {
         let request = SnapshotRequest {
             vote,
             meta: snapshot.meta,
-            data: serde_json::from_slice(&snapshot.snapshot)
-                .map_err(|e| StreamingError::Unreachable(Unreachable::new(&e)))?,
+            data: RawValue::from_string(
+                String::from_utf8(snapshot.snapshot)
+                    .map_err(|e| StreamingError::Unreachable(Unreachable::new(&e)))?,
+            )
+            .map_err(|e| StreamingError::Unreachable(Unreachable::new(&e)))?,
         };
         tokio::select! {
             result = self.call("snapshot", &request, option.hard_ttl().max(self.network.write_timeout)) => result.map_err(Into::into),
@@ -208,16 +211,14 @@ async fn authenticate(
     next.run(request).await
 }
 
-/// The request body as JSON, inflating a zstd-encoded one up to [`MAX_BODY`].
-fn request_json(headers: &HeaderMap, body: &[u8]) -> eyre::Result<Value> {
+/// The request body, inflating a zstd-encoded one up to [`MAX_BODY`].
+fn request_body(headers: &HeaderMap, body: Bytes) -> eyre::Result<Bytes> {
     match headers
         .get(CONTENT_ENCODING)
         .map(axum::http::HeaderValue::as_bytes)
     {
-        None => Ok(serde_json::from_slice(body)?),
-        Some(b"zstd") => Ok(serde_json::from_slice(&zstd::bulk::decompress(
-            body, MAX_BODY,
-        )?)?),
+        None => Ok(body),
+        Some(b"zstd") => Ok(zstd::bulk::decompress(&body, MAX_BODY)?.into()),
         Some(_) => eyre::bail!("unsupported content encoding"),
     }
 }
@@ -228,27 +229,27 @@ async fn rpc(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<(HeaderMap, Json<Result<Value, String>>), StatusCode> {
-    let body = request_json(&headers, &body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let body = request_body(&headers, body).map_err(|_| StatusCode::BAD_REQUEST)?;
     let result: eyre::Result<Value> = async {
         Ok(match method.as_str() {
             "append" => serde_json::to_value(
                 conductor
                     .raft
-                    .append_entries(serde_json::from_value(body)?)
+                    .append_entries(serde_json::from_slice(&body)?)
                     .await?
                     .map_err(StreamAppendError::from),
             )?,
             "vote" => {
-                serde_json::to_value(conductor.raft.vote(serde_json::from_value(body)?).await?)?
+                serde_json::to_value(conductor.raft.vote(serde_json::from_slice(&body)?).await?)?
             }
             "pre-vote" => serde_json::to_value(
                 conductor
                     .raft
-                    .pre_vote(serde_json::from_value(body)?)
+                    .pre_vote(serde_json::from_slice(&body)?)
                     .await?,
             )?,
             "transfer" => {
-                let request: TransferLeaderRequest<TypeConfig> = serde_json::from_value(body)?;
+                let request: TransferLeaderRequest<TypeConfig> = serde_json::from_slice(&body)?;
                 // Explicit transfer campaigns bypass OpenRaft's automatic
                 // election switch. A quarantined voter must refuse those too.
                 if conductor.is_quarantined() && *request.to_node_id() == conductor.config.id {
@@ -257,7 +258,7 @@ async fn rpc(
                 serde_json::to_value(conductor.raft.handle_transfer_leader(request).await?)?
             }
             "snapshot" => {
-                let request: SnapshotRequest = serde_json::from_value(body)?;
+                let request: SnapshotRequest = serde_json::from_slice(&body)?;
                 serde_json::to_value(
                     conductor
                         .raft
@@ -265,7 +266,7 @@ async fn rpc(
                             request.vote,
                             SnapshotOf::<TypeConfig, Vec<u8>> {
                                 meta: request.meta,
-                                snapshot: serde_json::to_vec(&request.data)?,
+                                snapshot: request.data.get().as_bytes().to_vec(),
                             },
                         )
                         .await?,
@@ -345,14 +346,17 @@ mod tests {
     }
 
     #[test]
-    fn request_json_inflates_zstd_and_bounds_it() {
-        let json = serde_json::json!({"checkpoint": "a".repeat(4096)});
-        let body = zstd::bulk::compress(&serde_json::to_vec(&json).unwrap(), 3).unwrap();
-        assert_eq!(request_json(&encoded("zstd"), &body).unwrap(), json);
-        let plain = serde_json::to_vec(&json).unwrap();
-        assert_eq!(request_json(&HeaderMap::new(), &plain).unwrap(), json);
-        assert!(request_json(&encoded("gzip"), &plain).is_err());
-        let bomb = zstd::bulk::compress(&vec![b' '; MAX_BODY + 1], 3).unwrap();
-        assert!(request_json(&encoded("zstd"), &bomb).is_err());
+    fn request_body_inflates_zstd_and_bounds_it() {
+        let plain =
+            Bytes::from(serde_json::to_vec(&serde_json::json!({"c": "a".repeat(4096)})).unwrap());
+        let body = Bytes::from(zstd::bulk::compress(&plain, 3).unwrap());
+        assert_eq!(request_body(&encoded("zstd"), body).unwrap(), plain);
+        assert_eq!(
+            request_body(&HeaderMap::new(), plain.clone()).unwrap(),
+            plain
+        );
+        assert!(request_body(&encoded("gzip"), plain).is_err());
+        let bomb = Bytes::from(zstd::bulk::compress(&vec![b' '; MAX_BODY + 1], 3).unwrap());
+        assert!(request_body(&encoded("zstd"), bomb).is_err());
     }
 }
