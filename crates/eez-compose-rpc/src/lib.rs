@@ -15,6 +15,7 @@ mod config;
 mod frame_tests;
 #[cfg(test)]
 mod link_tests;
+mod newest_ticket;
 mod outbox;
 #[cfg(test)]
 mod producer_tests;
@@ -44,6 +45,7 @@ pub use client::{
     EndpointError, FrameNumber, Refused, Request, SequencerClient, SequencerEndpoint,
 };
 pub use config::{ComposeConfig, Mismatch, chain_spec_digest};
+pub use newest_ticket::NewestTicket;
 pub use remote_composers::RemoteComposers;
 pub use remote_sync::{check_sync_compose_time, sync_compose_time};
 pub use server::ComposeServer;

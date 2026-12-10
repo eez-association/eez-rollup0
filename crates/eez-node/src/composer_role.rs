@@ -22,7 +22,8 @@ use std::{str::FromStr, sync::Arc};
 
 use alloy_primitives::Address;
 use eez_compose_rpc::{
-    BlockProducer, ComposeConfig, HeldPoolComposer, SequencerClient, SequencerEndpoint,
+    BlockProducer, ComposeConfig, HeldPoolComposer, NewestTicket, SequencerClient,
+    SequencerEndpoint,
 };
 use eez_composer::RollupConfig;
 use eez_driver::RefuseTxs;
@@ -39,11 +40,12 @@ use crate::{Shared, composer_rpc, contracts_from_env, l1_provider_from_env, opti
 /// client drops the newest and WARNs.
 const HEAD_BUFFER: usize = 64;
 
-/// Tickets, outcome and dispose frames on their way to the block producer,
-/// which moves them to its own queue before each request and while it waits,
-/// so they fill this only while it builds or composes a block. Past it the
-/// client drops the newest ticket and WARNs, and waits to pass on an outcome
-/// or dispose frame.
+/// Outcome and dispose frames on their way to the block producer, which moves
+/// them to its own queue before each request and while it waits, so they fill
+/// this only while it builds or composes a block. Past it the client waits to
+/// pass on the next frame and reads nothing more from the sequencer
+/// meanwhile. Tickets do not queue here: each takes the place of the one the
+/// producer has not taken.
 const REQUEST_BUFFER: usize = 64;
 
 /// Launches the composer role against the sequencer at `url`.
@@ -130,8 +132,10 @@ pub(crate) async fn launch(builder: L2NodeBuilder, url: String) -> eyre::Result<
             None => client,
         };
         let (requests, request_queue) = mpsc::channel(REQUEST_BUFFER);
+        let newest = Arc::new(NewestTicket::default());
         let producer = BlockProducer::new(
             request_queue,
+            Arc::clone(&newest),
             node.committer.subscribe_head(),
             block_builder,
             composer as Arc<dyn HeldPoolComposer>,
@@ -147,7 +151,7 @@ pub(crate) async fn launch(builder: L2NodeBuilder, url: String) -> eyre::Result<
             .spawn_critical_task("eez-sequencer-client", async move {
                 // The client has logged why it stopped; stopping the node makes
                 // it exit non-zero.
-                match following.follow(heads, requests).await {
+                match following.follow(heads, requests, newest).await {
                     Err(refused) => panic!("{refused}"),
                     Ok(()) => {
                         panic!("the sequencer client stopped: nothing takes what it receives")

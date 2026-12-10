@@ -57,8 +57,8 @@ use tonic::{Streaming, transport::Channel};
 use crate::secret::Secret;
 use crate::sessions::Standing;
 use crate::{
-    BlockProducer, ComposeConfig, ComposeServer, HeldPoolComposer, Refused, RemoteComposers,
-    Request, SequencerClient, SequencerEndpoint, Ticket,
+    BlockProducer, ComposeConfig, ComposeServer, HeldPoolComposer, NewestTicket, Refused,
+    RemoteComposers, Request, SequencerClient, SequencerEndpoint, Ticket,
 };
 
 pub(crate) const WAIT: Duration = Duration::from_secs(10);
@@ -787,8 +787,8 @@ pub(crate) fn plaintext(url: &str) -> SequencerEndpoint {
     SequencerEndpoint::new(url).unwrap()
 }
 
-/// Starts `client.follow`; returns where its heads and requests arrive and
-/// how it ended.
+/// Starts `client.follow`; returns where its heads and outcome and dispose
+/// frames arrive and how it ended. Nothing takes its tickets.
 pub(crate) fn follow(
     client: SequencerClient,
 ) -> (
@@ -798,7 +798,8 @@ pub(crate) fn follow(
 ) {
     let (heads, received) = mpsc::channel(64);
     let (requests, unread) = mpsc::channel(64);
-    let task = tokio::spawn(async move { client.follow(heads, requests).await });
+    let newest = Arc::new(NewestTicket::default());
+    let task = tokio::spawn(async move { client.follow(heads, requests, newest).await });
     (received, unread, task)
 }
 
@@ -920,6 +921,7 @@ impl Composer {
         let builder = Arc::new(ChildBuilder::default());
         let composition = Arc::new(ScriptedComposition::default());
         let (requests, request_rx) = mpsc::channel(64);
+        let newest = Arc::new(NewestTicket::default());
         let refused: Arc<Mutex<Vec<(Vec<TxHash>, u64)>>> = Arc::default();
         let refuse_txs = {
             let refused = Arc::clone(&refused);
@@ -927,6 +929,7 @@ impl Composer {
         };
         let producer = BlockProducer::new(
             request_rx,
+            Arc::clone(&newest),
             head_rx,
             builder.clone(),
             composition.clone(),
@@ -939,7 +942,7 @@ impl Composer {
         let following = requests.clone();
         // Heads are read and dropped: this composer moves its head by hand.
         tokio::spawn(async move { while heads_rx.recv().await.is_some() {} });
-        tokio::spawn(async move { client.follow(heads, following).await });
+        tokio::spawn(async move { client.follow(heads, following, newest).await });
         eventually("the composer is served", || {
             !sequencer.composer.connected().is_empty()
         })
