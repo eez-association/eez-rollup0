@@ -353,27 +353,32 @@ where
         result.and(flushed)
     }
 
-    /// Journal a burst's deferred blocks when the burst ended before its Sync
-    /// block, so nothing stays adopted without a Raft write past this trigger.
-    /// Re-committing the head is idempotent: reth re-validates it and the FCU
-    /// names the same block. A head moved by another path is not ours to journal.
+    /// Journal the deferred head (its write carries the deferred ancestors), so
+    /// nothing stays adopted without a Raft write. Journal only: the block is
+    /// already imported and adopted, and adopting it again would feed its
+    /// witness to the prover twice. A head moved by another path is not ours.
     async fn flush_deferred(&mut self) -> DriverResult<()> {
         let Some((payload, header)) = self.deferred.take() else {
             return Ok(());
         };
         self.deferred_count = 0;
-        if self.committer.journal().is_none() {
+        let Some(journal) = self.committer.journal() else {
             return Ok(());
-        }
+        };
         // Under the lock, as in `commit_one_prebuilt`: a Deriver retreat between
-        // the check and the commit would otherwise be undone by its FCU.
+        // the check and the write would otherwise leave the write naming a
+        // block the Deriver just removed.
         let _reconcile_guard = self.committer.begin_reconcile().await;
         if self.committer.last_header().hash() != header.hash() {
             return Ok(());
         }
-        Box::pin(self.committer.commit_produced(payload, header))
-            .await
-            .map(|_| ())
+        let session = journal
+            .conductor()
+            .local_session()
+            .map_err(|e| DriverError::Coordination(e.to_string()))?;
+        journal.commit(session, &payload, &header).await?;
+        journal.conductor().progress().await;
+        Ok(())
     }
 
     async fn produce_sync_slot(
@@ -430,6 +435,11 @@ where
                         Err(err) => return Err(err),
                     }
                 }
+
+                // A Catchup's batch may fall back to a historical chunk, which
+                // settles a block below the Sync height and sends at once,
+                // before the Sync write: journal the deferred Live tail first.
+                self.flush_deferred().await?;
 
                 // Terminal Sync block, parent-paced. Empty
                 // (`SyncSlotMode::Catchup`): a behind block can't ts-align its
@@ -1307,7 +1317,9 @@ mod tests {
             .unwrap();
 
         assert_eq!(f.head(), 42);
-        assert_eq!(*journal.heads.lock().unwrap(), vec![17, 34, 42]);
+        // Every MAX_DEFERRED blocks, then the Live tail (41) before the Sync
+        // block: a historical chunk may settle a tail block before 42's write.
+        assert_eq!(*journal.heads.lock().unwrap(), vec![17, 34, 41, 42]);
         cluster.shutdown().await;
     }
 }
