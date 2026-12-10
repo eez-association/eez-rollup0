@@ -192,12 +192,13 @@ jobs:
       - name: Stage E2E runtime binaries
         run: |
           cp target/ci-e2e/eez-composer artifacts/e2e-build/
+          cp target/ci-e2e/eez-sequencer artifacts/e2e-build/
           cp target/ci-e2e/eez-follower artifacts/e2e-build/
           cp target/ci-e2e/eez-proof-signer artifacts/e2e-build/
           cp target/ci-e2e/eez-prover-stateful artifacts/e2e-build/
           cp target/ci-e2e/examples/genesis_state_root artifacts/e2e-build/eez-genesis-state-root
           cp target/ci-e2e/examples/genesis_block_hash artifacts/e2e-build/eez-genesis-block-hash
-          strip artifacts/e2e-build/eez-composer artifacts/e2e-build/eez-follower artifacts/e2e-build/eez-proof-signer artifacts/e2e-build/eez-prover-stateful artifacts/e2e-build/eez-genesis-state-root artifacts/e2e-build/eez-genesis-block-hash || true
+          strip artifacts/e2e-build/eez-composer artifacts/e2e-build/eez-sequencer artifacts/e2e-build/eez-follower artifacts/e2e-build/eez-proof-signer artifacts/e2e-build/eez-prover-stateful artifacts/e2e-build/eez-genesis-state-root artifacts/e2e-build/eez-genesis-block-hash || true
       - name: Build the signer from before early-window support
         run: |
           CARGO_INCREMENTAL=0 cargo install --locked --profile ci-e2e --git https://github.com/eez-association/provers \
@@ -488,7 +489,7 @@ jobs:
           name: e2e-build
           path: artifacts/e2e-build
       - name: Restore runtime binary permissions
-        run: chmod +x artifacts/e2e-build/eez-composer artifacts/e2e-build/eez-follower artifacts/e2e-build/eez-proof-signer artifacts/e2e-build/eez-prover-stateful artifacts/e2e-build/eez-genesis-state-root artifacts/e2e-build/eez-genesis-block-hash
+        run: chmod +x artifacts/e2e-build/eez-composer artifacts/e2e-build/eez-sequencer artifacts/e2e-build/eez-follower artifacts/e2e-build/eez-proof-signer artifacts/e2e-build/eez-prover-stateful artifacts/e2e-build/eez-genesis-state-root artifacts/e2e-build/eez-genesis-block-hash
       - name: Reclaim runner disk space
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
