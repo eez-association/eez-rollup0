@@ -660,10 +660,11 @@ pub(crate) fn check_rich(
 ///
 /// Neither this check nor the proof signer, which never sees the L1 txs,
 /// checks what an inbound L1 tx calls, that its composition is what it does
-/// on L1, its gas limit against the L1's cap, or the gas the answer says its
-/// outbound target calls take: each needs L1 execution, and this sequencer
-/// runs no L1 node. A bundle that then fails on L1, or is not included,
-/// strikes the block's composer ([`Composer::dispose`]).
+/// on L1, or the gas the answer says its outbound target calls take: each
+/// needs L1 execution, and this sequencer runs no L1 node. Nor does this
+/// check hold an inbound L1 tx's gas limit to the L1's per-tx cap. A bundle
+/// that then fails on L1, or is not included, strikes the block's composer
+/// ([`Composer::dispose`]).
 fn check_txs(rich: &RichSyncBlock, l1_chain_id: u64) -> Result<(), String> {
     let txs = &rich.block.body().transactions;
     let group_ends = execution_group_end_positions(txs)
