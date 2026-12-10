@@ -270,4 +270,55 @@ async fn a_resumed_batch_appends_the_l2_content_of_the_entries_it_settled() {
          caught up to a new L2 safe block",
     );
     w.node.assert_no_divergence_failure_logs();
+
+    // A follower started now rebuilds the appended Sync block on its boot
+    // catch-up scan, not the live path, and must reach the same settled block.
+    let follower_cfg = eez_testkit::NodeConfig {
+        binary: eez_testkit::NodeBinary::Follower,
+        genesis_path: Some(w.cfg.l2_genesis.0.as_path()),
+        ..Default::default()
+    };
+    let follower =
+        eez_testkit::NodeHandle::start("append-follower", &follower_cfg, &w.follower_env())
+            .await
+            .unwrap();
+    let commitment = eez_testkit::rollup_commitment(&l1, eez, rollup_id)
+        .await
+        .unwrap();
+    let l2_provider = ProviderBuilder::new().connect_http(l2.parse().unwrap());
+    let number = eez_testkit::wait_for(TIMEOUT, || async {
+        Ok(l2_provider
+            .get_block_by_hash(commitment)
+            .await?
+            .map(|b| b.header.number))
+    })
+    .await
+    .expect("composer holds L1's commitment");
+    eez_testkit::wait_for_safe_chain_contains(&follower, number, commitment, TIMEOUT)
+        .await
+        .expect("catch-up follower never reached L1's commitment past the resumed append");
+    assert!(
+        follower
+            .count_signal(signals::DERIVER_RESUMED_APPENDED)
+            .unwrap_or_default()
+            > 0,
+        "the catch-up follower never took the resumed replay arm"
+    );
+    // It must be the boot catch-up scan that handled it, not the live path:
+    // between the first catch-up start and the first catch-up completion.
+    let start = "eez.deriver.catch_up.start";
+    let done = "catch-up replay complete";
+    let lines = eez_testkit::wait_for(TIMEOUT, || async {
+        let lines =
+            follower.log_lines_matching(&[start, "eez.deriver.resumed.appended", done], usize::MAX);
+        Ok(lines.contains(done).then_some(lines))
+    })
+    .await
+    .unwrap_or_else(|e| panic!("the follower's boot catch-up never completed: {e:#}"));
+    let first = |needle: &str| lines.lines().position(|l| l.contains(needle));
+    assert!(
+        matches!((first(start), first("eez.deriver.resumed.appended"), first(done)), (Some(s), Some(r), Some(d)) if s < r && r < d),
+        "the resumed batch was not handled during boot catch-up:\n{lines}"
+    );
+    follower.assert_no_divergence_failure_logs();
 }
