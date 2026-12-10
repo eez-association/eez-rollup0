@@ -19,9 +19,13 @@ use eez_composer::{
     SyncTicket,
 };
 use eez_control_rpc::compose::v1::frame;
-use eez_driver::{MIN_TICKET_TIME, check_next_header};
+use eez_driver::{MIN_TICKET_TIME, RollupTiming, check_next_header};
 use eez_primitives::{EezTxEnvelope, SYSTEM_TX_TYPE, execution_group_end_positions};
-use eez_timing::{deadline::sync_compose_deadline_ms, millis};
+use eez_timing::{
+    TimingError,
+    deadline::{SYNC_PREPARE_MARGIN, sync_compose_deadline_ms},
+    millis,
+};
 use reth_chainspec::ChainSpec;
 use tokio::time::Instant;
 use tracing::{Level, event};
@@ -30,6 +34,58 @@ use crate::remote_composers::{RemoteComposers, unavailable};
 use crate::selection::{Collected, Received, Verdict, describe, verdict_on};
 use crate::ticket::{Ticket, TicketKind};
 use crate::wire::{RichSyncTerms, TicketOutcome, Wire};
+
+/// The time from the Sync trigger to the Sync block's compose deadline under
+/// `timing`: the trigger fires `ceil((proof + slack) / L2) × L2` before the
+/// Sync block, the proof-start cutoff is `proof + slack` before it, and the
+/// compose deadline [`SYNC_PREPARE_MARGIN`] before the cutoff. Zero when the
+/// margin takes all of it.
+#[must_use]
+pub fn sync_compose_time(timing: RollupTiming) -> Duration {
+    trigger_to_cutoff(timing).saturating_sub(SYNC_PREPARE_MARGIN)
+}
+
+/// The time from the Sync trigger to the slot's proof-start cutoff.
+fn trigger_to_cutoff(timing: RollupTiming) -> Duration {
+    trigger_to_sync(timing).saturating_sub(timing.proof_time() + timing.submission_slack())
+}
+
+/// The time from the Sync trigger to the Sync block: the trigger fires
+/// [`RollupTiming::proof_window_open`] after the L1 block it is anchored on,
+/// and the Sync block is the next L1 block's.
+fn trigger_to_sync(timing: RollupTiming) -> Duration {
+    timing
+        .l1_block_time()
+        .saturating_sub(timing.proof_window_open())
+}
+
+/// [`sync_compose_time`], unless it is under [`MIN_TICKET_TIME`]: with less,
+/// no rich Sync ticket is issued at any Sync slot, so no composer composes a
+/// cross-chain block.
+///
+/// # Errors
+///
+/// The time is under [`MIN_TICKET_TIME`]; the error states the times and
+/// what to change.
+pub fn check_sync_compose_time(timing: RollupTiming) -> Result<Duration, TimingError> {
+    let left = sync_compose_time(timing);
+    if left >= MIN_TICKET_TIME {
+        return Ok(left);
+    }
+    let needed = SYNC_PREPARE_MARGIN + MIN_TICKET_TIME;
+    Err(TimingError(format!(
+        "EEZ_PROOF_TIME_MS={} and EEZ_SUBMISSION_SLACK_MS={} on {} ms L2 blocks fire the Sync trigger {} ms before the proof-start cutoff, which leaves {} ms to the Sync block's compose deadline, {} ms before the cutoff, under the {} ms a rich Sync ticket needs, so no composer can compose a cross-chain block; change EEZ_PROOF_TIME_MS or EEZ_SUBMISSION_SLACK_MS so that their sum is at least {} ms below a whole multiple of the L2 block time, such as {} ms",
+        millis(timing.proof_time()),
+        millis(timing.submission_slack()),
+        millis(timing.l2_block_time()),
+        millis(trigger_to_cutoff(timing)),
+        millis(left),
+        millis(SYNC_PREPARE_MARGIN),
+        millis(MIN_TICKET_TIME),
+        millis(needed),
+        millis(trigger_to_sync(timing).saturating_sub(needed)),
+    )))
+}
 
 /// The rich Sync answers to one ticket while the batcher decides its slot:
 /// the composer of the block it holds, and the other answers, best first.

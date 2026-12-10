@@ -21,6 +21,7 @@ use reth_payload_primitives::PayloadTypes as _;
 use reth_primitives_traits::{RecoveredBlock, SealedBlock};
 use tokio::task::JoinHandle;
 
+use crate::check_sync_compose_time;
 use crate::remote_sync::check_rich;
 use crate::support::{
     EngineCall, FEE_RECIPIENT, NewPayloadAnswer, Sequencer, Subscriber, WAIT, block_with, chain,
@@ -207,6 +208,32 @@ async fn a_sync_ticket_is_not_issued_with_under_100_ms_to_compose() {
     let drain = ended(sequencer.compose(slot)).await.unwrap();
     assert!(drain.block.is_none());
     subscribers[0].no_frame().await;
+}
+
+/// On 5 s L1 and 1 s L2 blocks with a 2.5 s proof, the slack decides the time
+/// from the Sync trigger to the compose deadline: 1300 ms leaves none, 1201
+/// ms leaves 99, under the 100 a rich Sync ticket needs; 1200 ms leaves 100
+/// and 900 ms leaves 400.
+#[test]
+fn a_timing_must_leave_a_rich_sync_ticket_its_least_time() {
+    let rows = [
+        (1_300, None),
+        (1_201, None),
+        (1_200, Some(100)),
+        (900, Some(400)),
+    ];
+    for (slack, left_ms) in rows {
+        let timing = eez_driver::RollupTiming::new(5_000, 1_000, 2_500, slack);
+        timing.validate().unwrap();
+        match (check_sync_compose_time(timing), left_ms) {
+            (Ok(left), Some(left_ms)) => assert_eq!(left, Duration::from_millis(left_ms)),
+            (Err(error), None) => {
+                let error = error.to_string();
+                assert!(error.contains("EEZ_SUBMISSION_SLACK_MS"), "{error}");
+            }
+            (checked, _) => panic!("slack {slack}: {checked:?}"),
+        }
+    }
 }
 
 /// Whether `task` is still running a while later.
