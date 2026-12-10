@@ -5,7 +5,8 @@
 //!
 //! `Submit` checks each answer ([`RemoteComposers::check`]): a block must
 //! decode, follow the header rule for the ticket's parent and timestamp and
-//! carry no system tx, and a rich Sync block must also pass
+//! carry no system tx; a Live, Future or plain Sync block must carry no tx
+//! this sequencer refuses, and a rich Sync block must pass
 //! [`crate::remote_sync::check_rich`], or it is refused and never ranked.
 //! [`rank`] orders the blocks that pass, rich Sync ones alike: those of
 //! composers with a strike last; before them, those of sessions within their

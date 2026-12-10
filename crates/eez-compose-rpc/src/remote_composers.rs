@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use alloy_consensus::Header;
+use alloy_consensus::{Header, transaction::TxHashRef as _};
 use alloy_eips::{BlockNumHash, Typed2718};
 use alloy_primitives::{B128, B256, TxHash, keccak256};
 use async_trait::async_trait;
@@ -55,6 +55,14 @@ pub(crate) enum CheckedAnswer {
     Failed(String),
     /// The answer was refused, and why.
     Refused(String),
+}
+
+/// Why `Submit` refuses a Live, Future or plain Sync block: the refusal, its
+/// detail, and the txs of the block this sequencer refuses.
+pub(crate) struct BlockRefusal {
+    refusal: SubmitRefusal,
+    detail: String,
+    txs: Vec<TxHash>,
 }
 
 /// A block's engine payload.
@@ -470,6 +478,11 @@ impl RemoteComposers {
             );
             (refused(refusal, detail), CheckedAnswer::Refused(reason))
         };
+        let refuse_block = |refusal: BlockRefusal| {
+            let (mut reply, checked) = refuse(refusal.refusal, refusal.detail);
+            reply.refused_txs = refusal.txs.iter().map(|hash| hash.to_vec()).collect();
+            (reply, checked)
+        };
         let slot = match &ticket.kind {
             TicketKind::RichSync(slot) => Some(slot),
             TicketKind::Block(_) => None,
@@ -485,7 +498,7 @@ impl RemoteComposers {
                     accepted(),
                     CheckedAnswer::Block(Box::new(built(block)), rlp.len()),
                 ),
-                Err((refusal, detail)) => refuse(refusal, detail),
+                Err(refusal) => refuse_block(refusal),
             },
             (AnswerKind::Nothing(_), Some(_)) => (accepted(), CheckedAnswer::Nothing),
             (AnswerKind::Rich(message), Some(slot)) => {
@@ -525,18 +538,27 @@ impl RemoteComposers {
     /// - follow [`check_next_header`] for the ticket's parent and timestamp:
     ///   parent hash, number, timestamp, `mix_hash`, gas limit, parent beacon
     ///   block root, withdrawals root and slot number (`INVALID` otherwise);
-    /// - carry no system tx (`INVALID` otherwise).
+    /// - carry no system tx (`INVALID` otherwise);
+    /// - carry no tx this sequencer refuses, a cross-chain user tx of a Sync
+    ///   block it dropped (`REFUSED_TXS` otherwise, the reply naming each).
+    ///   A block with no system tx runs every tx as a plain L2 call, which
+    ///   would spend the nonce the tx's cross-chain retry needs; that retry,
+    ///   in a rich Sync block, is not refused.
     ///
     /// The beneficiary and the extra data are the builder's choice. What
     /// execution yields, the state root and the gas used among them, is
     /// checked only by the import.
-    fn check_block(
-        &self,
-        rlp: &[u8],
-        ticket: &Ticket,
-    ) -> Result<SealedBlock<Block>, (SubmitRefusal, String)> {
-        let block = eez_seq_sig::decode_block(rlp)
-            .map_err(|e| (SubmitRefusal::Malformed, format!("the block: {e}")))?;
+    fn check_block(&self, rlp: &[u8], ticket: &Ticket) -> Result<SealedBlock<Block>, BlockRefusal> {
+        let invalid = |detail| BlockRefusal {
+            refusal: SubmitRefusal::Invalid,
+            detail,
+            txs: Vec::new(),
+        };
+        let block = eez_seq_sig::decode_block(rlp).map_err(|e| BlockRefusal {
+            refusal: SubmitRefusal::Malformed,
+            detail: format!("the block: {e}"),
+            txs: Vec::new(),
+        })?;
         // The beneficiary and the extra data are the builder's choice; extra
         // data over 32 bytes fails the import.
         check_next_header(
@@ -545,17 +567,27 @@ impl RemoteComposers {
             ticket.timestamp,
             block.header(),
         )
-        .map_err(|mismatch| (SubmitRefusal::Invalid, mismatch.to_string()))?;
-        if let Some(index) = block
-            .body()
-            .transactions
+        .map_err(|mismatch| invalid(mismatch.to_string()))?;
+        let txs = &block.body().transactions;
+        if let Some(index) = txs.iter().position(|tx| tx.ty() == SYSTEM_TX_TYPE) {
+            return Err(invalid(format!(
+                "transaction {index} is a system transaction"
+            )));
+        }
+        let refused: Vec<TxHash> = txs
             .iter()
-            .position(|tx| tx.ty() == SYSTEM_TX_TYPE)
-        {
-            return Err((
-                SubmitRefusal::Invalid,
-                format!("transaction {index} is a system transaction"),
-            ));
+            .map(|tx| *tx.tx_hash())
+            .filter(|hash| self.inner.refused.refuses(hash))
+            .collect();
+        if !refused.is_empty() {
+            return Err(BlockRefusal {
+                refusal: SubmitRefusal::RefusedTxs,
+                detail: format!(
+                    "the block carries {} txs this sequencer refuses, cross-chain user txs of Sync blocks it dropped: {refused:?}",
+                    refused.len()
+                ),
+                txs: refused,
+            });
         }
         Ok(block)
     }
@@ -713,6 +745,7 @@ pub(crate) fn accepted() -> wire::SubmitReply {
     wire::SubmitReply {
         outcome: Some(submit_reply::Outcome::Accepted(wire::Unit {})),
         detail: String::new(),
+        refused_txs: Vec::new(),
     }
 }
 
@@ -720,5 +753,6 @@ pub(crate) fn refused(refusal: SubmitRefusal, detail: impl Into<String>) -> wire
     wire::SubmitReply {
         outcome: Some(submit_reply::Outcome::Refused(refusal.into())),
         detail: detail.into(),
+        refused_txs: Vec::new(),
     }
 }
