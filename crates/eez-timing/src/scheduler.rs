@@ -111,7 +111,8 @@ impl SyncSlotTrigger {
 /// Each L1 head arms one Sync-slot trigger at `L1.timestamp +
 /// proof_window_open`, for the Sync block at `L1.timestamp + L1_block_time`.
 /// A newer head supersedes a trigger that has not fired. Live ticks carry
-/// the latest anchor's Sync height and are withheld until the first head.
+/// the latest anchor's Sync height, are withheld until the first head, and
+/// are dropped just before an armed trigger (see [`Self::live_tick`]).
 #[derive(Debug, Clone)]
 pub struct SlotScheduler {
     timing: RollupTiming,
@@ -176,9 +177,19 @@ impl SlotScheduler {
         self.pending.take()
     }
 
-    /// The Live tick to send now, or `None` before the first head.
+    /// The Live tick to send at unix `now_ms`: `None` before the first head,
+    /// and `None` while the armed trigger is due within half an L2 block. The
+    /// trigger builds that Live block itself, in its burst; a tick there would
+    /// only make the trigger wait behind the tick's commit.
     #[must_use]
-    pub fn live_tick(&self) -> Option<SlotEvent> {
+    pub fn live_tick(&self, now_ms: u64) -> Option<SlotEvent> {
+        let guard_ms = u64::try_from(self.timing.l2_block_time().as_millis() / 2).unwrap_or(0);
+        if self
+            .pending
+            .is_some_and(|p| p.trigger_at_ms.saturating_sub(now_ms) < guard_ms)
+        {
+            return None;
+        }
         self.latest_sync_height
             .map(|sync_slot_block_height| SlotEvent::LiveTick {
                 sync_slot_block_height,
@@ -230,7 +241,7 @@ mod tests {
         assert_eq!(second.l1_head, 2);
         assert_eq!(second.block_height, first.block_height + 6);
         assert_eq!(
-            s.live_tick(),
+            s.live_tick(0),
             Some(SlotEvent::LiveTick {
                 sync_slot_block_height: second.block_height
             })
@@ -240,13 +251,13 @@ mod tests {
     #[test]
     fn live_ticks_wait_for_first_head() {
         let mut s = SlotScheduler::new(mainnet(), GENESIS);
-        assert_eq!(s.live_tick(), None);
+        assert_eq!(s.live_tick(0), None);
         assert_eq!(s.wait(0), None);
         assert_eq!(s.fire(), None);
 
         s.on_l1_head(7, GENESIS);
         assert_eq!(
-            s.live_tick(),
+            s.live_tick(GENESIS * 1_000),
             Some(SlotEvent::LiveTick {
                 sync_slot_block_height: 6
             })
@@ -271,11 +282,31 @@ mod tests {
         assert_eq!(s.fire(), None);
         // Live ticks keep the fired anchor's height until the next head.
         assert_eq!(
-            s.live_tick(),
+            s.live_tick(0),
             Some(SlotEvent::LiveTick {
                 sync_slot_block_height: 6
             })
         );
+    }
+
+    #[test]
+    fn live_ticks_yield_to_an_imminent_trigger() {
+        let mut s = SlotScheduler::new(mainnet(), GENESIS);
+        s.on_l1_head(7, GENESIS);
+        let trigger_ms = s.pending().unwrap().trigger_at_ms;
+        let tick = Some(SlotEvent::LiveTick {
+            sync_slot_block_height: 6,
+        });
+
+        // Half an L2 block (1 s) or more before the trigger: sent.
+        assert_eq!(s.live_tick(trigger_ms - 1_000), tick);
+        // Closer, or once it is due: the trigger builds that block.
+        assert_eq!(s.live_tick(trigger_ms - 999), None);
+        assert_eq!(s.live_tick(trigger_ms), None);
+        assert_eq!(s.live_tick(trigger_ms + 500), None);
+        // Fired: ticks resume.
+        s.fire();
+        assert_eq!(s.live_tick(trigger_ms + 500), tick);
     }
 
     #[test]

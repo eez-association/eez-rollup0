@@ -165,7 +165,9 @@ pub type SyncSlotBatcherHandle = Arc<dyn SyncSlotBatcher>;
 /// [`SlotEvent::LiveTick`] carrying the latest anchor-computed sync
 /// height, so the Sequencer advances one Live block per cadence rather
 /// than in per-anchor bursts. Ticks are suppressed until the first L1
-/// head (so they can't outrun the anchor) and sent with `try_send` — a
+/// head (so they can't outrun the anchor) and within half an L2 block of
+/// the armed trigger (whose burst builds that block, so the trigger never
+/// queues behind a tick's commit), and sent with `try_send` — a
 /// full channel just means the Sequencer is busy and the next tick
 /// re-nudges, which beats blocking the armed trigger behind queued ticks.
 ///
@@ -243,9 +245,11 @@ pub fn spawn_l1_anchored(
                 }
                 _ = ticker.tick() => {
                     let Some(tick @ SlotEvent::LiveTick { sync_slot_block_height }) =
-                        scheduler.live_tick()
+                        scheduler.live_tick(clock.now_unix_ms())
                     else {
-                        continue; // No anchor yet; ticks must not outrun it.
+                        // No anchor yet (ticks must not outrun it), or the
+                        // trigger is about to fire and builds this block.
+                        continue;
                     };
                     match tx.try_send(tick) {
                         Ok(()) => {}
@@ -328,5 +332,47 @@ mod tests {
                 (start_ms + 8_000, tick),
             ]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn spawn_l1_anchored_drops_a_tick_just_before_the_trigger() {
+        // The trigger opens 6 s after the head; ticks fall at +3.5 s, +5.5 s, +7.5 s.
+        let timing = RollupTiming::new(12_000, 2_000, 4_000, 1_500);
+        let genesis_ts = 1_700_000_000;
+        let head_ts = genesis_ts + 120;
+        let start_ms = head_ts * 1_000 + 1_500;
+        let clock = Arc::new(TokioClock::starting_at(start_ms));
+        let (l1_tx, l1_rx) = broadcast::channel(4);
+        let mut rx = spawn_l1_anchored(
+            L1HeadStream::from_receiver(l1_rx),
+            timing,
+            genesis_ts,
+            clock.clone(),
+        );
+        l1_tx
+            .send(L1Event::NewHead {
+                block_number: 9,
+                block_hash: B256::ZERO,
+                timestamp: head_ts,
+            })
+            .unwrap();
+
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let event = rx.recv().await.unwrap();
+            seen.push((clock.now_unix_ms() - head_ts * 1_000, event));
+        }
+
+        let height = (head_ts + 12 - genesis_ts) / 2;
+        let tick = SlotEvent::LiveTick {
+            sync_slot_block_height: height,
+        };
+        let sync = SlotEvent::SyncSlot {
+            block_height: height,
+            timestamp: head_ts + 12,
+            l1_head: 9,
+        };
+        // The +5.5 s tick, half a second before the trigger, is not sent.
+        assert_eq!(seen, vec![(3_500, tick), (6_000, sync), (7_500, tick)]);
     }
 }

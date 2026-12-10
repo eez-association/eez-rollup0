@@ -761,3 +761,113 @@ async fn paused_old_leader_cannot_publish_after_takeover() {
     let state = &cluster.status(next).await.unwrap()["state"];
     assert_eq!(state["checkpoint"], serde_json::json!("Kg=="));
 }
+
+#[tokio::test]
+async fn json_checkpoints_replicate_byte_for_byte_through_log_and_snapshot() {
+    let storage = tempfile::tempdir().unwrap();
+    let sockets: Vec<_> = (0..3)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let addresses: Vec<_> = sockets.iter().map(|s| s.local_addr().unwrap()).collect();
+    let peers: std::collections::BTreeMap<_, _> = addresses
+        .iter()
+        .enumerate()
+        .map(|(i, a)| ((i + 1) as u64, format!("http://{a}")))
+        .collect();
+    drop(sockets);
+    let start = |i: usize| {
+        let config = serde_json::json!({
+            "id": i + 1, "cluster": "verbatim", "listen": addresses[i], "peers": peers,
+            "storage": storage.path().join(format!("{i}.db")),
+            "token": "trusted-test-cluster-secret-token", "bootstrap": i == 0
+        });
+        Conductor::start(serde_json::from_value(config).unwrap())
+    };
+    // The third member joins only after the log is compacted into a snapshot.
+    let members = vec![start(0).await.unwrap(), start(1).await.unwrap()];
+    let (leader, session) = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            for c in &members {
+                if let Some(session) = c.candidate()
+                    && c.activate(session, 1, c.state().revision).await.is_ok()
+                {
+                    return (c.clone(), session);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("no leader activated");
+    let checkpoint = |n: u32| {
+        format!(
+            r#"{{"1":[{{"n":{n},"fee":340282366920938463463374607431768211455}}, "{}"]}}"#,
+            "x".repeat(2048)
+        )
+        .into_bytes()
+    };
+    for n in 0..300 {
+        leader
+            .write(
+                session,
+                Change::Checkpoint {
+                    data: checkpoint(n),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    // Snapshot and purge through the last write: the late member can then get
+    // its state only from the snapshot, not by replaying log entries.
+    let last = leader
+        .raft
+        .metrics()
+        .borrow_watched()
+        .last_applied
+        .unwrap()
+        .index;
+    leader.raft.trigger().snapshot().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while leader
+            .raft
+            .metrics()
+            .borrow_watched()
+            .snapshot
+            .map(|s| s.index)
+            != Some(last)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the leader snapshots its last write");
+    leader.raft.trigger().purge_log(last).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while leader
+            .raft
+            .metrics()
+            .borrow_watched()
+            .purged
+            .map(|p| p.index)
+            != Some(last)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the leader purges its log");
+    let late = start(2).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while [&members[0], &members[1], &late]
+            .iter()
+            .any(|c| c.state().checkpoint != checkpoint(299))
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("every member holds the exact checkpoint bytes");
+    for member in members.into_iter().chain([late]) {
+        member.shutdown().await.unwrap();
+    }
+}

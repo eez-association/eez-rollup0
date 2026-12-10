@@ -1,8 +1,12 @@
 use crate::{Conductor, Config, TypeConfig};
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{DefaultBodyLimit, Path, Request, State},
-    http::{HeaderMap, StatusCode},
+    http::{
+        HeaderMap, StatusCode,
+        header::{CONTENT_ENCODING, CONTENT_TYPE},
+    },
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -19,8 +23,15 @@ use openraft::{
     network::{RPCOption, RaftNetworkFactory, RaftNetworkV2},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use std::time::Duration;
+
+/// Shared with the server's body limit: a compressed body may not inflate past it.
+const MAX_BODY: usize = 64 * 1024 * 1024;
+/// Every entry carries a full recovery checkpoint (100+ KiB of JSON). Uncompressed,
+/// it outgrows TCP's restart window after an idle gap between writes and costs
+/// several round trips; compressed, it usually fits in one.
+const COMPRESS_ABOVE: usize = 1024;
 
 #[derive(Clone)]
 pub(crate) struct Network {
@@ -72,17 +83,20 @@ impl Connection {
         timeout: Duration,
     ) -> Result<R, RPCError<TypeConfig>> {
         let result = async {
-            let response = self
+            let mut body = serde_json::to_vec(request)?;
+            let mut post = self
                 .network
                 .client
                 .post(format!("{}/rpc/{method}", self.address))
                 .bearer_auth(&self.network.token)
                 .header("x-eez-cluster", &self.network.cluster)
-                .timeout(timeout)
-                .json(request)
-                .send()
-                .await?
-                .error_for_status()?;
+                .header(CONTENT_TYPE, "application/json")
+                .timeout(timeout);
+            if body.len() > COMPRESS_ABOVE {
+                body = zstd::bulk::compress(&body, 3)?;
+                post = post.header(CONTENT_ENCODING, "zstd");
+            }
+            let response = post.body(body).send().await?.error_for_status()?;
             if response
                 .headers()
                 .get("x-eez-node-id")
@@ -106,7 +120,7 @@ impl Connection {
 struct SnapshotRequest {
     vote: VoteOf<TypeConfig>,
     meta: SnapshotMetaOf<TypeConfig>,
-    data: Value,
+    data: Box<RawValue>,
 }
 
 impl RaftNetworkV2<TypeConfig> for Connection {
@@ -160,8 +174,11 @@ impl RaftNetworkV2<TypeConfig> for Connection {
         let request = SnapshotRequest {
             vote,
             meta: snapshot.meta,
-            data: serde_json::from_slice(&snapshot.snapshot)
-                .map_err(|e| StreamingError::Unreachable(Unreachable::new(&e)))?,
+            data: RawValue::from_string(
+                String::from_utf8(snapshot.snapshot)
+                    .map_err(|e| StreamingError::Unreachable(Unreachable::new(&e)))?,
+            )
+            .map_err(|e| StreamingError::Unreachable(Unreachable::new(&e)))?,
         };
         tokio::select! {
             result = self.call("snapshot", &request, option.hard_ttl().max(self.network.write_timeout)) => result.map_err(Into::into),
@@ -194,31 +211,56 @@ async fn authenticate(
     next.run(request).await
 }
 
+/// The request body, inflating a zstd-encoded one up to [`MAX_BODY`].
+fn request_body(headers: &HeaderMap, body: Bytes) -> eyre::Result<Bytes> {
+    match headers
+        .get(CONTENT_ENCODING)
+        .map(axum::http::HeaderValue::as_bytes)
+    {
+        None => Ok(body),
+        Some(b"zstd") => {
+            // Sized from the frame header, which our sender always writes: the
+            // limit itself would reserve 64 MiB per request.
+            let size = zstd::zstd_safe::get_frame_content_size(&body)
+                .ok()
+                .flatten()
+                .ok_or_else(|| eyre::eyre!("zstd frame without a content size"))?;
+            if size > MAX_BODY as u64 {
+                eyre::bail!("inflated body exceeds {MAX_BODY} bytes");
+            }
+            Ok(zstd::bulk::decompress(&body, size as usize)?.into())
+        }
+        Some(_) => eyre::bail!("unsupported content encoding"),
+    }
+}
+
 async fn rpc(
     State(conductor): State<Conductor>,
     Path(method): Path<String>,
-    Json(body): Json<Value>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Result<(HeaderMap, Json<Result<Value, String>>), StatusCode> {
+    let body = request_body(&headers, body).map_err(|_| StatusCode::BAD_REQUEST)?;
     let result: eyre::Result<Value> = async {
         Ok(match method.as_str() {
             "append" => serde_json::to_value(
                 conductor
                     .raft
-                    .append_entries(serde_json::from_value(body)?)
+                    .append_entries(serde_json::from_slice(&body)?)
                     .await?
                     .map_err(StreamAppendError::from),
             )?,
             "vote" => {
-                serde_json::to_value(conductor.raft.vote(serde_json::from_value(body)?).await?)?
+                serde_json::to_value(conductor.raft.vote(serde_json::from_slice(&body)?).await?)?
             }
             "pre-vote" => serde_json::to_value(
                 conductor
                     .raft
-                    .pre_vote(serde_json::from_value(body)?)
+                    .pre_vote(serde_json::from_slice(&body)?)
                     .await?,
             )?,
             "transfer" => {
-                let request: TransferLeaderRequest<TypeConfig> = serde_json::from_value(body)?;
+                let request: TransferLeaderRequest<TypeConfig> = serde_json::from_slice(&body)?;
                 // Explicit transfer campaigns bypass OpenRaft's automatic
                 // election switch. A quarantined voter must refuse those too.
                 if conductor.is_quarantined() && *request.to_node_id() == conductor.config.id {
@@ -227,7 +269,7 @@ async fn rpc(
                 serde_json::to_value(conductor.raft.handle_transfer_leader(request).await?)?
             }
             "snapshot" => {
-                let request: SnapshotRequest = serde_json::from_value(body)?;
+                let request: SnapshotRequest = serde_json::from_slice(&body)?;
                 serde_json::to_value(
                     conductor
                         .raft
@@ -235,7 +277,7 @@ async fn rpc(
                             request.vote,
                             SnapshotOf::<TypeConfig, Vec<u8>> {
                                 meta: request.meta,
-                                snapshot: serde_json::to_vec(&request.data)?,
+                                snapshot: request.data.get().as_bytes().to_vec(),
                             },
                         )
                         .await?,
@@ -285,7 +327,7 @@ pub(crate) fn serve(listener: tokio::net::TcpListener, conductor: Conductor) {
         .route("/status", get(status))
         .route("/ready", get(ready))
         .route("/admin/transfer/{target}", post(transfer))
-        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn_with_state(
             conductor.clone(),
             authenticate,
@@ -302,4 +344,35 @@ pub(crate) fn serve(listener: tokio::net::TcpListener, conductor: Conductor) {
             tracing::error!(%error, "conductor RPC server stopped");
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encoded(encoding: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_ENCODING, encoding.parse().unwrap());
+        headers
+    }
+
+    #[test]
+    fn request_body_inflates_zstd_and_bounds_it() {
+        let plain =
+            Bytes::from(serde_json::to_vec(&serde_json::json!({"c": "a".repeat(4096)})).unwrap());
+        let body = Bytes::from(zstd::bulk::compress(&plain, 3).unwrap());
+        assert_eq!(request_body(&encoded("zstd"), body).unwrap(), plain);
+        assert_eq!(
+            request_body(&HeaderMap::new(), plain.clone()).unwrap(),
+            plain
+        );
+        assert!(request_body(&encoded("gzip"), plain.clone()).is_err());
+        let bomb = Bytes::from(zstd::bulk::compress(&vec![b' '; MAX_BODY + 1], 3).unwrap());
+        assert!(request_body(&encoded("zstd"), bomb).is_err());
+        let mut unsized_frame = Vec::new();
+        let mut encoder = zstd::stream::write::Encoder::new(&mut unsized_frame, 3).unwrap();
+        std::io::Write::write_all(&mut encoder, &plain).unwrap();
+        encoder.finish().unwrap();
+        assert!(request_body(&encoded("zstd"), unsized_frame.into()).is_err());
+    }
 }

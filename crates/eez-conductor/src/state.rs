@@ -2,44 +2,77 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-/// Opaque payloads as base64 strings. serde_json writes a plain `Vec<u8>` as a
-/// number array (~3.6 chars per byte), and these fields nest JSON documents,
-/// which made the 16 MiB state cap hold a fraction of its size in real data.
+/// Opaque bytes in JSON records, never serde_json's number array (~3.6 chars
+/// per byte). Bytes that are themselves a JSON object or array (checkpoints,
+/// deliveries, payloads) are embedded verbatim: base64 text is a third larger
+/// and compresses far worse on the wire. Anything else is a base64 string, and
+/// older base64-only records still decode. Only `serde_json` readers can decode
+/// the verbatim form, and never through `serde_json::Value`, which would turn
+/// `u128` fees into floats.
 pub(crate) mod base64_bytes {
     use std::collections::BTreeMap;
 
     use base64::{Engine, engine::general_purpose::STANDARD};
-    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+    use serde_json::value::RawValue;
+
+    fn verbatim(bytes: &[u8]) -> Option<Box<RawValue>> {
+        if !matches!(
+            (bytes.first(), bytes.last()),
+            (Some(b'{'), Some(b'}')) | (Some(b'['), Some(b']'))
+        ) {
+            return None;
+        }
+        RawValue::from_string(String::from_utf8(bytes.to_vec()).ok()?).ok()
+    }
+    fn decode<E: Error>(raw: &RawValue) -> Result<Vec<u8>, E> {
+        let text = raw.get();
+        if text.starts_with('"') {
+            let encoded: String = serde_json::from_str(text).map_err(E::custom)?;
+            STANDARD.decode(encoded).map_err(E::custom)
+        } else if text.starts_with(['{', '[']) {
+            Ok(text.as_bytes().to_vec())
+        } else {
+            Err(E::custom("expected base64 text or a JSON object or array"))
+        }
+    }
 
     pub(crate) fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&STANDARD.encode(bytes))
+        match verbatim(bytes) {
+            Some(raw) => raw.serialize(s),
+            None => s.serialize_str(&STANDARD.encode(bytes)),
+        }
     }
     pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
-        STANDARD
-            .decode(String::deserialize(d)?)
-            .map_err(D::Error::custom)
+        decode(&Box::<RawValue>::deserialize(d)?)
     }
 
     pub(crate) mod map {
-        use super::{BTreeMap, Deserialize, Deserializer, Engine, Error, STANDARD, Serializer};
+        use super::{BTreeMap, Deserialize, Deserializer, RawValue, Serializer, decode};
         use serde::ser::SerializeMap;
 
         pub(crate) fn serialize<S: Serializer>(
             map: &BTreeMap<String, Vec<u8>>,
             s: S,
         ) -> Result<S::Ok, S::Error> {
+            struct Bytes<'a>(&'a [u8]);
+            impl serde::Serialize for Bytes<'_> {
+                fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                    super::serialize(self.0, s)
+                }
+            }
             let mut out = s.serialize_map(Some(map.len()))?;
             for (key, bytes) in map {
-                out.serialize_entry(key, &STANDARD.encode(bytes))?;
+                out.serialize_entry(key, &Bytes(bytes))?;
             }
             out.end()
         }
         pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
             d: D,
         ) -> Result<BTreeMap<String, Vec<u8>>, D::Error> {
-            BTreeMap::<String, String>::deserialize(d)?
+            BTreeMap::<String, Box<RawValue>>::deserialize(d)?
                 .into_iter()
-                .map(|(key, text)| Ok((key, STANDARD.decode(text).map_err(D::Error::custom)?)))
+                .map(|(key, raw)| Ok((key, decode(&raw)?)))
                 .collect()
         }
     }
@@ -299,5 +332,42 @@ impl State {
         }
         self.head = Some(head);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod encoding_tests {
+    use super::*;
+
+    #[test]
+    fn json_bytes_round_trip_verbatim_and_others_as_base64() {
+        // A u128 fee above u64::MAX must survive byte for byte.
+        let checkpoint =
+            br#"{"1":[{"fee":340282366920938463463374607431768211455}, [] ]}"#.to_vec();
+        for bytes in [
+            checkpoint.clone(),
+            b"*".to_vec(),
+            b"\"quoted\"".to_vec(),
+            Vec::new(),
+        ] {
+            let change = Change::Checkpoint {
+                data: bytes.clone(),
+            };
+            let json = serde_json::to_vec(&change).unwrap();
+            let Change::Checkpoint { data } = serde_json::from_slice(&json).unwrap() else {
+                panic!("variant changed");
+            };
+            assert_eq!(data, bytes);
+        }
+        let json = serde_json::to_string(&Change::Checkpoint { data: checkpoint }).unwrap();
+        assert!(
+            json.contains("340282366920938463463374607431768211455"),
+            "{json}"
+        );
+        let legacy = r#"{"Checkpoint":{"data":"Kg=="}}"#;
+        let Change::Checkpoint { data } = serde_json::from_str(legacy).unwrap() else {
+            panic!("variant changed");
+        };
+        assert_eq!(data, b"*");
     }
 }
