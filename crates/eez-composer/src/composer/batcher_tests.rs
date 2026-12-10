@@ -451,7 +451,8 @@ async fn a_proven_rich_block_is_staged_under_its_post_batch() {
 
 /// A rich block whose postBatch is not staged gives way to a minimal postBatch,
 /// and the composer hears whether its txs are charged: not for a batch that
-/// cannot be built or a prover that is unavailable.
+/// cannot be built, a prover that is unavailable, or a proof that would start
+/// past the cutoff.
 #[tokio::test(start_paused = true)]
 async fn an_unstaged_rich_block_tells_the_composer_whether_to_charge() {
     type Expected = fn(BatchBudget) -> CandidateOutcome;
@@ -492,6 +493,17 @@ async fn an_unstaged_rich_block_tells_the_composer_whether_to_charge() {
         assert!(block.release.is_some(), "{expected:?}: a minimal postBatch");
         assert!(fixture.ledger().unwrap().1.is_empty(), "{expected:?}");
     }
+    // Past the proof-start cutoff no proof starts, which says nothing of the
+    // txs: they are not charged.
+    let fixture = Fixture::new(None, 1);
+    fixture.reply(Ok(SyncDrain {
+        drained: 1,
+        block: Some(fixture.rich(&[HELD], 1)),
+    }));
+    tokio::time::advance(TIMING.proof_time() + Duration::from_millis(1)).await;
+    fixture.steady_slot().await;
+    assert_eq!(fixture.outcomes(), vec![CandidateOutcome::NotPosted]);
+    assert_eq!(fixture.proofs(), 0);
 }
 
 #[tokio::test]

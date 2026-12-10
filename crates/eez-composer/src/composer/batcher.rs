@@ -11,7 +11,7 @@ use eez_driver::{
 };
 use eez_l1::{BundleTarget, Submitter};
 use eez_prover::{ActionableProverFailure, BlockWitness, ProverError, ProvingContext};
-use eez_timing::SharedClock;
+use eez_timing::{SharedClock, millis};
 use reth_primitives_traits::{AlloyBlockHeader, Block, BlockBody};
 use reth_storage_api::{BlockReader, BlockSource, StateProviderFactory, TransactionsProvider};
 use tracing::{Level, event};
@@ -34,7 +34,9 @@ use crate::attestation_quorum::assign_proof_systems;
 use crate::disposition::{BatchTx, TxDisposition};
 use crate::local::{SyncCandidates, build_sync_block};
 use crate::optimistic::{AttemptCharge, OptimisticallyIncluded};
-use crate::prover_retry::{actionable_held_tx, charges_attempt, partition_retryable};
+use crate::prover_retry::{
+    CutoffMissed, ProofError, actionable_held_tx, charges_attempt, partition_retryable,
+};
 use crate::rollup::{CommittedRange, RollupState};
 
 /// The L1 targets of a slot's postBatch and of a cap-triggered historical
@@ -224,6 +226,10 @@ const fn grid_aligned_cap(requested: u64, k: u64) -> u64 {
 pub(super) enum PreparePostBatchError {
     #[error("{0}")]
     Build(String),
+    /// The slot's proof-start cutoff passed before the proof started: the
+    /// postBatch could not be built in time, whatever its txs.
+    #[error("{0}")]
+    CutoffMissed(CutoffMissed),
     #[error("prover.prove: {0}")]
     Prover(#[source] ProverError),
     #[error("prover rejected {0}")]
@@ -479,6 +485,9 @@ where
                     );
                     CandidateOutcome::NotPosted
                 }
+                // Logged where it was found; the block went to the prover too
+                // late, which says nothing of its txs.
+                Err(PreparePostBatchError::CutoffMissed(_)) => CandidateOutcome::NotPosted,
             };
             let recompose = matches!(
                 outcome,
@@ -1454,7 +1463,19 @@ where
                 .await
             {
                 Ok(attestations) => Ok((attestations, pending_sidecar)),
-                Err(error) => {
+                Err(ProofError::CutoffMissed(missed)) => {
+                    event!(
+                        name: "eez.composer.prover.cutoff_missed",
+                        Level::WARN,
+                        event_name = "eez.composer.prover.cutoff_missed",
+                        rollup_id,
+                        to = sync_block_number,
+                        late_ms = millis(missed.late),
+                        "the proof-start cutoff passed {{late_ms}} ms before the proof of the batch through block {{to}} could start; its txs are not charged",
+                    );
+                    Err(PreparePostBatchError::CutoffMissed(missed))
+                }
+                Err(ProofError::Prover(error)) => {
                     Err(
                         attestation_error(rollup_id, error, &batch, sync_block, pending_sidecar)
                             .await,

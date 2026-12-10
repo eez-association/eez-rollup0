@@ -223,6 +223,8 @@ fn timing() -> RollupTiming {
     RollupTiming::new(12_000, 2_000, 2_000, 100)
 }
 
+/// The quorum's proofs, or its prover failure: a window with no proof-start
+/// cutoff cannot miss it.
 async fn attest_with(
     quorum: &AttestationQuorum,
     registration: QuorumRegistration,
@@ -239,6 +241,10 @@ async fn attest_with(
         Default::default(),
     )
     .await
+    .map_err(|error| match error {
+        ProofError::Prover(error) => error,
+        ProofError::CutoffMissed(missed) => panic!("a window with no cutoff: {missed}"),
+    })
 }
 
 async fn attest(
