@@ -55,11 +55,6 @@ impl fmt::Display for TicketKind {
 }
 
 impl Ticket {
-    /// The number of the block it asks for.
-    pub const fn number(&self) -> u64 {
-        self.parent.number.saturating_add(1)
-    }
-
     /// The ticket as sent with `time_left` to answer it.
     pub(crate) fn to_wire(&self, time_left: Duration) -> wire::Ticket {
         let unit = wire::Unit {};

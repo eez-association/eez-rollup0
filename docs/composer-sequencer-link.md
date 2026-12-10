@@ -148,14 +148,18 @@ itself.
 ticket's parent. A composer answers at most once per ticket. `Accepted` means the sequencer
 received the answer, not that it chose it.
 
-**How a composer serves them.** A composer serves the tickets, outcome and dispose frames in the
-order they arrive, one at a time, and only the newest ticket: the sequencer has at most one
-ticket open, and issuing one closes the one before, so a ticket is superseded once a later one
-has arrived. A composer does not serve a ticket when a later one is already waiting, and stops
-waiting for a ticket's parent, or a rich Sync ticket's L1 parent, when a later one arrives; it
-answers neither and logs the INFO `eez.composer.ticket.superseded`. No outcome or dispose frame
-is skipped as superseded: only tickets are. It sends each answer without waiting for its reply
-and takes the next request at once. The reply is only logged, except that a refused rich Sync
+**How a composer serves them.** A composer serves one request at a time: the outcome and dispose
+frames in the order they arrive, and of the tickets only the newest. The sequencer has at most
+one ticket open, and issuing one closes the one before, so a ticket is superseded once a later
+one has arrived. Tickets do not queue: a ticket the composer has not started on is replaced by
+the next one to arrive, and a later ticket ends the wait for a ticket's parent, or a rich Sync
+ticket's L1 parent; the composer answers neither and logs the INFO
+`eez.composer.ticket.superseded`. It starts on the ticket waiting only once it has applied every
+outcome and dispose frame that arrived before that ticket, and those that arrived after it while
+the composer was building or composing a block. Frames that arrive while it waits for a ticket's
+parent or L1 parent are applied after that ticket is answered or superseded. No outcome or dispose
+frame is skipped as superseded: only tickets are. It sends each answer without waiting for its
+reply and takes the next request at once. The reply is only logged, except that a refused rich Sync
 answer returns its block's txs to the pool, uncharged, as soon as the composer is not building
 or composing a block, unless a sequencer restart or the composer's next composition released
 them first, and that a block refused for txs the sequencer refuses has the composer refuse those
@@ -667,9 +671,14 @@ certificate that does not name the URL's host, are all refused at the handshake:
   So does the block of an answer the sequencer refused when the reply is lost.
   A session evicted while its composer was away drops its frames; the composer releases the
   candidate, and every batch it holds in flight, uncharged when it subscribes again and finds its
-  frames numbered afresh. A lost `Staged` does not have the txs composed again while their batch is
-  on L1, since no rich Sync ticket goes out while a batch is in flight; those the batch spent are
-  evicted as stale when they are next drained.
+  frames numbered afresh. A batch L1 has already confirmed is not re-queued: its nonce
+  reservations were released at the confirmation, so the composer drops the tx bodies it was
+  keeping until L1 finality for an L1 reorg to return, and the sequencer drops any later
+  disposition for the old numbering. So when a composer's frames are numbered afresh, or the
+  sequencer restarts, and an L1 reorg then removes such a batch before finality, its cross-chain
+  txs do not return to the held pool: their users send them again. A lost `Staged` does not have
+  the txs composed again while their batch is on L1, since no rich Sync ticket goes out while a
+  batch is in flight; those the batch spent are evicted as stale when they are next drained.
 - **No allowlist of composers** beyond the TLS CA, no certificate revocation, and replacing a
   certificate or key takes a restart of that process. Sessions, strikes and builder records are
   in memory.

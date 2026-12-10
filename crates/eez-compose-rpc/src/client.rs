@@ -1,6 +1,6 @@
 //! The composer's side of `compose.v1`.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use alloy_primitives::{Address, B128, B256};
 use eez_composer::BatchDisposition;
@@ -26,6 +26,7 @@ use tonic::{
 use tracing::{Level, event};
 
 use crate::config::describe;
+use crate::newest_ticket::{NewestTicket, superseded};
 use crate::secret::Secret;
 use crate::wire::{TicketOutcome, Wire};
 use crate::{
@@ -141,13 +142,11 @@ pub struct SequencerClient {
     name: String,
 }
 
-/// What the sequencer asks of the block producer, in the order it sent it.
+/// An outcome or dispose frame for the block producer, or what it must know
+/// of their numbering, in the order the client took them from the sequencer.
+/// Tickets do not come this way: the client puts each in a [`NewestTicket`].
 #[derive(Debug)]
 pub enum Request {
-    /// Build or compose a ticket's block, answering by `deadline`: the time
-    /// left the ticket named, counted on this process's clock from when it
-    /// arrived.
-    Ticket { ticket: Ticket, deadline: Instant },
     /// What became of the answer to a Sync ticket.
     Outcome {
         frame: FrameNumber,
@@ -221,7 +220,7 @@ enum Ended {
     Lost { error: String, welcomed: bool },
     /// The sequencer refused this composer.
     Refused(String),
-    /// The follower no longer takes heads, or the producer tickets.
+    /// The follower no longer takes heads, or the block producer is gone.
     Closed,
 }
 
@@ -257,12 +256,13 @@ impl SequencerClient {
     }
 
     /// Feeds the sequencer's heads into `heads` once each passes the p2p
-    /// overlay's validator, and its tickets, outcome and dispose frames into
-    /// `requests`, and subscribes again after every lost connection, failed
-    /// TLS handshake or stream the sequencer ends, each logged at WARN. A
-    /// frame the sequencer sends again is passed on once.
-    /// Returns, logged, once either is closed: nothing takes what the
-    /// sequencer sends any more.
+    /// overlay's validator, its tickets into `newest`, each in place of the
+    /// one the block producer has not taken, and its outcome and dispose
+    /// frames into `requests`, and subscribes again after every lost
+    /// connection, failed TLS handshake or stream the sequencer ends, each
+    /// logged at WARN. A frame the sequencer sends again is passed on once.
+    /// Returns, logged, once `heads` or `requests` is closed: nothing takes
+    /// what the sequencer sends any more.
     ///
     /// # Errors
     ///
@@ -272,13 +272,14 @@ impl SequencerClient {
         &self,
         heads: mpsc::Sender<VerifiedHead>,
         requests: mpsc::Sender<Request>,
+        newest: Arc<NewestTicket>,
     ) -> Result<(), Refused> {
         let mut validator = Validator::new(self.config.head_domain(), self.sequencer);
         let mut retry_in = RECONNECT_MIN;
         let mut position = FramePosition::default();
         loop {
             match self
-                .subscribe(&mut validator, &heads, &requests, &mut position)
+                .subscribe(&mut validator, &heads, &requests, &newest, &mut position)
                 .await
             {
                 Ended::Closed => {
@@ -375,6 +376,7 @@ impl SequencerClient {
         validator: &mut Validator,
         heads: &mpsc::Sender<VerifiedHead>,
         requests: &mpsc::Sender<Request>,
+        newest: &NewestTicket,
         position: &mut FramePosition,
     ) -> Ended {
         let lost = |status: Status, welcomed: bool| Ended::Lost {
@@ -448,7 +450,7 @@ impl SequencerClient {
                 Some(frame::Kind::Ticket(ticket)) => {
                     let received = Instant::now();
                     let sequencer = position.sequencer.expect("a ticket follows the welcome");
-                    if !self.hand_over(sequencer, &ticket, received, requests) {
+                    if !self.hand_over(sequencer, &ticket, received, requests, newest) {
                         return Ended::Closed;
                     }
                     continue;
@@ -602,16 +604,21 @@ impl SequencerClient {
         }
     }
 
-    /// Hands a ticket of sequencer process `sequencer`, `received` at this
-    /// process, to the block producer, or logs why not; false once the
-    /// producer is gone.
-    fn hand_over(
+    /// Puts a ticket of sequencer process `sequencer`, `received` at this
+    /// process, in `newest` for the block producer, and logs the ticket it
+    /// takes the place of as superseded; logs a malformed one and drops it.
+    /// False once the producer is gone: nothing takes from `requests`.
+    pub(crate) fn hand_over(
         &self,
         sequencer: B128,
         ticket: &eez_control_rpc::compose::v1::Ticket,
         received: Instant,
         requests: &mpsc::Sender<Request>,
+        newest: &NewestTicket,
     ) -> bool {
+        if requests.is_closed() {
+            return false;
+        }
         let checked = Ticket::from_wire(sequencer, ticket).and_then(|(ticket, time_left)| {
             let deadline = received
                 .checked_add(time_left)
@@ -636,23 +643,11 @@ impl SequencerClient {
                 return true;
             }
         };
-        let (id, kind, number) = (ticket.id, ticket.kind.to_string(), ticket.number());
-        match requests.try_send(Request::Ticket { ticket, deadline }) {
-            Ok(()) => true,
-            Err(TrySendError::Full(_)) => {
-                event!(
-                    name: "eez.composer.ticket.dropped",
-                    Level::WARN,
-                    event_name = "eez.composer.ticket.dropped",
-                    id,
-                    kind,
-                    number,
-                    "the block producer's queue is full; dropped ticket {{id}}",
-                );
-                true
-            }
-            Err(TrySendError::Closed(_)) => false,
+        let id = ticket.id;
+        if let Some(untaken) = newest.put(ticket, deadline) {
+            superseded(&untaken, id);
         }
+        true
     }
 
     /// Hands an accepted head to the follower and logs every other verdict;
@@ -768,9 +763,7 @@ mod tests {
                     seqs.push(("taken", frame.seq));
                 }
                 Request::Resent { frame } => seqs.push(("resent", frame.seq)),
-                Request::Ticket { .. } | Request::Restarted { .. } => {
-                    panic!("only frames were sent")
-                }
+                Request::Restarted { .. } => panic!("only frames were sent"),
             }
         }
         seqs
