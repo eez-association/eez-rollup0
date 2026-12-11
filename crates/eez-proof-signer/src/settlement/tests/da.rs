@@ -413,6 +413,19 @@ fn da_payload_binds_inbound_sidecars_and_complete_reconstructed_transactions() {
         })
     );
 
+    // A delivery is one call: two deliveries in one bracket do not bind.
+    let merged = encode_da_brackets(
+        &[intermediate_transactions.clone(), Vec::new()],
+        std::slice::from_ref(&sidecars),
+    );
+    assert_eq!(
+        verify(&merged, blocks),
+        Err(DaPayloadError::ActionMismatch {
+            entry_index: 0,
+            transaction_index: 0,
+        })
+    );
+
     let mut mutated_sidecars = sidecars.clone();
     mutated_sidecars[1].l2ToL1Calls[0].value += alloy_primitives::U256::from(1);
     let mutated_second_sidecar = encode_da_payload(
@@ -484,7 +497,7 @@ fn da_payload_binds_outbound_sidecars_users_and_system_loads() {
     let (_, mut user_payload) = block_and_payload_transactions(vec![user_transaction(7)]);
     let user = user_payload.pop().unwrap();
     let pairs = eez_protocol::system_tx::build_cross_chain_sync_pairs(
-        &[(sidecar.clone(), Bytes::from(user.clone()))],
+        &[(vec![sidecar.clone()], Bytes::from(user.clone()))],
         &[],
         &system_transaction_context(),
         crate::testkit::native_source(0),
@@ -620,7 +633,7 @@ fn da_payload_binds_outbound_sidecars_users_and_system_loads() {
     let mut noncanonical_context = system_transaction_context();
     noncanonical_context.l2_chain_id += 1;
     let wrong_pairs = eez_protocol::system_tx::build_cross_chain_sync_pairs(
-        &[(sidecar.clone(), Bytes::from(user))],
+        &[(vec![sidecar.clone()], Bytes::from(user))],
         &[],
         &noncanonical_context,
         crate::testkit::native_source(0),
@@ -644,6 +657,110 @@ fn da_payload_binds_outbound_sidecars_users_and_system_loads() {
         Err(DaPayloadError::SyncBlockTransactionMismatch {
             transaction_index: 0,
         })
+    );
+}
+
+/// One outbound effect's sibling calls share one bracket: each action rebuilds
+/// its own call, in call order, and their results together close the claimed
+/// rolling hash. Splitting the group or reordering its calls is rejected.
+#[test]
+fn da_payload_binds_an_outbound_group_to_one_bracket() {
+    let mut batch = effect_batch(&[B256::ZERO; 3], &[ClaimedEntryShape::Outbound]);
+    let mut second = batch.entries[1].l2ToL1Calls[0].clone();
+    second.data = Bytes::from_static(&[0x02]);
+    batch.entries[1].l2ToL1Calls.push(second);
+    let results = [Bytes::from_static(&[0x11]), Bytes::from_static(&[0x22])];
+    let entry = &batch.entries[1];
+    let mut rolling_hash = EntryRollingHash::seed_for_l1(
+        entry
+            .rollupUpdates
+            .iter()
+            .map(|update| (update.rollupId, update.currentRoot)),
+        entry.proxyEntryHash,
+    );
+    for (call, result) in entry.l2ToL1Calls.iter().zip(&results) {
+        rolling_hash.call_begin(common_cross_chain_call_hash(CallHashInput {
+            call_mode: CallMode::Mutable,
+            source_address: call.sourceAddress,
+            source_rollup_id: RollupId(call.sourceRollupId),
+            target_address: call.targetAddress,
+            target_rollup_id: RollupId::MAINNET,
+            value: call.value,
+            data: &call.data,
+        }));
+        rolling_hash.call_end(entry.success, result);
+    }
+    batch.entries[1].rollingHash = rolling_hash.current();
+    let mut settling = settling_with_outbound_pairs(1);
+    *settling.outbound_event_candidates_mut_for_test() = vec![
+        observed_outbound_call(1, 0, &batch.entries[1].l2ToL1Calls[0]),
+        observed_outbound_call(1, 1, &batch.entries[1].l2ToL1Calls[1]),
+    ];
+    let plan = effect_plan(&batch, &settling);
+    let outbound = authorize_outbound_effects(&plan).unwrap();
+    let sidecars = batch.entries[1]
+        .l2ToL1Calls
+        .iter()
+        .zip(&results)
+        .map(|(call, result)| {
+            let mut sidecar = batch.entries[1].clone();
+            sidecar.rollupUpdates.clear();
+            sidecar.rollingHash = B256::ZERO;
+            sidecar.l2ToL1Calls = vec![call.clone()];
+            sidecar.returnData = result.clone();
+            sidecar
+        })
+        .collect::<Vec<_>>();
+
+    let (_, mut user_payload) = block_and_payload_transactions(vec![user_transaction(7)]);
+    let user = user_payload.pop().unwrap();
+    let pairs = eez_protocol::system_tx::build_cross_chain_sync_pairs(
+        &[(sidecars.clone(), Bytes::from(user.clone()))],
+        &[],
+        &system_transaction_context(),
+        crate::testkit::native_source(0),
+    )
+    .unwrap();
+    let settling_rlp = block_rlp(
+        eez_protocol::system_tx::interleave_sync_block_txs(&pairs)
+            .into_iter()
+            .map(|plan| {
+                <eez_primitives::EezTxEnvelope as alloy_eips::Decodable2718>::decode_2718_exact(
+                    plan.at_position(30_000_000, 0).unwrap().as_ref(),
+                )
+                .unwrap()
+            })
+            .collect(),
+    );
+    let verifier = system_transactions();
+    let inbound = AuthorizedInboundEffects::default();
+    let blocks = [vec![user]];
+    let verify = |brackets: &[Vec<ExecutionEntrySol>]| {
+        verify_da_payload(
+            &encode_da_brackets(&blocks, brackets),
+            std::iter::empty(),
+            (41, settling_rlp.as_slice()),
+            &outbound,
+            &inbound,
+            &verifier,
+            1,
+        )
+    };
+    let mismatch = Err(DaPayloadError::ActionMismatch {
+        entry_index: 0,
+        transaction_index: 1,
+    });
+
+    assert_eq!(verify(std::slice::from_ref(&sidecars)), Ok(()));
+    assert_eq!(
+        verify(&[vec![sidecars[0].clone()], vec![sidecars[1].clone()]]),
+        mismatch,
+        "a group split across brackets",
+    );
+    assert_eq!(
+        verify(&[vec![sidecars[1].clone(), sidecars[0].clone()]]),
+        mismatch,
+        "sibling calls out of call order",
     );
 }
 
@@ -684,6 +801,7 @@ fn da_payload_binds_multiple_outbound_pairs_and_source_ordinal_progression() {
     let outbound_inputs = sidecars
         .iter()
         .cloned()
+        .map(|sidecar| vec![sidecar])
         .zip(users.iter().cloned().map(Bytes::from))
         .collect::<Vec<_>>();
     let pairs = eez_protocol::system_tx::build_cross_chain_sync_pairs(
@@ -839,7 +957,7 @@ fn da_payload_binds_the_complete_mixed_sync_sequence_and_sidecar_order() {
     let (_, mut user_payload) = block_and_payload_transactions(vec![user_transaction(7)]);
     let user = user_payload.pop().unwrap();
     let pairs = eez_protocol::system_tx::build_cross_chain_sync_pairs(
-        &[(outbound_sidecar.clone(), Bytes::from(user.clone()))],
+        &[(vec![outbound_sidecar.clone()], Bytes::from(user.clone()))],
         std::slice::from_ref(&inbound_sidecar),
         &system_transaction_context(),
         crate::testkit::native_source(0),

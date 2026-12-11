@@ -394,7 +394,7 @@ impl Wire for RichSyncBlock {
             outbound_entries: message
                 .outbound_entries
                 .iter()
-                .map(|bytes| abi::<ExecutionEntrySol>(bytes, "outbound_entries"))
+                .map(|bytes| abi::<Vec<ExecutionEntrySol>>(bytes, "outbound_entries"))
                 .collect::<Result<_, _>>()?,
             outbound_user_txs: message
                 .outbound_user_txs

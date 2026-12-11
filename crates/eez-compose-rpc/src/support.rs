@@ -340,10 +340,10 @@ pub(crate) fn rich_block(
             per_effect: vec![B256::repeat_byte(0xa1), B256::repeat_byte(0xa2)],
         },
         compositions: vec![(composition, *inbound.tx_hash())],
-        outbound_entries: vec![ExecutionEntrySol {
+        outbound_entries: vec![vec![ExecutionEntrySol {
             rollingHash: B256::repeat_byte(3),
             ..Default::default()
-        }],
+        }]],
         outbound_user_txs: vec![Bytes::from(outbound.encoded_2718())],
         outbound_target_gas: 21_000,
         inbound_l1_txs: vec![Bytes::from(inbound.encoded_2718())],

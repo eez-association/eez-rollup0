@@ -100,6 +100,7 @@ fn main() {
     let rollup_id = eez_protocol::RollupId(1);
     let entries: Vec<ExecutionEntrySol> = actions
         .iter()
+        .flatten()
         .enumerate()
         .map(|(i, a)| {
             println!(
@@ -167,15 +168,16 @@ fn main() {
             SystemTxContext, build_cross_chain_sync_pairs, interleave_sync_block_txs,
         };
         // Partition the rebuilt entries exactly like the deriver.
-        let (da_outbound, da_inbound): (Vec<_>, Vec<_>) = entries
-            .clone()
-            .into_iter()
-            .filter(|e| !e.l2ToL1Calls.is_empty())
-            .partition(|e| e.proxyEntryHash == B256::ZERO);
+        let mut rebuilt = entries.iter().cloned();
+        let (da_outbound, da_inbound): (Vec<_>, Vec<_>) = actions
+            .iter()
+            .map(|bracket| rebuilt.by_ref().take(bracket.len()).collect::<Vec<_>>())
+            .partition(|group| group.iter().all(|e| e.proxyEntryHash == B256::ZERO));
+        let da_inbound = da_inbound.into_iter().flatten().collect::<Vec<_>>();
         // Pair outbound positionally with last-block user txs.
         let suc = d.block_tx_counts.last().map_or(0, |c| *c as usize);
         let us = d.transactions.len().saturating_sub(suc);
-        let outbound_paired: Vec<(ExecutionEntrySol, alloy_primitives::Bytes)> = da_outbound
+        let outbound_paired: Vec<(Vec<ExecutionEntrySol>, alloy_primitives::Bytes)> = da_outbound
             .iter()
             .cloned()
             .zip(
