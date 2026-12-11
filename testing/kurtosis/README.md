@@ -160,7 +160,7 @@ The local topology contains:
   embedded L1 execution client.
 - An `eez-follower` Lighthouse beacon node that follows the canonical L1 and
   drives the embedded execution client through the Engine API.
-- With `eez.composers` set, an `eez-sequencer` and that many `eez-composer`
+- With `eez.composers` above 0, an `eez-sequencer` and that many `eez-composer`
   processes, each with its own Lighthouse, instead of the two above (see
   [Sequencer and composers](#sequencer-and-composers)).
 - An `eez-proof-signer` that validates L2 windows and returns attestations to
@@ -667,7 +667,9 @@ From `1` to `8` it starts instead one `eez-sequencer` and that many
 `eez-composer` processes that follow it over `compose.v1`
 ([the composer-sequencer link](../../docs/composer-sequencer-link.md)); such an
 args file must also set `eez.sequencer_key` and `eez.compose_time_ms`.
-`composers-args.yaml` is `blob-args.yaml` with two composers:
+`composers-args.yaml` is `blob-args.yaml` with `composers: 2`, a
+`sequencer_key`, `compose_time_ms: 1000`, and the node, proof-signer and deploy
+images tagged `composers` instead of `blob-ci`:
 
 ```bash
 export KURTOSIS_ENCLAVE=eez-composers
