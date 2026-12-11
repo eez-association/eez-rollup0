@@ -6,7 +6,7 @@ use alloy_eips::Encodable2718;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_sol_types::SolCall;
 use eez_driver::{
-    BundleRelease, MAX_BLOCKS_PER_BATCH, RollupTiming, SyncSlotBlock, SyncSlotMode,
+    BundleRelease, L1BlockRef, MAX_BLOCKS_PER_BATCH, RollupTiming, SyncSlotBlock, SyncSlotMode,
     witness::{ExecutionWitnessMode, block_witness},
 };
 use eez_l1::{BundleTarget, Submitter};
@@ -37,19 +37,25 @@ use crate::optimistic::{AttemptCharge, OptimisticallyIncluded};
 use crate::prover_retry::{actionable_held_tx, charges_attempt, partition_retryable};
 use crate::rollup::{CommittedRange, RollupState};
 
+/// The L1 targets of a slot's postBatch and of a cap-triggered historical
+/// chunk. Steady bundles pin both block and timestamp. Catch-up markers take
+/// the next available block so an L1 reorg cannot strand them, while their
+/// historical chunks name the child of `l1_parent` without a timestamp pin. A
+/// deferred-late slot has missed that child, so it pins nothing.
 pub(super) fn bundle_targets_for_slot(
-    target_l1_block: Option<u64>,
+    l1_parent: L1BlockRef,
     timestamp: u64,
     mode: SyncSlotMode,
 ) -> (BundleTarget, BundleTarget) {
-    let bundle_target = match (target_l1_block, mode) {
-        (Some(block), SyncSlotMode::Steady) => BundleTarget::Exact { block, timestamp },
-        _ => BundleTarget::NextBlock,
-    };
-    let historical_target = target_l1_block
-        .map(|block| BundleTarget::ExactBlock { block })
-        .unwrap_or(BundleTarget::NextBlock);
-    (bundle_target, historical_target)
+    let block = l1_parent.number + 1;
+    match mode {
+        SyncSlotMode::Steady => (
+            BundleTarget::Exact { block, timestamp },
+            BundleTarget::ExactBlock { block },
+        ),
+        SyncSlotMode::Catchup => (BundleTarget::NextBlock, BundleTarget::ExactBlock { block }),
+        SyncSlotMode::Empty => (BundleTarget::NextBlock, BundleTarget::NextBlock),
+    }
 }
 
 /// What the Sync-slot decision reads, gathered once recovery has run.
@@ -277,13 +283,15 @@ where
         + 'static,
     <L2 as TransactionsProvider>::Transaction: Encodable2718,
 {
-    /// Steady Sync slot: hand the composer a ticket, then settle what it
-    /// composes — a rich Sync block, else a minimal postBatch on an empty one.
+    /// Steady Sync slot: hand the composer a ticket naming `l1_parent`, then
+    /// settle what it composes — a rich Sync block, else a minimal postBatch on
+    /// an empty one.
     pub(super) async fn steady_slot(
         &self,
         rollup_id: u64,
         rollup: &RollupState<L2>,
         slot: SlotTarget<'_>,
+        l1_parent: L1BlockRef,
         cursor: u64,
     ) -> Option<SyncSlotBlock> {
         let ctx = &self.inner.posting;
@@ -293,6 +301,7 @@ where
             rollup_id,
             parent: slot.parent_header.clone(),
             timestamp,
+            l1_parent,
             target: slot.bundle_target,
             budget: self.batch_budget(rollup_id, rollup, slot).await,
             cursor,
@@ -2319,23 +2328,41 @@ mod tests {
         (url, server.start(module), sends)
     }
 
+    /// The postBatch and historical chunk targets of each slot mode.
     #[test]
-    fn catchup_marker_is_unpinned_but_historical_target_keeps_the_l1_block() {
-        let (catchup, historical) =
-            bundle_targets_for_slot(Some(101), 1_700_000_012, SyncSlotMode::Catchup);
-        assert_eq!(catchup, BundleTarget::NextBlock);
-        assert_eq!(historical, BundleTarget::ExactBlock { block: 101 });
-
-        let (steady, historical) =
-            bundle_targets_for_slot(Some(102), 1_700_000_024, SyncSlotMode::Steady);
-        assert_eq!(
-            steady,
-            BundleTarget::Exact {
-                block: 102,
-                timestamp: 1_700_000_024,
-            }
-        );
-        assert_eq!(historical, BundleTarget::ExactBlock { block: 102 });
+    fn bundle_targets_follow_the_slot_mode() {
+        use BundleTarget::{Exact, ExactBlock, NextBlock};
+        let l1_parent = L1BlockRef {
+            number: 101,
+            hash: B256::repeat_byte(1),
+            timestamp: 1_700_000_000,
+        };
+        let timestamp = 1_700_000_012;
+        let child = 102;
+        // (mode, postBatch target, historical chunk target)
+        let rows = [
+            (
+                SyncSlotMode::Steady,
+                Exact {
+                    block: child,
+                    timestamp,
+                },
+                ExactBlock { block: child },
+            ),
+            (
+                SyncSlotMode::Catchup,
+                NextBlock,
+                ExactBlock { block: child },
+            ),
+            (SyncSlotMode::Empty, NextBlock, NextBlock),
+        ];
+        for (mode, bundle, historical) in rows {
+            assert_eq!(
+                bundle_targets_for_slot(l1_parent, timestamp, mode),
+                (bundle, historical),
+                "{mode:?}"
+            );
+        }
     }
 
     /// Every row of the Sync-slot decision; the first check that holds decides.

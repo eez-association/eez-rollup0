@@ -8,7 +8,7 @@ use alloy_consensus::Header;
 use alloy_eips::Encodable2718;
 use alloy_primitives::{Address, B256, Bytes, TxHash, U256};
 use async_trait::async_trait;
-use eez_driver::BUILDER_GAS_LIMIT;
+use eez_driver::L1BlockRef;
 use eez_evm::EezEvmConfig;
 use eez_l1::BundleTarget;
 use reth_primitives_traits::{AlloyBlockHeader, SealedHeader};
@@ -19,9 +19,7 @@ use super::budget::{
     BatchBudget, BlockGasFit, PostBatchGasBudget, block_gas_fit, declared_gas_limit,
     gas_limit_violation,
 };
-use super::nonces::{
-    inbound_source_nonces_for_drain, outbound_source_nonces_for_drain, partition_stale,
-};
+use super::nonces::{partition_stale, source_nonces_in_state};
 use super::{
     CandidateOutcome, Composer, CrossChainWiring, RichSyncBlock, SlotTarget, SyncDrain, SyncTicket,
 };
@@ -61,6 +59,7 @@ pub struct LocalComposer<L2> {
 struct Candidate {
     parent: SealedHeader<Header>,
     timestamp: u64,
+    l1_parent: L1BlockRef,
     target: BundleTarget,
     survivors: Vec<HeldTx>,
 }
@@ -575,12 +574,15 @@ where
 {
     /// Steady Sync slot: drain the held pool and compose its transactions
     /// into a rich Sync block, re-queueing the drain if composition fails
-    /// before classifying it.
+    /// before classifying it. Nothing is drained unless this composer's L1
+    /// node holds the ticket's L1 parent as its best block when the drain
+    /// starts.
     async fn drain_and_compose(&self, ticket: SyncTicket) -> Result<SyncDrain, String> {
         let SyncTicket {
             rollup_id,
             parent,
             timestamp,
+            l1_parent,
             target,
             budget,
             cursor,
@@ -592,15 +594,23 @@ where
         let pool = rollup.held_pool.as_ref();
         let parent_number = parent.number();
         let pool_len_before = pool.len();
+        // Only a drain composes against L1, so an empty pool pins nothing.
+        let l1_state = if pool_len_before == 0 {
+            None
+        } else {
+            self.pin_l1_parent(rollup_id, l1_parent)
+        };
         // Caps how many held transactions one bundle attempts and therefore how
         // many an atomic-relay drop re-queues. L1 block gas remains the hard
         // protocol constraint, so deployments may need a lower cap.
-        let drained = pool.pop_n(budget.max_user_txs);
-        // When the pool is empty, do not return early. This slot attempts a
-        // minimal postBatch whose leading immediate entry advances L1's stored
-        // root to the empty Sync block's final state root. Without it, L1's view
-        // would stop advancing while L2 continues producing blocks. The L1
-        // bundle contains only `postBatch` in this path.
+        let drained = match l1_state {
+            Some(_) => pool.pop_n(budget.max_user_txs),
+            None => Vec::new(),
+        };
+        // An empty drain composes nothing, and the batcher posts a minimal
+        // postBatch whose leading immediate entry advances L1's stored root to
+        // the empty Sync block's final state root, so L1's view keeps pace with
+        // L2.
         let drained_count = drained.len();
         // Per-slot drain visibility (pool depth vs how many txs this bundle
         // took).
@@ -611,10 +621,18 @@ where
             rollup_id,
             cursor,
             parent_number,
+            l1_parent.number = l1_parent.number,
+            l1_parent.hash = %l1_parent.hash,
             pool_len_before,
             drained_count,
             "drained held pool at Sync slot",
         );
+        let Some(l1_state) = l1_state else {
+            return Ok(SyncDrain {
+                drained: 0,
+                block: None,
+            });
+        };
 
         // Process held transactions through direction-specific nonce preflight
         // and simulation. The cross-chain path computes per-effect roots and
@@ -639,6 +657,7 @@ where
             rollup_id,
             drained.clone(),
             slot,
+            l1_state,
             budget,
         ))
         .await;
@@ -649,6 +668,7 @@ where
                     Candidate {
                         parent,
                         timestamp,
+                        l1_parent,
                         target,
                         survivors,
                     },
@@ -669,9 +689,9 @@ where
     }
 
     /// Compose the drained transactions in canonical order over the slot's
-    /// chained execution contexts and build the rich Sync block, returned with
-    /// the bodies of the txs it carries. `None` when nothing survived or a
-    /// systemic step failed, after the pool work is done.
+    /// chained execution contexts, the L1 one `l1_state`, and build the rich
+    /// Sync block, returned with the bodies of the txs it carries. `None` when
+    /// nothing survived or a systemic step failed, after the pool work is done.
     ///
     /// Cadence: `CompositionBuilder::finalize` runs once per drained tx (via
     /// [`CrossChainDrain::compose_outbound`] and
@@ -688,6 +708,7 @@ where
         rollup_id: u64,
         drained: Vec<HeldTx>,
         slot: SlotTarget<'_>,
+        l1_state: L1SlotState,
         budget: BatchBudget,
     ) -> Result<Option<Composed>, String> {
         let SlotTarget {
@@ -736,16 +757,16 @@ where
         }
 
         let outbound_source_nonces =
-            outbound_source_nonces_for_drain(state.as_ref(), rollup_id, &drained);
+            source_nonces_in_state(state.as_ref(), rollup_id, &drained, Direction::Outbound);
         drop(state);
         // Applied here, before classification, so a blob budget that could not
         // be sized requeues the drain untouched.
         let budget = PostBatchGasBudget::try_from(budget)?;
         // ── Slot execution contexts (design §2) ──────────────────────
         // One L1 state pinned at the anchor and one live Sync-block prefix,
-        // both advanced only by accepted transactions. Failing to open either
-        // is transient: nothing has been consumed, so the whole drain goes
-        // back to the pool untouched.
+        // both advanced only by accepted transactions. Failing to open the
+        // prefix, the L1 parent's state or the gas cap is transient: nothing
+        // has been consumed, so the whole drain goes back to the pool untouched.
         let local = &cc.local;
         let l2_dyn: Arc<dyn crate::local::provider::StateSnapshotProvider> =
             rollup.l2_provider.clone();
@@ -762,37 +783,38 @@ where
                 txs,
             )
         };
-        let slot_ctx = L1SlotState::open(&local.l1_entry)
-            .map_err(|e| format!("L1SlotState::open: {e}"))
-            .and_then(|state| {
-                reopen(&[])
-                    .map(|draft| (state, draft))
-                    .map_err(|e| format!("SyncBlockState::open: {e}"))
-            })
-            .and_then(|(state, draft)| {
+        let slot_ctx = reopen(&[])
+            .map_err(|e| format!("SyncBlockState::open: {e}"))
+            .and_then(|draft| {
                 if let BundleTarget::Exact { block, .. } = bundle_target
-                    && state.anchor.number().checked_add(1) != Some(block)
+                    && l1_state.anchor.number().checked_add(1) != Some(block)
                 {
                     return Err("live settlement must extend its intended L1 parent".into());
                 }
                 let cap = match bundle_target {
                     BundleTarget::Exact { timestamp, .. } => local
                         .l1_entry
-                        .next_declared_tx_gas_limit_cap(state.anchor.header(), timestamp),
+                        .next_declared_tx_gas_limit_cap(l1_state.anchor.header(), timestamp),
                     // A target without a timestamp inherits the anchor's rules.
                     BundleTarget::NextBlock | BundleTarget::ExactBlock { .. } => local
                         .l1_entry
-                        .declared_tx_gas_limit_cap_at(state.anchor.header()),
+                        .declared_tx_gas_limit_cap_at(l1_state.anchor.header()),
                 }
                 .map_err(|error| format!("resolve L1 transaction gas cap: {error}"))?;
                 let live_source = eez_protocol::native_source::SourceEntry::new(
                     ctx.l2_chain_id,
-                    state.anchor.hash(),
+                    l1_state.anchor.hash(),
                     0,
                 )?;
-                Ok((state, draft, cap, live_source))
+                let l1_parent_state = local
+                    .l1_entry
+                    .chain_provider()
+                    .provider
+                    .state_by_block_hash(l1_state.anchor.hash())
+                    .map_err(|e| format!("L1 parent state: {e}"))?;
+                Ok((draft, cap, live_source, l1_parent_state))
             });
-        let (l1_state, draft, inbound_gas_limit_cap, live_source) = match slot_ctx {
+        let (draft, inbound_gas_limit_cap, live_source, l1_parent_state) = match slot_ctx {
             Ok(contexts) => contexts,
             Err(e) => {
                 event!(
@@ -807,13 +829,15 @@ where
                 return Ok(None);
             }
         };
-        let mut source_nonces = inbound_source_nonces_for_drain(
-            &ctx.l1_provider,
+        // Inbound nonces are read at the pinned L1 parent, the state the source
+        // simulation checks them against: a nonce spent there is stale.
+        let mut source_nonces = source_nonces_in_state(
+            l1_parent_state.as_ref(),
             rollup_id,
             &drained,
-            alloy_eips::BlockId::latest(),
-        )
-        .await;
+            Direction::Inbound,
+        );
+        drop(l1_parent_state);
         source_nonces.extend(outbound_source_nonces);
         let (drained, stale) = partition_stale(drained, &source_nonces);
         for tx in &stale {
@@ -1257,6 +1281,27 @@ where
         }
     }
 
+    /// This composer's L1 state pinned at `l1_parent`, the block a slot's
+    /// bundle is built on. `None`, logged, when this composer's L1 node does
+    /// not hold it as its best block.
+    fn pin_l1_parent(&self, rollup_id: u64, l1_parent: L1BlockRef) -> Option<L1SlotState> {
+        let error = match L1SlotState::open(&self.cross_chain.local.l1_entry, l1_parent) {
+            Ok(l1_state) => return Some(l1_state),
+            Err(error) => error,
+        };
+        event!(
+            name: "eez.composer.l1_parent.unavailable",
+            Level::WARN,
+            event_name = "eez.composer.l1_parent.unavailable",
+            rollup_id,
+            l1_parent.number = l1_parent.number,
+            l1_parent.hash = %l1_parent.hash,
+            %error,
+            "not composing against L1 parent #{{l1_parent.number}}: {{error}}",
+        );
+        None
+    }
+
     /// Evict the culprit's nonce-chain suffix from the candidate and the pool,
     /// then recompose the rest for the same slot.
     async fn recompose(
@@ -1271,6 +1316,7 @@ where
         let Candidate {
             parent,
             timestamp,
+            l1_parent,
             target,
             survivors,
         } = candidate;
@@ -1309,6 +1355,10 @@ where
         // The recursive call owns `retry`; retain this level's exact
         // set so a pre-classification error can requeue it locally.
         let retry_after_error = retry.clone();
+        let Some(l1_state) = self.pin_l1_parent(rollup_id, l1_parent) else {
+            pool.push_front_batch(retry);
+            return Ok(None);
+        };
         let slot = SlotTarget {
             parent_header: &parent,
             timestamp,
@@ -1320,6 +1370,7 @@ where
             rollup_id,
             retry,
             slot,
+            l1_state,
             budget,
         ))
         .await;
@@ -1330,6 +1381,7 @@ where
                     Candidate {
                         parent,
                         timestamp,
+                        l1_parent,
                         target,
                         survivors,
                     },
@@ -1460,7 +1512,7 @@ impl CrossChainDrain {
                     deferred_count,
                     gas_used,
                     declared,
-                    block_gas_limit = BUILDER_GAS_LIMIT,
+                    block_gas_limit = self.draft.gas_limit(),
                     "Sync block gas limit reached; {{deferred_count}} held tx(s) stay queued for a later Sync slot",
                 );
             } else {
@@ -1675,7 +1727,7 @@ impl CrossChainDrain {
                     // Native loads use the remaining budget. The append below
                     // checks the user's declared limit after actual load gas.
                     let declared = user_declared;
-                    match block_gas_fit(self.draft.gas_used(), declared, BUILDER_GAS_LIMIT) {
+                    match block_gas_fit(self.draft.gas_used(), declared, self.draft.gas_limit()) {
                         BlockGasFit::Accept => {}
                         BlockGasFit::Defer => {
                             self.end = DrainEnd::Cut {
@@ -1695,7 +1747,7 @@ impl CrossChainDrain {
                                 tx_idx = idx,
                                 tx_hash = %held.hash,
                                 declared,
-                                block_gas_limit = BUILDER_GAS_LIMIT,
+                                block_gas_limit = self.draft.gas_limit(),
                                 "outbound [load, user] pair declares more gas than a whole L2 block; no slot can ever take it — evicting (resubmit with a lower gas limit)",
                             );
                             push_poison_root(&mut self.poison, &mut self.poison_gaps, held);
@@ -2187,7 +2239,10 @@ impl CrossChainDrain {
                             self.end = DrainEnd::Cut {
                                 cut: BudgetCut::BlockGas(BlockGasCut {
                                     gas_used: self.draft.gas_used(),
-                                    declared: eez_primitives::SYSTEM_TX_GAS_CAP,
+                                    declared: eez_primitives::system_tx_gas_limit(
+                                        self.draft.gas_limit(),
+                                        0,
+                                    ),
                                 }),
                                 rest: abort_rest(Some((idx, held)), &mut in_iter, Vec::new()),
                             };
@@ -2251,7 +2306,10 @@ impl CrossChainDrain {
                     self.end = DrainEnd::Cut {
                         cut: BudgetCut::BlockGas(BlockGasCut {
                             gas_used: self.draft.gas_used(),
-                            declared: eez_primitives::SYSTEM_TX_GAS_CAP,
+                            declared: eez_primitives::system_tx_gas_limit(
+                                self.draft.gas_limit(),
+                                0,
+                            ),
                         }),
                         rest: abort_rest(Some((idx, held)), &mut in_iter, Vec::new()),
                     };

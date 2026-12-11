@@ -12,9 +12,14 @@
 //! Descent from safe is enforced here, not by reth: the engine only requires
 //! safe/finalized to be *known*, so it would canonicalize a head whose
 //! ancestry conflicts with our safe block.
+//!
+//! A head move that drops local blocks first hands the cross-chain user txs of
+//! those blocks to the [`RefuseTxs`] hook, as the Deriver does for the blocks
+//! it replaces.
 
 use std::{
     collections::HashSet,
+    ops::RangeInclusive,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -22,7 +27,7 @@ use std::{
 use alloy_consensus::Header;
 use alloy_eips::BlockNumHash;
 use alloy_primitives::B256;
-use eez_driver::BlockCommitterHandle;
+use eez_driver::{BlockCommitterHandle, RefuseTxs};
 use eez_engine::EezEngineTypes;
 use eez_l1::L1CanonicalHead;
 use eez_primitives::{Block, BlockBody};
@@ -34,7 +39,7 @@ use reth_network_p2p::{
 };
 use reth_payload_primitives::PayloadTypes as _;
 use reth_primitives_traits::{SealedBlock, SealedHeader};
-use reth_storage_api::{BlockIdReader, BlockNumReader, HeaderProvider};
+use reth_storage_api::{BlockIdReader, BlockNumReader, BlockReader, HeaderProvider};
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tracing::{Level, event};
@@ -200,7 +205,7 @@ async fn peer_request<T>(
 /// What a target needs before import.
 #[derive(Debug)]
 pub(crate) struct Missing {
-    /// First locally known block on the target's ancestry.
+    /// First local canonical block on the target's ancestry.
     pub fork_point: SealedHeader,
     /// Unknown blocks, oldest first; empty if the target is local.
     pub blocks: Vec<SealedBlock<Block>>,
@@ -208,7 +213,6 @@ pub(crate) struct Missing {
 
 /// Follows verified signed heads and routes every engine call through the
 /// shared [`BlockCommitterHandle`].
-#[derive(Debug)]
 pub(crate) struct UnsafeHeadFollower<P, S> {
     committer: BlockCommitterHandle<EezEngineTypes>,
     /// Heads the feed verified against the sequencer's address and domain.
@@ -222,13 +226,24 @@ pub(crate) struct UnsafeHeadFollower<P, S> {
     l1_head: Arc<L1CanonicalHead>,
     /// Cadence for retrying the target.
     retry_interval: Duration,
+    /// Takes the cross-chain user txs of the blocks a head move drops.
+    refuse_txs: RefuseTxs,
     tracker: HeadTracker,
     rejections: Rejections,
 }
 
+impl<P, S> std::fmt::Debug for UnsafeHeadFollower<P, S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnsafeHeadFollower")
+            .field("committer", &self.committer)
+            .field("retry_interval", &self.retry_interval)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<P, S> UnsafeHeadFollower<P, S>
 where
-    P: HeaderProvider<Header = Header> + BlockIdReader,
+    P: BlockReader<Header = Header> + BlockIdReader,
     S: BlockSource,
 {
     pub(crate) fn new(
@@ -238,6 +253,7 @@ where
         local: P,
         l1_head: Arc<L1CanonicalHead>,
         retry_interval: Duration,
+        refuse_txs: RefuseTxs,
     ) -> Self {
         Self {
             committer,
@@ -246,6 +262,7 @@ where
             local,
             l1_head,
             retry_interval,
+            refuse_txs,
             tracker: HeadTracker::default(),
             rejections: Rejections::default(),
         }
@@ -402,6 +419,25 @@ where
     /// Returns whether the head moved.
     async fn import(&self, missing: Missing) -> Result<bool, FollowerError> {
         let driver = |e: eez_driver::DriverError| FollowerError::Driver(e.to_string());
+        let fork_point = &missing.fork_point;
+        let head = self.committer.last_header();
+        // The fork point was read before the reconcile lock. A move onto one
+        // that has left the canonical chain would drop blocks no refusal covers.
+        if !is_canonical(&self.local, fork_point.num_hash(), head.num_hash())? {
+            event!(
+                name: "eez.node.follower.head.fork_point_not_canonical",
+                Level::INFO,
+                event_name = "eez.node.follower.head.fork_point_not_canonical",
+                block.number = fork_point.number,
+                block.hash = %fork_point.hash(),
+                "the fork point left the canonical chain; retrying",
+            );
+            return Ok(false);
+        }
+        // A move onto a canonical block drops exactly the blocks above it.
+        if fork_point.number < head.number {
+            self.refuse_dropped(fork_point.number + 1..=head.number)?;
+        }
         if missing.blocks.is_empty() {
             if missing.fork_point.hash() == self.committer.last_header().hash() {
                 return Ok(false);
@@ -420,6 +456,27 @@ where
                 .map_err(driver)?;
         }
         Ok(true)
+    }
+
+    /// Hands the cross-chain user txs of `blocks`, which the next head move
+    /// drops, to the refuse hook, for the window past the last of them.
+    fn refuse_dropped(&self, blocks: RangeInclusive<u64>) -> Result<(), FollowerError> {
+        let (from, to) = (*blocks.start(), *blocks.end());
+        let hashes = eez_driver::cross_chain_user_txs(&self.local, blocks)
+            .map_err(|e| FollowerError::Provider(e.to_string()))?;
+        if !hashes.is_empty() {
+            event!(
+                name: "eez.node.follower.txs_refused",
+                Level::INFO,
+                event_name = "eez.node.follower.txs_refused",
+                from,
+                to,
+                tx_count = hashes.len(),
+                "refusing the cross-chain user txs of the blocks this head move drops",
+            );
+        }
+        (self.refuse_txs)(hashes, to);
+        Ok(())
     }
 }
 
@@ -456,8 +513,28 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Walks back from `target` to the first locally known block, fetching the
-/// unknown ancestors from `source` in batches.
+/// Whether `block` is on the canonical chain, which ends at `head`. Read
+/// by number: by hash, and by a number above the head, reth still serves a
+/// header it reorged out until it has removed it from disk.
+fn is_canonical<P>(
+    local: &P,
+    block: BlockNumHash,
+    head: BlockNumHash,
+) -> Result<bool, FollowerError>
+where
+    P: HeaderProvider<Header = Header>,
+{
+    if block.number >= head.number {
+        return Ok(block.hash == head.hash);
+    }
+    let canonical = local
+        .sealed_header(block.number)
+        .map_err(|e| FollowerError::Provider(format!("sealed_header({}): {e}", block.number)))?;
+    Ok(canonical.is_some_and(|canonical| canonical.hash() == block.hash))
+}
+
+/// Walks back from `target` to the first local canonical block, fetching the
+/// other ancestors from `source` in batches.
 async fn fetch_missing<P, S>(
     local: &P,
     source: &S,
@@ -467,14 +544,15 @@ where
     P: HeaderProvider<Header = Header> + BlockNumReader,
     S: BlockSource,
 {
+    let info = local
+        .chain_info()
+        .map_err(|e| FollowerError::Provider(format!("chain_info: {e}")))?;
+    let tip = BlockNumHash::new(info.best_number, info.best_hash);
     // The fork point is local, so at or below the local head: no walk could fit the cap.
-    let best = local
-        .best_block_number()
-        .map_err(|e| FollowerError::Provider(format!("best_block_number: {e}")))?;
-    if target.number > best.saturating_add(MAX_ANCESTRY_WALK) {
+    if target.number > tip.number.saturating_add(MAX_ANCESTRY_WALK) {
         return Err(FollowerError::Ahead {
             target: target.number,
-            local: best,
+            local: tip.number,
         });
     }
     let mut blocks = Vec::new();
@@ -484,9 +562,13 @@ where
         mut hash,
     } = target.num_hash();
     loop {
-        if let Some(header) = local
+        let stored = local
             .header(hash)
-            .map_err(|e| FollowerError::Provider(format!("header({hash}): {e}")))?
+            .map_err(|e| FollowerError::Provider(format!("header({hash}): {e}")))?;
+        // A stored header off the canonical chain is walked past like a missing
+        // one: a move onto it is refused, so no retry would progress.
+        if let Some(header) = stored
+            && is_canonical(local, BlockNumHash::new(header.number, hash), tip)?
         {
             blocks.reverse();
             return Ok(Missing {
@@ -502,7 +584,7 @@ where
             Some(block) => block,
             None => {
                 // Sized to the gap down to the local head, so one missed head costs one block.
-                let count = number.saturating_sub(best).clamp(1, FETCH_BATCH);
+                let count = number.saturating_sub(tip.number).clamp(1, FETCH_BATCH);
                 batch = source.blocks_back(hash, count).await?.into_iter();
                 batch.next().ok_or(FollowerError::NotServed(hash))?
             }
@@ -1009,5 +1091,97 @@ mod tests {
         let err = source.blocks_back(B256::ZERO, 1).await.unwrap_err();
 
         assert_eq!(err.to_string(), "peer error: no connected devp2p peers");
+    }
+
+    /// A follower whose local chain is the test chain's genesis, Sync block
+    /// and Live block, with the refusal its hook records.
+    fn follower_on(
+        chain: &eez_driver::refused::test_chain::Chain,
+    ) -> (
+        UnsafeHeadFollower<reth_provider::test_utils::MockEthProvider<EezPrimitives>, MapSource>,
+        Arc<std::sync::Mutex<Option<eez_driver::refused::test_chain::Refusal>>>,
+    ) {
+        let local = reth_provider::test_utils::MockEthProvider::<EezPrimitives>::new();
+        local.add_header(chain.genesis.hash(), chain.genesis.header().clone());
+        for block in [&chain.sync, &chain.live] {
+            local.add_block(block.hash(), block.clone().into_block());
+        }
+        let (engine, engine_calls) = mpsc::unbounded_channel();
+        let committer = BlockCommitterHandle::spawn(
+            chain.live.clone_sealed_header(),
+            chain.genesis.clone(),
+            chain.genesis.hash(),
+            reth_engine_primitives::ConsensusEngineHandle::new(engine),
+            reth_payload_builder::PayloadBuilderHandle::new(mpsc::unbounded_channel().0),
+            None,
+        );
+        let (refuse, refusal) = eez_driver::refused::test_chain::recording_hook(engine_calls);
+        let follower = UnsafeHeadFollower::new(
+            committer,
+            mpsc::channel(1).1,
+            serving(&[]),
+            local,
+            Arc::new(L1CanonicalHead::default()),
+            Duration::from_secs(60),
+            refuse,
+        );
+        (follower, refusal)
+    }
+
+    /// A head move onto a fork point below the head refuses the cross-chain
+    /// user txs of the blocks it drops, up to the head, before the engine sees
+    /// the new block.
+    #[tokio::test]
+    async fn a_head_move_refuses_the_dropped_sync_block_user_txs_first() {
+        let chain = eez_driver::refused::test_chain::Chain::default();
+        let (follower, refusal) = follower_on(&chain);
+        let missing = Missing {
+            fork_point: chain.genesis.clone(),
+            blocks: vec![chain.replacement],
+        };
+        // The engine never answers, so the import waits after the refusal.
+        let _ = tokio::time::timeout(Duration::from_millis(100), follower.import(missing)).await;
+        assert_eq!(
+            refusal.lock().unwrap().take(),
+            Some((vec![chain.cross_chain], chain.live.number, false))
+        );
+    }
+
+    /// A fork point that has left the canonical chain moves nothing: the move
+    /// would drop the Sync block, which the refusal above the fork point's
+    /// height does not cover.
+    #[tokio::test]
+    async fn a_fork_point_off_the_canonical_chain_moves_nothing() {
+        let chain = eez_driver::refused::test_chain::Chain::default();
+        let (follower, refusal) = follower_on(&chain);
+        let missing = Missing {
+            fork_point: chain.replacement.clone_sealed_header(),
+            blocks: Vec::new(),
+        };
+        // Bounded: without the check, the import waits on the engine.
+        let moved =
+            tokio::time::timeout(Duration::from_millis(100), follower.import(missing)).await;
+        assert!(matches!(moved, Ok(Ok(false))), "{moved:?}");
+        assert_eq!(refusal.lock().unwrap().take(), None);
+    }
+
+    /// The walk passes a stored header the node reorged out, so the fork
+    /// point is canonical and the import above can move.
+    #[tokio::test]
+    async fn fetch_walks_past_a_stored_header_off_the_canonical_chain() {
+        let b0 = block(0, B256::ZERO, 0);
+        let (a1, b1) = (block(1, b0.hash(), 0xa), block(1, b0.hash(), 0xb));
+        let a2 = block(2, a1.hash(), 0xa);
+        let mut local = MockLocal::default();
+        local.insert_canonical(b0.hash(), b0.header().clone());
+        local.insert_canonical(b1.hash(), b1.header().clone());
+        local.insert_known(a1.hash(), a1.header().clone());
+        let remote = serving(std::slice::from_ref(&a1));
+
+        let missing = fetch_missing(&local, &remote, &a2).await.unwrap();
+
+        assert_eq!(missing.fork_point.hash(), b0.hash());
+        let hashes: Vec<_> = missing.blocks.iter().map(SealedBlock::hash).collect();
+        assert_eq!(hashes, vec![a1.hash(), a2.hash()]);
     }
 }

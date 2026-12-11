@@ -3498,7 +3498,9 @@ dependencies = [
  "eez-protocol",
  "proptest",
  "reth-chainspec",
+ "reth-engine-primitives",
  "reth-evm",
+ "reth-payload-builder",
  "reth-payload-primitives",
  "reth-primitives-traits",
  "reth-provider",
@@ -3514,6 +3516,7 @@ name = "eez-driver"
 version = "0.1.0"
 dependencies = [
  "alloy-consensus",
+ "alloy-eips",
  "alloy-primitives",
  "alloy-rlp",
  "alloy-rpc-types-debug",
@@ -3533,6 +3536,7 @@ dependencies = [
  "reth-payload-builder",
  "reth-payload-primitives",
  "reth-primitives-traits",
+ "reth-provider",
  "reth-storage-api",
  "reth-trie",
  "thiserror 2.0.20",
@@ -3602,9 +3606,11 @@ dependencies = [
  "reth-chainspec",
  "reth-consensus-common",
  "reth-db",
+ "reth-engine-primitives",
  "reth-network",
  "reth-network-p2p",
  "reth-node-api",
+ "reth-payload-builder",
  "reth-payload-primitives",
  "reth-primitives-traits",
  "reth-provider",
@@ -3999,6 +4005,7 @@ dependencies = [
 name = "eez-timing"
 version = "0.1.0"
 dependencies = [
+ "alloy-primitives",
  "thiserror 2.0.20",
  "tokio",
 ]

@@ -28,7 +28,8 @@ use alloy_eips::Encodable2718;
 use alloy_primitives::{Address, B256, Bytes, TxHash};
 use async_trait::async_trait;
 use eez_driver::{
-    BlockCommitterHandle, ParentContext, RollupTiming, SyncSlotBatcher, SyncSlotBlock, SyncSlotMode,
+    BlockCommitterHandle, L1BlockRef, ParentContext, RollupTiming, SyncSlotBatcher, SyncSlotBlock,
+    SyncSlotMode,
 };
 use eez_engine::EezEngineTypes;
 use eez_evm::EezEvmConfig;
@@ -118,6 +119,12 @@ pub struct SyncTicket {
     pub parent: SealedHeader<Header>,
     /// The Sync block's timestamp.
     pub timestamp: u64,
+    /// The L1 block the bundle is built on, the target's parent. A drain or
+    /// recomposition starts only while it is the best block of this
+    /// composer's L1 node, and then simulates on its state and reads inbound
+    /// nonces there. The escrow read, and the L1 session a nested call back to
+    /// L1 opens, read L1's latest state.
+    pub l1_parent: L1BlockRef,
     /// The L1 block the bundle targets.
     pub target: BundleTarget,
     /// The limits the drain charges against.
@@ -202,8 +209,7 @@ pub struct CrossChainExecCtx {
     pub eezl2_address: Address,
     /// L2 chain id for native transaction replay protection.
     pub l2_chain_id: u64,
-    /// Alloy provider for the L1 RPC: inbound senders' nonces and the
-    /// rollup's escrow.
+    /// Alloy provider for the L1 RPC, where the rollup's escrow is read.
     pub l1_provider: alloy_provider::RootProvider,
     /// The EEZ registry, where the rollup's escrow is read.
     pub eez_registry: Address,
@@ -462,15 +468,11 @@ where
         rollup_id: u64,
         parent: ParentContext,
         timestamp: u64,
-        target_l1_block: Option<u64>,
+        l1_parent: L1BlockRef,
         mode: SyncSlotMode,
     ) -> Option<SyncSlotBlock> {
-        // Steady bundles pin both block and timestamp. Ordinary catch-up
-        // markers remain next-available so an L1 reorg cannot strand them,
-        // while cap-triggered historical chunks name the known next block
-        // without a timestamp pin. None is reserved for deferred-late paths.
         let (bundle_target, historical_target) =
-            bundle_targets_for_slot(target_l1_block, timestamp, mode);
+            bundle_targets_for_slot(l1_parent, timestamp, mode);
         event!(
             name: "eez.composer.sync_slot.invoked",
             Level::INFO,
@@ -601,7 +603,10 @@ where
                     );
                     None
                 }),
-            SlotEmission::Ticket => self.steady_slot(rollup_id, rollup, slot, cursor).await,
+            SlotEmission::Ticket => {
+                self.steady_slot(rollup_id, rollup, slot, l1_parent, cursor)
+                    .await
+            }
         }
     }
 
@@ -625,6 +630,19 @@ pub(crate) mod tests {
     use crate::held_pool::HeldTx;
     use crate::ingress::Direction;
     use alloy_primitives::U256;
+    use reth_chainspec::{ChainSpec, ChainSpecBuilder, MAINNET};
+
+    /// The block gas limit of [`chain_spec`].
+    pub(crate) const BLOCK_GAS_LIMIT: u64 = 30_000_000;
+
+    /// Mainnet's forks through Cancun, on a genesis whose gas limit is
+    /// [`BLOCK_GAS_LIMIT`].
+    pub(crate) fn chain_spec() -> ChainSpec {
+        ChainSpecBuilder::mainnet()
+            .genesis(MAINNET.genesis().clone().with_gas_limit(BLOCK_GAS_LIMIT))
+            .cancun_activated()
+            .build()
+    }
 
     pub(crate) fn held(sender: Address, direction: Direction, nonce: u64, hash_byte: u8) -> HeldTx {
         HeldTx {

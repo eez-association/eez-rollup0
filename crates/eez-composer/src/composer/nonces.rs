@@ -47,8 +47,9 @@ impl SenderNonce for BatchTx {
     }
 }
 
-/// Read L1 nonces for inbound senders at `at`.
-pub(super) async fn inbound_source_nonces_for_drain(
+/// Read, over the L1 RPC, the nonces of inbound senders at `at`, by which
+/// recovery disposes of a partial settlement's txs.
+pub(super) async fn inbound_source_nonces_for_recovery(
     l1_provider: &alloy_provider::RootProvider,
     rollup_id: u64,
     drained: &[impl SenderNonce],
@@ -82,19 +83,21 @@ pub(super) async fn inbound_source_nonces_for_drain(
     source_nonces
 }
 
-/// Read outbound nonces from the Sync block's parent state.
-pub(super) fn outbound_source_nonces_for_drain(
-    parent_state: &dyn StateProvider,
+/// Read the nonces of `direction`'s senders from `state`: the Sync block's
+/// parent state for outbound txs, the pinned L1 parent's for inbound ones.
+pub(super) fn source_nonces_in_state(
+    state: &dyn StateProvider,
     rollup_id: u64,
     drained: &[impl SenderNonce],
+    direction: Direction,
 ) -> HashMap<(Address, Direction), u64> {
     let mut source_nonces = HashMap::new();
     for tx in drained {
         let key = (tx.sender(), tx.direction());
-        if tx.direction() != Direction::Outbound || source_nonces.contains_key(&key) {
+        if tx.direction() != direction || source_nonces.contains_key(&key) {
             continue;
         }
-        match parent_state.account_nonce(&tx.sender()) {
+        match state.account_nonce(&tx.sender()) {
             Ok(nonce) => {
                 source_nonces.insert(key, nonce.unwrap_or(0));
             }
@@ -105,7 +108,7 @@ pub(super) fn outbound_source_nonces_for_drain(
                 sender = %tx.sender(),
                 direction = ?tx.direction(),
                 error = %err,
-                "L2 source nonce read failed",
+                "source nonce read failed",
             ),
         }
     }
