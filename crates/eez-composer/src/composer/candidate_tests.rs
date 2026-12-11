@@ -286,6 +286,11 @@ fn budget(blob: Result<Option<BlobBytes>, String>) -> BatchBudget {
     }
 }
 
+fn at_attempts(mut tx: HeldTx, attempts: u32) -> HeldTx {
+    tx.attempts = attempts;
+    tx
+}
+
 #[tokio::test]
 async fn a_staged_candidate_keeps_its_bodies_for_recovery() {
     let fixture = Fixture::new();
@@ -352,6 +357,20 @@ async fn an_unposted_candidate_requeues_charged_as_its_outcome_says() {
             "{outcome:?}"
         );
     }
+}
+
+/// A block the sequencer's reth refused charges each of its txs an attempt;
+/// they re-queue in drain order.
+#[tokio::test]
+async fn a_refused_block_charges_each_of_its_txs() {
+    let fixture = Fixture::new();
+    let first = held(A, Direction::Inbound, 0, 1);
+    let second = at_attempts(held(B, Direction::Outbound, 0, 2), 1);
+    fixture.pending(&[&first, &second], &[]);
+
+    let refused = fixture.outcome(CandidateOutcome::BlockRefused).await;
+    assert!(matches!(refused, Ok(None)));
+    assert_eq!(fixture.queued(), vec![(first.hash, 1), (second.hash, 2)]);
 }
 
 #[tokio::test]

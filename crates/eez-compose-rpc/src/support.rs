@@ -5,29 +5,40 @@
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use alloy_consensus::{
-    Header,
+    Header, SignableTransaction as _, TxEip1559, TxEnvelope,
     proofs::{calculate_transaction_root, calculate_withdrawals_root},
 };
-use alloy_primitives::{Address, B128, B256, Bytes, Signature, U256};
+use alloy_eips::{BlockNumHash, Encodable2718 as _};
+use alloy_network::TxSignerSync as _;
+use alloy_primitives::{Address, B128, B256, Bytes, Signature, TxKind, U256};
 use alloy_rpc_types_engine::{PayloadStatus, PayloadStatusEnum};
 use alloy_signer_local::PrivateKeySigner;
+use eez_composer::local::SyncCandidates;
+use eez_composer::{BatchBudget, BatchTx, Direction, RichSyncBlock, SyncDrain, SyncTicket};
 use eez_control_rpc::compose::v1::{
     Answer, Frame, SubmitRefusal, SubmitReply, answer, compose_client::ComposeClient, frame,
     submit_reply,
 };
 use eez_driver::{
-    BlockBuilder, BlockCommitterHandle, BuiltBlock, DriverError, DriverResult, SlotKind,
+    BlockBuilder, BlockCommitterHandle, BuiltBlock, DriverError, DriverResult, L1BlockRef, SlotKind,
 };
 use eez_engine::EezEngineTypes;
+use eez_l1::BundleTarget;
 use eez_primitives::{Block, BlockBody, EezTxEnvelope};
+use eez_protocol::abi::ExecutionEntrySol;
+use eez_protocol::l1_context::LiveSettlementContext;
+use eez_protocol::{Composition, EvmBatch, RollupId, SourceComposition, TargetComposition};
 use eez_seq_sig::{Envelope, HeadDomain, HeadSigner};
-use reth_engine_primitives::{BeaconEngineMessage, ConsensusEngineHandle, OnForkChoiceUpdated};
+use reth_engine_primitives::{
+    BeaconEngineMessage, BeaconOnNewPayloadError, ConsensusEngineHandle, OnForkChoiceUpdated,
+};
 use reth_payload_builder::PayloadBuilderHandle;
-use reth_primitives_traits::{SealedBlock, SealedHeader};
+use reth_payload_primitives::PayloadTypes as _;
+use reth_primitives_traits::{RecoveredBlock, SealedBlock, SealedHeader};
 use tokio::{
     net::TcpListener,
     sync::{mpsc, watch},
@@ -43,6 +54,9 @@ pub(crate) const WAIT: Duration = Duration::from_secs(10);
 
 /// The beneficiary of the tests' blocks.
 pub(crate) const FEE_RECIPIENT: Address = Address::repeat_byte(0xfe);
+
+/// The chain id of the tests' L1, which inbound L1 txs are signed on.
+pub(crate) const L1_CHAIN_ID: u64 = 10_200;
 
 /// The gas limit of [`chain_spec`]'s genesis and so of every L2 block.
 pub(crate) const GAS_LIMIT: u64 = 30_000_000;
@@ -101,6 +115,12 @@ pub(crate) fn chain_spec() -> Arc<reth_chainspec::ChainSpec> {
     )
 }
 
+/// L1 4 s, L2 2 s, a 1 s proof and 100 ms slack: a rich Sync ticket for a
+/// block at `t` must be answered by `t` - 1.3 s.
+pub(crate) fn timing() -> eez_driver::RollupTiming {
+    eez_driver::RollupTiming::new(4_000, 2_000, 1_000, 100)
+}
+
 pub(crate) fn user_tx(nonce: u64) -> EezTxEnvelope {
     let tx = alloy_consensus::TxLegacy {
         nonce,
@@ -111,7 +131,7 @@ pub(crate) fn user_tx(nonce: u64) -> EezTxEnvelope {
     )
 }
 
-/// A system tx with `input`.
+/// A system tx; with `input`, a table load when that is its selector.
 pub(crate) fn system_tx(input: &'static [u8]) -> EezTxEnvelope {
     eez_primitives::SystemTransaction {
         chain_id: 1,
@@ -122,6 +142,23 @@ pub(crate) fn system_tx(input: &'static [u8]) -> EezTxEnvelope {
         input: Bytes::from_static(input),
     }
     .into()
+}
+
+/// An EIP-1559 tx signed by `key_byte`'s key on `chain_id`.
+pub(crate) fn signed(key_byte: u8, chain_id: u64, nonce: u64) -> TxEnvelope {
+    let mut tx = TxEip1559 {
+        chain_id,
+        nonce,
+        gas_limit: 50_000,
+        max_fee_per_gas: 2,
+        max_priority_fee_per_gas: 1,
+        to: TxKind::Call(Address::repeat_byte(0x70)),
+        value: U256::from(5),
+        access_list: Default::default(),
+        input: Bytes::from_static(&[1, 2, 3]),
+    };
+    let signature = key(key_byte).sign_transaction_sync(&mut tx).unwrap();
+    TxEnvelope::from(tx.into_signed(signature))
 }
 
 /// A block whose engine payload converts back to it: Cancun fields set and
@@ -195,6 +232,141 @@ pub(crate) fn chain(len: usize) -> Vec<SealedBlock<Block>> {
     chain
 }
 
+pub(crate) fn l1_parent() -> L1BlockRef {
+    L1BlockRef {
+        number: 41,
+        hash: B256::repeat_byte(0x41),
+        timestamp: 1_700_000_200,
+    }
+}
+
+/// A Sync ticket on `parent` whose deadline, 1.3 s before the block's
+/// timestamp, is 1.7 to 2.7 s away.
+pub(crate) fn sync_ticket(parent: &SealedBlock<Block>) -> SyncTicket {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    sync_ticket_at(parent, now.as_secs() + 4)
+}
+
+/// A Sync ticket on `parent` whose deadline is 0.3 to 1.3 s away on `clock`.
+pub(crate) fn sync_ticket_due_soon(
+    parent: &SealedBlock<Block>,
+    clock: &dyn eez_driver::Clock,
+) -> SyncTicket {
+    sync_ticket_at(parent, (clock.now_unix_ms() + 1_300 + 300).div_ceil(1_000))
+}
+
+fn sync_ticket_at(parent: &SealedBlock<Block>, timestamp: u64) -> SyncTicket {
+    SyncTicket {
+        rollup_id: 1,
+        parent: parent.clone_sealed_header(),
+        timestamp,
+        l1_parent: l1_parent(),
+        target: BundleTarget::Exact {
+            block: 42,
+            timestamp,
+        },
+        budget: BatchBudget {
+            max_user_txs: 8,
+            max_gas: 4_000_000,
+            attesters: 1,
+            blob: Ok(None),
+        },
+        cursor: 7,
+    }
+}
+
+fn batch(byte: u8) -> EvmBatch {
+    EvmBatch {
+        entries: vec![ExecutionEntrySol {
+            rollingHash: B256::repeat_byte(byte),
+            destinationRollupId: u64::from(byte),
+            ..Default::default()
+        }],
+        callData: Bytes::from(vec![byte; 3]),
+        ..Default::default()
+    }
+}
+
+/// A rich Sync block on `parent` at `timestamp` for `beneficiary`: a table
+/// load, the outbound user tx it pairs with, one inbound tx with its
+/// composition, and everything else filled in.
+pub(crate) fn rich_block(
+    parent: BlockNumHash,
+    timestamp: u64,
+    beneficiary: Address,
+    l1_parent: B256,
+) -> RichSyncBlock {
+    let outbound = signed(5, 6290, 3);
+    let inbound = signed(6, L1_CHAIN_ID, 11);
+    let load = system_tx(&eez_primitives::LOAD_EXECUTION_TABLE_SELECTOR);
+    let sealed = block_with(
+        parent.hash,
+        parent.number + 1,
+        timestamp,
+        beneficiary,
+        vec![load, EezTxEnvelope::Ethereum(outbound.clone().into())],
+    );
+    let block = RecoveredBlock::try_recover_sealed(sealed).unwrap();
+    let composition = Composition {
+        source: SourceComposition {
+            rollup_id: RollupId(0),
+            batch: batch(1),
+        },
+        targets: vec![TargetComposition {
+            rollup_id: RollupId(1),
+            batch: batch(2),
+        }],
+    };
+    RichSyncBlock {
+        payload: EezEngineTypes::block_to_payload(block.clone_sealed_block(), None),
+        header: block.clone_sealed_header(),
+        block,
+        candidates: SyncCandidates {
+            anchor: B256::repeat_byte(0xa0),
+            per_effect: vec![B256::repeat_byte(0xa1), B256::repeat_byte(0xa2)],
+        },
+        compositions: vec![(composition, *inbound.tx_hash())],
+        outbound_entries: vec![ExecutionEntrySol {
+            rollingHash: B256::repeat_byte(3),
+            ..Default::default()
+        }],
+        outbound_user_txs: vec![Bytes::from(outbound.encoded_2718())],
+        outbound_target_gas: 21_000,
+        inbound_l1_txs: vec![Bytes::from(inbound.encoded_2718())],
+        l1_context: LiveSettlementContext {
+            parent_hash: l1_parent,
+            timestamp,
+        },
+        txs: vec![
+            BatchTx {
+                hash: *inbound.tx_hash(),
+                sender: key(6).address(),
+                direction: Direction::Inbound,
+                nonce: 11,
+            },
+            BatchTx {
+                hash: *outbound.tx_hash(),
+                sender: key(5).address(),
+                direction: Direction::Outbound,
+                nonce: 3,
+            },
+        ],
+        evicted_poison: 1,
+        evicted_stale: 2,
+    }
+}
+
+/// A rich Sync block for `ticket` that passes every check, paying `byte`'s
+/// address: a block of its own for each `byte`.
+pub(crate) fn rich_of(ticket: &Ticket, byte: u8) -> RichSyncBlock {
+    rich_block(
+        ticket.parent,
+        ticket.timestamp,
+        Address::repeat_byte(byte),
+        l1_parent().hash,
+    )
+}
+
 /// One call the test engine took.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EngineCall {
@@ -207,8 +379,12 @@ pub(crate) enum EngineCall {
 pub(crate) enum NewPayloadAnswer {
     /// INVALID, with this validation error.
     Invalid(String),
+    /// INVALID, at this time.
+    InvalidAt(tokio::time::Instant),
     /// SYNCING: reth has not validated the block yet.
     Syncing,
+    /// No status: the engine is gone.
+    Unavailable,
 }
 
 /// An engine that logs every call, answers each `newPayload` VALID unless
@@ -261,14 +437,24 @@ impl Engine {
                         .lock()
                         .unwrap()
                         .push(EngineCall::NewPayload(hash));
-                    let status = match self.answers.lock().unwrap().pop_front() {
+                    let answer = self.answers.lock().unwrap().pop_front();
+                    let status = match answer {
                         Some(NewPayloadAnswer::Invalid(validation_error)) => {
                             Ok(PayloadStatus::from_status(PayloadStatusEnum::Invalid {
                                 validation_error,
                             }))
                         }
+                        Some(NewPayloadAnswer::InvalidAt(at)) => {
+                            tokio::time::sleep_until(at).await;
+                            Ok(PayloadStatus::from_status(PayloadStatusEnum::Invalid {
+                                validation_error: "refused late".to_owned(),
+                            }))
+                        }
                         Some(NewPayloadAnswer::Syncing) => {
                             Ok(PayloadStatus::from_status(PayloadStatusEnum::Syncing))
+                        }
+                        Some(NewPayloadAnswer::Unavailable) => {
+                            Err(BeaconOnNewPayloadError::EngineUnavailable)
                         }
                         None => Ok(PayloadStatus::new(PayloadStatusEnum::Valid, Some(hash))),
                     };
@@ -306,8 +492,16 @@ impl Sequencer {
         let signer = signer(key(1), config().head_domain());
         let (heads, receiver) = watch::channel(None);
         let (engine, committer) = Engine::committer(&chain(2)[1].clone_sealed_header());
-        let composer =
-            RemoteComposers::new(config().rollup_id, chain_spec(), committer.clone(), timeout);
+        let composer = RemoteComposers::new(
+            config().rollup_id,
+            chain_spec(),
+            L1_CHAIN_ID,
+            committer.clone(),
+            timeout,
+            timing(),
+            Arc::new(eez_driver::SystemClock),
+            eez_driver::RefusedTxs::default(),
+        );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = ComposeServer::new(config(), signer.address(), receiver, composer.clone());
@@ -350,6 +544,12 @@ impl Sequencer {
         tokio::spawn(async move { composer.build(kind, parent, timestamp, within).await })
     }
 
+    /// The Batcher's composition of `ticket`.
+    pub(crate) fn compose(&self, ticket: SyncTicket) -> JoinHandle<Result<SyncDrain, String>> {
+        let composer = self.composer.clone();
+        tokio::spawn(async move { eez_composer::Composer::compose_sync(&composer, ticket).await })
+    }
+
     pub(crate) async fn subscribe(&self) -> Subscriber {
         self.subscribe_as(secret(0x1c)).await
     }
@@ -370,6 +570,7 @@ impl Sequencer {
             rpc,
             stream,
             sequencer: B128::from_slice(&welcome.instance),
+            numbering: welcome.numbering.expect("the welcome names the numbering"),
             secret,
         }
     }
@@ -384,10 +585,12 @@ impl Sequencer {
         standing == Standing::Struck
     }
 
-    /// Whether the composer process with `byte`'s secret is behind.
+    /// Whether the composer process with `byte`'s secret is behind on block
+    /// tickets.
     pub(crate) fn behind(&self, byte: u8) -> bool {
         let state = self.composer.lock();
-        state.sessions.get(secret(byte).instance()).unwrap().behind
+        let session = state.sessions.get(secret(byte).instance()).unwrap();
+        session.block_pace.behind
     }
 }
 
@@ -425,6 +628,8 @@ pub(crate) struct Subscriber {
     pub(crate) stream: Streaming<Frame>,
     /// The sequencer process its welcome named.
     pub(crate) sequencer: B128,
+    /// The numbering of its frames, as its welcome named it.
+    pub(crate) numbering: u64,
     /// The secret it subscribed with.
     pub(crate) secret: Secret,
 }
@@ -455,6 +660,16 @@ impl Subscriber {
                 Ticket::from_wire(self.sequencer, &ticket).unwrap().0
             }
             other => panic!("expected a ticket, got {other:?}"),
+        }
+    }
+
+    /// Nothing but heads arrive for a while.
+    pub(crate) async fn no_frame(&mut self) {
+        while let Some(kind) = self.next(Duration::from_millis(300)).await {
+            assert!(
+                matches!(kind, frame::Kind::Head(_)),
+                "unexpected frame {kind:?}"
+            );
         }
     }
 

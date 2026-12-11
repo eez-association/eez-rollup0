@@ -9,6 +9,8 @@ use eez_control_rpc::presence::{WireError, hash, required};
 use eez_driver::SlotKind;
 use eez_timing::millis;
 
+use crate::wire::{RichSyncTerms, Wire};
+
 /// The request for the `kind` block that is the child of `parent` at
 /// `timestamp`. On the wire it carries the time left to answer; each side
 /// holds the deadline on its own clock.
@@ -30,6 +32,15 @@ pub enum TicketKind {
     /// A Live, Future or plain Sync block: a Sync block without cross-chain
     /// effects.
     Block(SlotKind),
+    /// A Sync block with the held cross-chain txs the composer can settle.
+    RichSync(Box<RichSyncTerms>),
+}
+
+impl TicketKind {
+    /// Whether it asks for a Sync block with cross-chain effects.
+    pub(crate) const fn is_rich(&self) -> bool {
+        matches!(self, Self::RichSync(_))
+    }
 }
 
 impl fmt::Display for TicketKind {
@@ -38,6 +49,7 @@ impl fmt::Display for TicketKind {
             Self::Block(SlotKind::Live) => "live",
             Self::Block(SlotKind::Future) => "future",
             Self::Block(SlotKind::Sync) => "sync_plain",
+            Self::RichSync(_) => "sync",
         })
     }
 }
@@ -58,6 +70,7 @@ impl Ticket {
                 TicketKind::Block(SlotKind::Live) => Kind::Live(unit),
                 TicketKind::Block(SlotKind::Future) => Kind::Future(unit),
                 TicketKind::Block(SlotKind::Sync) => Kind::SyncPlain(unit),
+                TicketKind::RichSync(terms) => Kind::Sync(terms.to_wire()),
             }),
         }
     }
@@ -74,6 +87,7 @@ impl Ticket {
             Kind::Live(_) => TicketKind::Block(SlotKind::Live),
             Kind::Future(_) => TicketKind::Block(SlotKind::Future),
             Kind::SyncPlain(_) => TicketKind::Block(SlotKind::Sync),
+            Kind::Sync(slot) => TicketKind::RichSync(Box::new(RichSyncTerms::from_wire(slot)?)),
         };
         let time_left = Duration::from_millis(required(ticket.time_left_ms, "time_left_ms")?);
         let parent_number = required(parent.number, "parent.number")?;

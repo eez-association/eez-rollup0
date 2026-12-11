@@ -36,6 +36,8 @@ pub const MAX_EXCLUSIONS: u32 = 24;
 pub(crate) enum SettlementFailureSource {
     Prover,
     Relay,
+    /// The sequencer's reth refused the block.
+    Reth,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -79,7 +79,7 @@ struct FakeComposer {
 
 #[async_trait]
 impl Composer for FakeComposer {
-    async fn compose_sync(&self, _: SyncTicket) -> Result<SyncDrain, String> {
+    async fn compose_sync(&self, _ticket: SyncTicket) -> Result<SyncDrain, String> {
         self.reply
             .lock()
             .unwrap()
@@ -299,7 +299,6 @@ impl Fixture {
             B256::repeat_byte(0xa0)
         };
         RichSyncBlock {
-            built,
             candidates: SyncCandidates { anchor, per_effect },
             compositions,
             outbound_entries: Vec::new(),
@@ -325,6 +324,9 @@ impl Fixture {
                 .collect(),
             evicted_poison: 0,
             evicted_stale: 0,
+            payload: built.payload,
+            header: built.header,
+            block: built.block,
         }
     }
 
@@ -426,7 +428,7 @@ async fn a_proven_rich_block_is_staged_under_its_post_batch() {
         txs: txs.clone(),
         ..rich
     };
-    let hash = rich.built.header.hash();
+    let hash = rich.header.hash();
     fixture.reply(Ok(SyncDrain {
         drained: 1,
         block: Some(rich),
@@ -449,7 +451,8 @@ async fn a_proven_rich_block_is_staged_under_its_post_batch() {
 
 /// A rich block whose postBatch is not staged gives way to a minimal postBatch,
 /// and the composer hears whether its txs are charged: not for a batch that
-/// cannot be built or a prover that is unavailable.
+/// cannot be built, a prover that is unavailable, or a proof that would start
+/// past the cutoff.
 #[tokio::test(start_paused = true)]
 async fn an_unstaged_rich_block_tells_the_composer_whether_to_charge() {
     type Expected = fn(BatchBudget) -> CandidateOutcome;
@@ -459,8 +462,9 @@ async fn an_unstaged_rich_block_tells_the_composer_whether_to_charge() {
         (Some(unavailable), 1, |_| CandidateOutcome::ProverFailed {
             charge_attempt: false,
         }),
-        (Some(invalid), 1, |_| CandidateOutcome::ProverFailed {
-            charge_attempt: true,
+        (Some(invalid), 1, |budget| CandidateOutcome::Rejected {
+            culprit: None,
+            budget,
         }),
         (Some(rejects_anchor), 1, |budget| {
             CandidateOutcome::Rejected {
@@ -489,6 +493,17 @@ async fn an_unstaged_rich_block_tells_the_composer_whether_to_charge() {
         assert!(block.release.is_some(), "{expected:?}: a minimal postBatch");
         assert!(fixture.ledger().unwrap().1.is_empty(), "{expected:?}");
     }
+    // Past the proof-start cutoff no proof starts, which says nothing of the
+    // txs: they are not charged.
+    let fixture = Fixture::new(None, 1);
+    fixture.reply(Ok(SyncDrain {
+        drained: 1,
+        block: Some(fixture.rich(&[HELD], 1)),
+    }));
+    tokio::time::advance(TIMING.proof_time() + Duration::from_millis(1)).await;
+    fixture.steady_slot().await;
+    assert_eq!(fixture.outcomes(), vec![CandidateOutcome::NotPosted]);
+    assert_eq!(fixture.proofs(), 0);
 }
 
 #[tokio::test]
@@ -500,7 +515,7 @@ async fn a_rejection_naming_a_held_tx_prepares_the_recomposed_block() {
         block: Some(fixture.rich(&[HELD, other], 1)),
     }));
     let recomposed = fixture.rich(&[other], 1);
-    let recomposed_hash = recomposed.built.header.hash();
+    let recomposed_hash = recomposed.header.hash();
     let survivors = recomposed.txs.clone();
     *fixture.composer.recomposed.lock().unwrap() = Some(recomposed);
 

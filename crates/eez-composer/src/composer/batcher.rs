@@ -11,7 +11,7 @@ use eez_driver::{
 };
 use eez_l1::{BundleTarget, Submitter};
 use eez_prover::{ActionableProverFailure, BlockWitness, ProverError, ProvingContext};
-use eez_timing::SharedClock;
+use eez_timing::{SharedClock, millis};
 use reth_primitives_traits::{AlloyBlockHeader, Block, BlockBody};
 use reth_storage_api::{BlockReader, BlockSource, StateProviderFactory, TransactionsProvider};
 use tracing::{Level, event};
@@ -34,7 +34,9 @@ use crate::attestation_quorum::assign_proof_systems;
 use crate::disposition::{BatchTx, TxDisposition};
 use crate::local::{SyncCandidates, build_sync_block};
 use crate::optimistic::{AttemptCharge, OptimisticallyIncluded};
-use crate::prover_retry::{actionable_held_tx, charges_attempt, partition_retryable};
+use crate::prover_retry::{
+    CutoffMissed, ProofError, actionable_held_tx, charges_attempt, partition_retryable,
+};
 use crate::rollup::{CommittedRange, RollupState};
 
 /// The L1 targets of a slot's postBatch and of a cap-triggered historical
@@ -224,6 +226,10 @@ const fn grid_aligned_cap(requested: u64, k: u64) -> u64 {
 pub(super) enum PreparePostBatchError {
     #[error("{0}")]
     Build(String),
+    /// The slot's proof-start cutoff passed before the proof started: the
+    /// postBatch could not be built in time, whatever its txs.
+    #[error("{0}")]
+    CutoffMissed(CutoffMissed),
     #[error("prover.prove: {0}")]
     Prover(#[source] ProverError),
     #[error("prover rejected {0}")]
@@ -338,14 +344,14 @@ where
             }
             Ok((_, None)) => None,
             Err(err) => {
-                // The composer fails before drain classification, with the
-                // drain re-queued; a minimal postBatch does not fail.
+                // No rich Sync block, its txs re-queued or charged by the
+                // composer that drained them; a minimal postBatch does not fail.
                 event!(
                     name: "eez.composer.cc_compose.failed",
                     Level::ERROR,
                     rollup_id,
                     error = %err,
-                    "cross-chain compose failed; retaining held transactions while Sequencer commits a fallback Sync block",
+                    "cross-chain compose failed; the Sequencer commits a fallback Sync block",
                 );
                 None
             }
@@ -353,9 +359,10 @@ where
     }
 
     /// Prove and stage a rich Sync block's postBatch, telling the composer what
-    /// became of the candidate. A rejection naming a held tx comes back
-    /// recomposed without it and is prepared again; any other failure degrades
-    /// to a minimal postBatch.
+    /// became of the candidate. A candidate not staged may come back replaced,
+    /// by the rest recomposed without a named culprit or by another composer's
+    /// answer, and is prepared again; otherwise the slot degrades to a minimal
+    /// postBatch.
     async fn stage_rich_block(
         &self,
         ctx: &L1Posting,
@@ -384,8 +391,8 @@ where
                     rollup_id,
                     &comp_refs,
                     parent_header,
-                    &rich.built.header,
-                    Some(&rich.built.block),
+                    &rich.header,
+                    Some(&rich.block),
                     &rich.candidates,
                     &rich.outbound_entries,
                     &rich.outbound_user_txs,
@@ -439,31 +446,33 @@ where
                         budget: self.batch_budget(rollup_id, rollup, slot).await,
                     }
                 }
-                Err(PreparePostBatchError::Prover(error)) => {
-                    let retryable = error.retryable_kind().is_some();
-                    if retryable {
-                        event!(
-                            name: "eez.composer.phase2.prepare_failed",
-                            Level::WARN,
-                            rollup_id,
-                            error = %error,
-                            retryable,
-                            failure_class = "expected_transient",
-                            "transient proof episode failed; recovering candidates and degrading to minimal postBatch",
-                        );
-                    } else {
-                        event!(
-                            name: "eez.composer.phase2.prepare_failed",
-                            Level::ERROR,
-                            rollup_id,
-                            error = %error,
-                            retryable,
-                            failure_class = "unexpected_disagreement",
-                            "unexpected proof rejection; possible Composer/prover disagreement; counting one settlement failure and degrading to minimal postBatch",
-                        );
-                    }
+                Err(PreparePostBatchError::Prover(error)) if error.retryable_kind().is_some() => {
+                    event!(
+                        name: "eez.composer.phase2.prepare_failed",
+                        Level::WARN,
+                        rollup_id,
+                        error = %error,
+                        retryable = true,
+                        failure_class = "expected_transient",
+                        "transient proof episode failed; recovering candidates and degrading to minimal postBatch",
+                    );
                     CandidateOutcome::ProverFailed {
                         charge_attempt: charges_attempt(&error),
+                    }
+                }
+                Err(PreparePostBatchError::Prover(error)) => {
+                    event!(
+                        name: "eez.composer.phase2.prepare_failed",
+                        Level::ERROR,
+                        rollup_id,
+                        error = %error,
+                        retryable = false,
+                        failure_class = "unexpected_disagreement",
+                        "unexpected proof rejection; possible Composer/prover disagreement; counting one opaque settlement failure and degrading to minimal postBatch",
+                    );
+                    CandidateOutcome::Rejected {
+                        culprit: None,
+                        budget: self.batch_budget(rollup_id, rollup, slot).await,
                     }
                 }
                 Err(PreparePostBatchError::Build(error)) => {
@@ -476,6 +485,18 @@ where
                     );
                     CandidateOutcome::NotPosted
                 }
+                // The block reached the prover too late, which says nothing of
+                // its txs.
+                Err(PreparePostBatchError::CutoffMissed(missed)) => {
+                    event!(
+                        name: "eez.composer.phase2.prepare_failed",
+                        Level::WARN,
+                        rollup_id,
+                        error = %missed,
+                        "the rich Sync block reached the prover after the proof-start cutoff; re-queueing survivors without charging a settlement attempt and degrading to minimal postBatch",
+                    );
+                    CandidateOutcome::NotPosted
+                }
             };
             let recompose = matches!(
                 outcome,
@@ -485,8 +506,9 @@ where
                 }
             );
             match composer.candidate_outcome(rollup_id, outcome).await {
-                // Each recomposition carries strictly fewer held txs, bounding
-                // this loop by the original drain size.
+                // A recomposition carries strictly fewer held txs; another
+                // composer's answer is one of at most a few, taken only before
+                // its ticket's deadline. Either way the loop is bounded.
                 Ok(Some(recomposed)) => rich = recomposed,
                 // The composer re-queued the rest of the candidate.
                 Err(_) if recompose => {
@@ -521,7 +543,7 @@ where
             .sum();
 
         // ── Dispatch the rich L1 bundle and register the optimistic block. ──
-        let sync_height = rich.built.header.number();
+        let sync_height = rich.header.number();
         let SignedPostBatch {
             raw: postbatch_raw,
             hash: post_batch_hash,
@@ -573,7 +595,7 @@ where
             sync_height,
             post_batch_hash,
             parent_header.clone(),
-            rich.built.header.hash(),
+            rich.header.hash(),
             rich.txs,
         );
         let (release, released) = BundleRelease::new();
@@ -583,7 +605,7 @@ where
             sync_height,
             bundle,
             post_batch_hash,
-            rich.built.header.hash(),
+            rich.header.hash(),
             Arc::clone(&rollup.optimistic),
             bundle_target,
             Some(Staged {
@@ -596,8 +618,8 @@ where
             }),
         );
         Ok(Some(SyncSlotBlock {
-            payload: rich.built.payload,
-            header: rich.built.header,
+            payload: rich.payload,
+            header: rich.header,
             release: Some(release),
         }))
     }
@@ -1450,7 +1472,20 @@ where
                 .await
             {
                 Ok(attestations) => Ok((attestations, pending_sidecar)),
-                Err(error) => {
+                Err(ProofError::CutoffMissed(missed)) => {
+                    event!(
+                        name: "eez.composer.prover.cutoff_missed",
+                        Level::WARN,
+                        event_name = "eez.composer.prover.cutoff_missed",
+                        rollup_id,
+                        from,
+                        to = sync_block_number,
+                        late_ms = millis(missed.late),
+                        "the proof-start cutoff had passed {{late_ms}} ms before the proof of the batch of blocks {{from}} to {{to}} could start; no proof started",
+                    );
+                    Err(PreparePostBatchError::CutoffMissed(missed))
+                }
+                Err(ProofError::Prover(error)) => {
                     Err(
                         attestation_error(rollup_id, error, &batch, sync_block, pending_sidecar)
                             .await,

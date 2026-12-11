@@ -6,7 +6,11 @@
 //! reth accepts.
 
 mod config;
+#[cfg(test)]
+mod frame_tests;
+mod outbox;
 mod remote_composers;
+mod remote_sync;
 mod secret;
 mod selection;
 #[cfg(test)]
@@ -15,16 +19,23 @@ mod server;
 mod sessions;
 #[cfg(test)]
 mod support;
+#[cfg(test)]
+mod sync_tests;
 mod ticket;
 #[cfg(test)]
 mod ticket_tests;
+mod wire;
+#[cfg(test)]
+mod wire_tests;
 
 use std::time::Duration;
 
 pub use config::{ComposeConfig, Mismatch, chain_spec_digest};
 pub use remote_composers::RemoteComposers;
+pub use remote_sync::{check_sync_compose_time, sync_compose_time};
 pub use server::ComposeServer;
 pub use ticket::{Ticket, TicketKind};
+pub use wire::RichSyncTerms;
 
 /// The `compose.v1` protocol version both sides must speak.
 pub const COMPOSE_VERSION: u32 = 1;

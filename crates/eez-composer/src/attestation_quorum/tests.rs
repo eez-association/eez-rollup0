@@ -159,9 +159,17 @@ fn other_poison() -> ProverError {
     }
 }
 
+fn deadline_exceeded() -> ProverError {
+    ProverError::Retryable {
+        kind: RetryableProverError::DeadlineExceeded,
+        message: "the proof ran out of time".to_owned(),
+    }
+}
+
 const SIGN: Answer = Answer::Sign;
 const REJECTED: Answer = Answer::Fail(rejected);
 const UNAVAILABLE: Answer = Answer::Fail(unavailable);
+const DEADLINE_EXCEEDED: Answer = Answer::Fail(deadline_exceeded);
 const POISONED: Answer = Answer::Fail(poisoned);
 const OTHER_POISON: Answer = Answer::Fail(other_poison);
 
@@ -223,6 +231,8 @@ fn timing() -> RollupTiming {
     RollupTiming::new(12_000, 2_000, 2_000, 100)
 }
 
+/// The quorum's proofs, or its prover failure: a window with no proof-start
+/// cutoff cannot miss it.
 async fn attest_with(
     quorum: &AttestationQuorum,
     registration: QuorumRegistration,
@@ -239,6 +249,10 @@ async fn attest_with(
         Default::default(),
     )
     .await
+    .map_err(|error| match error {
+        ProofError::Prover(error) => error,
+        ProofError::CutoffMissed(missed) => panic!("a window with no cutoff: {missed}"),
+    })
 }
 
 async fn attest(
@@ -509,6 +523,44 @@ async fn an_unreachable_threshold_reports_every_failure() {
     assert!(
         message.contains(&proof_system(2).to_string())
             && message.contains(&proof_system(3).to_string())
+    );
+}
+
+/// A prover's own `DEADLINE_EXCEEDED` is its attester's failure: the others
+/// still meet the threshold. A slot's proof-start cutoff that has passed is
+/// every attester's: the window ends as a cutoff miss, with no proof started.
+#[tokio::test(start_paused = true)]
+async fn a_passed_cutoff_ends_the_window_but_a_provers_deadline_is_its_own() {
+    let (quorum_with_a_slow_prover, provers) =
+        quorum(&[(0, DEADLINE_EXCEEDED), (50, SIGN), (50, SIGN)], 0);
+    let attestations = attest(&quorum_with_a_slow_prover, &provers, 2)
+        .await
+        .unwrap();
+    assert_eq!(systems(&attestations), [proof_system(2), proof_system(3)]);
+
+    let (quorum, provers) = quorum(&[(0, SIGN), (0, SIGN), (0, SIGN)], 0);
+    let past = BundleTarget::Exact {
+        block: 1,
+        timestamp: 1,
+    };
+    let error = AttestationRound::Quorum {
+        quorum: &quorum,
+        registration: registered(&provers, 2),
+    }
+    .attest(
+        &context(),
+        timing(),
+        past,
+        &TokioClock::new(),
+        Default::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, ProofError::CutoffMissed(_)), "{error:?}");
+    assert!(
+        provers
+            .iter()
+            .all(|prover| prover.seen.lock().unwrap().is_none())
     );
 }
 

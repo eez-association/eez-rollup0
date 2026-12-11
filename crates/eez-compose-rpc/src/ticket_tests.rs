@@ -3,21 +3,23 @@
 
 use std::time::Duration;
 
+use alloy_consensus::transaction::TxHashRef as _;
 use alloy_primitives::B256;
-use eez_control_rpc::compose::v1::{SubmitRefusal, answer};
-use eez_driver::{DriverError, SlotKind};
+use eez_control_rpc::compose::v1::{Dispose, SubmitRefusal, Unit, answer, frame};
+use eez_driver::{DriverError, REFUSED_BLOCKS, SlotKind};
 use eez_primitives::Block;
 use reth_primitives_traits::SealedBlock;
 use tokio::time::Instant;
 
 use crate::support::{
     AnsweredLines, FEE_RECIPIENT, NewPayloadAnswer, Sequencer, WAIT, block_with, chain, changed,
-    ended, is_accepted, next_ticket, refusal, several, system_tx, unavailable, user_tx,
+    ended, is_accepted, next_ticket, refusal, secret, several, system_tx, unavailable, user_tx,
 };
 use crate::{Ticket, TicketKind};
 
-/// A ticket goes out only after the head of its parent. It closes on its
-/// composer's block, before its deadline.
+/// A ticket goes out only after the head of its parent; frames pushed while it
+/// waits for that head go out meanwhile. It closes on its composer's block,
+/// before its deadline.
 #[tokio::test]
 async fn a_ticket_goes_out_only_after_the_head_of_its_parent() {
     let answered = AnsweredLines::capture();
@@ -29,6 +31,15 @@ async fn a_ticket_goes_out_only_after_the_head_of_its_parent() {
 
     // The Sequencer builds on block 1 before its head is signed.
     let build = sequencer.build(SlotKind::Live, &blocks[1]);
+    let dispose = frame::Kind::Dispose(Dispose::default());
+    sequencer
+        .composer
+        .push_frame(secret(0x1c).instance(), composer.numbering, dispose)
+        .unwrap();
+    assert!(matches!(
+        composer.next(WAIT).await,
+        Some(frame::Kind::Dispose(_))
+    ));
     assert_eq!(
         composer.next(Duration::from_millis(300)).await,
         None,
@@ -150,12 +161,35 @@ async fn every_block_check_refuses_its_block() {
             SubmitRefusal::Malformed,
             "the block",
         ),
+        (
+            answer::Kind::Nothing(Unit {}),
+            SubmitRefusal::Invalid,
+            "does not fit",
+        ),
     ];
     for (answer, expected, detail) in rows {
         let (reply, _) = sequencer.composer.check(answer, &ticket);
         assert_eq!(refusal(&reply), expected, "{reply:?}");
         assert!(reply.detail.contains(detail), "{detail}: {reply:?}");
     }
+    // A tx this sequencer refuses: the reply names it. A block with another
+    // tx passes, and so does this one once the refusal has expired.
+    let refused_tx = *good.body().transactions[0].tx_hash();
+    let refused_txs = &sequencer.composer.inner.refused;
+    refused_txs.refuse([refused_tx], good.number);
+    let (reply, _) = sequencer.composer.check(block(good), &ticket);
+    assert_eq!(refusal(&reply), SubmitRefusal::RefusedTxs, "{reply:?}");
+    assert_eq!(reply.refused_txs, [refused_tx.to_vec()]);
+    let another_tx = block_with(
+        good.parent_hash,
+        good.number,
+        good.timestamp,
+        FEE_RECIPIENT,
+        vec![user_tx(7)],
+    );
+    let (reply, _) = sequencer.composer.check(block(&another_tx), &ticket);
+    assert!(is_accepted(&reply), "{reply:?}");
+    refused_txs.expire(good.number + REFUSED_BLOCKS);
     let (reply, _) = sequencer.composer.check(block(good), &ticket);
     assert!(is_accepted(&reply), "{reply:?}");
 }

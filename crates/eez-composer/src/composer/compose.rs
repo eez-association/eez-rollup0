@@ -31,7 +31,7 @@ use crate::in_flight::{
 };
 use crate::ingress::Direction;
 use crate::local::{
-    BuildError, InboundL2TargetSession, L1SlotState, L1TargetSession,
+    BuildError, BuiltSyncBlock, InboundL2TargetSession, L1SlotState, L1TargetSession,
     build::{SyncBlockState, truncated_hex},
     build_sync_block, sync_block_candidates,
 };
@@ -1158,8 +1158,16 @@ where
             .collect();
         // The composer keeps the bodies; the ledger keeps what recovery decides on.
         let txs = survivors.iter().map(BatchTx::from).collect();
+        let BuiltSyncBlock {
+            payload,
+            header,
+            block,
+            tx_successes: _,
+        } = built;
         let rich = RichSyncBlock {
-            built,
+            payload,
+            header,
+            block,
             candidates,
             compositions: survivor_comps,
             outbound_entries,
@@ -1237,6 +1245,25 @@ where
             }
             CandidateOutcome::NotPosted => {
                 pool.push_front_batch(candidate.survivors);
+                Ok(None)
+            }
+            CandidateOutcome::BlockRefused => {
+                let recovery = recover_settlement_failure(
+                    pool,
+                    rollup_id,
+                    candidate.survivors,
+                    SettlementFailureSource::Reth,
+                    AttemptCharge::Settlement,
+                );
+                event!(
+                    name: "eez.composer.candidate.block_refused",
+                    Level::WARN,
+                    event_name = "eez.composer.candidate.block_refused",
+                    rollup_id,
+                    requeued = recovery.requeued,
+                    evicted = recovery.evicted,
+                    "the sequencer's reth refused the rich Sync block; each of its txs is charged an attempt: {{requeued}} re-queued, {{evicted}} evicted",
+                );
                 Ok(None)
             }
             CandidateOutcome::ProverFailed { charge_attempt } => {
