@@ -67,14 +67,18 @@ refresh_endpoints() { # a restart can move the host ports; no sequencer containe
     wait_until 120 resolve_endpoints \
         || { echo "could not resolve eez-sequencer's endpoints in enclave '$ENCLAVE'" >&2; exit 1; }
     SEQUENCER="$(service_container eez-sequencer)"
+    SEQUENCER_STARTED="$(docker inspect -f '{{.State.StartedAt}}' "$SEQUENCER")"
 }
 composer_port() { # <composer> <port> → its host URL
     local v
     v="$(kurtosis port print "$ENCLAVE" "eez-composer-$1" "$2")"
     case "$v" in http://*) echo "$v" ;; *) echo "http://$v" ;; esac
 }
-seq_log() { # [since, RFC 3339] → the sequencer's log
-    docker logs ${1:+--since "$1"} "$SEQUENCER" 2>&1 || true
+# seq_log [since, RFC 3339]: the sequencer's log since then, by default since
+# its container last started: `kurtosis service stop/start` keeps the container,
+# so on a kept enclave its whole log holds an earlier run's lines.
+seq_log() {
+    docker logs --since "${1:-$SEQUENCER_STARTED}" "$SEQUENCER" 2>&1 || true
 }
 joined() { # <composer> [since]: the sequencer logged its join
     grep -F '"event_name":"eez.sequencer.composer.joined"' <<<"$(seq_log "${2:-}")" \
