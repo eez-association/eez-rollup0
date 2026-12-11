@@ -5,6 +5,8 @@ FROM ubuntu:24.04 AS node
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+# No transparent huge pages for mimalloc, as in the Dockerfile's node-base.
+ENV MIMALLOC_ALLOW_THP=0
 COPY --chmod=0555 eez-composer /usr/local/bin/eez-composer
 COPY --chmod=0555 eez-sequencer /usr/local/bin/eez-sequencer
 COPY --chmod=0555 eez-follower /usr/local/bin/eez-follower
@@ -27,6 +29,7 @@ ENTRYPOINT ["/usr/local/bin/eez-proof-signer"]
 FROM ubuntu:24.04 AS stateful-prover
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+ENV MIMALLOC_ALLOW_THP=0
 COPY --chmod=0555 eez-prover-stateful /usr/local/bin/eez-prover-stateful
 WORKDIR /app
 EXPOSE 50061/tcp

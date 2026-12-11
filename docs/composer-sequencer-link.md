@@ -106,6 +106,9 @@ welcome. A subscription refused with another code, `INVALID_ARGUMENT` for a requ
 cannot read among them, or a malformed welcome, counts as a lost link, and the composer tries
 again (250 ms, doubling to 5 s between tries).
 
+`testing/kurtosis/composers-args.yaml` runs one sequencer and two composers over mutual TLS on a
+local Kurtosis devnet.
+
 ## Sessions and identity
 
 A composer process chooses a **secret** of 32 random bytes when it starts and never logs it;

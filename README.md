@@ -194,6 +194,18 @@ cargo run -p eez-node -- node \
   --datadir "$EEZ_L2_DATADIR"
 ```
 
+`eez-sequencer`, from the same package and in the same node image, runs only the
+sequencer side, for `eez-composer` processes started with `EEZ_SEQUENCER_URL`
+([the composer-sequencer link](docs/composer-sequencer-link.md)). The Dockerfile
+also builds an image with one node binary: `docker build --target sequencer`,
+`--target composer` or `--target follower`.
+
+`MIMALLOC_ALLOW_THP=0` stops mimalloc, the nodes' allocator, from marking its
+memory for transparent huge pages, which makes each reth engine about 2 GB
+larger (a composer runs two) and does not make blocks execute faster. The node
+images and the stateful prover's image set it; set it too for a node you run
+outside Docker, as in `MIMALLOC_ALLOW_THP=0 cargo run -p eez-node -- node …`.
+
 Select the non-default follower role explicitly. `EEZ_L1_CHAIN_ID` must match
 the numeric chain ID served by `EEZ_L1_RPC_URL`. A follower requires only public
 L2 execution configuration to reconstruct Sync blocks. Native system transactions

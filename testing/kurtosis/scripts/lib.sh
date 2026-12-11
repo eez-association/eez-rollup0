@@ -67,6 +67,56 @@ forge_deploy() { # <rpc> <key> <script:contract> <sig> <args...> → echoes forg
     printf '%s\n' "$output"
 }
 
+service_container() { # <service> → its container in the selected enclave, the newest first; fails naming the service when it has none
+    local c
+    c="$({ docker ps -aq --filter "label=kurtosis_enclave_name=${KURTOSIS_ENCLAVE:-eez-ci}" \
+        --filter "label=kurtosis_service_name=$1" || true; } | sed -n '1p')"
+    [[ -n "$c" ]] || {
+        echo "service $1 has no container in enclave '${KURTOSIS_ENCLAVE:-eez-ci}'" >&2
+        return 1
+    }
+    echo "$c"
+}
+
+# The node log's topology, decided once per process by node_log_topology:
+# sequencer where the selected enclave has an eez-sequencer service, as ports.sh
+# or Kurtosis reports, else single.
+NODE_LOG_TOPOLOGY=""
+node_log_topology() {
+    [[ -z "$NODE_LOG_TOPOLOGY" ]] || return 0
+    NODE_LOG_TOPOLOGY=single
+    if [[ -n "${EEZ_DEVNET_SEQUENCER_RPC:-}" ]] \
+            || kurtosis service inspect "${KURTOSIS_ENCLAVE:-eez-ci}" eez-sequencer >/dev/null 2>&1; then
+        NODE_LOG_TOPOLOGY=sequencer
+    fi
+}
+
+# node_log_into <dest>: the node log. Where the enclave runs an eez-sequencer,
+# the logs of the sequencer and of the composer EEZ_DEVNET_COMPOSER selects,
+# merged by Docker timestamp, and a failure naming the service when either has
+# no container; else the single process's, from its container or else from
+# Kurtosis (compose names that container eez-node-kurtosis). A subshell keeps
+# no topology, so a caller whose first read is in one decides it beforehand.
+node_log_into() {
+    local dest="$1" svc c upto containers=()
+    node_log_topology
+    if [[ "$NODE_LOG_TOPOLOGY" == single ]]; then
+        c=$(docker ps --format "{{.Names}}" | grep -m1 -E "^eez-node(--|-)" || true)
+        if [[ -n "$c" ]]; then docker logs "$c" >"$dest" 2>&1 || true
+        else kurtosis service logs -a "${KURTOSIS_ENCLAVE:-eez-ci}" eez-node >"$dest" 2>&1 || true; fi
+        return 0
+    fi
+    for svc in eez-sequencer "eez-composer-${EEZ_DEVNET_COMPOSER:-1}"; do
+        c="$(service_container "$svc")" || return 1
+        containers+=("$c")
+    done
+    # One cut for both reads: a line one container logs after the other's read
+    # cannot sort in front of lines a caller already counted.
+    upto="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
+    for c in "${containers[@]}"; do docker logs -t --until "$upto" "$c" 2>&1 || true; done \
+        | LC_ALL=C sort -s -k1,1 | cut -d' ' -f2- >"$dest"
+}
+
 grab_address() {
     grep -oE "$1=0x[0-9a-fA-F]{40}" | cut -d= -f2 | sed -n '1p'
 }
