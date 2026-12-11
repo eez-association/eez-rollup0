@@ -218,8 +218,13 @@ impl RollupTiming {
             )));
         }
         if self.compose_window().is_zero() {
+            let fix = if self.with_compose_time(1).validate().is_ok() {
+                "set EEZ_COMPOSE_TIME_MS to 1 or more, or change EEZ_PROOF_TIME_MS or EEZ_SUBMISSION_SLACK_MS"
+            } else {
+                "no EEZ_COMPOSE_TIME_MS fits this timing: lower EEZ_PROOF_TIME_MS or EEZ_SUBMISSION_SLACK_MS"
+            };
             return Err(TimingError(format!(
-                "proof_time ({} ms) + submission_slack ({} ms) is a whole multiple of the L2 block time ({} ms) and compose_time is 0, so the Sync trigger fires at the proof-start cutoff and every Sync slot misses its L1 block; set EEZ_COMPOSE_TIME_MS to 1 or more, or change EEZ_PROOF_TIME_MS or EEZ_SUBMISSION_SLACK_MS",
+                "proof_time ({} ms) + submission_slack ({} ms) is a whole multiple of the L2 block time ({} ms) and compose_time is 0, so the Sync trigger fires at the proof-start cutoff and every Sync slot misses its L1 block; {fix}",
                 self.proof_time_ms, self.submission_slack_ms, self.l2_block_time_ms,
             )));
         }
@@ -624,13 +629,17 @@ mod tests {
         let err = mainnet().with_compose_time(5_000).validate().unwrap_err();
         assert!(err.to_string().contains("compose_time (5000 ms)"), "{err}");
         // With proof and slack a whole number of L2 blocks, only a compose
-        // time leaves the trigger any time before the cutoff.
+        // time leaves the trigger any time before the cutoff. When proof and
+        // slack fill every L2 block before the Sync block, none fits.
         let at_the_cutoff = RollupTiming::new(12_000, 2_000, 1_900, 100);
-        let err = at_the_cutoff.validate().unwrap_err();
-        assert!(
-            err.to_string().contains("EEZ_COMPOSE_TIME_MS to 1"),
-            "{err}"
-        );
+        let full = RollupTiming::new(4_000, 2_000, 1_900, 100);
+        for (t, fix) in [
+            (at_the_cutoff, "set EEZ_COMPOSE_TIME_MS to 1 or more"),
+            (full, "no EEZ_COMPOSE_TIME_MS fits this timing"),
+        ] {
+            let err = t.validate().unwrap_err().to_string();
+            assert!(err.contains(fix), "{err}");
+        }
         at_the_cutoff.with_compose_time(1).validate().unwrap();
     }
 
