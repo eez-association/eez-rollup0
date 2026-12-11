@@ -61,10 +61,11 @@ source "$HERE/ports.sh" >/dev/null
 [[ -n "${EEZ_DEVNET_SEQUENCER_RPC:-}" ]] || { echo "the enclave runs no eez-sequencer" >&2; exit 1; }
 
 # Ready once every composer has joined: until then the sequencer builds every
-# block itself.
+# block itself. No sequencer container fails here, naming the service.
+SEQUENCER="$(service_container eez-sequencer)"
 ready() {
     local log n
-    log="$(docker logs "$(service_container eez-sequencer)" 2>&1 || true)"
+    log="$(docker logs "$SEQUENCER" 2>&1 || true)"
     for n in $(seq 1 "$COMPOSERS"); do
         grep -F '"event_name":"eez.sequencer.composer.joined"' <<<"$log" \
             | grep -F "\"name\":\"composer-$n\"" >/dev/null || return 1
