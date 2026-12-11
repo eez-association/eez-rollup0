@@ -6,22 +6,24 @@
 //! STF-replay pattern adapted from `based-rollup`'s `build_derived_block`
 //! at `/root/sync-rollups-composer/crates/based-rollup/src/driver/protocol_txs.rs:453`.
 
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use alloy_eips::{Decodable2718, Encodable2718, Typed2718};
-use alloy_primitives::{Address, B256, Bytes, TxHash};
+use alloy_eips::{Decodable2718, Encodable2718};
+use alloy_primitives::{Address, B256, Bytes};
 use alloy_rpc_types_engine::ExecutionData;
-use eez_driver::{BUILDER_GAS_LIMIT, BlockCommitterHandle, DeriveOutcome};
+use eez_driver::{
+    BlockCommitterHandle, DeriveOutcome, RefuseTxs, cross_chain_user_txs, next_block_attributes,
+};
 use eez_engine::EezEngineTypes;
 use eez_evm::EezEvmConfig;
 use eez_l1::{BatchRecord, FinalizedCommitment, L1CanonicalHead, L1Event, L1Reader, Post, PostId};
 use eez_primitives::EezTxEnvelope as TransactionSigned;
-use eez_primitives::SYSTEM_TX_TYPE;
 use eez_protocol::outbound_gate::OutboundCallObservation;
-use reth_chainspec::{ChainSpec, EthereumHardforks};
+use reth_chainspec::ChainSpec;
 use reth_evm::database::StateProviderDatabase;
 use reth_evm::{ConfigureEvm, NextBlockEnvAttributes, execute::BlockBuilder};
 use reth_payload_primitives::PayloadTypes;
@@ -59,9 +61,6 @@ impl BlockHeaderInputs {
         })
     }
 }
-
-/// Holds tx hashes out of the L2 pool for a while past an L2 height.
-pub type RefuseTxs = Arc<dyn Fn(Vec<TxHash>, u64) + Send + Sync>;
 
 /// Where the deriver's history starts.
 #[derive(Debug, Clone)]
@@ -284,8 +283,9 @@ where
     /// `boot` picks where history starts; [`DeriverBoot::Peers`] needs
     /// [`Self::seed`] before the first catch-up.
     ///
-    /// `refuse_txs` keeps the cross-chain txs of blocks an L1-reorg retreat
-    /// drops out of the L2 pool; a composer's held pool backs it.
+    /// `refuse_txs` keeps the cross-chain txs of the blocks the Deriver drops,
+    /// by an L1-reorg retreat or a replay that replaces them, out of the L2
+    /// pool; the node's pool filter backs it.
     pub fn new(
         committer: BlockCommitterHandle<EezEngineTypes>,
         l2_provider: Arc<L2>,
@@ -1086,23 +1086,17 @@ where
             })?;
         let db = StateProviderDatabase::new(state_provider.as_ref().into_evm_state_provider());
 
-        // Chainspec-aware deriver
-        // prevents STF mismatches w.r.t. payload builder
-        let chain_spec = &self.inner.chain_spec;
+        // The timestamp follows the parent's; the DA carries the beneficiary
+        // and the extra data; the header rule fixes the rest.
         let attributes = NextBlockEnvAttributes {
-            timestamp,
-            suggested_fee_recipient: header.beneficiary,
-            prev_randao: B256::ZERO,
-            gas_limit: BUILDER_GAS_LIMIT,
-            parent_beacon_block_root: chain_spec
-                .is_cancun_active_at_timestamp(timestamp)
-                .then_some(B256::ZERO),
-            withdrawals: chain_spec
-                .is_shanghai_active_at_timestamp(timestamp)
-                .then(alloy_eips::eip4895::Withdrawals::default),
             extra_data: header.extra_data.clone(),
-            slot_number: None,
+            ..next_block_attributes(
+                self.inner.chain_spec.as_ref(),
+                timestamp,
+                header.beneficiary,
+            )
         };
+        let block_gas_limit = attributes.gas_limit;
 
         let mut builder = self
             .inner
@@ -1118,7 +1112,7 @@ where
         let mut gas_used = 0u64;
         for (tx_idx, plan) in plans.iter().enumerate() {
             let raw = plan
-                .at_position(BUILDER_GAS_LIMIT, gas_used)
+                .at_position(block_gas_limit, gas_used)
                 .map_err(DeriverError::L2Provider)?;
             let tx_bytes = raw.to_vec();
             let tx = TransactionSigned::decode_2718(&mut tx_bytes.as_slice()).map_err(|e| {
@@ -1176,6 +1170,14 @@ where
         payload: ExecutionData,
         header: SealedHeader<alloy_consensus::Header>,
     ) -> DeriverResult<DeriveOutcome> {
+        // A block that replaces a local one drops it and every block above it.
+        let number = header.number();
+        if let Some(local) = self.local_hash(number)?
+            && local != header.hash()
+        {
+            let head = self.inner.committer.last_header().number();
+            self.refuse_cross_chain_txs(number..=head)?;
+        }
         // feed_witness=false: follower / L1-reconcile re-derive — the producer
         // already fed this block to the prover witness capture; don't double-feed.
         Ok(self
@@ -1719,28 +1721,15 @@ where
         Ok(())
     }
 
-    /// reth's reorg re-adds every dropped tx, and a Sync block's user txs are
-    /// cross-chain: mined again as plain L2 calls, they revert. Refuse them,
-    /// whoever composed the block.
-    fn refuse_cross_chain_txs(&self, blocks: std::ops::RangeInclusive<u64>) -> DeriverResult<()> {
+    /// Refuses the cross-chain user txs of `blocks`, which a reorg is about to
+    /// drop, whoever composed them, for the window past the last of them.
+    fn refuse_cross_chain_txs(&self, blocks: RangeInclusive<u64>) -> DeriverResult<()> {
         let Some(refuse) = &self.inner.refuse_txs else {
             return Ok(());
         };
         let height = *blocks.end();
-        let mut hashes = Vec::new();
-        for number in blocks {
-            let block = self
-                .inner
-                .l2_provider
-                .block_by_number(number)
-                .map_err(|e| DeriverError::L2Provider(e.to_string()))?
-                .ok_or_else(|| DeriverError::L2Provider(format!("no local L2 block {number}")))?;
-            let txs = block.body().transactions();
-            if txs.iter().any(|tx| tx.ty() == SYSTEM_TX_TYPE) {
-                let user_txs = txs.iter().filter(|tx| tx.ty() != SYSTEM_TX_TYPE);
-                hashes.extend(user_txs.map(Encodable2718::trie_hash));
-            }
-        }
+        let hashes = cross_chain_user_txs(self.inner.l2_provider.as_ref(), blocks)
+            .map_err(|e| DeriverError::L2Provider(e.to_string()))?;
         refuse(hashes, height);
         Ok(())
     }
@@ -3736,5 +3725,75 @@ mod seed_tests {
         // Floor above the endpoint (L1 rewound under an indexed batch).
         assert_eq!(choose_seed(999, 40, Some(20)), 40);
         assert_eq!(choose_seed(0, 0, None), 0);
+    }
+}
+
+#[cfg(test)]
+mod replay_refusal_tests {
+    use eez_driver::refused::test_chain::{Chain, recording_hook};
+    use eez_l1::L1ReaderConfig;
+    use eez_primitives::EezPrimitives;
+    use reth_chainspec::ChainSpecBuilder;
+    use reth_engine_primitives::ConsensusEngineHandle;
+    use reth_payload_builder::PayloadBuilderHandle;
+    use reth_provider::test_utils::MockEthProvider;
+    use tokio::sync::mpsc;
+
+    use super::*;
+
+    /// A replayed block that replaces a local Sync block refuses the
+    /// cross-chain user txs of it and the blocks above it, up to the head,
+    /// before the engine sees the replacement.
+    #[tokio::test]
+    async fn a_replay_that_replaces_a_local_block_refuses_its_cross_chain_txs_first() {
+        let chain = Chain::default();
+        let l2 = Arc::new(MockEthProvider::<EezPrimitives>::new());
+        for block in [&chain.sync, &chain.live] {
+            l2.add_block(block.hash(), block.clone().into_block());
+        }
+        let (engine, engine_calls) = mpsc::unbounded_channel();
+        let committer = BlockCommitterHandle::spawn(
+            chain.live.clone_sealed_header(),
+            chain.genesis.clone(),
+            chain.genesis.hash(),
+            ConsensusEngineHandle::new(engine),
+            PayloadBuilderHandle::new(mpsc::unbounded_channel().0),
+            None,
+        );
+        let (refuse, refusal) = recording_hook(engine_calls);
+        let unused = "http://127.0.0.1:1".parse().unwrap();
+        let reader = L1Reader::new(L1ReaderConfig {
+            rpc_url: Clone::clone(&unused),
+            trace_rpc_url: unused,
+            eez: Address::ZERO,
+            rollup_id: 1,
+            deploy_block: 0,
+            beacon_url: None,
+        });
+        let deriver = Deriver::new(
+            committer,
+            l2,
+            reader,
+            Arc::new(ChainSpecBuilder::mainnet().cancun_activated().build()),
+            2,
+            0,
+            Arc::new(L1CanonicalHead::default()),
+            None,
+            DeriverBoot::Peers,
+            Some(refuse),
+        );
+
+        let header = chain.replacement.clone_sealed_header();
+        let payload = EezEngineTypes::block_to_payload(chain.replacement, None);
+        // The engine never answers, so the commit waits after the refusal.
+        let _ = tokio::time::timeout(
+            Duration::from_millis(100),
+            deriver.commit_replayed_block(payload, header),
+        )
+        .await;
+        assert_eq!(
+            refusal.lock().unwrap().take(),
+            Some((vec![chain.cross_chain], chain.live.number, false))
+        );
     }
 }

@@ -6,7 +6,6 @@
 //! transaction. Recovery decides each one's fate and hands it over as a
 //! [`BatchDisposition`]; [`dispose`] carries it out here.
 
-use std::collections::HashMap;
 use std::sync::Mutex;
 
 use alloy_primitives::{Address, B256, TxHash};
@@ -36,6 +35,8 @@ pub const MAX_EXCLUSIONS: u32 = 24;
 pub(crate) enum SettlementFailureSource {
     Prover,
     Relay,
+    /// The sequencer's reth refused the block.
+    Reth,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,12 +187,17 @@ pub(crate) fn recover_prover_failure(
     )
 }
 
-/// The bodies of each in-flight batch's transactions, keyed by batch id (the
-/// postBatch hash). One per cross-chain rollup, alongside its `HeldPool`.
+/// The bodies of each in-flight batch's transactions, by batch id (the
+/// postBatch hash), in the order the batches began. One per cross-chain
+/// rollup, alongside its `HeldPool`.
 #[derive(Debug, Default)]
 pub struct InFlightBatches {
-    by_batch: Mutex<HashMap<B256, Vec<HeldTx>>>,
+    batches: Mutex<Vec<(B256, Vec<HeldTx>)>>,
 }
+
+/// The bodies a disposition names, with their fates, and the txs it names
+/// that have no body here.
+type DisposedBodies = (Vec<(HeldTx, TxDisposition)>, Vec<(TxHash, TxDisposition)>);
 
 impl InFlightBatches {
     /// Empty table.
@@ -202,27 +208,40 @@ impl InFlightBatches {
 
     /// Hold the bodies of `txs` while batch `batch_id` is in flight.
     pub(crate) fn begin(&self, batch_id: B256, txs: Vec<HeldTx>) {
-        let mut by_batch = self
-            .by_batch
+        let mut batches = self
+            .batches
             .lock()
             .expect("in-flight batches mutex poisoned");
-        by_batch.insert(batch_id, txs);
+        match batches.iter_mut().find(|(id, _)| *id == batch_id) {
+            Some((_, bodies)) => *bodies = txs,
+            None => batches.push((batch_id, txs)),
+        }
+    }
+
+    /// Every batch's bodies, in the order the batches began; the table is
+    /// left empty.
+    pub(crate) fn take_all(&self) -> Vec<(B256, Vec<HeldTx>)> {
+        std::mem::take(
+            &mut *self
+                .batches
+                .lock()
+                .expect("in-flight batches mutex poisoned"),
+        )
     }
 
     /// The bodies `disposition` names, in its order, with their fates, and the
-    /// named txs that have no body here. A body leaves the table unless it is
-    /// released under `keep_released`; a batch with no body left leaves too.
-    fn take(
-        &self,
-        disposition: &BatchDisposition,
-    ) -> (Vec<(HeldTx, TxDisposition)>, Vec<(TxHash, TxDisposition)>) {
-        let mut by_batch = self
-            .by_batch
+    /// named txs that have no body here; `None` when the table holds no batch
+    /// `disposition` names. A body leaves the table unless it is released
+    /// under `keep_released`; a batch with no body left leaves too.
+    fn take(&self, disposition: &BatchDisposition) -> Option<DisposedBodies> {
+        let mut batches = self
+            .batches
             .lock()
             .expect("in-flight batches mutex poisoned");
-        let Some(bodies) = by_batch.get_mut(&disposition.batch_id) else {
-            return (Vec::new(), disposition.txs.clone());
-        };
+        let at = batches
+            .iter()
+            .position(|(id, _)| *id == disposition.batch_id)?;
+        let bodies = &mut batches[at].1;
         let mut taken = Vec::with_capacity(disposition.txs.len());
         let mut missing = Vec::new();
         for &(hash, fate) in &disposition.txs {
@@ -238,9 +257,9 @@ impl InFlightBatches {
             taken.push((body, fate));
         }
         if bodies.is_empty() {
-            by_batch.remove(&disposition.batch_id);
+            batches.remove(at);
         }
-        (taken, missing)
+        Some((taken, missing))
     }
 }
 
@@ -253,7 +272,9 @@ impl InFlightBatches {
 /// A pass that refuses reports the txs it released (`nonce_burned`) and its
 /// totals (`re_pushed`); recovery hands such a pass one batch. A `Release`
 /// needs only the tx's hash. A `Requeue`, `Charge` or `Exclude` tx with no
-/// body here (an unknown or already disposed batch) is left alone.
+/// body here is left alone and logged: one line per disposition of a batch
+/// this table does not hold, with the count of such txs; one line per known
+/// batch with txs missing.
 pub(crate) fn dispose(
     rollup_id: u64,
     pool: &HeldPool,
@@ -288,7 +309,10 @@ pub(crate) fn dispose(
                 );
             }
         }
-        let (taken, missing) = batches.take(disposition);
+        let Some((taken, missing)) = batches.take(disposition) else {
+            release.extend(unknown_batch(rollup_id, disposition));
+            continue;
+        };
         let mut unknown = 0usize;
         for (hash, fate) in missing {
             match fate {
@@ -355,6 +379,41 @@ pub(crate) fn dispose(
     }
 }
 
+/// A disposition of a batch the table does not hold, one whose `Staged`
+/// outcome this composer never applied: logs it and returns the hashes to
+/// release. The txs that did not land are left alone: the composer returns
+/// the txs of a rich Sync block whose outcome it never applied to the pool
+/// itself, uncharged.
+fn unknown_batch(rollup_id: u64, disposition: &BatchDisposition) -> Vec<TxHash> {
+    let mut released = Vec::new();
+    let (mut unlanded, mut forgotten) = (0usize, 0usize);
+    for &(hash, fate) in &disposition.txs {
+        match fate {
+            TxDisposition::Release => released.push(hash),
+            TxDisposition::Requeue | TxDisposition::Charge | TxDisposition::Exclude => {
+                unlanded += 1;
+            }
+            TxDisposition::Forget => forgotten += 1,
+        }
+    }
+    if !disposition.txs.is_empty() {
+        event!(
+            name: "eez.composer.recovery.unknown_batch",
+            Level::WARN,
+            event_name = "eez.composer.recovery.unknown_batch",
+            rollup_id,
+            batch_id = %disposition.batch_id,
+            refuse_at = ?disposition.refuse_at,
+            txs = disposition.txs.len(),
+            released = released.len(),
+            unlanded,
+            forgotten,
+            "a disposition names batch {{batch_id}}, which this composer never began; the {{unlanded}} txs that did not land are left alone, as it returns the txs of a rich Sync block whose outcome it never applied to the pool itself, uncharged",
+        );
+    }
+    released
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,6 +423,7 @@ mod tests {
     use eez_prover::{ProverError, RetryableProverError};
 
     const BATCH: B256 = B256::repeat_byte(0xb1);
+    const NEXT_BATCH: B256 = B256::repeat_byte(0xb2);
 
     /// Admit `txs` and drain them into batch `batch_id`, as the drain and the
     /// rich-batch begin do. Nonces start at zero per sender.
@@ -390,10 +450,58 @@ mod tests {
 
     /// The bodies the table holds for `batch_id`, in order.
     fn bodies(batches: &InFlightBatches, batch_id: B256) -> Option<Vec<TxHash>> {
-        let by_batch = batches.by_batch.lock().unwrap();
-        by_batch
-            .get(&batch_id)
-            .map(|txs| txs.iter().map(|tx| tx.hash).collect())
+        let batches = batches.batches.lock().unwrap();
+        batches
+            .iter()
+            .find(|(id, _)| *id == batch_id)
+            .map(|(_, txs)| txs.iter().map(|tx| tx.hash).collect())
+    }
+
+    /// Hash and attempts of every queued tx, front first; leaves the pool empty.
+    fn drain(pool: &HeldPool) -> Vec<(TxHash, u32)> {
+        let queued = pool.pop_all();
+        pool.release_in_flight_batch(&queued);
+        queued.iter().map(|tx| (tx.hash, tx.attempts)).collect()
+    }
+
+    /// A composer that never began the batch holds none of its txs in the
+    /// table: the disposition's releases free reservations by hash, and
+    /// nothing else in the pool or the table moves.
+    #[test]
+    fn a_batch_this_table_does_not_hold_moves_nothing_else() {
+        let pool = HeldPool::new();
+        let batches = InFlightBatches::new();
+        let mine = held(Address::repeat_byte(1), Direction::Inbound, 0, 0x01);
+        begin(&pool, &batches, BATCH, &[&mine]);
+        // A tx of the unknown batch whose nonce this pool reserves by hash.
+        let spent = held(Address::repeat_byte(3), Direction::Inbound, 0, 0x03);
+        pool.push_contiguous(spent.clone(), 0).unwrap();
+        let _reserved = pool.pop_all();
+        let queued = held(Address::repeat_byte(2), Direction::Outbound, 0, 0x02);
+        pool.push_contiguous(queued.clone(), 0).unwrap();
+        let lost = held(Address::repeat_byte(4), Direction::Inbound, 0, 0x04);
+        let charged = held(Address::repeat_byte(5), Direction::Outbound, 0, 0x05);
+
+        let fates = [(&spent, Release), (&lost, Requeue), (&charged, Charge)];
+        dispose(
+            1,
+            &pool,
+            &batches,
+            vec![decided(NEXT_BATCH, None, &fates, false)],
+        );
+
+        assert!(!pool.contains(&spent.hash), "a release needs only the hash");
+        assert!(!pool.contains(&lost.hash) && !pool.contains(&charged.hash));
+        assert_eq!(bodies(&batches, BATCH), Some(vec![mine.hash]));
+        assert!(
+            pool.contains(&mine.hash),
+            "the known batch keeps its reservation"
+        );
+        assert_eq!(
+            drain(&pool),
+            vec![(queued.hash, 0)],
+            "the queue is untouched"
+        );
     }
 
     #[test]

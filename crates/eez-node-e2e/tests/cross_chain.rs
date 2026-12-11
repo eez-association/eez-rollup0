@@ -15,13 +15,13 @@ use eez_testkit::{
     INestedSetterInner, INestedSetterOuter, IReturnData, IReturnDataWrapper, IRevertBubbleWrapper,
     IRevertingTarget, ISetterWrapper, IValue, IValueNoRet, L1_ROLLUP_ID, NodeBinary, NodeConfig,
     NodeHandle, OUTBOUND_USER, ProverMutation, SETTLE_TIMEOUT, Scenario, ScenarioCall, StateRead,
-    TARGET_DEPLOYER, account_code, assert_latest_batch_signature, batches_posted,
+    TARGET_DEPLOYER, Topology, account_code, assert_latest_batch_signature, batches_posted,
     block_number_and_hash_at, call_read, call_revert_data, completed_proxy_calls, count_events,
     create_l2_cross_chain_proxy, cross_chain_source_proxy, deploy_nested_setter_inner,
     deploy_nested_setter_outer, events_since, l2_balance, l2_value, last_proxy_result,
-    onchain_nonce, overlay_follower, override_env, read_state_word, receipt_ok, rollup_commitment,
-    run_scenarios, safe_block_hash, setter_call, setup_cross_chain, setup_cross_chain_codeless,
-    setup_cross_chain_empty_call, setup_cross_chain_nested_setter,
+    onchain_nonce, overlay_follower, override_env, read_state_word, receipt_ok, require_topology,
+    rollup_commitment, run_scenarios, safe_block_hash, setter_call, setup_cross_chain,
+    setup_cross_chain_codeless, setup_cross_chain_empty_call, setup_cross_chain_nested_setter,
     setup_cross_chain_outbound_return_data, setup_cross_chain_proxied,
     setup_cross_chain_return_data, setup_cross_chain_reverting,
     setup_cross_chain_with_builder_stub, sign_and_send, signer_address, value_no_ret, value_read,
@@ -258,6 +258,7 @@ async fn minimal_bidirectional_cross_chain_smoke() {
         0,
         "valid smoke transactions must not be evicted",
     );
+    w.node.assert_pair_converged().await;
     w.node.assert_no_divergence_failure_logs();
 }
 
@@ -310,6 +311,7 @@ async fn assert_real_signer_rejects(mutation: ProverMutation, tampered_input: &s
         "state root advanced while the signer repeatedly rejected tampered {tampered_input}",
     );
     w.proof_signer.assert_alive();
+    w.node.assert_pair_converged().await;
     w.node.assert_no_process_death();
 }
 
@@ -429,6 +431,7 @@ async fn signer_outage_blocks_settlement_then_recovers_pending_and_fresh_transac
     .await
     .expect("fresh transaction did not settle to a reconciled safe block");
     w.proof_signer.assert_alive();
+    w.node.assert_pair_converged().await;
     w.node.assert_no_process_death();
 }
 
@@ -506,6 +509,7 @@ async fn assert_opaque_prover_rejection_eventually_evicts_the_candidate(mutation
             "mismatched actionable details must produce a severe diagnostic log"
         );
     }
+    w.node.assert_pair_converged().await;
     w.node.assert_no_process_death();
 }
 
@@ -585,6 +589,7 @@ async fn real_signer_attester_mismatch_never_submits_a_batch() {
         destination_before,
         "signer mismatch must not mutate destination state",
     );
+    w.node.assert_pair_converged().await;
     w.node.assert_no_process_death();
 }
 
@@ -707,6 +712,7 @@ async fn direct_ccm_l2_outbound_call_is_rejected() {
         IEEZL2Direct::UnauthorizedProxy::SELECTOR.as_slice(),
         "direct CCM-L2 access must be rejected as an unauthorized proxy",
     );
+    w.node.assert_pair_converged().await;
     w.node.assert_no_process_death();
 }
 
@@ -963,6 +969,7 @@ async fn both_directions_return_value_and_wrapper_success_repeated_waves() {
         0,
         "composer must not fall back to eth_sendRawTransaction",
     );
+    w.node.assert_pair_converged().await;
     w.node.assert_no_divergence_failure_logs();
 }
 
@@ -1020,6 +1027,7 @@ async fn cross_chain_fronts_reject_declared_gas_above_the_active_cap() {
             "{label} rejection must not consume the source nonce",
         );
     }
+    w.node.assert_pair_converged().await;
 }
 
 /// Ingress must reject a gap nonce immediately. The held pool only admits the
@@ -1107,6 +1115,7 @@ async fn inbound_nonce_gap_is_rejected_then_contiguous_nonces_settle() {
     })
     .await
     .expect("contiguous nonces did not settle to a reconciled safe block");
+    w.node.assert_pair_converged().await;
     w.node.assert_no_process_death();
 }
 
@@ -1156,11 +1165,11 @@ async fn follower_replays_settled_inbound_safe_block() {
         .await
         .unwrap();
     let committed_number = ProviderBuilder::new()
-        .connect_http(l2_rpc.parse().unwrap())
+        .connect_http(w.sequencer_rpc().parse().unwrap())
         .get_block_by_hash(committed)
         .await
         .unwrap()
-        .expect("the composer has the block L1 commits to")
+        .expect("the sequencer has the block L1 commits to")
         .header
         .number;
     if let Err(err) =
@@ -1173,6 +1182,7 @@ async fn follower_replays_settled_inbound_safe_block() {
         );
     }
     follower.assert_no_process_death();
+    w.node.assert_pair_converged().await;
     w.node.assert_no_divergence_failure_logs();
 }
 
@@ -1259,6 +1269,7 @@ async fn valid_cross_chain_tx_survives_repeated_builder_exclusions() {
     .expect("the original outbound call must settle after forwarding resumes");
     assert_no_evictions(&w.node.signals_since(cursor).unwrap());
     w.node.assert_no_divergence_failure_logs();
+    w.node.assert_pair_converged().await;
 }
 
 /// When a dropped bundle makes the composer replace its rich Sync block, a
@@ -1383,6 +1394,7 @@ async fn follower_adopts_replaced_sync_block() {
     }
 
     follower.assert_no_process_death();
+    w.node.assert_pair_converged().await;
     w.node.assert_no_divergence_failure_logs();
 }
 
@@ -1795,7 +1807,7 @@ async fn assert_destination_untouched(rpc: &str, target: Address, label: &str) {
 
 async fn wait_for_poison_eviction(
     w: &eez_testkit::CrossChainWorld,
-    cursor: usize,
+    cursor: eez_testkit::SignalCursor,
     hash: TxHash,
     _direction: &str,
     label: &str,
@@ -1958,10 +1970,12 @@ async fn composer_info(url: &str) -> serde_json::Value {
 }
 
 /// The protocol's network harness discovers the deployment through the L1
-/// front, so both fronts must advertise exactly what the L2 RPC does.
+/// front, so both fronts must advertise exactly what the L2 RPC of the process
+/// that runs them does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cross_chain_fronts_answer_composer_info() {
     let w = setup_cross_chain().await.unwrap();
+    // The composer's RPC: in pair topology the sequencer serves no composer info.
     let expected = composer_info(&w.l2_rpc()).await;
     let registry = expected["eezContracts"]["eezRegistryAddress"]
         .as_str()
@@ -1970,6 +1984,49 @@ async fn cross_chain_fronts_answer_composer_info() {
     for front in [w.l1_xchain(), w.l2_xchain()] {
         assert_eq!(composer_info(&front).await, expected, "front {front}");
     }
+    w.node.assert_pair_converged().await;
+}
+
+/// The L2 front forwards a contract creation to the L2 RPC of the composer
+/// that hosts it, whose pool the blocks are built from, where it lands. A
+/// single process's forwarding is covered by the ingress unit test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pair_a_creation_through_the_l2_front_lands() {
+    require_topology(Topology::Pair);
+    let w = setup_cross_chain().await.unwrap();
+    let front = w.l2_xchain();
+    let artifact: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(eez_testkit::repo_root().join("contracts/out/GasBurner.sol/GasBurner.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    let creation: Bytes = artifact["bytecode"]["object"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let deployment = sign_and_send(
+        &front,
+        TARGET_DEPLOYER,
+        w.l2_chain_id,
+        onchain_nonce(&front, TARGET_DEPLOYER).await.unwrap(),
+        None,
+        U256::ZERO,
+        creation.to_vec(),
+        2_000_000,
+    )
+    .await
+    .unwrap();
+    let l2 = ProviderBuilder::new().connect_http(w.l2_rpc().parse().unwrap());
+    let receipt = wait_for(SETTLE_TIMEOUT, || async {
+        Ok(l2.get_transaction_receipt(deployment).await?)
+    })
+    .await
+    .unwrap();
+    assert!(receipt.status());
+    assert!(receipt.contract_address.is_some());
+    w.node.assert_pair_converged().await;
+    w.node.assert_no_divergence_failure_logs();
 }
 
 /// EEZ rejects a forwarded call whose destination is the manager itself
@@ -2014,6 +2071,7 @@ async fn outbound_call_targeting_the_l1_manager_is_evicted() {
         "the eviction must name EEZDestinationForbidden; log tail:\n{}",
         w.node.log_tail(40),
     );
+    w.node.assert_pair_converged().await;
 }
 
 /// Anvil account #8: funded in the L2 genesis and used by no other role.
@@ -2147,6 +2205,7 @@ async fn failed_rich_bundle_keeps_live_l2_txs() {
         refused,
         "the L2 pool never refused the rolled-back outbound call"
     );
+    w.node.assert_pair_converged().await;
     w.node.assert_no_divergence_failure_logs();
 }
 
@@ -2234,6 +2293,7 @@ async fn relay_reply_lost_bundle_still_settles() {
             .any(|s| at_n(s, signals::COMPOSER_RECOVERY_SUBSTITUTED)),
         "the Sync block {n} was rolled back",
     );
+    w.node.assert_pair_converged().await;
     w.node.assert_no_divergence_failure_logs();
 }
 
@@ -2286,7 +2346,7 @@ async fn inbound_capacity_in_empty_sync_block_is_evicted_and_nonce_released() {
         .unwrap();
     let nonce = onchain_nonce(&l1_rpc, INBOUND_USER).await.unwrap();
     let cursor = w.node.signal_cursor().unwrap();
-    // Each delivery fits the 2^24 cap; two cannot fit the 30M Sync block.
+    // Each delivery fits the 2^24 cap; two cannot fit the 29M Sync block.
     // This is the only held tx, so Capacity occurs with no accepted groups.
     let rejected = sign_and_send(
         &w.l1_xchain(),
@@ -2347,5 +2407,6 @@ async fn inbound_capacity_in_empty_sync_block_is_evicted_and_nonce_released() {
         completed_proxy_calls(&l1_rpc, wrapper).await.unwrap(),
         U256::from(1)
     );
+    w.node.assert_pair_converged().await;
     w.node.assert_no_process_death();
 }

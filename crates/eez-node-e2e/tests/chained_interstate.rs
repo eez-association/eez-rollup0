@@ -320,6 +320,7 @@ async fn identical_outbound_calls_in_separate_transactions_chain_state() {
 
     assert_reconciled(&w).await;
     assert_no_evictions(&w);
+    w.node.assert_pair_converged().await;
     w.node.assert_no_process_death();
 }
 
@@ -614,6 +615,7 @@ async fn three_order_dependent_inbound_calls_in_one_bundle() {
         0,
         "no state-root divergence",
     );
+    w.node.assert_pair_converged().await;
     w.node.assert_no_process_death();
 }
 
@@ -740,6 +742,7 @@ async fn mixed_direction_state_chain_in_one_slot() {
 
     assert_reconciled(&w).await;
     assert_no_evictions(&w);
+    w.node.assert_pair_converged().await;
     w.node.assert_no_process_death();
 }
 
@@ -875,6 +878,7 @@ async fn poison_mid_bundle_leaves_survivors_correct() {
     wait_for_count(&l2_rpc, counter, 3, "L2 counter after poison").await;
 
     assert_reconciled(&w).await;
+    w.node.assert_pair_converged().await;
     w.node.assert_no_process_death();
 }
 
@@ -960,5 +964,6 @@ async fn same_sender_outbound_chain() {
 
     assert_reconciled(&w).await;
     assert_no_evictions(&w);
+    w.node.assert_pair_converged().await;
     w.node.assert_no_process_death();
 }

@@ -24,15 +24,11 @@
 
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 
-/// Shared by `Deriver::execute_block` and reth's payload builder (via
-/// `eez_node_common::EezPayloadBuilder`). Single source of truth — no
-/// CLI flag for either path to drift from.
-pub const BUILDER_EXTRA_DATA: &[u8] = &[];
-pub const BUILDER_GAS_LIMIT: u64 = 30_000_000;
-
 pub mod block_builder;
 pub mod block_committer;
 pub mod error;
+pub mod header_rule;
+pub mod refused;
 pub mod sequencer;
 pub mod slot;
 #[cfg(test)]
@@ -41,16 +37,23 @@ mod test_engine;
 pub mod witness;
 
 #[doc(inline)]
-pub use block_builder::{BlockBuilder, EthAttributesBuilder, LocalBlockBuilder};
+pub use block_builder::{BlockBuilder, EthAttributesBuilder, LocalBlockBuilder, MIN_TICKET_TIME};
 #[doc(inline)]
 pub use block_committer::{BlockCommitterHandle, BuiltBlock, DeriveOutcome, ForkchoiceOutcome};
 #[doc(inline)]
 pub use eez_timing::{
-    Clock, MAX_BLOCKS_PER_BATCH, MAX_BLOCKS_PER_CATCHUP, RollupTiming, SharedClock,
-    SlotComposition, SlotEvent, SlotKind, SystemClock, TokioClock,
+    Clock, L1BlockRef, MAX_BLOCKS_PER_BATCH, MAX_BLOCKS_PER_CATCHUP, RollupTiming, SharedClock,
+    SlotComposition, SlotEvent, SlotKind, SystemClock, TokioClock, millis,
 };
 #[doc(inline)]
 pub use error::{DriverError, DriverResult};
+#[doc(inline)]
+pub use header_rule::{
+    BLOCK_RULES_VERSION, BUILDER_EXTRA_DATA, HeaderField, HeaderMismatch, check_next_header,
+    next_block_attributes,
+};
+#[doc(inline)]
+pub use refused::{REFUSED_BLOCKS, RefuseTxs, RefusedTxs, cross_chain_user_txs};
 #[doc(inline)]
 pub use sequencer::{DEFAULT_MAX_SPECULATIVE_DEPTH, Sequencer};
 #[doc(inline)]

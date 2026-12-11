@@ -14,8 +14,8 @@ use alloy_signer_local::PrivateKeySigner;
 use eez_composer::{Batcher, RollupState};
 use eez_deriver::Deriver;
 use eez_driver::{
-    BlockCommitterHandle, DEFAULT_MAX_SPECULATIVE_DEPTH, RollupTiming, Sequencer, SharedClock,
-    SyncSlotBatcherHandle, SystemClock, spawn_l1_anchored,
+    BlockCommitterHandle, Clock as _, DEFAULT_MAX_SPECULATIVE_DEPTH, RollupTiming, Sequencer,
+    SharedClock, SyncSlotBatcherHandle, SystemClock, spawn_l1_anchored,
 };
 use eez_engine::EezEngineTypes;
 use eez_l1::{
@@ -26,7 +26,7 @@ use reth_network::{NetworkHandle, NetworkPrimitives};
 use reth_storage_api::{
     BlockReader, HeaderProvider, ReceiptProvider, StateProviderFactory, TransactionsProvider,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{Level, event};
 
 use crate::Shared;
@@ -67,9 +67,10 @@ fn attestation_quorum_from_env() -> eyre::Result<eez_composer::AttestationQuorum
         .map(|spec| eez_composer::QuorumMember {
             proof_system: spec.proof_system,
             attester: spec.attester,
-            prover: Arc::new(eez_prover_client::RemoteProver::new(
+            prover: Arc::new(eez_prover_client::RemoteProver::with_early_window(
                 spec.url,
                 spec.attester,
+                config.early_window,
             )),
         })
         .collect();
@@ -99,6 +100,7 @@ fn attestation_quorum_from_env() -> eyre::Result<eez_composer::AttestationQuorum
 struct AttesterConfig {
     attesters: Vec<AttesterSpec>,
     grace: Duration,
+    early_window: bool,
 }
 
 /// One configured attester.
@@ -150,7 +152,17 @@ impl AttesterConfig {
             ),
             None => eez_composer::DEFAULT_ATTESTATION_GRACE,
         };
-        Ok(Self { attesters, grace })
+        let early_window = set("EEZ_PROVER_EARLY_WINDOW").map_or(Ok(true), |value| {
+            value
+                .trim()
+                .parse()
+                .map_err(|err| eyre::eyre!("EEZ_PROVER_EARLY_WINDOW `{value}`: {err}"))
+        })?;
+        Ok(Self {
+            attesters,
+            grace,
+            early_window,
+        })
     }
 }
 
@@ -552,7 +564,8 @@ where
     }
 
     /// Starts the Deriver, the head signer, the Sequencer, the batcher and,
-    /// last, L1 polling from the seed boot settled on.
+    /// last, L1 polling from the seed boot settled on. Returns a subscription
+    /// to the signed heads when this node signs them.
     ///
     /// # Errors
     ///
@@ -563,7 +576,7 @@ where
         block_committer: &BlockCommitterHandle<EezEngineTypes>,
         network: NetworkHandle<N>,
         (l1_seed_number, l1_seed_hash): (u64, B256),
-    ) -> eyre::Result<()> {
+    ) -> eyre::Result<Option<watch::Receiver<Option<eez_seq_sig::Envelope>>>> {
         let Self {
             sequencer,
             batcher,
@@ -592,6 +605,7 @@ where
 
         // Signing only after boot: a syncing composer would sign stale heads under
         // the newest version, which followers prefer.
+        let mut signed_heads = None;
         if let Some(key) = sequencer_key {
             let domain = eez_seq_sig::HeadDomain {
                 l2_chain_id: shared.chain_spec.chain().id(),
@@ -599,6 +613,7 @@ where
                 rollup_id: shared.rollup_config.rollup_id,
             };
             let head_store = head_signer::SignedHeadStore::default();
+            signed_heads = Some(head_store.subscribe());
             if let Some(cfg) = p2p_config {
                 let overlay = eez_p2p::Overlay::new(
                     cfg,
@@ -611,11 +626,7 @@ where
                     overlay.run(Some(head_store.subscribe()), None),
                 );
             }
-            let now_ms = u64::try_from(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)?
-                    .as_millis(),
-            )?;
+            let now_ms = SystemClock.now_unix_ms();
             task_executor.spawn_critical_task(
                 "eez-head-signer",
                 head_signer::run_head_signer(
@@ -645,13 +656,13 @@ where
             "eez-l1-watcher",
             l1_watcher.polling(l1_seed_number, l1_seed_hash),
         );
-        Ok(())
+        Ok(signed_heads)
     }
 }
 
 /// Rewinds the head to `settled`, L1's cursor, and returns how many transactions
-/// the dropped blocks held. A restarted composer lost the optimistic ledger
-/// that could post them, and reth's rewind doesn't return them to its pool.
+/// the dropped blocks held. The optimistic ledger that could post those blocks
+/// did not survive this process's restart.
 pub(crate) async fn drop_unsettled_tail<P>(
     provider: &P,
     committer: &BlockCommitterHandle<EezEngineTypes>,
@@ -765,6 +776,7 @@ mod tests {
 
         assert_eq!(config.attesters, vec![spec("http://signer:50051")]);
         assert_eq!(config.grace, Duration::from_millis(40));
+        assert!(config.early_window);
     }
 
     #[test]
@@ -787,6 +799,25 @@ mod tests {
         assert!(
             err.starts_with("EEZ_ECDSA_PROOF_SYSTEM_ADDRESS: `nope` is not an address"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn early_window_is_selectable_for_all_attesters() {
+        let endpoints = format!("http://a:1={ATTESTER}={PROOF_SYSTEM}");
+        let read = |value| {
+            attester_config(&[
+                ("EEZ_PROVERS", &endpoints),
+                ("EEZ_PROVER_EARLY_WINDOW", value),
+            ])
+        };
+        assert!(!read("false").unwrap().early_window);
+        assert!(read("true").unwrap().early_window);
+        assert!(
+            read("sometimes")
+                .unwrap_err()
+                .to_string()
+                .contains("EEZ_PROVER_EARLY_WINDOW")
         );
     }
 

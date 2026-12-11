@@ -26,24 +26,27 @@ use std::sync::Arc;
 use alloy_consensus::Header;
 use alloy_eips::Encodable2718;
 use alloy_primitives::{Address, B256, Bytes, TxHash};
+use alloy_rpc_types_engine::ExecutionData;
 use async_trait::async_trait;
 use eez_driver::{
-    BlockCommitterHandle, ParentContext, RollupTiming, SyncSlotBatcher, SyncSlotBlock, SyncSlotMode,
+    BlockCommitterHandle, L1BlockRef, ParentContext, RollupTiming, SyncSlotBatcher, SyncSlotBlock,
+    SyncSlotMode,
 };
 use eez_engine::EezEngineTypes;
 use eez_evm::EezEvmConfig;
 use eez_l1::{BundleTarget, L1Event, Submitter};
+use eez_primitives::Block;
 use eez_protocol::abi::ExecutionEntrySol;
 use eez_protocol::l1_context::LiveSettlementContext;
 use eez_timing::SharedClock;
-use reth_primitives_traits::{AlloyBlockHeader, SealedHeader};
+use reth_primitives_traits::{AlloyBlockHeader, RecoveredBlock, SealedHeader};
 use reth_storage_api::{BlockReader, StateProviderFactory, TransactionsProvider};
 use tokio::sync::broadcast;
 use tracing::{Level, event};
 
 use crate::attestation_quorum::AttestationQuorum;
 use crate::disposition::{BatchDisposition, BatchTx};
-use crate::local::{BuiltSyncBlock, SyncCandidates};
+use crate::local::SyncCandidates;
 use crate::rollup::RollupState;
 
 mod batcher;
@@ -61,7 +64,7 @@ use batcher::{
 pub use blob::BlobPostingConfig;
 use blob::blob_fee;
 pub use budget::{BatchBudget, BlobBytes};
-pub use compose::LocalComposer;
+pub use compose::{InFlightRequeued, LocalComposer};
 use recovery::RecoveryOutcome;
 
 /// The Sync slot a block is built for: the block it extends, its timestamp and
@@ -79,17 +82,24 @@ struct SlotTarget<'a> {
 /// decisions on the held pool. Every message is plain owned data.
 #[async_trait]
 pub trait Composer: Send + Sync + 'static {
-    /// Drain the ticket's rollup's held pool and compose a rich Sync block.
+    /// Compose a rich Sync block from the ticket's rollup's held txs.
     ///
     /// # Errors
     ///
-    /// Fails before the drain is classified, with the drain re-queued
-    /// untouched; the Sequencer then commits a plain Sync block with no post.
+    /// No rich Sync block, its txs already dealt with by the composer that
+    /// drained them: re-queued, or each charged an attempt when the
+    /// sequencer's reth refused the block. The Sequencer then commits a
+    /// plain Sync block with no post.
     async fn compose_sync(&self, ticket: SyncTicket) -> Result<SyncDrain, String>;
 
-    /// What became of `rollup_id`'s last rich Sync block. `Some` only after a
-    /// [`CandidateOutcome::Rejected`] that names a culprit: the rest of the
-    /// candidate recomposed without it, for the batcher to prepare again.
+    /// Hear what became of `rollup_id`'s last rich Sync block; the composer
+    /// that built it carries the outcome out on its txs. `Some` is another
+    /// rich Sync block for the batcher to prepare in its place: the rest of a
+    /// local composer's block recomposed without the culprit a
+    /// [`CandidateOutcome::Rejected`] names, or, after a
+    /// [`CandidateOutcome::Rejected`] or a [`CandidateOutcome::BlockRefused`],
+    /// another composer process's answer to the same ticket, before its
+    /// deadline.
     ///
     /// # Errors
     ///
@@ -118,6 +128,12 @@ pub struct SyncTicket {
     pub parent: SealedHeader<Header>,
     /// The Sync block's timestamp.
     pub timestamp: u64,
+    /// The L1 block the bundle is built on, the target's parent. A drain or
+    /// recomposition starts only while it is the best block of this
+    /// composer's L1 node, and then simulates on its state and reads inbound
+    /// nonces there. The escrow read, and the L1 session a nested call back to
+    /// L1 opens, read L1's latest state.
+    pub l1_parent: L1BlockRef,
     /// The L1 block the bundle targets.
     pub target: BundleTarget,
     /// The limits the drain charges against.
@@ -140,9 +156,12 @@ pub struct SyncDrain {
 /// A rich Sync block and everything its postBatch is built from.
 #[derive(Debug)]
 pub struct RichSyncBlock {
-    /// The block: its payload, header, and the recovered block the terminal
-    /// witness re-executes.
-    pub built: BuiltSyncBlock,
+    /// The block's engine payload, the one the Sequencer commits.
+    pub payload: ExecutionData,
+    /// The block's sealed header.
+    pub header: SealedHeader<Header>,
+    /// The block with its senders, which the terminal witness re-executes.
+    pub block: RecoveredBlock<Block>,
     /// The claims: the anchor's candidate and one per effect.
     pub candidates: SyncCandidates,
     /// Each inbound survivor's composition with its held tx's hash, in drain
@@ -174,16 +193,25 @@ pub enum CandidateOutcome {
         /// Hash of the batch's postBatch L1 tx.
         batch_id: B256,
     },
-    /// No postBatch was built for it: its txs re-queue uncharged.
+    /// No postBatch was built for it, also when the proof-start cutoff had
+    /// passed before its proof could start: its txs re-queue uncharged.
     NotPosted,
-    /// The prover failed it; `charge_attempt` counts an attempt for each tx.
+    /// The sequencer's reth refused the block when it imported it: each tx is
+    /// charged an attempt and re-queues, and one that reaches
+    /// [`MAX_BUNDLE_ATTEMPTS`] leaves with its nonce suffix.
+    BlockRefused,
+    /// The prover could not finish its proof: it was unavailable, ran out of
+    /// time or aborted. Its txs re-queue; `charge_attempt` charges each an
+    /// attempt.
     ProverFailed {
         /// Whether each tx is charged an attempt.
         charge_attempt: bool,
     },
     /// The prover rejected it. A `culprit` is a held tx the batcher matched to a
-    /// validated rejection: the composer evicts its nonce suffix and recomposes
-    /// the rest against `budget`. Without one, every tx is charged an attempt.
+    /// validated rejection: the composer evicts its nonce suffix, and a local
+    /// composer recomposes the rest against `budget`, a composer process
+    /// re-queues it for the next Sync slot. Without one, as after a prover
+    /// error that is not retryable, every tx is charged an attempt.
     Rejected {
         /// The held tx the rejection names.
         culprit: Option<TxHash>,
@@ -202,8 +230,7 @@ pub struct CrossChainExecCtx {
     pub eezl2_address: Address,
     /// L2 chain id for native transaction replay protection.
     pub l2_chain_id: u64,
-    /// Alloy provider for the L1 RPC: inbound senders' nonces and the
-    /// rollup's escrow.
+    /// Alloy provider for the L1 RPC, where the rollup's escrow is read.
     pub l1_provider: alloy_provider::RootProvider,
     /// The EEZ registry, where the rollup's escrow is read.
     pub eez_registry: Address,
@@ -462,15 +489,11 @@ where
         rollup_id: u64,
         parent: ParentContext,
         timestamp: u64,
-        target_l1_block: Option<u64>,
+        l1_parent: L1BlockRef,
         mode: SyncSlotMode,
     ) -> Option<SyncSlotBlock> {
-        // Steady bundles pin both block and timestamp. Ordinary catch-up
-        // markers remain next-available so an L1 reorg cannot strand them,
-        // while cap-triggered historical chunks name the known next block
-        // without a timestamp pin. None is reserved for deferred-late paths.
         let (bundle_target, historical_target) =
-            bundle_targets_for_slot(target_l1_block, timestamp, mode);
+            bundle_targets_for_slot(l1_parent, timestamp, mode);
         event!(
             name: "eez.composer.sync_slot.invoked",
             Level::INFO,
@@ -601,7 +624,10 @@ where
                     );
                     None
                 }),
-            SlotEmission::Ticket => self.steady_slot(rollup_id, rollup, slot, cursor).await,
+            SlotEmission::Ticket => {
+                self.steady_slot(rollup_id, rollup, slot, l1_parent, cursor)
+                    .await
+            }
         }
     }
 
@@ -625,6 +651,19 @@ pub(crate) mod tests {
     use crate::held_pool::HeldTx;
     use crate::ingress::Direction;
     use alloy_primitives::U256;
+    use reth_chainspec::{ChainSpec, ChainSpecBuilder, MAINNET};
+
+    /// The block gas limit of [`chain_spec`].
+    pub(crate) const BLOCK_GAS_LIMIT: u64 = 30_000_000;
+
+    /// Mainnet's forks through Cancun, on a genesis whose gas limit is
+    /// [`BLOCK_GAS_LIMIT`].
+    pub(crate) fn chain_spec() -> ChainSpec {
+        ChainSpecBuilder::mainnet()
+            .genesis(MAINNET.genesis().clone().with_gas_limit(BLOCK_GAS_LIMIT))
+            .cancun_activated()
+            .build()
+    }
 
     pub(crate) fn held(sender: Address, direction: Direction, nonce: u64, hash_byte: u8) -> HeldTx {
         HeldTx {

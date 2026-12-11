@@ -9,6 +9,7 @@ use alloy_consensus::{Transaction, transaction::TxHashRef};
 use alloy_primitives::U256;
 use alloy_rlp::Encodable;
 use alloy_rpc_types_engine::PayloadAttributes as EthPayloadAttributes;
+use eez_driver::next_block_attributes;
 use eez_engine::EezBuiltPayload;
 use eez_evm::EezEvmConfig;
 use eez_primitives::{EezPrimitives, EezTxEnvelope};
@@ -39,8 +40,6 @@ use reth_transaction_pool::{
 use std::sync::Arc;
 use tracing::{debug, trace, warn};
 
-use reth_ethereum_payload_builder::EthereumBuilderConfig;
-
 type BestTransactionsIter<Tx> = Box<dyn BestTransactions<Item = Arc<ValidPoolTransaction<Tx>>>>;
 
 /// Live L2 payload builder.
@@ -49,21 +48,14 @@ pub struct NativePayloadBuilder<Pool, Client, EvmConfig = EezEvmConfig> {
     client: Client,
     pool: Pool,
     evm_config: EvmConfig,
-    builder_config: EthereumBuilderConfig,
 }
 
 impl<Pool, Client, EvmConfig> NativePayloadBuilder<Pool, Client, EvmConfig> {
-    pub const fn new(
-        client: Client,
-        pool: Pool,
-        evm_config: EvmConfig,
-        builder_config: EthereumBuilderConfig,
-    ) -> Self {
+    pub const fn new(client: Client, pool: Pool, evm_config: EvmConfig) -> Self {
         Self {
             client,
             pool,
             evm_config,
-            builder_config,
         }
     }
 }
@@ -84,21 +76,17 @@ where
         build_payload(
             self.evm_config.clone(),
             self.client.clone(),
-            self.builder_config.clone(),
             args,
             |attributes| self.pool.best_transactions_with_attributes(attributes),
         )
     }
 
+    /// A payload resolved before its first build waits for that build.
     fn on_missing_payload(
         &self,
         _args: BuildArguments<Self::Attributes, Self::BuiltPayload>,
     ) -> MissingPayloadBehaviour<Self::BuiltPayload> {
-        if self.builder_config.await_payload_on_missing {
-            MissingPayloadBehaviour::AwaitInProgress
-        } else {
-            MissingPayloadBehaviour::RaceEmptyPayload
-        }
+        MissingPayloadBehaviour::AwaitInProgress
     }
 
     fn build_empty_payload(
@@ -117,7 +105,6 @@ where
         build_payload(
             self.evm_config.clone(),
             self.client.clone(),
-            self.builder_config.clone(),
             args,
             |_| -> BestTransactionsIter<Pool::Transaction> { Box::new(std::iter::empty()) },
         )?
@@ -128,13 +115,14 @@ where
 
 /// Builds a Live L2 payload from the best non-blob transactions in the pool.
 /// Copied from upstream `reth-ethereum-payload-builder` at `v2.11.0`, with
-/// EEZ types substituted and the blob-transaction, JIT and skip-state-root paths
-/// removed: every L2 block carries its own computed state root.
+/// EEZ types substituted, the header fields taken from
+/// [`next_block_attributes`], no builder config, and the blob-transaction,
+/// JIT and skip-state-root paths removed: every L2 block carries its own
+/// computed state root.
 #[inline]
 pub fn build_payload<EvmConfig, Client, Tx, F>(
     evm_config: EvmConfig,
     client: Client,
-    builder_config: EthereumBuilderConfig,
     args: BuildArguments<EthPayloadAttributes, EezBuiltPayload>,
     best_txs: F,
 ) -> Result<BuildOutcome<EezBuiltPayload>, PayloadBuilderError>
@@ -180,8 +168,41 @@ where
     );
     let chain_spec = client.chain_spec();
     let is_amsterdam = chain_spec.is_amsterdam_active_at_timestamp(attributes.timestamp());
-    let gas_limit = builder_config
-        .gas_limit_with_target(parent_header.gas_limit, attributes.target_gas_limit());
+    // The attributes choose the timestamp and the fee recipient; the header
+    // rule fixes every other field, and the attributes set them to its values.
+    let next_block_env_attributes = next_block_attributes(
+        chain_spec.as_ref(),
+        attributes.timestamp(),
+        attributes.suggested_fee_recipient,
+    );
+    let rule = &next_block_env_attributes;
+    debug_assert_eq!(
+        (
+            attributes.prev_randao,
+            attributes.withdrawals.as_deref(),
+            attributes.parent_beacon_block_root,
+            attributes.slot_number,
+        ),
+        (
+            rule.prev_randao,
+            rule.withdrawals.as_deref().map(Vec::as_slice),
+            rule.parent_beacon_block_root,
+            rule.slot_number,
+        ),
+        "payload attributes off the header rule",
+    );
+    debug_assert!(
+        attributes
+            .target_gas_limit
+            .is_none_or(|target| target == rule.gas_limit),
+        "payload attributes target another gas limit than the header rule's",
+    );
+    let gas_limit = next_block_env_attributes.gas_limit;
+    let withdrawals_rlp_length = next_block_env_attributes
+        .withdrawals
+        .as_ref()
+        .map(Encodable::length)
+        .unwrap_or(0);
 
     debug!(
         target: "payload_builder",
@@ -192,16 +213,6 @@ where
     );
 
     let cached_db = cached_reads.as_db_mut(state);
-    let next_block_env_attributes = NextBlockEnvAttributes {
-        timestamp: attributes.timestamp(),
-        suggested_fee_recipient: attributes.suggested_fee_recipient,
-        prev_randao: attributes.prev_randao,
-        gas_limit,
-        parent_beacon_block_root: attributes.parent_beacon_block_root(),
-        withdrawals: attributes.withdrawals.clone().map(Into::into),
-        extra_data: builder_config.extra_data.clone(),
-        slot_number: attributes.slot_number(),
-    };
     let mut builder = evm_config
         .builder_for_next_block(cached_db, &parent_header, next_block_env_attributes)
         .map_err(PayloadBuilderError::other)?;
@@ -235,11 +246,6 @@ where
     let mut block_state_gas_used = 0u64;
     let mut block_transactions_rlp_length = 0;
     let is_osaka = chain_spec.is_osaka_active_at_timestamp(attributes.timestamp());
-    let withdrawals_rlp_length = attributes
-        .withdrawals
-        .as_ref()
-        .map(alloy_rlp::Encodable::length)
-        .unwrap_or(0);
 
     while let Some(pool_tx) = best_txs.next() {
         // check if the job was cancelled, if so we can exit early

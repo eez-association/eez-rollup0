@@ -13,7 +13,7 @@ use alloy_primitives::{TxHash, U64};
 use alloy_provider::{ProviderBuilder, mock::Asserter};
 use alloy_sol_types::SolValue as _;
 use async_trait::async_trait;
-use eez_driver::{BUILDER_GAS_LIMIT, BlockCommitterHandle, ParentContext, SyncSlotBatcher as _};
+use eez_driver::{BlockCommitterHandle, ParentContext, SyncSlotBatcher as _};
 use eez_engine::EezEngineTypes;
 use eez_evm::EezEvmConfig;
 use eez_l1::{L1CanonicalHead, L1ReaderConfig, SubmitterConfig};
@@ -28,14 +28,19 @@ use tokio::sync::mpsc;
 use super::*;
 use crate::attestation_quorum::{AttestationQuorum, QuorumMember};
 use crate::composer::Composer;
+use crate::composer::tests::{BLOCK_GAS_LIMIT, chain_spec};
 use crate::disposition::BatchDisposition;
 use crate::ingress::Direction;
 use crate::rollup::RollupConfig;
 
 const SLOT_TIMESTAMP: u64 = 1001;
 const TIMING: RollupTiming = RollupTiming::new(5000, 1000, 1000, 100);
-/// The L1 block every slot's bundle targets.
-const L1_TARGET: u64 = 42;
+/// The L1 block every slot's bundle extends.
+const L1_PARENT: L1BlockRef = L1BlockRef {
+    number: 41,
+    hash: B256::repeat_byte(0x41),
+    timestamp: SLOT_TIMESTAMP - 5,
+};
 /// One proof time before the slot's proof-start cutoff.
 const START_MS: u64 = SLOT_TIMESTAMP * 1000 - 100 - 2 * 1000;
 
@@ -74,7 +79,7 @@ struct FakeComposer {
 
 #[async_trait]
 impl Composer for FakeComposer {
-    async fn compose_sync(&self, _: SyncTicket) -> Result<SyncDrain, String> {
+    async fn compose_sync(&self, _ticket: SyncTicket) -> Result<SyncDrain, String> {
         self.reply
             .lock()
             .unwrap()
@@ -137,7 +142,7 @@ impl Fixture {
         let parent = SealedHeader::seal_slow(Header {
             number: 0,
             timestamp: SLOT_TIMESTAMP - 1,
-            gas_limit: BUILDER_GAS_LIMIT,
+            gas_limit: BLOCK_GAS_LIMIT,
             base_fee_per_gas: Some(0),
             excess_blob_gas: Some(0),
             blob_gas_used: Some(0),
@@ -145,10 +150,7 @@ impl Fixture {
         });
         let l2 = Arc::new(MockEthProvider::new());
         l2.add_header(parent.hash(), parent.header().clone());
-        let evm_config = EezEvmConfig::new(Arc::new(
-            ChainSpecBuilder::mainnet().cancun_activated().build(),
-        ))
-        .unwrap();
+        let evm_config = EezEvmConfig::new(Arc::new(chain_spec())).unwrap();
         let rpc = Asserter::new();
         for _ in 0..signs {
             if blob_posting.is_some() {
@@ -297,7 +299,6 @@ impl Fixture {
             B256::repeat_byte(0xa0)
         };
         RichSyncBlock {
-            built,
             candidates: SyncCandidates { anchor, per_effect },
             compositions,
             outbound_entries: Vec::new(),
@@ -308,7 +309,7 @@ impl Fixture {
                 .map(|hash| Bytes::copy_from_slice(&hash[..]))
                 .collect(),
             l1_context: eez_protocol::l1_context::LiveSettlementContext {
-                parent_hash: B256::repeat_byte(0x41),
+                parent_hash: L1_PARENT.hash,
                 timestamp: SLOT_TIMESTAMP,
             },
             txs: held
@@ -323,6 +324,9 @@ impl Fixture {
                 .collect(),
             evicted_poison: 0,
             evicted_stale: 0,
+            payload: built.payload,
+            header: built.header,
+            block: built.block,
         }
     }
 
@@ -330,7 +334,7 @@ impl Fixture {
         *self.composer.reply.lock().unwrap() = Some(reply);
     }
 
-    /// A steady slot whose bundle is pinned to [`L1_TARGET`].
+    /// A steady slot on [`L1_PARENT`], its bundle pinned to the child.
     async fn steady_slot(&self) -> Option<SyncSlotBlock> {
         self.batcher
             .prepare_sync_slot(
@@ -339,7 +343,7 @@ impl Fixture {
                     header: self.parent.clone(),
                 },
                 SLOT_TIMESTAMP,
-                Some(L1_TARGET),
+                L1_PARENT,
                 SyncSlotMode::Steady,
             )
             .await
@@ -424,7 +428,7 @@ async fn a_proven_rich_block_is_staged_under_its_post_batch() {
         txs: txs.clone(),
         ..rich
     };
-    let hash = rich.built.header.hash();
+    let hash = rich.header.hash();
     fixture.reply(Ok(SyncDrain {
         drained: 1,
         block: Some(rich),
@@ -447,7 +451,8 @@ async fn a_proven_rich_block_is_staged_under_its_post_batch() {
 
 /// A rich block whose postBatch is not staged gives way to a minimal postBatch,
 /// and the composer hears whether its txs are charged: not for a batch that
-/// cannot be built or a prover that is unavailable.
+/// cannot be built, a prover that is unavailable, or a proof that would start
+/// past the cutoff.
 #[tokio::test(start_paused = true)]
 async fn an_unstaged_rich_block_tells_the_composer_whether_to_charge() {
     type Expected = fn(BatchBudget) -> CandidateOutcome;
@@ -457,8 +462,9 @@ async fn an_unstaged_rich_block_tells_the_composer_whether_to_charge() {
         (Some(unavailable), 1, |_| CandidateOutcome::ProverFailed {
             charge_attempt: false,
         }),
-        (Some(invalid), 1, |_| CandidateOutcome::ProverFailed {
-            charge_attempt: true,
+        (Some(invalid), 1, |budget| CandidateOutcome::Rejected {
+            culprit: None,
+            budget,
         }),
         (Some(rejects_anchor), 1, |budget| {
             CandidateOutcome::Rejected {
@@ -487,6 +493,17 @@ async fn an_unstaged_rich_block_tells_the_composer_whether_to_charge() {
         assert!(block.release.is_some(), "{expected:?}: a minimal postBatch");
         assert!(fixture.ledger().unwrap().1.is_empty(), "{expected:?}");
     }
+    // Past the proof-start cutoff no proof starts, which says nothing of the
+    // txs: they are not charged.
+    let fixture = Fixture::new(None, 1);
+    fixture.reply(Ok(SyncDrain {
+        drained: 1,
+        block: Some(fixture.rich(&[HELD], 1)),
+    }));
+    tokio::time::advance(TIMING.proof_time() + Duration::from_millis(1)).await;
+    fixture.steady_slot().await;
+    assert_eq!(fixture.outcomes(), vec![CandidateOutcome::NotPosted]);
+    assert_eq!(fixture.proofs(), 0);
 }
 
 #[tokio::test]
@@ -498,7 +515,7 @@ async fn a_rejection_naming_a_held_tx_prepares_the_recomposed_block() {
         block: Some(fixture.rich(&[HELD, other], 1)),
     }));
     let recomposed = fixture.rich(&[other], 1);
-    let recomposed_hash = recomposed.built.header.hash();
+    let recomposed_hash = recomposed.header.hash();
     let survivors = recomposed.txs.clone();
     *fixture.composer.recomposed.lock().unwrap() = Some(recomposed);
 
@@ -515,6 +532,48 @@ async fn a_rejection_naming_a_held_tx_prepares_the_recomposed_block() {
     assert_eq!(fixture.proofs(), 2, "the rejected and the recomposed block");
     assert_eq!(block.header.hash(), recomposed_hash);
     assert_eq!(ledger, survivors, "the ledger keeps only the surviving tx");
+}
+
+#[test]
+fn witness_worker_panic_is_a_build_error_even_if_the_attester_polls_first() {
+    #[derive(Debug)]
+    struct PanickingSource(std::sync::Barrier);
+    impl eez_prover::ProvingWitnessSource for PanickingSource {
+        fn block_witness(&self, _: u64) -> Result<BlockWitness, String> {
+            self.0.wait();
+            panic!("injected witness panic");
+        }
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let source = Arc::new(PanickingSource(std::sync::Barrier::new(2)));
+        let mut fixture = Fixture::new(None, 0);
+        Arc::get_mut(&mut fixture.batcher.inner).unwrap().witness_source = Some(source.clone());
+        let block = eez_prover::WitnessBlock {
+            number: 1,
+            hash: B256::repeat_byte(1),
+            parent_hash: B256::ZERO,
+        };
+        let (writer, pending) = eez_prover::PendingWitness::channel(block);
+        let prepare = fixture.batcher.window_witnesses(1, 1, None, vec![writer], vec![block]);
+        tokio::pin!(prepare);
+        assert!(futures_util::poll!(prepare.as_mut()).is_pending());
+        source.0.wait();
+        // The sole blocking thread must finish unwinding before it can run this job.
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+
+        let attesting = async { pending.witness().await.map_err(PreparePostBatchError::Prover) };
+        let error = tokio::try_join!(biased; attesting, prepare).unwrap_err();
+        assert!(
+            matches!(&error, PreparePostBatchError::Build(message) if message.contains("injected witness panic")),
+            "{error}"
+        );
+    });
 }
 
 /// With nothing composed, the blob budget and the minimal post read the
@@ -554,13 +613,28 @@ async fn an_empty_slot_reads_its_committed_range_once() {
                 header: committed.clone(),
             },
             SLOT_TIMESTAMP,
-            Some(L1_TARGET),
+            L1_PARENT,
             SyncSlotMode::Steady,
         )
         .await
         .unwrap();
     assert!(block.release.is_some(), "the minimal postBatch is staged");
     assert_eq!(reads(), 1, "the budget and the post read the block once");
+
+    let cached = fixture
+        .batcher
+        .committed_da_blocks(rollup, &committed, 1)
+        .unwrap();
+    assert_eq!(cached.len(), 1);
+    assert_eq!(
+        cached[0].0,
+        eez_prover::WitnessBlock {
+            number: 1,
+            hash: committed.hash(),
+            parent_hash: fixture.parent.hash(),
+        }
+    );
+    assert_eq!(reads(), 1, "a cache hit also supplies the witness ancestry");
 
     // Another block becomes canonical at the parent's height.
     let other = SealedHeader::seal_slow(Header {
@@ -580,4 +654,64 @@ async fn an_empty_slot_reads_its_committed_range_once() {
         2,
         "a parent off the canonical chain is read afresh"
     );
+}
+
+/// The composer chooses the Sync block's beneficiary and extra data: the blob
+/// budget covers the stream of a Sync block that pays another address than its
+/// parent and carries 32 bytes of extra data.
+#[tokio::test]
+async fn the_blob_budget_covers_a_sync_block_with_its_builders_choices() {
+    let fixture = Fixture::posting(
+        None,
+        0,
+        Some(crate::BlobPostingConfig {
+            chain_spec: Arc::new(ChainSpecBuilder::mainnet().cancun_activated().build()),
+            max_fee_per_blob_gas: 1_000_000_000,
+        }),
+    );
+    let rollup = &fixture.batcher.inner.rollups[&1];
+    // The committed block pays the sequencer's own fee recipient.
+    let committed = SealedHeader::seal_slow(Header {
+        number: 1,
+        parent_hash: fixture.parent.hash(),
+        beneficiary: rollup.config.fee_recipient,
+        ..fixture.parent.header().clone()
+    });
+    fixture.l2.add_block(
+        committed.hash(),
+        reth_ethereum_primitives::Block::new(committed.header().clone(), Default::default()),
+    );
+    let slot = SlotTarget {
+        parent_header: &committed,
+        timestamp: SLOT_TIMESTAMP,
+        fee_recipient: rollup.config.fee_recipient,
+        bundle_target: BundleTarget::Exact {
+            block: 42,
+            timestamp: SLOT_TIMESTAMP,
+        },
+    };
+    let budget = fixture
+        .batcher
+        .blob_budget(1, rollup, slot)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let sync = SealedHeader::seal_slow(Header {
+        number: 2,
+        parent_hash: committed.hash(),
+        beneficiary: Address::repeat_byte(0xc0),
+        extra_data: Bytes::from(vec![0xee; eez_payload_codec::MAX_EXTRA_DATA]),
+        ..committed.header().clone()
+    });
+    let committed_blocks = fixture
+        .batcher
+        .committed_da_blocks(rollup, &committed, 1)
+        .unwrap()
+        .into_iter()
+        .map(|(_, block)| block)
+        .collect();
+    let (blocks, actions) = build_da_payload(1, committed_blocks, &sync, &[], &[], &[]).unwrap();
+    let stream = blob_stream_len(1, &blocks, &actions).unwrap();
+    assert!(budget.used >= stream, "{} < {stream}", budget.used);
 }

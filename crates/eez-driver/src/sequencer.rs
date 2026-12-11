@@ -39,8 +39,8 @@ use crate::block_builder::BlockBuilder;
 use crate::block_committer::{BlockCommitterHandle, BuiltBlock};
 use crate::error::{DriverError, DriverResult};
 use crate::slot::{SyncSlotBatcherHandle, SyncSlotMode};
-use eez_timing::deadline::misses_l1_slot;
-use eez_timing::{RollupTiming, SharedClock, SlotComposition, SlotEvent, SlotKind};
+use eez_timing::deadline::{block_time_share, misses_l1_slot};
+use eez_timing::{L1BlockRef, RollupTiming, SharedClock, SlotComposition, SlotEvent, SlotKind};
 
 /// How often the sequencer re-publishes the current forkchoice state.
 ///
@@ -54,17 +54,35 @@ const FCU_REFRESH: Duration = Duration::from_secs(1);
 /// window keeps recent ancestors alive for the Deriver's replay.
 pub const DEFAULT_MAX_SPECULATIVE_DEPTH: u64 = 64;
 
-/// Log a benign stale-parent skip: the head moved off the block's parent
-/// while the block was built or committed, so the block is refused. The
-/// caller bails (its backfill loop or the whole trigger) and the next trigger
-/// rebuilds from the fresh head. `phase` names the commit site for attribution.
-fn log_stale_parent(phase: &str) {
-    event!(
-        name: "eez.sequencer.stale_parent",
-        Level::DEBUG,
-        phase,
-        "deriver advanced the chain under this commit; bailing — next trigger rebuilds from fresh head",
-    );
+/// Whether `err` only ends this trigger, which the next one retries from the
+/// head it finds: a stale parent (the Deriver moved the head under the
+/// commit; logged at DEBUG) or no block from the builder (logged at WARN; a
+/// builder that falls back to its own block never returns this). `phase`
+/// names the commit site.
+fn ends_trigger(err: &DriverError, phase: &str) -> bool {
+    match err {
+        DriverError::StaleParent { .. } => {
+            event!(
+                name: "eez.sequencer.stale_parent",
+                Level::DEBUG,
+                phase,
+                "deriver advanced the chain under this commit; bailing — next trigger rebuilds from fresh head",
+            );
+            true
+        }
+        DriverError::ComposerUnavailable(reason) => {
+            event!(
+                name: "eez.sequencer.no_block",
+                Level::WARN,
+                event_name = "eez.sequencer.no_block",
+                phase,
+                %reason,
+                "no block from the builder ({{phase}}): {{reason}}; the next trigger builds from the head it finds",
+            );
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Turns slot events into blocks: asks the [`BlockBuilder`] (or, on Sync
@@ -238,12 +256,9 @@ where
         if self.speculative_limit_paused(head) {
             return Ok(());
         }
-        match self.commit_one(SlotKind::Live, &last_header).await {
+        match self.commit_one(SlotKind::Live, &last_header, None).await {
             Ok(()) => Ok(()),
-            Err(err) if matches!(&err, DriverError::StaleParent { .. }) => {
-                log_stale_parent("live_tick");
-                Ok(())
-            }
+            Err(err) if ends_trigger(&err, "live_tick") => Ok(()),
             Err(err) => Err(err),
         }
     }
@@ -277,7 +292,7 @@ where
         &mut self,
         sync_slot_block_height: u64,
         sync_slot_timestamp: u64,
-        l1_head: u64,
+        l1_head: L1BlockRef,
     ) -> DriverResult<()> {
         let rollup_id = self.rollup_id;
         let composer = Arc::clone(&self.composer);
@@ -318,12 +333,9 @@ where
                 // produce that many Live blocks then the terminal Sync.
                 for _ in 0..live {
                     let last_header = self.committer.last_header();
-                    match self.commit_one(SlotKind::Live, &last_header).await {
+                    match self.commit_one(SlotKind::Live, &last_header, None).await {
                         Ok(()) => {}
-                        Err(err) if matches!(&err, DriverError::StaleParent { .. }) => {
-                            log_stale_parent("catchup.live");
-                            return Ok(());
-                        }
+                        Err(err) if ends_trigger(&err, "catchup.live") => return Ok(()),
                         Err(err) => return Err(err),
                     }
                 }
@@ -351,64 +363,66 @@ where
                     header: last_header.clone(),
                 };
                 let prebuilt = composer
-                    // Supply the immediate next L1 block for a cap-triggered
-                    // historical chunk. The ordinary catch-up marker remains
+                    // Name the L1 head: a cap-triggered historical chunk aims
+                    // at its child. The ordinary catch-up marker remains
                     // unpinned so it can survive an L1 reorg.
-                    .prepare_sync_slot(
-                        rollup_id,
-                        parent,
-                        sync_ts,
-                        Some(l1_head + 1),
-                        SyncSlotMode::Catchup,
-                    )
+                    .prepare_sync_slot(rollup_id, parent, sync_ts, l1_head, SyncSlotMode::Catchup)
                     .await;
                 if let Some(built) = prebuilt {
                     if let Err(err) = self.commit_one_prebuilt(SlotKind::Sync, built).await {
-                        if matches!(&err, DriverError::StaleParent { .. }) {
-                            log_stale_parent("catchup.sync.prebuilt");
+                        if ends_trigger(&err, "catchup.sync.prebuilt") {
                             return Ok(());
                         }
                         return Err(err);
                     }
                     self.off_grid_skips = 0;
                 } else {
-                    match self.commit_one(SlotKind::Sync, &last_header).await {
+                    match self.commit_one(SlotKind::Sync, &last_header, None).await {
                         Ok(()) => {}
-                        Err(err) if matches!(&err, DriverError::StaleParent { .. }) => {
-                            log_stale_parent("catchup.sync");
-                            return Ok(());
-                        }
+                        Err(err) if ends_trigger(&err, "catchup.sync") => return Ok(()),
                         Err(err) => return Err(err),
                     }
                     self.off_grid_skips = 0;
                 }
             }
             SlotComposition::Slot { live, future } => {
-                for _ in 0..live {
+                // Each Live and Future block may wait its share of the time
+                // left to the Sync block's compose deadline; past the
+                // proof-start cutoff, the builder's usual time.
+                for made in 0..live {
                     let last_header = self.committer.last_header();
                     if self.speculative_limit_paused(last_header.number()) {
                         return Ok(()); // Defer Future + Sync to next trigger.
                     }
-                    match self.commit_one(SlotKind::Live, &last_header).await {
+                    let within = block_time_share(
+                        self.timing,
+                        self.clock.now_unix_ms(),
+                        sync_slot_timestamp,
+                        live - made + future,
+                    );
+                    match self.commit_one(SlotKind::Live, &last_header, within).await {
                         Ok(()) => {}
-                        Err(err) if matches!(&err, DriverError::StaleParent { .. }) => {
-                            log_stale_parent("slot.live");
-                            return Ok(());
-                        }
+                        Err(err) if ends_trigger(&err, "slot.live") => return Ok(()),
                         Err(err) => return Err(err),
                     }
                 }
-                for _ in 0..future {
+                for made in 0..future {
                     let last_header = self.committer.last_header();
                     if self.speculative_limit_paused(last_header.number()) {
                         return Ok(()); // Defer remaining Future + Sync to next trigger.
                     }
-                    match self.commit_one(SlotKind::Future, &last_header).await {
+                    let within = block_time_share(
+                        self.timing,
+                        self.clock.now_unix_ms(),
+                        sync_slot_timestamp,
+                        future - made,
+                    );
+                    match self
+                        .commit_one(SlotKind::Future, &last_header, within)
+                        .await
+                    {
                         Ok(()) => {}
-                        Err(err) if matches!(&err, DriverError::StaleParent { .. }) => {
-                            log_stale_parent("slot.future");
-                            return Ok(());
-                        }
+                        Err(err) if ends_trigger(&err, "slot.future") => return Ok(()),
                         Err(err) => return Err(err),
                     }
                 }
@@ -447,7 +461,8 @@ where
                         Level::WARN,
                         sync_slot_block_height,
                         sync_slot_timestamp,
-                        l1_head,
+                        l1_head = l1_head.number,
+                        l1_head_hash = %l1_head.hash,
                         "trigger too late for the immediate L1 slot; committing an empty block and holding the pool — next slot's batch covers it",
                     );
                     // Empty mode keeps this grid height batch-boundary-eligible
@@ -461,7 +476,7 @@ where
                             rollup_id,
                             parent,
                             expected_sync_ts,
-                            None,
+                            l1_head,
                             SyncSlotMode::Empty,
                         )
                         .await
@@ -470,13 +485,13 @@ where
                         header: last_header.clone(),
                     };
                     composer
-                        // Steady: aim the immediate next L1 block, pinned to
+                        // Steady: aim the child of the L1 head, pinned to
                         // expected_sync_ts (re-derivable; == the L1 slot ts on-grid).
                         .prepare_sync_slot(
                             rollup_id,
                             parent,
                             expected_sync_ts,
-                            Some(l1_head + 1),
+                            l1_head,
                             SyncSlotMode::Steady,
                         )
                         .await
@@ -484,21 +499,16 @@ where
                 if let Some(built) = prebuilt {
                     match self.commit_one_prebuilt(SlotKind::Sync, built).await {
                         Ok(()) => {}
-                        Err(err) if matches!(&err, DriverError::StaleParent { .. }) => {
-                            log_stale_parent("slot.sync.prebuilt");
-                        }
+                        Err(err) if ends_trigger(&err, "slot.sync.prebuilt") => {}
                         Err(err) => return Err(err),
                     }
                     self.off_grid_skips = 0;
                     return Ok(());
                 }
 
-                match self.commit_one(SlotKind::Sync, &last_header).await {
+                match self.commit_one(SlotKind::Sync, &last_header, None).await {
                     Ok(()) => {}
-                    Err(err) if matches!(&err, DriverError::StaleParent { .. }) => {
-                        log_stale_parent("slot.sync");
-                        return Ok(());
-                    }
+                    Err(err) if ends_trigger(&err, "slot.sync") => return Ok(()),
                     Err(err) => return Err(err),
                 }
                 self.off_grid_skips = 0;
@@ -591,17 +601,22 @@ where
     }
 
     /// Build one block of the given kind at
-    /// `parent.timestamp() + L2_block_time` through the [`BlockBuilder`] and
-    /// commit it through [`Self::commit_one_prebuilt`].
+    /// `parent.timestamp() + L2_block_time` through the [`BlockBuilder`],
+    /// with `within` as the most time the builder may wait for the block from
+    /// others, and commit it through [`Self::commit_one_prebuilt`].
     async fn commit_one(
         &mut self,
         kind: SlotKind,
         parent: &SealedHeader<Header>,
+        within: Option<Duration>,
     ) -> DriverResult<()> {
         let next_ts = parent
             .timestamp()
             .saturating_add(self.timing.l2_block_time().as_secs());
-        let BuiltBlock { header, payload } = self.builder.build(parent.clone(), next_ts).await?;
+        let BuiltBlock { header, payload } = self
+            .builder
+            .build(kind, parent.clone(), next_ts, within)
+            .await?;
         let built = crate::slot::SyncSlotBlock {
             payload,
             header,
@@ -620,7 +635,7 @@ mod tests {
     use async_trait::async_trait;
     use eez_l1::{BatchRecord, L1CanonicalHead, scan::PostId};
     use eez_timing::TokioClock;
-    use reth_chainspec::ChainSpecBuilder;
+    use reth_chainspec::{ChainSpec, ChainSpecBuilder};
     use reth_ethereum_engine_primitives::EthEngineTypes;
 
     use super::*;
@@ -635,7 +650,12 @@ mod tests {
     /// The Sync block of the first slot: height 6, one L1 block after genesis.
     const SYNC_HEIGHT: u64 = 6;
     const SYNC_TS: u64 = GENESIS_TS + 12;
-    const L1_HEAD: u64 = 500;
+    /// The L1 head the trigger was armed from.
+    const L1_HEAD: L1BlockRef = L1BlockRef {
+        number: 500,
+        hash: B256::repeat_byte(0x50),
+        timestamp: GENESIS_TS,
+    };
     /// The trigger instant, `proof_window_open` after the anchor head.
     const TRIGGER_MS: u64 = (GENESIS_TS + 6) * 1_000;
     /// The last instant at which the bundle still makes the L1 slot.
@@ -645,7 +665,7 @@ mod tests {
     struct ComposeCall {
         parent: u64,
         timestamp: u64,
-        target: Option<u64>,
+        l1_parent: L1BlockRef,
         mode: SyncSlotMode,
         /// Engine calls logged before this compose call.
         engine_calls: usize,
@@ -721,13 +741,13 @@ mod tests {
             _rollup_id: u64,
             parent: ParentContext,
             timestamp: u64,
-            target_l1_block: Option<u64>,
+            l1_parent: L1BlockRef,
             mode: SyncSlotMode,
         ) -> Option<SyncSlotBlock> {
             self.calls.lock().unwrap().push(ComposeCall {
                 parent: parent.header.number(),
                 timestamp,
-                target: target_l1_block,
+                l1_parent,
                 mode,
                 engine_calls: self.engine.calls().len(),
             });
@@ -762,9 +782,39 @@ mod tests {
         (header, payload)
     }
 
+    /// Builds through a [`LocalBlockBuilder`] and records the parent number
+    /// and the time limit of every call.
+    #[derive(Debug)]
+    struct RecordingBuilder {
+        local: LocalBlockBuilder<EthEngineTypes, ChainSpec>,
+        calls: Mutex<Vec<(u64, Option<Duration>)>>,
+        /// While set, every build fails as the composer being unavailable.
+        unavailable: Mutex<bool>,
+    }
+
+    #[async_trait]
+    impl BlockBuilder<EthEngineTypes> for RecordingBuilder {
+        async fn build(
+            &self,
+            kind: SlotKind,
+            parent: SealedHeader,
+            timestamp: u64,
+            within: Option<Duration>,
+        ) -> DriverResult<BuiltBlock<EthEngineTypes>> {
+            if *self.unavailable.lock().unwrap() {
+                return Err(DriverError::ComposerUnavailable(
+                    "no composer connected".to_owned(),
+                ));
+            }
+            self.calls.lock().unwrap().push((parent.number, within));
+            self.local.build(kind, parent, timestamp, within).await
+        }
+    }
+
     struct Fixture {
         engine: MockEngine,
         composer: Arc<RecordingComposer>,
+        builder: Arc<RecordingBuilder>,
         sequencer: Sequencer<EthEngineTypes>,
     }
 
@@ -783,13 +833,17 @@ mod tests {
                 release: Mutex::default(),
             });
             let chain_spec = Arc::new(ChainSpecBuilder::mainnet().build());
-            let builder = Arc::new(LocalBlockBuilder::new(
-                EthAttributesBuilder::new(chain_spec),
-                committer.clone(),
-            ));
+            let builder = Arc::new(RecordingBuilder {
+                local: LocalBlockBuilder::new(
+                    EthAttributesBuilder::new(chain_spec),
+                    committer.clone(),
+                ),
+                calls: Mutex::default(),
+                unavailable: Mutex::default(),
+            });
             let (_schedule_tx, schedule_rx) = mpsc::channel(1);
             let sequencer = Sequencer::composer(
-                builder,
+                builder.clone(),
                 committer,
                 schedule_rx,
                 TIMING,
@@ -802,8 +856,23 @@ mod tests {
             Self {
                 engine,
                 composer,
+                builder,
                 sequencer,
             }
+        }
+
+        async fn live_tick(&mut self) {
+            self.sequencer
+                .advance(SlotEvent::LiveTick {
+                    sync_slot_block_height: SYNC_HEIGHT,
+                })
+                .await
+                .unwrap();
+        }
+
+        /// The parent number and the time limit of every build, in order.
+        fn build_calls(&self) -> Vec<(u64, Option<Duration>)> {
+            self.builder.calls.lock().unwrap().clone()
         }
 
         async fn sync_slot(&mut self, timestamp: u64) {
@@ -872,13 +941,26 @@ mod tests {
             vec![ComposeCall {
                 parent: 5,
                 timestamp: SYNC_TS,
-                target: Some(L1_HEAD + 1),
+                l1_parent: L1_HEAD,
                 mode: SyncSlotMode::Steady,
                 engine_calls: 5 * 4,
             }]
         );
         assert_eq!(f.head(), SYNC_HEIGHT);
         assert_eq!(f.sequencer.committer.last_header().timestamp(), SYNC_TS);
+        // No time passes in the builds: each Live and Future block gets an
+        // equal share of the 300 ms to the compose deadline, 200 ms before
+        // the cutoff, with the blocks after it and the Sync block's two
+        // shares. The plain Sync block gets no limit.
+        let left = CUTOFF_MS - 200 - TRIGGER_MS;
+        let mut expected: Vec<_> = (0..5)
+            .map(|parent| {
+                let blocks = 5 - parent;
+                (parent, Some(Duration::from_millis(left / (blocks + 2))))
+            })
+            .collect();
+        expected.push((5, None));
+        assert_eq!(f.build_calls(), expected);
     }
 
     #[tokio::test(start_paused = true)]
@@ -898,12 +980,17 @@ mod tests {
             L1CanonicalHead::default(),
         );
         late.sync_slot(SYNC_TS).await;
+        assert!(
+            late.build_calls()
+                .iter()
+                .all(|(_, within)| within.is_none())
+        );
         assert_eq!(
             late.compose_calls(),
             vec![ComposeCall {
                 parent: 5,
                 timestamp: SYNC_TS,
-                target: None,
+                l1_parent: L1_HEAD,
                 mode: SyncSlotMode::Empty,
                 engine_calls: 5 * 4,
             }]
@@ -1075,5 +1162,24 @@ mod tests {
             ],
             "the built block is neither imported nor adopted"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_block_from_the_composer_ends_the_trigger_and_the_next_one_retries() {
+        let mut f = Fixture::new(
+            TRIGGER_MS,
+            DEFAULT_MAX_SPECULATIVE_DEPTH,
+            L1CanonicalHead::default(),
+        );
+        *f.builder.unavailable.lock().unwrap() = true;
+        f.live_tick().await;
+        f.sync_slot(SYNC_TS).await;
+        assert_eq!(f.head(), 0, "nothing is committed without a block");
+        assert!(f.engine.calls().is_empty(), "and the engine sees no call");
+
+        *f.builder.unavailable.lock().unwrap() = false;
+        f.live_tick().await;
+        assert_eq!(f.head(), 1);
+        assert_eq!(f.build_calls(), [(0, None)], "a live tick sets no limit");
     }
 }

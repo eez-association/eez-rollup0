@@ -649,6 +649,12 @@ mod tests {
                 vec![L(0, 0), skip(1), L(0, 2), P(0)], vec![resumed(&[(2, A)], 0, 2, true)]),
             ("a post listing us that applies nothing", vec![solo(vec![inbound(H, 0, 1)], 0)],
                 vec![P(0)], vec![Settlement::NONE]),
+            // #121: a stale rival that still lands because another rollup's entry
+            // applies (a solo one reverts AllImmediateL2TxsFailed) settles nothing
+            // for us and is not resumed.
+            ("our entries all skipped in a post another rollup's entry keeps alive",
+                vec![shared(vec![theirs(), anchor(0, 1), anchor(1, 2)], 3)],
+                vec![L(0, 0), skip(1), skip(2), P(0)], vec![Settlement::NONE]),
             // Halting here would stop every node on another rollup's skip.
             ("another rollup's skips, in its post's call or an untraced tx, leave ours alone",
                 vec![ours(0, H), batch(&[2], vec![theirs()], 1)],

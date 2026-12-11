@@ -3417,6 +3417,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "eez-compose-rpc"
+version = "0.1.0"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
+ "alloy-network",
+ "alloy-primitives",
+ "alloy-rlp",
+ "alloy-rpc-types-engine",
+ "alloy-signer-local",
+ "alloy-sol-types",
+ "async-trait",
+ "eez-composer",
+ "eez-control-rpc",
+ "eez-driver",
+ "eez-engine",
+ "eez-follower",
+ "eez-l1",
+ "eez-p2p",
+ "eez-primitives",
+ "eez-protocol",
+ "eez-seq-sig",
+ "eez-timing",
+ "prost",
+ "reth-chainspec",
+ "reth-engine-primitives",
+ "reth-payload-builder",
+ "reth-payload-primitives",
+ "reth-primitives-traits",
+ "reth-provider",
+ "reth-storage-api",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "eez-composer"
 version = "0.1.0"
 dependencies = [
@@ -3473,6 +3513,7 @@ dependencies = [
  "prost",
  "protoc-bin-vendored",
  "serde_json",
+ "thiserror 2.0.20",
  "tokio",
  "tokio-stream",
  "tonic",
@@ -3498,7 +3539,9 @@ dependencies = [
  "eez-protocol",
  "proptest",
  "reth-chainspec",
+ "reth-engine-primitives",
  "reth-evm",
+ "reth-payload-builder",
  "reth-payload-primitives",
  "reth-primitives-traits",
  "reth-provider",
@@ -3514,6 +3557,7 @@ name = "eez-driver"
 version = "0.1.0"
 dependencies = [
  "alloy-consensus",
+ "alloy-eips",
  "alloy-primitives",
  "alloy-rlp",
  "alloy-rpc-types-debug",
@@ -3533,6 +3577,7 @@ dependencies = [
  "reth-payload-builder",
  "reth-payload-primitives",
  "reth-primitives-traits",
+ "reth-provider",
  "reth-storage-api",
  "reth-trie",
  "thiserror 2.0.20",
@@ -3599,12 +3644,15 @@ dependencies = [
  "eez-protocol",
  "eez-seq-sig",
  "eyre",
+ "jsonrpsee",
  "reth-chainspec",
  "reth-consensus-common",
  "reth-db",
+ "reth-engine-primitives",
  "reth-network",
  "reth-network-p2p",
  "reth-node-api",
+ "reth-payload-builder",
  "reth-payload-primitives",
  "reth-primitives-traits",
  "reth-provider",
@@ -3656,11 +3704,13 @@ dependencies = [
  "alloy-rpc-types-eth",
  "alloy-signer-local",
  "alloy-sol-types",
+ "eez-compose-rpc",
  "eez-composer",
  "eez-deriver",
  "eez-driver",
  "eez-engine",
  "eez-evm",
+ "eez-follower",
  "eez-l1",
  "eez-node-common",
  "eez-p2p",
@@ -3785,6 +3835,7 @@ dependencies = [
  "eez-deriver",
  "eez-follower",
  "eez-node",
+ "eez-payload-codec",
  "eez-primitives",
  "eez-protocol",
  "eez-testkit",
@@ -3811,6 +3862,7 @@ dependencies = [
  "alloy-signer-local",
  "eez-primitives",
  "eez-seq-sig",
+ "eez-timing",
  "eyre",
  "futures-util",
  "libp2p",
@@ -3919,6 +3971,7 @@ dependencies = [
  "async-trait",
  "eez-protocol",
  "thiserror 2.0.20",
+ "tokio",
 ]
 
 [[package]]
@@ -3997,6 +4050,7 @@ dependencies = [
 name = "eez-timing"
 version = "0.1.0"
 dependencies = [
+ "alloy-primitives",
  "thiserror 2.0.20",
  "tokio",
 ]
@@ -12454,10 +12508,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
  "indexmap 2.14.0",
  "itoa",
  "memchr",
