@@ -92,7 +92,7 @@ node_log_topology() {
 # Kurtosis (compose names that container eez-node-kurtosis). A subshell keeps
 # no topology, so a caller whose first read is in one decides it beforehand.
 node_log_into() {
-    local dest="$1" svc c containers=()
+    local dest="$1" svc c upto containers=()
     node_log_topology
     if [[ "$NODE_LOG_TOPOLOGY" == single ]]; then
         c=$(docker ps --format "{{.Names}}" | grep -m1 -E "^eez-node(--|-)" || true)
@@ -108,7 +108,10 @@ node_log_into() {
         }
         containers+=("$c")
     done
-    for c in "${containers[@]}"; do docker logs -t "$c" 2>&1 || true; done \
+    # One cut for both reads: a line one container logs after the other's read
+    # cannot sort in front of lines a caller already counted.
+    upto="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
+    for c in "${containers[@]}"; do docker logs -t --until "$upto" "$c" 2>&1 || true; done \
         | LC_ALL=C sort -s -k1,1 | cut -d' ' -f2- >"$dest"
 }
 
