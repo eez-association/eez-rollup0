@@ -31,11 +31,14 @@ reth-primitives-traits.workspace  = true
 reth-storage-api.workspace        = true
 thiserror.workspace               = true
 tokio.workspace                   = true
+tokio-rustls.workspace            = true
 tokio-stream.workspace            = true
-tonic                             = { workspace = true, features = ["server", "channel"] }
+tonic                             = { workspace = true, features = ["server", "channel", "tls-ring"] }
 tracing.workspace                 = true
 
 [dev-dependencies]
+eez-testkit.workspace         = true
+tempfile                      = "3"
 alloy-rpc-types-engine.workspace = true
 reth-engine-primitives.workspace = true
 reth-payload-builder.workspace = true

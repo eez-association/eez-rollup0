@@ -20,33 +20,38 @@
 //! `eez_compose_rpc::RemoteComposers`, and builds the block itself, from its
 //! own pool, when none gives one it accepts.
 mod bundle_rpc;
-mod compose_server;
+mod compose_listener;
 mod composer;
 mod composer_role;
 mod composer_rpc;
 mod head_signer;
 mod ingress;
 mod l1_embedded;
+mod link_tls;
 mod sequencer;
 mod witness_source;
 
-use std::{env, str::FromStr, sync::Arc};
+use std::{env, str::FromStr, sync::Arc, time::Duration};
 
 use alloy_primitives::Address;
-use eez_compose_rpc::check_sync_compose_time;
+use eez_compose_rpc::{check_sync_compose_time, sync_compose_time};
 use eez_composer::{FallbackBuilder, RollupConfig};
-use eez_driver::{BlockCommitterHandle, EthAttributesBuilder, LocalBlockBuilder, RollupTiming};
+use eez_driver::{
+    BlockCommitterHandle, EthAttributesBuilder, LocalBlockBuilder, MIN_TICKET_TIME, RollupTiming,
+    millis,
+};
 use eez_l1::{L1WatcherConfig, SubmitterConfig};
 use eez_node_common::{EezNode, PoolRefusals};
 use eez_node_common::{
     L2NodeBuilder, NoRoleArgs, boot, node_cli, sync_mode_from_env, wait_for_idle_engine,
     wait_for_l1_ready, warn_on_deprecated_env,
 };
+use eez_timing::deadline::SYNC_PREPARE_MARGIN;
 use reth_chainspec::EthChainSpec as _;
 use reth_network::{NetworkInfo as _, PeersInfo as _};
 use tracing::{Level, event};
 
-use crate::compose_server::ComposeListener;
+use crate::compose_listener::ComposeListener;
 use crate::composer::{ComposerHandles, ComposerSide, ComposerStart};
 
 /// Launch a production composer node: the whole stack in one process, or with
@@ -121,6 +126,99 @@ struct Shared<P> {
     task_executor: reth_tasks::TaskExecutor,
 }
 
+/// Logs the slot layout of `timing`. In the sequencer role, whose block
+/// tickets wait up to `ticket_timeout` and whose composers answer a rich Sync
+/// ticket by the compose deadline, [`SYNC_PREPARE_MARGIN`] before the
+/// proof-start cutoff, also WARNs when the trigger leaves under
+/// `ticket_timeout` plus [`MIN_TICKET_TIME`] to that deadline: a block ticket
+/// that takes its whole timeout just before the trigger can then leave no
+/// time for a rich Sync ticket. The WARN's `fix` comes from [`timing_fix`].
+/// With under [`MIN_TICKET_TIME`] the sequencer does not start
+/// ([`check_sync_compose_time`]).
+fn log_timing(timing: RollupTiming, ticket_timeout: Option<Duration>) {
+    let compose_window = timing.compose_window();
+    let compose_window_ms = millis(compose_window);
+    // One event, with the sequencer's time to its compose deadline added.
+    macro_rules! timing {
+        ($($rest:tt)*) => {
+            event!(
+                name: "eez.node.timing",
+                Level::INFO,
+                event_name = "eez.node.timing",
+                l1_block_time_ms = millis(timing.l1_block_time()),
+                l2_block_time_ms = millis(timing.l2_block_time()),
+                proof_time_ms = millis(timing.proof_time()),
+                submission_slack_ms = millis(timing.submission_slack()),
+                compose_time_ms = millis(timing.compose_time()),
+                live = timing.live_count(),
+                future = timing.future_count(),
+                compose_window_ms,
+                $($rest)*
+            )
+        };
+    }
+    let Some(ticket_timeout) = ticket_timeout else {
+        timing!(
+            "each slot has {{live}} Live and {{future}} Future blocks; the Sync trigger fires {{compose_window_ms}} ms before the proof-start cutoff",
+        );
+        return;
+    };
+    let composing = sync_compose_time(timing);
+    let composing_ms = millis(composing);
+    let min_ticket_ms = millis(MIN_TICKET_TIME);
+    let ticket_timeout_ms = millis(ticket_timeout);
+    timing!(
+        composing_ms,
+        ticket_timeout_ms,
+        "each slot has {{live}} Live and {{future}} Future blocks; the Sync trigger fires {{compose_window_ms}} ms before the proof-start cutoff, which leaves {{composing_ms}} ms to the Sync block's compose deadline",
+    );
+    // A compose time of `needed` leaves the trigger at least that long before
+    // the cutoff, which clears the WARN.
+    if composing < ticket_timeout.saturating_add(MIN_TICKET_TIME) {
+        let needed = SYNC_PREPARE_MARGIN + MIN_TICKET_TIME + ticket_timeout;
+        let fix = timing_fix(timing, needed, true);
+        event!(
+            name: "eez.node.timing.ticket_timeout_over_compose_window",
+            Level::WARN,
+            event_name = "eez.node.timing.ticket_timeout_over_compose_window",
+            composing_ms,
+            ticket_timeout_ms,
+            min_ticket_ms,
+            needed_compose_time_ms = millis(needed),
+            fix = fix.as_str(),
+            "the Sync trigger leaves {{composing_ms}} ms to the Sync block's compose deadline, under EEZ_TICKET_TIMEOUT_MS={{ticket_timeout_ms}} plus the {{min_ticket_ms}} ms a rich Sync ticket needs, so a block ticket that takes its whole timeout just before a Sync trigger leaves no time for a rich Sync ticket; {{fix}}",
+        );
+    }
+}
+
+/// How to clear what a compose time of `needed` clears, the sequencer's
+/// refusal of `timing` or its WARN: set `EEZ_COMPOSE_TIME_MS` to at least
+/// that when `timing` validates with it, else lower what leaves it no room.
+/// With `ticket_timeout`, lowering `EEZ_TICKET_TIMEOUT_MS` comes first.
+fn timing_fix(timing: RollupTiming, needed: Duration, ticket_timeout: bool) -> String {
+    let needed_ms = millis(needed);
+    let fits =
+        u32::try_from(needed_ms).is_ok_and(|ms| timing.with_compose_time(ms).validate().is_ok());
+    let ticket = if ticket_timeout {
+        "EEZ_TICKET_TIMEOUT_MS, "
+    } else {
+        ""
+    };
+    if !fits {
+        return format!(
+            "no EEZ_COMPOSE_TIME_MS fits this timing: lower {ticket}EEZ_PROOF_TIME_MS or EEZ_SUBMISSION_SLACK_MS"
+        );
+    }
+    let set = format!(
+        "set EEZ_COMPOSE_TIME_MS to at least {needed_ms} ms, or change EEZ_PROOF_TIME_MS or EEZ_SUBMISSION_SLACK_MS"
+    );
+    if ticket_timeout {
+        format!("lower EEZ_TICKET_TIMEOUT_MS, or {set}")
+    } else {
+        set
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 async fn launch_stack(builder: L2NodeBuilder, role: Role) -> eyre::Result<()> {
     event!(
@@ -162,13 +260,23 @@ async fn launch_stack(builder: L2NodeBuilder, role: Role) -> eyre::Result<()> {
         Role::Sequencer => {
             // A Sync trigger that leaves a rich Sync ticket too little time
             // would have no composer compose a cross-chain block.
-            check_sync_compose_time(timing)?;
+            check_sync_compose_time(timing).map_err(|error| {
+                let fix = timing_fix(timing, SYNC_PREPARE_MARGIN + MIN_TICKET_TIME, false);
+                eyre::eyre!("{error}; {fix}")
+            })?;
             Side::Remote(
-                compose_server::bind_from_env(sequencer_key.as_ref(), timing.l2_block_time())
+                compose_listener::bind_from_env(sequencer_key.as_ref(), timing.l2_block_time())
                     .await?,
             )
         }
     };
+    log_timing(
+        timing,
+        match &side {
+            Side::Local(_) => None,
+            Side::Remote(listener) => Some(listener.ticket_timeout()),
+        },
+    );
     // The pool turns away the cross-chain user txs of the Sync blocks this
     // node drops: a composer side's held pool refuses them, else the
     // sequencer's own set, which its `RemoteComposers` fills.
@@ -278,6 +386,7 @@ async fn launch_stack(builder: L2NodeBuilder, role: Role) -> eyre::Result<()> {
                     shared.rollup_config.fee_recipient,
                     // ERROR once a whole L1 slot's blocks came from no composer.
                     timing.k(),
+                    remote.composer_has_joined(),
                 )),
             };
             (Side::Remote((listener, remote)), handles)
@@ -369,4 +478,41 @@ fn l1_provider_from_env() -> eyre::Result<alloy_provider::RootProvider> {
         .parse()
         .map_err(|e| eyre::eyre!("EEZ_L1_RPC_URL malformed: {e}"))?;
     Ok(alloy_provider::RootProvider::new_http(url))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The fix names a compose time only when the timing validates with it.
+    #[test]
+    fn timing_fix_names_a_compose_time_only_when_it_fits() {
+        let rich_sync = SYNC_PREPARE_MARGIN + MIN_TICKET_TIME;
+        for (timing, needed, ticket_timeout, fix) in [
+            (
+                RollupTiming::new(12_000, 2_000, 3_000, 900),
+                rich_sync,
+                false,
+                "set EEZ_COMPOSE_TIME_MS to at least 300 ms, or change EEZ_PROOF_TIME_MS or EEZ_SUBMISSION_SLACK_MS",
+            ),
+            (
+                RollupTiming::new(5_000, 1_000, 2_500, 1_300),
+                rich_sync,
+                false,
+                "no EEZ_COMPOSE_TIME_MS fits this timing: lower EEZ_PROOF_TIME_MS or EEZ_SUBMISSION_SLACK_MS",
+            ),
+            (
+                RollupTiming::new(4_000, 2_000, 1_000, 100),
+                rich_sync + Duration::from_millis(1_500),
+                true,
+                "no EEZ_COMPOSE_TIME_MS fits this timing: lower EEZ_TICKET_TIMEOUT_MS, EEZ_PROOF_TIME_MS or EEZ_SUBMISSION_SLACK_MS",
+            ),
+        ] {
+            assert_eq!(
+                timing_fix(timing, needed, ticket_timeout),
+                fix,
+                "{timing:?}"
+            );
+        }
+    }
 }

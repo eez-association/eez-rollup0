@@ -19,9 +19,10 @@ cargo nextest run -p eez-node-e2e --profile local --no-fail-fast
 
 - Every test of the package is in the test group `e2e-local`, which runs at most eight
   slots at once (`.config/nextest.toml`).
-- A test that runs two composer nodes takes two slots: `native_system`, and in `e2e` the
-  `based_mode_`, `happy_case_two_composers_`, `multi_composer_`, `two_composers_` and
-  `streaming::` tests. Any other test takes one.
+- A test that runs two composer nodes, or one sequencer with several composer processes,
+  takes two slots: `native_system`, `several_composers`, and in `e2e` the `based_mode_`,
+  `happy_case_two_composers_`, `multi_composer_`, `two_composers_` and `streaming::` tests.
+  Any other test takes one.
 - nextest runs each test in its own process. A port the testkit leases stays claimed by a
   lock file under `$TMPDIR/eez-testkit-ports/` until that process exits, so two tests
   never get the same port, also while a node restarts on its old ports

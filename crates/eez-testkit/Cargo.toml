@@ -12,6 +12,7 @@ alloy-eips.workspace = true
 alloy-rpc-types-engine = { workspace = true, features = ["jwt", "serde"] }
 eez-primitives.workspace = true
 jsonrpsee = { workspace = true, features = ["ws-client"] }
+rcgen = "0.13"
 reqwest.workspace = true
 reth-ethereum-primitives.workspace = true
 alloy-consensus.workspace = true

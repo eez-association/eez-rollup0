@@ -31,8 +31,8 @@ use crate::secret::Secret;
 use crate::selection::TicketOut;
 use crate::sessions::MAX_COMPOSERS;
 use crate::{
-    COMPOSE_VERSION, ComposeConfig, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, MAX_BLOCKS_PER_REPLY,
-    MAX_MESSAGE_BYTES, RemoteComposers,
+    COMPOSE_VERSION, ComposeConfig, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, LinkSecurity,
+    MAX_BLOCKS_PER_REPLY, MAX_MESSAGE_BYTES, RemoteComposers, ServerTls,
 };
 
 /// Frames queued for one subscriber.
@@ -90,12 +90,17 @@ where
         }
     }
 
-    /// Serves on `listener` until the listener fails.
+    /// Serves on `listener`, with mutual TLS when `tls` is set, until the
+    /// listener fails.
     ///
     /// # Errors
     ///
     /// The transport fails to accept connections.
-    pub async fn serve(self, listener: TcpListener) -> Result<(), tonic::transport::Error> {
+    pub async fn serve(
+        self,
+        listener: TcpListener,
+        tls: Option<ServerTls>,
+    ) -> Result<(), tonic::transport::Error> {
         let service = ComposeService::new(self)
             .max_decoding_message_size(MAX_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_MESSAGE_BYTES);
@@ -104,7 +109,10 @@ where
             .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
             .add_service(service);
         let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
-        router.serve_with_incoming(incoming).await
+        match tls {
+            None => router.serve_with_incoming(incoming).await,
+            Some(tls) => router.serve_with_incoming(tls.handshakes(incoming)).await,
+        }
     }
 
     fn welcome(&self, numbering: u64) -> Frame {
@@ -168,6 +176,11 @@ where
         request: Request<SubscribeRequest>,
     ) -> Result<Response<Self::SubscribeStream>, Status> {
         let remote = request.remote_addr();
+        let link = if request.peer_certs().is_some() {
+            LinkSecurity::MutualTls
+        } else {
+            LinkSecurity::Plaintext
+        };
         let refuse = |status: Status| {
             event!(
                 name: "eez.sequencer.composer.refused",
@@ -202,7 +215,8 @@ where
             %instance,
             name,
             numbering = subscribed.numbering,
-            "composer {{name}} subscribed to the signed heads",
+            %link,
+            "composer {{name}} subscribed to the signed heads over {{link}}",
         );
         let subscription = subscribed.id;
         let writer = Writer {

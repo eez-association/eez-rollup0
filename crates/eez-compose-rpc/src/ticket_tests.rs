@@ -1,7 +1,10 @@
 //! Tickets over a real loopback socket: when they go out, what a block answer
 //! must pass, and how a build ends without a composer's block.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 
 use alloy_consensus::transaction::TxHashRef as _;
 use alloy_primitives::B256;
@@ -72,9 +75,12 @@ async fn without_a_block_the_build_fails_and_a_late_answer_is_refused() {
     let reason = unavailable(ended(sequencer.build(SlotKind::Future, &blocks[1])).await);
     assert_eq!(reason, "no composer is connected");
     assert!(started.elapsed() < deadline, "{:?}", started.elapsed());
+    let joined = sequencer.composer.composer_has_joined();
+    assert!(!joined.load(Ordering::Relaxed));
 
     sequencer.publish(&blocks[1]);
     let mut composer = sequencer.subscribe().await;
+    assert!(joined.load(Ordering::Relaxed));
     composer.head().await;
     let started = Instant::now();
     let build = sequencer.build(SlotKind::Live, &blocks[1]);
@@ -207,7 +213,8 @@ async fn a_composer_answers_in_time_whatever_the_wall_clocks_say() {
     let deadline = Duration::from_millis(400);
     for offset in [-HOUR_MS, HOUR_MS] {
         let clock = SkewedClock(offset);
-        let mut sequencer = Sequencer::start_with(deadline, Arc::new(SkewedClock(offset))).await;
+        let mut sequencer =
+            Sequencer::start_with(deadline, Arc::new(SkewedClock(offset)), None).await;
         sequencer.publish(&blocks[0]);
         let composer = Composer::start(&sequencer, &blocks[0]).await;
         let slot = sync_ticket_due_soon(&blocks[0], &clock);
