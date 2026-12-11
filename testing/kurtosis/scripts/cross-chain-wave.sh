@@ -214,6 +214,8 @@ PURE_RECIPIENT=0x2222222222222222222222222222222222222222
 _container() { docker ps --format "{{.Names}}" | grep -m1 -E "^$1(--|-)" || true; }
 refresh_node_log() { node_log_into "$NODE_LOG"; }
 refresh_signer_log() { local c; c=$(_container eez-proof-signer); [[ -n "$c" ]] && docker logs "$c" >"$SIGNER_LOG" 2>&1 || true; }
+# settled_count reads the node log in a subshell, which keeps no topology.
+node_log_topology
 
 # The relay needs a few L1 slots before it includes anything. Firing into that
 # window burns MAX_BUNDLE_ATTEMPTS and evicts the ops as poison — a harness

@@ -72,19 +72,29 @@ service_container() { # <service> → its container in the selected enclave, the
         --filter "label=kurtosis_service_name=$1" || true; } | sed -n '1p'
 }
 
-enclave_runs_sequencer() { # the selected enclave has an eez-sequencer service, as ports.sh or Kurtosis reports
-    [[ -n "${EEZ_DEVNET_SEQUENCER_RPC:-}" ]] \
-        || kurtosis service inspect "${KURTOSIS_ENCLAVE:-eez-ci}" eez-sequencer >/dev/null 2>&1
+# The node log's topology, decided once per process by node_log_topology:
+# sequencer where the selected enclave has an eez-sequencer service, as ports.sh
+# or Kurtosis reports, else single.
+NODE_LOG_TOPOLOGY=""
+node_log_topology() {
+    [[ -z "$NODE_LOG_TOPOLOGY" ]] || return 0
+    NODE_LOG_TOPOLOGY=single
+    if [[ -n "${EEZ_DEVNET_SEQUENCER_RPC:-}" ]] \
+            || kurtosis service inspect "${KURTOSIS_ENCLAVE:-eez-ci}" eez-sequencer >/dev/null 2>&1; then
+        NODE_LOG_TOPOLOGY=sequencer
+    fi
 }
 
 # node_log_into <dest>: the node log. Where the enclave runs an eez-sequencer,
 # the logs of the sequencer and of the composer EEZ_DEVNET_COMPOSER selects,
 # merged by Docker timestamp, and a failure naming the service when either has
 # no container; else the single process's, from its container or else from
-# Kurtosis (compose names that container eez-node-kurtosis).
+# Kurtosis (compose names that container eez-node-kurtosis). A subshell keeps
+# no topology, so a caller whose first read is in one decides it beforehand.
 node_log_into() {
     local dest="$1" svc c containers=()
-    if ! enclave_runs_sequencer; then
+    node_log_topology
+    if [[ "$NODE_LOG_TOPOLOGY" == single ]]; then
         c=$(docker ps --format "{{.Names}}" | grep -m1 -E "^eez-node(--|-)" || true)
         if [[ -n "$c" ]]; then docker logs "$c" >"$dest" 2>&1 || true
         else kurtosis service logs -a "${KURTOSIS_ENCLAVE:-eez-ci}" eez-node >"$dest" 2>&1 || true; fi
