@@ -67,9 +67,15 @@ forge_deploy() { # <rpc> <key> <script:contract> <sig> <args...> → echoes forg
     printf '%s\n' "$output"
 }
 
-service_container() { # <service> → its container in the selected enclave, the newest first
-    { docker ps -aq --filter "label=kurtosis_enclave_name=${KURTOSIS_ENCLAVE:-eez-ci}" \
-        --filter "label=kurtosis_service_name=$1" || true; } | sed -n '1p'
+service_container() { # <service> → its container in the selected enclave, the newest first; fails naming the service when it has none
+    local c
+    c="$({ docker ps -aq --filter "label=kurtosis_enclave_name=${KURTOSIS_ENCLAVE:-eez-ci}" \
+        --filter "label=kurtosis_service_name=$1" || true; } | sed -n '1p')"
+    [[ -n "$c" ]] || {
+        echo "service $1 has no container in enclave '${KURTOSIS_ENCLAVE:-eez-ci}'" >&2
+        return 1
+    }
+    echo "$c"
 }
 
 # The node log's topology, decided once per process by node_log_topology:
@@ -101,11 +107,7 @@ node_log_into() {
         return 0
     fi
     for svc in eez-sequencer "eez-composer-${EEZ_DEVNET_COMPOSER:-1}"; do
-        c="$(service_container "$svc")"
-        [[ -n "$c" ]] || {
-            echo "node_log_into: enclave '${KURTOSIS_ENCLAVE:-eez-ci}' runs an eez-sequencer, but service $svc has no container" >&2
-            return 1
-        }
+        c="$(service_container "$svc")" || return 1
         containers+=("$c")
     done
     # One cut for both reads: a line one container logs after the other's read
