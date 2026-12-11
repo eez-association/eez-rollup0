@@ -2,7 +2,8 @@
 //!
 //! Safe and finalized come from L1. The unsafe head follows sequencer-signed
 //! heads from one of two feeds: the p2p overlay ([`run`], [`run_with`]) or a
-//! caller's own ([`launch_with_head_feed`]). Both run the same launch.
+//! caller's own ([`launch_with_head_feed`]), which also supplies the node and
+//! the refuse hook. Both run the same launch.
 
 mod unsafe_head;
 
@@ -74,7 +75,7 @@ pub fn run() -> eyre::Result<()> {
 }
 
 /// Handles available after historical synchronization and L1 anchoring complete.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FollowerContext {
     pub provider: reth_provider::providers::BlockchainProvider<
         reth_node_api::NodeTypesWithDBAdapter<EezNode, reth_db::DatabaseEnv>,
@@ -101,11 +102,23 @@ where
         );
         launch(
             builder,
+            NodeParts::default(),
             HeadSource::Overlay(args.sequencer_address),
             on_ready,
         )
         .await
     })
+}
+
+/// The launched node before the sync and L1 waits: what a caller binds its
+/// listeners on, so they answer while the node boots.
+#[derive(Debug, Clone)]
+pub struct LaunchedNode {
+    pub provider: reth_provider::providers::BlockchainProvider<
+        reth_node_api::NodeTypesWithDBAdapter<EezNode, reth_db::DatabaseEnv>,
+    >,
+    pub chain_spec: Arc<reth_chainspec::ChainSpec>,
+    pub task_executor: reth_tasks::TaskExecutor,
 }
 
 /// Signed heads for the unsafe head, and the source of their missing ancestors.
@@ -117,7 +130,8 @@ pub struct HeadFeed<S> {
     pub blocks: S,
 }
 
-/// What a head feed is built from: the follower's chain config and its task executor.
+/// What a head feed is built from, once boot is done: the follower's chain
+/// config and the handles of its node.
 #[derive(Debug, Clone)]
 pub struct HeadFeedContext {
     /// The domain heads are signed in.
@@ -128,31 +142,89 @@ pub struct HeadFeedContext {
     pub eezl2_address: Address,
     /// The L1 and L2 block times.
     pub timing: RollupTiming,
-    pub task_executor: reth_tasks::TaskExecutor,
+    /// The node's provider, chain spec, block committer and task executor.
+    pub node: FollowerContext,
 }
 
-/// Launches the follower with its unsafe head fed by `feed` instead of the p2p
-/// overlay. Everything else is the launch [`run`] runs: reth, the L1 watcher,
-/// the Deriver, boot and the unsafe-head follower with its checks. `feed` is
-/// called once boot is done. The caller logs its own `eez.node.launching`.
+/// A caller's parts of the follower it launches. By default the pool refuses
+/// the cross-chain user txs of the blocks the node drops.
+pub struct NodeParts {
+    /// The L2 node, with the caller's pool filter.
+    pub node: EezNode,
+    /// Takes the cross-chain user txs of every block the Deriver or the
+    /// unsafe-head follower drops.
+    pub refuse_txs: RefuseTxs,
+    /// RPC methods the node serves beside reth's.
+    pub rpc: Option<jsonrpsee::Methods>,
+}
+
+impl Default for NodeParts {
+    fn default() -> Self {
+        // The pool turns away the cross-chain user txs of the blocks the
+        // Deriver and the unsafe-head follower drop.
+        let refused = RefusedTxs::default();
+        Self {
+            node: EezNode::new(PoolRefusals::new(refused.clone())),
+            refuse_txs: refused.hook(),
+            rpc: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for NodeParts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeParts")
+            .field("node", &self.node)
+            .field(
+                "rpc",
+                &self
+                    .rpc
+                    .as_ref()
+                    .map(|methods| methods.method_names().collect::<Vec<_>>()),
+            )
+            .finish()
+    }
+}
+
+/// Launches the follower on the caller's `parts`, with its unsafe head fed by
+/// `feed` instead of the p2p overlay. Everything else is the launch [`run`]
+/// runs: reth, the L1 watcher, the Deriver, boot and the unsafe-head follower
+/// with its checks. `bind` is called once reth is up, before the sync and L1
+/// waits, and what it returns goes to `feed`, which is called once boot is
+/// done. The caller logs its own `eez.node.launching`.
 ///
 /// # Errors
 ///
 /// `EEZ_P2P_LISTEN` or `EEZ_P2P_PEERS` is set, configuration is invalid,
-/// reth or the L1 bootstrap fails, or `feed` fails.
-pub async fn launch_with_head_feed<Feed, S>(builder: L2NodeBuilder, feed: Feed) -> eyre::Result<()>
+/// reth or the L1 bootstrap fails, or `bind` or `feed` fails.
+pub async fn launch_with_head_feed<Bind, Bound, Feed, S>(
+    builder: L2NodeBuilder,
+    parts: NodeParts,
+    bind: Bind,
+    feed: Feed,
+) -> eyre::Result<()>
 where
-    Feed: FnOnce(&HeadFeedContext) -> eyre::Result<HeadFeed<S>> + Send + 'static,
+    Bind: FnOnce(&LaunchedNode) -> eyre::Result<Bound> + Send + 'static,
+    Bound: Send + 'static,
+    Feed: FnOnce(&HeadFeedContext, Bound) -> eyre::Result<HeadFeed<S>> + Send + 'static,
     S: BlockSource + Send + Sync + 'static,
 {
-    let start = move |context: &HeadFeedContext, follower: UnsafeHeadParts| {
-        let HeadFeed { heads, blocks } = feed(context)?;
-        follower.spawn(heads, blocks);
-        Ok(())
+    let bind = move |node: &LaunchedNode| -> eyre::Result<StartFeed> {
+        let bound = bind(node)?;
+        Ok(Box::new(
+            move |context: &HeadFeedContext, follower: UnsafeHeadParts| {
+                let HeadFeed { heads, blocks } = feed(context, bound)?;
+                follower.spawn(heads, blocks);
+                Ok(())
+            },
+        ))
     };
-    Box::pin(launch(builder, HeadSource::Caller(Box::new(start)), |_| {
-        Ok(())
-    }))
+    Box::pin(launch(
+        builder,
+        parts,
+        HeadSource::Caller(Box::new(bind)),
+        |_| Ok(()),
+    ))
     .await
 }
 
@@ -160,12 +232,15 @@ where
 type StartFeed =
     Box<dyn FnOnce(&HeadFeedContext, UnsafeHeadParts) -> eyre::Result<()> + Send + 'static>;
 
+/// Binds a caller's listeners on the launched node and returns its head feed.
+type BindFeed = Box<dyn FnOnce(&LaunchedNode) -> eyre::Result<StartFeed> + Send + 'static>;
+
 /// Where the unsafe head's signed heads come from.
 enum HeadSource {
     /// The p2p overlay, when `EEZ_P2P_LISTEN` and this address are both set.
     Overlay(Option<Address>),
     /// A caller's feed.
-    Caller(StartFeed),
+    Caller(BindFeed),
 }
 
 /// What the unsafe-head follower runs on, short of its head feed.
@@ -202,6 +277,7 @@ impl UnsafeHeadParts {
 
 async fn launch(
     builder: L2NodeBuilder,
+    parts: NodeParts,
     heads: HeadSource,
     on_ready: impl FnOnce(FollowerContext) -> eyre::Result<()> + Send + 'static,
 ) -> eyre::Result<()> {
@@ -226,12 +302,19 @@ async fn launch(
     let eezl2_address = system_config.eezl2_address;
     let system_address = eez_primitives::SYSTEM_ADDRESS;
 
-    // The pool turns away the cross-chain user txs of the blocks the Deriver
-    // and the unsafe-head follower drop.
-    let refused = RefusedTxs::default();
-    let refuse_txs = refused.hook();
+    let NodeParts {
+        node,
+        refuse_txs,
+        rpc,
+    } = parts;
     let handle = builder
-        .node(EezNode::new(PoolRefusals::new(refused)))
+        .node(node)
+        .extend_rpc_modules(move |ctx| {
+            if let Some(methods) = rpc {
+                ctx.modules.merge_configured(methods)?;
+            }
+            Ok(())
+        })
         .launch_with_debug_capabilities()
         .await?;
 
@@ -239,6 +322,15 @@ async fn launch(
     let provider = handle.node.provider.clone();
     let task_executor = handle.node.task_executor.clone();
     let network = handle.node.network.clone();
+    let caller_feed = caller_feed
+        .map(|bind| {
+            bind(&LaunchedNode {
+                provider: provider.clone(),
+                chain_spec: Arc::clone(&chain_spec),
+                task_executor: task_executor.clone(),
+            })
+        })
+        .transpose()?;
     let timing = RollupTiming::from_env()?;
     let l1_head = Arc::new(L1CanonicalHead::default());
 
@@ -311,12 +403,13 @@ async fn launch(
         deriver.run(deriver_events).await;
     });
 
-    on_ready(FollowerContext {
+    let follower_context = FollowerContext {
         provider: provider.clone(),
         chain_spec: handle.node.chain_spec(),
         committer: block_committer.clone(),
         task_executor: task_executor.clone(),
-    })?;
+    };
+    on_ready(follower_context.clone())?;
 
     let unsafe_head = UnsafeHeadParts {
         committer: block_committer,
@@ -332,7 +425,7 @@ async fn launch(
             genesis_hash: handle.node.chain_spec().genesis_hash(),
             eezl2_address,
             timing,
-            task_executor: task_executor.clone(),
+            node: follower_context,
         };
         start(&context, unsafe_head)?;
     } else if let Some((sequencer_address, cfg)) = head_follower {

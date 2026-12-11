@@ -77,7 +77,6 @@ impl Ticket {
 
     /// The ticket sequencer process `sequencer_instance` sent, and the time
     /// left to answer it.
-    #[cfg_attr(not(test), allow(dead_code, reason = "only tests call it"))]
     pub(crate) fn from_wire(
         sequencer_instance: B128,
         ticket: &wire::Ticket,

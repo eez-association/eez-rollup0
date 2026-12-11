@@ -240,6 +240,7 @@ async fn resumed_batch_settles_only_its_new_suffix() {
         .wait_for_batches(batches_now + 2, TIMEOUT)
         .await
         .expect("composer stopped settling after observing a resumed batch");
+    node.assert_pair_converged().await;
     node.assert_no_divergence_failure_logs();
     node.assert_no_process_death();
 

@@ -1082,7 +1082,6 @@ where
     ) -> Result<Option<BlobBytes>, String> {
         let SlotTarget {
             parent_header,
-            fee_recipient: suggested_fee_recipient,
             bundle_target,
             ..
         } = slot;
@@ -1108,9 +1107,17 @@ where
                     .into_iter()
                     .map(|(_, block)| block)
                     .collect();
+                // The composer chooses the Sync block's beneficiary and extra
+                // data. Values that differ from its parent's start a new run
+                // of each, and the longest extra data costs the most. The
+                // stream is not compressed, so any such values cost the same.
+                let first_extra_byte = parent_header.extra_data().first().copied();
                 blocks.push(eez_payload_codec::SpanBlock {
-                    beneficiary: suggested_fee_recipient.into_array(),
-                    extra_data: eez_driver::BUILDER_EXTRA_DATA.to_vec(),
+                    beneficiary: parent_header.beneficiary().into_array().map(|byte| !byte),
+                    extra_data: vec![
+                        !first_extra_byte.unwrap_or_default();
+                        eez_payload_codec::MAX_EXTRA_DATA
+                    ],
                     transactions: Vec::new(),
                 });
                 let used = blob_stream_len(rollup_id, &blocks, &[])?;

@@ -8,8 +8,10 @@ use crate::wire;
 pub enum Verdict {
     /// Newer than its source's latest head; forward it.
     Accept(Box<VerifiedHead>),
-    /// Already seen, stale or future: harmless but not worth forwarding.
-    Ignore,
+    /// Already seen ([`Observation::Duplicate`]), older than its source's
+    /// latest ([`Observation::Stale`]) or too far ahead of local time
+    /// ([`Observation::Future`]): harmless but not worth forwarding.
+    Ignore(Observation),
     /// Invalid; not forwarded. v0 does not score peers.
     Reject(String),
 }
@@ -44,7 +46,9 @@ impl Validator {
             Observation::New => Verdict::Accept(Box::new(verified)),
             // A seen head is ignored however it is encoded: Snappy has many encodings
             // of one payload, and relaying each would let a peer flood the mesh.
-            Observation::Duplicate | Observation::Stale | Observation::Future => Verdict::Ignore,
+            seen @ (Observation::Duplicate | Observation::Stale | Observation::Future) => {
+                Verdict::Ignore(seen)
+            }
             Observation::Equivocation { kept } => {
                 Verdict::Reject(format!("equivocation, kept {kept}"))
             }
@@ -127,17 +131,23 @@ mod tests {
         let mut v = Validator::new(DOMAIN, k0.address());
         let first = msg(&k0, 100, 1, 1);
         assert!(matches!(v.check(&first, 1_000), Verdict::Accept(_)));
-        assert!(matches!(v.check(&first, 1_000), Verdict::Ignore));
+        assert!(matches!(
+            v.check(&first, 1_000),
+            Verdict::Ignore(Observation::Duplicate)
+        ));
         let copy = reencode(&first);
         assert_ne!(copy, first);
-        assert!(matches!(v.check(&copy, 1_000), Verdict::Ignore));
+        assert!(matches!(
+            v.check(&copy, 1_000),
+            Verdict::Ignore(Observation::Duplicate)
+        ));
         assert!(matches!(
             v.check(&msg(&k0, 100, 0, 1), 1_000),
-            Verdict::Ignore
+            Verdict::Ignore(Observation::Stale)
         ));
         assert!(matches!(
             v.check(&msg(&k0, 20_000, 1, 1), 1_000),
-            Verdict::Ignore
+            Verdict::Ignore(Observation::Future)
         ));
         assert!(matches!(
             v.check(&msg(&k1, 100, 2, 1), 1_000),

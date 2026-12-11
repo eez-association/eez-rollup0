@@ -19,7 +19,8 @@ Suitable for tests; not for production.
 Extra methods for tests: `eez_setBuilderMode` ("forward" | "drop" | "ack-lost";
 "ack-lost" queues each bundle like "forward" but closes the connection without
 answering),
-`eez_setMining` (pause or resume the ticker), `eez_mine` (mine one block) and
+`eez_setMining` (pause or resume the ticker), `eez_mine` (mine one block),
+`eez_mineSlot` (mine the next slot's block, on the slot grid) and
 `eez_setBundleAckDelay` (seconds each `eth_sendBundle` waits before answering).
 
 Usage:
@@ -290,6 +291,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 _, latest_ts = Builder.latest()
                 # Like evm_mine: now, or just after the tip if that is later.
                 Builder.mine_slot(max(latest_ts + 1, int(time.time())))
+            return self._result(body, True)
+        if method == "eez_mineSlot":
+            # The next slot's block, stamped on the slot grid as the ticker
+            # stamps it, once that slot has begun. Meant for a paused ticker.
+            with Builder.lock:
+                _, latest_ts = Builder.latest()
+            time.sleep(max(0.0, latest_ts + Builder.block_time - time.time()))
+            with Builder.lock:
+                _, latest_ts = Builder.latest()
+                Builder.mine_slot(Builder.slot_timestamp(latest_ts, time.time()))
             return self._result(body, True)
         if method == "eez_setBundleAckDelay":
             Builder.ack_delay = float(params[0]) if params else 0.0

@@ -269,6 +269,7 @@ async fn a_resumed_batch_appends_the_l2_content_of_the_entries_it_settled() {
         "no batch settled after the resumed append: the L1 commitment never \
          caught up to a new L2 safe block",
     );
+    w.node.assert_pair_converged().await;
     w.node.assert_no_divergence_failure_logs();
 
     // A follower started now rebuilds the appended Sync block on its boot

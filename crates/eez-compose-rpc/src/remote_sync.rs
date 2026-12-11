@@ -580,6 +580,16 @@ impl Composer for RemoteComposers {
     }
 }
 
+#[cfg(test)]
+impl RemoteComposers {
+    pub(crate) fn held_ticket(&self) -> Option<u64> {
+        self.lock()
+            .sync_answers
+            .as_ref()
+            .map(|answers| answers.ticket.id)
+    }
+}
+
 /// Strikes the builder of `disposition`'s batch at the last ticket issued
 /// when the disposition charges or excludes a tx, unless a disposition of the
 /// batch struck it already or the session it answered in is gone. Returns the

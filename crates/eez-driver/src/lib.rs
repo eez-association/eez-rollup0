@@ -43,7 +43,7 @@ pub use block_committer::{BlockCommitterHandle, BuiltBlock, DeriveOutcome, Forkc
 #[doc(inline)]
 pub use eez_timing::{
     Clock, L1BlockRef, MAX_BLOCKS_PER_BATCH, MAX_BLOCKS_PER_CATCHUP, RollupTiming, SharedClock,
-    SlotComposition, SlotEvent, SlotKind, SystemClock, TokioClock,
+    SlotComposition, SlotEvent, SlotKind, SystemClock, TokioClock, millis,
 };
 #[doc(inline)]
 pub use error::{DriverError, DriverResult};

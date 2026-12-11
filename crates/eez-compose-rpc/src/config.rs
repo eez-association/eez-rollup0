@@ -3,7 +3,9 @@ use std::fmt;
 use alloy_primitives::{Address, B256, keccak256};
 use eez_control_rpc::compose::v1::SubscribeRequest;
 use eez_control_rpc::presence::{WireError, address, hash, required};
+use eez_driver::BLOCK_RULES_VERSION;
 use eez_seq_sig::HeadDomain;
+use eez_timing::{RollupTiming, millis};
 use reth_chainspec::{ChainSpec, ForkCondition, Hardforks as _};
 use tonic::Status;
 
@@ -100,6 +102,33 @@ impl fmt::Display for Mismatch {
 }
 
 impl ComposeConfig {
+    /// The config of rollup `rollup_id` on the L2 `chain_spec`, with the EEZ
+    /// `registry`, the `EEZL2` predeploy at `eezl2_address`, the block times
+    /// of `timing`, `fee_collector`, the one the genesis config of
+    /// `chain_spec` names (`eez_evm::fee_collector`), and this binary's block
+    /// rules.
+    pub fn new(
+        rollup_id: u64,
+        chain_spec: &ChainSpec,
+        registry: Address,
+        eezl2_address: Address,
+        timing: RollupTiming,
+        fee_collector: Option<Address>,
+    ) -> Self {
+        Self {
+            rollup_id,
+            l2_chain_id: chain_spec.chain().id(),
+            genesis_hash: chain_spec.genesis_hash(),
+            registry,
+            eezl2_address,
+            l1_block_time_ms: millis(timing.l1_block_time()),
+            l2_block_time_ms: millis(timing.l2_block_time()),
+            chain_spec_digest: chain_spec_digest(chain_spec),
+            block_rules_version: BLOCK_RULES_VERSION,
+            fee_collector,
+        }
+    }
+
     /// The EIP-712 domain the sequencer signs its heads in.
     pub fn head_domain(&self) -> HeadDomain {
         HeadDomain {
@@ -111,7 +140,6 @@ impl ComposeConfig {
 
     /// The subscription the composer process with `secret` sends with this
     /// config, unnamed.
-    #[cfg_attr(not(test), allow(dead_code, reason = "only tests call it"))]
     pub(crate) fn subscribe_request(&self, secret: Secret) -> SubscribeRequest {
         SubscribeRequest {
             version: Some(COMPOSE_VERSION),

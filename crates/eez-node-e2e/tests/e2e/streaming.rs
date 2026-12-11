@@ -158,6 +158,8 @@ async fn shared_prover_reorg(stateful: bool) -> Result<()> {
         )
     })
     .await?;
+    a.assert_pair_converged().await;
+    b.assert_pair_converged().await;
     a.assert_no_process_death();
     b.assert_no_process_death();
     if let Some(prover) = stateful_node.as_ref() {
@@ -422,6 +424,8 @@ async fn stateful_sessions_can_extend_and_finalize_an_unselected_branch() -> Res
         tonic::Code::from_i32(rejection.code) == tonic::Code::InvalidArgument,
         "{rejection:?}"
     );
+    a.assert_pair_converged().await;
+    b.assert_pair_converged().await;
     prover.assert_no_process_death();
     Ok(())
 }

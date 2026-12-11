@@ -26,7 +26,7 @@ use reth_network::{NetworkHandle, NetworkPrimitives};
 use reth_storage_api::{
     BlockReader, HeaderProvider, ReceiptProvider, StateProviderFactory, TransactionsProvider,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{Level, event};
 
 use crate::Shared;
@@ -564,7 +564,8 @@ where
     }
 
     /// Starts the Deriver, the head signer, the Sequencer, the batcher and,
-    /// last, L1 polling from the seed boot settled on.
+    /// last, L1 polling from the seed boot settled on. Returns a subscription
+    /// to the signed heads when this node signs them.
     ///
     /// # Errors
     ///
@@ -575,7 +576,7 @@ where
         block_committer: &BlockCommitterHandle<EezEngineTypes>,
         network: NetworkHandle<N>,
         (l1_seed_number, l1_seed_hash): (u64, B256),
-    ) -> eyre::Result<()> {
+    ) -> eyre::Result<Option<watch::Receiver<Option<eez_seq_sig::Envelope>>>> {
         let Self {
             sequencer,
             batcher,
@@ -604,6 +605,7 @@ where
 
         // Signing only after boot: a syncing composer would sign stale heads under
         // the newest version, which followers prefer.
+        let mut signed_heads = None;
         if let Some(key) = sequencer_key {
             let domain = eez_seq_sig::HeadDomain {
                 l2_chain_id: shared.chain_spec.chain().id(),
@@ -611,6 +613,7 @@ where
                 rollup_id: shared.rollup_config.rollup_id,
             };
             let head_store = head_signer::SignedHeadStore::default();
+            signed_heads = Some(head_store.subscribe());
             if let Some(cfg) = p2p_config {
                 let overlay = eez_p2p::Overlay::new(
                     cfg,
@@ -653,13 +656,13 @@ where
             "eez-l1-watcher",
             l1_watcher.polling(l1_seed_number, l1_seed_hash),
         );
-        Ok(())
+        Ok(signed_heads)
     }
 }
 
 /// Rewinds the head to `settled`, L1's cursor, and returns how many transactions
-/// the dropped blocks held. A restarted composer lost the optimistic ledger
-/// that could post them, and reth's rewind doesn't return them to its pool.
+/// the dropped blocks held. The optimistic ledger that could post those blocks
+/// did not survive this process's restart.
 pub(crate) async fn drop_unsettled_tail<P>(
     provider: &P,
     committer: &BlockCommitterHandle<EezEngineTypes>,
