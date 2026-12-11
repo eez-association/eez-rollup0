@@ -33,6 +33,7 @@ struct ScriptedAttester {
     delay: Duration,
     answer: Answer,
     seen: Mutex<Option<ProvingContext>>,
+    hash_attempts: Mutex<Vec<Arc<[B256]>>>,
     prevalidated: Mutex<Option<(u64, ProvingAnchor, B256)>>,
     prevalidation_dropped: AtomicBool,
     finished: AtomicBool,
@@ -45,6 +46,7 @@ impl ScriptedAttester {
             delay: Duration::from_millis(delay_ms),
             answer,
             seen: Mutex::new(None),
+            hash_attempts: Mutex::new(Vec::new()),
             prevalidated: Mutex::new(None),
             prevalidation_dropped: AtomicBool::new(false),
             finished: AtomicBool::new(false),
@@ -74,6 +76,27 @@ impl Prover for ScriptedAttester {
             }
             _ => Ok(()),
         }
+    }
+
+    async fn prove_preparing(
+        &self,
+        ctx: ProvingContext,
+        preparation: eez_prover::WindowPreparation<'_>,
+    ) -> Result<Bytes, ProverError> {
+        if let Some(mut receiver) = preparation.blob_hashes.cloned() {
+            let hashes = receiver
+                .wait_for(Option::is_some)
+                .await
+                .unwrap()
+                .clone()
+                .unwrap();
+            let mut attempts = self.hash_attempts.lock().unwrap();
+            attempts.push(hashes);
+            if attempts.len() == 1 {
+                return Err(unavailable());
+            }
+        }
+        self.prove(ctx).await
     }
 
     async fn prove(&self, ctx: ProvingContext) -> Result<Bytes, ProverError> {
@@ -136,9 +159,17 @@ fn other_poison() -> ProverError {
     }
 }
 
+fn deadline_exceeded() -> ProverError {
+    ProverError::Retryable {
+        kind: RetryableProverError::DeadlineExceeded,
+        message: "the proof ran out of time".to_owned(),
+    }
+}
+
 const SIGN: Answer = Answer::Sign;
 const REJECTED: Answer = Answer::Fail(rejected);
 const UNAVAILABLE: Answer = Answer::Fail(unavailable);
+const DEADLINE_EXCEEDED: Answer = Answer::Fail(deadline_exceeded);
 const POISONED: Answer = Answer::Fail(poisoned);
 const OTHER_POISON: Answer = Answer::Fail(other_poison);
 
@@ -200,6 +231,8 @@ fn timing() -> RollupTiming {
     RollupTiming::new(12_000, 2_000, 2_000, 100)
 }
 
+/// The quorum's proofs, or its prover failure: a window with no proof-start
+/// cutoff cannot miss it.
 async fn attest_with(
     quorum: &AttestationQuorum,
     registration: QuorumRegistration,
@@ -213,8 +246,13 @@ async fn attest_with(
         timing(),
         BundleTarget::NextBlock,
         &TokioClock::new(),
+        Default::default(),
     )
     .await
+    .map_err(|error| match error {
+        ProofError::Prover(error) => error,
+        ProofError::CutoffMissed(missed) => panic!("a window with no cutoff: {missed}"),
+    })
 }
 
 async fn attest(
@@ -298,6 +336,35 @@ fn new_sorts_members_and_rejects_ambiguous_sets() {
             proof_system: proof_system(2)
         }
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn blob_quorum_members_reuse_the_same_commitments_on_retry() {
+    let (quorum, provers) = quorum(&[(0, SIGN), (0, SIGN), (0, SIGN)], 100);
+    let hashes: Arc<[B256]> = vec![B256::repeat_byte(7)].into();
+    let (_tx, receiver) = tokio::sync::watch::channel(Some(Arc::clone(&hashes)));
+    let proofs = AttestationRound::Quorum {
+        quorum: &quorum,
+        registration: registered(&provers, 2),
+    }
+    .attest(
+        &context(),
+        timing(),
+        BundleTarget::NextBlock,
+        &TokioClock::new(),
+        eez_prover::WindowPreparation {
+            blob_hashes: Some(&receiver),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(proofs.len(), 3);
+    for prover in provers {
+        let attempts = prover.hash_attempts.lock().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert!(attempts.iter().all(|seen| Arc::ptr_eq(seen, &hashes)));
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -456,6 +523,44 @@ async fn an_unreachable_threshold_reports_every_failure() {
     assert!(
         message.contains(&proof_system(2).to_string())
             && message.contains(&proof_system(3).to_string())
+    );
+}
+
+/// A prover's own `DEADLINE_EXCEEDED` is its attester's failure: the others
+/// still meet the threshold. A slot's proof-start cutoff that has passed is
+/// every attester's: the window ends as a cutoff miss, with no proof started.
+#[tokio::test(start_paused = true)]
+async fn a_passed_cutoff_ends_the_window_but_a_provers_deadline_is_its_own() {
+    let (quorum_with_a_slow_prover, provers) =
+        quorum(&[(0, DEADLINE_EXCEEDED), (50, SIGN), (50, SIGN)], 0);
+    let attestations = attest(&quorum_with_a_slow_prover, &provers, 2)
+        .await
+        .unwrap();
+    assert_eq!(systems(&attestations), [proof_system(2), proof_system(3)]);
+
+    let (quorum, provers) = quorum(&[(0, SIGN), (0, SIGN), (0, SIGN)], 0);
+    let past = BundleTarget::Exact {
+        block: 1,
+        timestamp: 1,
+    };
+    let error = AttestationRound::Quorum {
+        quorum: &quorum,
+        registration: registered(&provers, 2),
+    }
+    .attest(
+        &context(),
+        timing(),
+        past,
+        &TokioClock::new(),
+        Default::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, ProofError::CutoffMissed(_)), "{error:?}");
+    assert!(
+        provers
+            .iter()
+            .all(|prover| prover.seen.lock().unwrap().is_none())
     );
 }
 
@@ -834,6 +939,7 @@ async fn a_lone_attester_reads_no_registration() {
             timing(),
             BundleTarget::NextBlock,
             &TokioClock::new(),
+            Default::default(),
         )
         .await
         .unwrap();
@@ -887,7 +993,13 @@ async fn each_attester_uses_the_registered_opaque_key_for_its_window() {
             quorum: &quorum,
             registration,
         }
-        .attest(&ctx, timing(), BundleTarget::NextBlock, &TokioClock::new())
+        .attest(
+            &ctx,
+            timing(),
+            BundleTarget::NextBlock,
+            &TokioClock::new(),
+            Default::default(),
+        )
         .await
         .unwrap();
 

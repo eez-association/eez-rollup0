@@ -64,6 +64,25 @@ pub(crate) fn partition_retryable<T: SenderNonce>(
     })
 }
 
+/// The slot's proof-start cutoff had passed, by `late`, when a proof was to
+/// start: the batch cannot be proven in time, whatever its txs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the proof-start cutoff passed {} ms before the proof could start", .late.as_millis())]
+pub(crate) struct CutoffMissed {
+    pub(crate) late: Duration,
+}
+
+/// Why a proving operation gave no proof.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ProofError {
+    /// The proof-start cutoff passed before the proof started.
+    #[error(transparent)]
+    CutoffMissed(#[from] CutoffMissed),
+    /// The prover failed.
+    #[error(transparent)]
+    Prover(#[from] ProverError),
+}
+
 /// Whether a failed proof counts an attempt against its candidates. An
 /// unavailable backend has not rejected them.
 pub(crate) fn charges_attempt(error: &ProverError) -> bool {
@@ -157,15 +176,16 @@ fn prover_retry_backoff_with_seed(failed_attempt: u32, jitter_seed: u64) -> Dura
     Duration::from_millis(base_ms - jitter + offset)
 }
 
+/// The time left at `now_ms` until the proof-start cutoff of `target`, or the
+/// proof time for a target with no cutoff.
 fn retry_budget(
     timing: RollupTiming,
     target: BundleTarget,
     now_ms: u64,
-) -> Result<Duration, ProverError> {
+) -> Result<Duration, CutoffMissed> {
     match proof_start_cutoff_ms(timing, target) {
-        Some(cutoff_ms) if now_ms > cutoff_ms => Err(ProverError::Retryable {
-            kind: RetryableProverError::DeadlineExceeded,
-            message: "Composer proof-attempt cutoff reached".to_owned(),
+        Some(cutoff_ms) if now_ms > cutoff_ms => Err(CutoffMissed {
+            late: Duration::from_millis(now_ms - cutoff_ms),
         }),
         Some(cutoff_ms) => Ok(Duration::from_millis(cutoff_ms - now_ms)),
         None => Ok(timing.proof_time()),
@@ -174,15 +194,18 @@ fn retry_budget(
 
 /// Run one complete proving operation with the Composer profile's closed
 /// retryable-error allowlist. Every attempt is independently bounded by the
-/// configured proof-time budget. The slot cutoff is checked against `clock`.
+/// configured proof-time budget. The slot cutoff is checked against `clock`
+/// before the witnesses are ready and once they are: past it, no proof
+/// starts and the error is [`ProofError::CutoffMissed`].
 pub(crate) async fn prove_with_retry(
     prover: &dyn Prover,
     ctx: ProvingContext,
     timing: RollupTiming,
     target: BundleTarget,
     clock: &dyn Clock,
-) -> Result<Bytes, ProverError> {
-    prove_with_retry_at(prover, ctx, timing, target, clock.now_unix_ms()).await
+    pending: eez_prover::WindowPreparation<'_>,
+) -> Result<Bytes, ProofError> {
+    prove_with_retry_at(prover, ctx, timing, target, pending, clock.now_unix_ms()).await
 }
 
 async fn prove_with_retry_at(
@@ -190,10 +213,36 @@ async fn prove_with_retry_at(
     ctx: ProvingContext,
     timing: RollupTiming,
     target: BundleTarget,
+    pending: eez_prover::WindowPreparation<'_>,
     now_ms: u64,
-) -> Result<Bytes, ProverError> {
-    let budget = retry_budget(timing, target, now_ms)?;
+) -> Result<Bytes, ProofError> {
+    let started = Instant::now();
+    let prove = || prover.prove_preparing(ctx.clone(), pending);
+    let mut early = prove();
+    let prepared_result = if let Some(last) = pending.witnesses.last() {
+        retry_budget(timing, target, now_ms)?;
+        // Upload while local witnesses build. Once the last witness is ready the
+        // normal proof budget starts, subject to the original live-slot cutoff.
+        tokio::select! {
+            biased;
+            ready = last.witness() => { ready?; None }
+            result = &mut early => {
+                if result.as_ref().is_err_and(|error| error.retryable_kind().is_none()) { return result.map_err(ProofError::from); }
+                last.witness().await?;
+                Some(result)
+            }
+        }
+    } else {
+        None
+    };
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let budget = retry_budget(timing, target, now_ms.saturating_add(elapsed_ms))?;
     let retry_deadline = Instant::now() + budget;
+    let mut first = match prepared_result {
+        Some(Ok(proof)) => return Ok(proof),
+        Some(Err(_)) => None, // Early transport failed during preparation. Retry with a complete window.
+        None => Some(early),
+    };
     let mut attempt = 1_u32;
 
     loop {
@@ -203,7 +252,8 @@ async fn prove_with_retry_at(
             }
             BundleTarget::Exact { .. } => timing.proof_time(),
         };
-        let result = match timeout(attempt_timeout, prover.prove(ctx.clone())).await {
+        let proving = first.take().unwrap_or_else(&prove);
+        let result = match timeout(attempt_timeout, proving).await {
             Ok(result) => result,
             Err(_) => Err(ProverError::Retryable {
                 kind: RetryableProverError::DeadlineExceeded,
@@ -215,7 +265,7 @@ async fn prove_with_retry_at(
             Err(error) => error,
         };
         let Some(kind) = error.retryable_kind() else {
-            return Err(error);
+            return Err(error.into());
         };
 
         let wake_at = Instant::now() + prover_retry_backoff(attempt);
@@ -228,7 +278,7 @@ async fn prove_with_retry_at(
                 ?target,
                 "not retrying proof because its retry budget is exhausted",
             );
-            return Err(error);
+            return Err(error.into());
         }
 
         event!(
@@ -251,7 +301,7 @@ async fn prove_with_retry_at(
                 ?target,
                 "proof retry budget exhausted while waiting",
             );
-            return Err(error);
+            return Err(error.into());
         }
         attempt += 1;
     }
@@ -276,6 +326,7 @@ mod tests {
             raw_tx: Bytes::from(vec![hash_byte; 4]),
             hash: TxHash::repeat_byte(hash_byte),
             attempts: 0,
+            exclusions: 0,
             max_fee_per_gas: u128::from(hash_byte),
             priority_fee_per_gas: u128::from(hash_byte),
             sender,
@@ -543,11 +594,72 @@ mod tests {
         }
     }
 
+    /// The prover's failure in `error`, which must not be a cutoff miss.
+    fn prover_error(error: ProofError) -> ProverError {
+        match error {
+            ProofError::Prover(error) => error,
+            ProofError::CutoffMissed(missed) => panic!("expected a prover failure: {missed}"),
+        }
+    }
+
+    /// How late the cutoff was missed in `error`, which must be a cutoff miss.
+    fn missed_by(error: ProofError) -> Duration {
+        match error {
+            ProofError::CutoffMissed(missed) => missed.late,
+            ProofError::Prover(error) => panic!("expected a cutoff miss: {error}"),
+        }
+    }
+
     fn test_timing() -> RollupTiming {
         RollupTiming::new(2_000, 1_000, 500, 100)
     }
 
     const TEST_NOW_MS: u64 = 1_700_000_000_000;
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_local_witness_keeps_the_proof_budget_and_live_slot_cutoff() {
+        for target in [
+            BundleTarget::NextBlock,
+            BundleTarget::Exact {
+                block: 1,
+                timestamp: TEST_NOW_MS / 1000 + 6,
+            },
+        ] {
+            let prover = ScriptedProver::new(vec![Ok(Bytes::from_static(b"proof"))]);
+            let block = eez_prover::BlockWitness {
+                number: 1,
+                hash: B256::repeat_byte(1),
+                parent_hash: B256::ZERO,
+                rlp: Bytes::new(),
+                witness: Default::default(),
+            };
+            let (writer, witness) = eez_prover::PendingWitness::channel(block.identity());
+            let pending = [witness];
+            let produce = async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                writer.send_replace(Some(std::sync::Arc::new(block)));
+            };
+            let prove = prove_with_retry_at(
+                &prover,
+                ProvingContext::default(),
+                test_timing(),
+                target,
+                eez_prover::WindowPreparation {
+                    witnesses: &pending,
+                    ..Default::default()
+                },
+                TEST_NOW_MS,
+            );
+            let ((), result) = tokio::join!(produce, prove);
+            if target == BundleTarget::NextBlock {
+                assert_eq!(result.unwrap().as_ref(), b"proof");
+            } else {
+                // The cutoff is 5.4 s away; the witness is ready after 10 s.
+                assert_eq!(missed_by(result.unwrap_err()), Duration::from_millis(4_600));
+                assert_eq!(prover.calls(), 0);
+            }
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn retryable_prover_error_retries_the_complete_operation() {
@@ -561,6 +673,7 @@ mod tests {
             ProvingContext::default(),
             test_timing(),
             BundleTarget::NextBlock,
+            Default::default(),
             TEST_NOW_MS,
         )
         .await
@@ -581,12 +694,13 @@ mod tests {
             ProvingContext::default(),
             test_timing(),
             BundleTarget::NextBlock,
+            Default::default(),
             TEST_NOW_MS,
         )
         .await
         .unwrap_err();
 
-        assert!(matches!(error, ProverError::Backend(_)));
+        assert!(matches!(prover_error(error), ProverError::Backend(_)));
         assert_eq!(prover.calls(), 1);
     }
 
@@ -606,12 +720,13 @@ mod tests {
             ProvingContext::default(),
             test_timing(),
             BundleTarget::NextBlock,
+            Default::default(),
             TEST_NOW_MS,
         )
         .await
         .unwrap_err();
 
-        assert_eq!(error.actionable_failure(), Some(failure));
+        assert_eq!(prover_error(error).actionable_failure(), Some(failure));
         assert_eq!(prover.calls(), 1);
     }
 
@@ -627,15 +742,14 @@ mod tests {
                 block: 1,
                 timestamp: 1,
             },
+            Default::default(),
             TEST_NOW_MS,
         )
         .await
         .unwrap_err();
 
-        assert_eq!(
-            error.retryable_kind(),
-            Some(RetryableProverError::DeadlineExceeded)
-        );
+        // The cutoff of a block at 1 s is 600 ms before it.
+        assert_eq!(missed_by(error), Duration::from_millis(TEST_NOW_MS - 400));
         assert_eq!(prover.calls(), 0);
     }
 
@@ -656,6 +770,7 @@ mod tests {
             test_timing(),
             target,
             &clock,
+            Default::default(),
         )
         .await
         .unwrap();
@@ -669,13 +784,11 @@ mod tests {
             test_timing(),
             target,
             &clock,
+            Default::default(),
         )
         .await
         .unwrap_err();
-        assert_eq!(
-            error.retryable_kind(),
-            Some(RetryableProverError::DeadlineExceeded)
-        );
+        assert_eq!(missed_by(error), Duration::from_millis(1));
         assert_eq!(late.calls(), 0);
     }
 
@@ -688,13 +801,14 @@ mod tests {
             ProvingContext::default(),
             test_timing(),
             BundleTarget::NextBlock,
+            Default::default(),
             TEST_NOW_MS,
         )
         .await
         .unwrap_err();
 
         assert_eq!(
-            error.retryable_kind(),
+            prover_error(error).retryable_kind(),
             Some(RetryableProverError::DeadlineExceeded)
         );
         assert_eq!(prover.calls.load(Ordering::Relaxed), 1);
@@ -711,13 +825,14 @@ mod tests {
             ProvingContext::default(),
             timing,
             BundleTarget::NextBlock,
+            Default::default(),
             TEST_NOW_MS,
         )
         .await
         .unwrap_err();
 
         assert_eq!(
-            error.retryable_kind(),
+            prover_error(error).retryable_kind(),
             Some(RetryableProverError::DeadlineExceeded)
         );
         assert_eq!(prover.calls.load(Ordering::Relaxed), 2);
@@ -735,13 +850,14 @@ mod tests {
             ProvingContext::default(),
             timing,
             BundleTarget::NextBlock,
+            Default::default(),
             TEST_NOW_MS,
         )
         .await
         .unwrap_err();
 
         assert_eq!(
-            error.retryable_kind(),
+            prover_error(error).retryable_kind(),
             Some(RetryableProverError::Unavailable)
         );
         let elapsed = Instant::now().duration_since(started);

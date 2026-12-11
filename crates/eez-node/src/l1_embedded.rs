@@ -1,5 +1,5 @@
-//! Embedded L1 reth — config builder for the second `NodeBuilder` that
-//! composer mode launches alongside the L2 reth. Runtime modes:
+//! Embedded L1 reth — the config of the second `NodeBuilder` that composer
+//! mode launches alongside the L2 reth, and its launch. Runtime modes:
 //!   - **Devnet** (vanilla EthereumNode, CL-driven) — private PoS L1.
 //!     `EEZ_L1_CHAIN=devnet`.
 //!   - **Chiado** (reth_gnosis::GnosisNode) — real chiado state from the
@@ -8,8 +8,8 @@
 //!   - **Testing** (vanilla EthereumNode, 5s auto-mine) — dev mode with the
 //!     non-atomic mock bundle RPC; the default. `EEZ_L1_CHAIN=testing`.
 //!
-//! The `NodeBuilder` launch is inline in [`crate::run_composer`] — the
-//! nested-generic `NodeHandle` AddOns types resist a typed helper.
+//! [`launch`] starts the node; [`chain_spec_from_env`] reads the same chain
+//! spec without a node, for the sequencer, which reads L1 over RPC.
 
 use std::{
     path::PathBuf,
@@ -17,14 +17,18 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use alloy_consensus::Header;
+use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, B256};
 use alloy_rpc_types_engine::PayloadAttributes;
+use eez_composer::{GnosisL1Adapter, LocalChainClient};
+use eez_protocol::rollup_id::RollupId;
 use eyre::Result;
-use reth_chainspec::{ChainSpec, EthereumHardforks};
+use reth_chainspec::{ChainSpec, EthChainSpec as _, EthereumHardforks};
+use reth_ethereum_cli::chainspec::EthereumChainSpecParser;
 use reth_gnosis::spec::{chains::CHIADO_GENESIS, gnosis_spec::GnosisChainSpec};
 use reth_network_peers::TrustedPeer;
 use reth_node_api::PayloadAttributesBuilder;
@@ -32,8 +36,12 @@ use reth_node_core::{
     args::{DatadirArgs, NetworkArgs, RpcServerArgs},
     node_config::NodeConfig,
 };
+use reth_node_ethereum::EthereumNode;
 use reth_primitives_traits::SealedHeader;
 use reth_rpc_server_types::{RethRpcModule, RpcModuleSelection};
+use reth_storage_api::{BlockNumReader, HeaderProvider, StateProviderFactory};
+use reth_tasks::{Runtime, TaskExecutor};
+use tracing::{Level, event};
 
 /// Block time for the testing embedded L1. 5s gives the composer a wide
 /// window to land `postBatch + user_tx` in the same L1 block (invariant
@@ -111,6 +119,10 @@ impl PayloadAttributesBuilder<PayloadAttributes, Header> for TestingL1Attributes
     }
 }
 
+/// How long the embedded L1's graceful tasks get to finish when it stops,
+/// reth's own default for a node's runtime.
+const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// HTTP modules of every embedded L1. `debug` serves the block traces the
 /// batch scan reads for batches a contract posted.
 const L1_HTTP_MODULES: [RethRpcModule; 4] = [
@@ -143,8 +155,9 @@ impl L1ChainKind {
     }
 }
 
-/// Config knobs for the embedded L1 launch. All read from env in
-/// `eez-node::main`; defaults match a no-config-needed testing workflow.
+/// Config knobs for the embedded L1 launch, read from env by
+/// [`EmbeddedL1Config::from_env`]; defaults match a no-config-needed testing
+/// workflow.
 #[derive(Debug, Clone)]
 pub struct EmbeddedL1Config {
     /// L1 dev chain spec (genesis + hardforks). Used by Testing and Devnet;
@@ -195,6 +208,9 @@ pub fn build_testing_node_config(cfg: &EmbeddedL1Config) -> Result<NodeConfig<Ch
     node_cfg.engine.persistence_threshold = 2;
     node_cfg.engine.num_state_masking_blocks = 0;
     node_cfg.engine.memory_block_buffer_target = Some(0);
+    // Its pool holds the bundles the mock bundle RPC forwards, which a
+    // builder drops once their block has passed: none outlive a restart.
+    node_cfg.txpool.disable_transactions_backup = true;
     Ok(node_cfg)
 }
 
@@ -243,6 +259,330 @@ pub fn build_devnet_node_config(cfg: &EmbeddedL1Config) -> Result<NodeConfig<Cha
         .with_rpc(rpc_args);
     node_cfg.engine.state_root_fallback = true;
     Ok(node_cfg)
+}
+
+/// The L1 chain spec `EEZ_L1_CHAIN` and `EEZ_L1_CHAIN_PATH` name, read
+/// without launching a node: chiado's preset, else the chain at
+/// `EEZ_L1_CHAIN_PATH` (reth's `dev` chain when unset).
+///
+/// # Errors
+///
+/// `EEZ_L1_CHAIN_PATH` names no chain reth can parse.
+pub(crate) fn chain_spec_from_env() -> Result<Arc<ChainSpec>> {
+    Ok(match L1ChainKind::from_env() {
+        L1ChainKind::Chiado => Arc::new(GnosisChainSpec::from(CHIADO_GENESIS.clone()).inner),
+        L1ChainKind::Devnet | L1ChainKind::Testing => dev_chain_spec_from_env()?,
+    })
+}
+
+/// The chain at `EEZ_L1_CHAIN_PATH`; reth's `dev` chain when unset.
+fn dev_chain_spec_from_env() -> Result<Arc<ChainSpec>> {
+    use reth_cli::chainspec::ChainSpecParser;
+
+    let chain_arg = std::env::var("EEZ_L1_CHAIN_PATH").unwrap_or_else(|_| "dev".to_string());
+    EthereumChainSpecParser::parse(&chain_arg)
+        .map_err(|e| eyre::eyre!("EEZ_L1_CHAIN_PATH={chain_arg}: {e}"))
+}
+
+impl EmbeddedL1Config {
+    /// The embedded L1's config from env; every variable is optional, with
+    /// testing defaults so the smoke harness only overrides what it needs.
+    ///
+    ///   - `EEZ_L1_HTTP_PORT` — default `18545` (WS = http_port + 1)
+    ///   - `EEZ_L1_AUTH_PORT` — default `http_port + 6`
+    ///   - `EEZ_L1_P2P_PORT`  — default `30444` (P2P + discv4)
+    ///   - `EEZ_L1_DISCV5_PORT` — default `p2p_port + 10` (discv5 UDP)
+    ///   - `EEZ_L1_DATADIR`   — default `$TMPDIR/eez-l1-embedded` (ephemeral)
+    ///   - `EEZ_L1_CHAIN_PATH` — L1 genesis JSON; unset → reth's `dev`
+    ///     chainspec (all forks at genesis, the usual funded dev accounts)
+    ///   - `EEZ_L1_CHAIN` — `testing` (default), `devnet` or `chiado`
+    ///   - `EEZ_L1_JWT_SECRET`, `EEZ_L1_TRUSTED_PEERS` — for an external
+    ///     consensus client
+    ///
+    /// # Errors
+    ///
+    /// The chain path or a trusted peer does not parse.
+    pub fn from_env() -> Result<Self> {
+        let port = |name: &str, default: u16| {
+            std::env::var(name)
+                .ok()
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(default)
+        };
+        let http_port = port("EEZ_L1_HTTP_PORT", 18545);
+        // Kept clear of the WS port (http_port + 1).
+        let auth_port = port("EEZ_L1_AUTH_PORT", http_port.wrapping_add(6));
+        let p2p_port = port("EEZ_L1_P2P_PORT", 30444);
+        let discv5_port = port("EEZ_L1_DISCV5_PORT", p2p_port.wrapping_add(10));
+        let datadir = std::env::var("EEZ_L1_DATADIR").map_or_else(
+            |_| std::env::temp_dir().join("eez-l1-embedded"),
+            PathBuf::from,
+        );
+        let jwtsecret = std::env::var("EEZ_L1_JWT_SECRET").ok().map(PathBuf::from);
+        let trusted_peers = std::env::var("EEZ_L1_TRUSTED_PEERS")
+            .ok()
+            .map(|peers| {
+                peers
+                    .split([',', ' '])
+                    .map(str::trim)
+                    .filter(|peer| !peer.is_empty())
+                    .map(str::parse)
+                    .collect::<std::result::Result<Vec<_>, _>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
+        Ok(Self {
+            dev_chain_spec: dev_chain_spec_from_env()?,
+            kind: L1ChainKind::from_env(),
+            datadir,
+            http_port,
+            auth_port,
+            p2p_port,
+            discv5_port,
+            jwtsecret,
+            trusted_peers,
+        })
+    }
+}
+
+/// The running embedded L1 node.
+pub(crate) struct L1Node {
+    /// Keeps the node running.
+    handle: Box<dyn std::any::Any + Send>,
+    /// The runtime its tasks run on, apart from the L2 node's.
+    runtime: Runtime,
+    /// Reads its canonical head.
+    head: Box<dyn Fn() -> Option<BlockNumHash> + Send>,
+}
+
+impl L1Node {
+    fn new<H, P>(runtime: Runtime, provider: P, handle: H) -> Self
+    where
+        H: Send + 'static,
+        P: BlockNumReader + Send + 'static,
+    {
+        Self {
+            handle: Box::new(handle),
+            runtime,
+            head: Box::new(move || {
+                let info = provider.chain_info().ok()?;
+                Some(BlockNumHash::new(info.best_number, info.best_hash))
+            }),
+        }
+    }
+
+    /// Its canonical head, if it can be read.
+    pub(crate) fn head(&self) -> Option<BlockNumHash> {
+        (self.head)()
+    }
+
+    /// Keeps the node running until `executor` shuts down gracefully, as on
+    /// SIGTERM, and then shuts its runtime down gracefully the way the L2
+    /// node's is, waiting up to [`GRACEFUL_SHUTDOWN_TIMEOUT`] for its graceful
+    /// tasks, its engine saving the blocks it holds in memory among them. The
+    /// wait runs as one of `executor`'s graceful tasks, so `executor`'s own
+    /// graceful wait bounds it too; when `executor` stops any other way, the
+    /// L1 node gets no graceful shutdown.
+    pub(crate) fn stop_with(self, executor: &TaskExecutor) {
+        executor.spawn_with_graceful_shutdown_signal(|shutdown| async move {
+            let guard = shutdown.await;
+            let runtime = self.runtime.clone();
+            // Waits, blocking, for the L1 node's graceful tasks to finish.
+            let stopped = tokio::task::spawn_blocking(move || {
+                runtime.graceful_shutdown_with_timeout(GRACEFUL_SHUTDOWN_TIMEOUT)
+            })
+            .await;
+            let head = self.head();
+            event!(
+                name: "eez.node.l1_embedded.stopped",
+                Level::INFO,
+                event_name = "eez.node.l1_embedded.stopped",
+                stopped = matches!(stopped, Ok(true)),
+                head.number = head.map(|head| head.number),
+                head.hash = head.map(|head| head.hash.to_string()),
+                "embedded L1 stopped at #{{head.number}}",
+            );
+            drop(self.handle);
+            drop(guard);
+        });
+    }
+}
+
+/// The embedded L1 reth.
+pub(crate) struct EmbeddedL1 {
+    /// The running node.
+    pub(crate) node: L1Node,
+    /// The L1 chain spec.
+    pub(crate) chain_spec: Arc<ChainSpec>,
+    /// The L1 entry client that simulates source txs on this node's state.
+    pub(crate) entry_client: Arc<LocalChainClient>,
+}
+
+impl EmbeddedL1 {
+    /// The launched `node` of `kind`, its entry client on `provider`
+    /// simulating source txs as rollup `l1_rollup_id` against `eez_registry`.
+    /// Source simulation uses `EezEvmConfig`'s transaction EVM, not its L2
+    /// block executor; L1 consensus stays with the upstream node.
+    fn new<P>(
+        kind: &'static str,
+        runtime: Runtime,
+        handle: impl Send + 'static,
+        provider: P,
+        chain_spec: Arc<ChainSpec>,
+        l1_rollup_id: RollupId,
+        eez_registry: Address,
+    ) -> Result<Self>
+    where
+        P: StateProviderFactory
+            + HeaderProvider<Header = Header>
+            + BlockNumReader
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+    {
+        let node = L1Node::new(runtime, provider.clone(), handle);
+        let head = node.head();
+        event!(
+            name: "eez.node.l1_embedded.ready",
+            Level::INFO,
+            kind,
+            l1_chain_id = %chain_spec.chain(),
+            head.number = head.map(|head| head.number),
+            head.hash = head.map(|head| head.hash.to_string()),
+            "embedded L1 reth ({kind}) ready",
+        );
+        let entry_client = LocalChainClient::new_entry(
+            provider,
+            eez_evm::EezEvmConfig::new(Arc::clone(&chain_spec))?,
+            l1_rollup_id,
+            eez_registry,
+            eez_protocol::ChainDialect::EvmL1Style,
+        );
+        Ok(Self {
+            node,
+            chain_spec,
+            entry_client,
+        })
+    }
+}
+
+/// Launches the embedded L1 the env describes ([`EmbeddedL1Config::from_env`]):
+/// testing (dev mode, 5 s blocks, the mock bundle RPC), devnet (an external
+/// consensus client) or chiado (`reth_gnosis::GnosisNode` and an external
+/// lighthouse). Its entry client simulates source txs as rollup
+/// `l1_rollup_id` against `eez_registry`.
+///
+/// # Errors
+///
+/// The config does not parse, or the node or its database fails to start.
+pub(crate) async fn launch(l1_rollup_id: RollupId, eez_registry: Address) -> Result<EmbeddedL1> {
+    let l1_cfg = EmbeddedL1Config::from_env()?;
+    let runtime = reth_tasks::RuntimeBuilder::new(reth_tasks::RuntimeConfig::default().with_tokio(
+        reth_tasks::TokioConfig::existing_handle(tokio::runtime::Handle::current()),
+    ))
+    .build()
+    .map_err(|e| eyre::eyre!("L1 embedded RuntimeBuilder: {e}"))?;
+    let open_db = |path: PathBuf, context: &str| {
+        reth_db::init_db(path, reth_db::mdbx::DatabaseArguments::default())
+            .map_err(|e| eyre::eyre!("{context}: {e}"))
+    };
+    match l1_cfg.kind {
+        L1ChainKind::Devnet => {
+            let node_cfg = build_devnet_node_config(&l1_cfg)?;
+            let db = open_db(node_cfg.datadir().db(), "L1 embedded init_db")?;
+            event!(
+                name: "eez.node.l1_embedded.launching",
+                Level::INFO,
+                kind = "devnet",
+                http_port = l1_cfg.http_port,
+                auth_port = l1_cfg.auth_port,
+                "launching embedded L1 reth (devnet); external consensus client must connect to authrpc",
+            );
+            let handle = reth_node_builder::NodeBuilder::new(node_cfg)
+                .with_database(db)
+                .with_launch_context(runtime.clone())
+                .node(EthereumNode::default())
+                .launch_with_debug_capabilities()
+                .await?;
+            let (provider, chain_spec) = (handle.node.provider.clone(), handle.node.chain_spec());
+            EmbeddedL1::new(
+                "devnet",
+                runtime,
+                handle,
+                provider,
+                chain_spec,
+                l1_rollup_id,
+                eez_registry,
+            )
+        }
+        L1ChainKind::Testing => {
+            let node_cfg = build_testing_node_config(&l1_cfg)?;
+            let db = open_db(node_cfg.datadir().db(), "L1 embedded init_db")?;
+            event!(
+                name: "eez.node.l1_embedded.launching",
+                Level::INFO,
+                kind = "testing",
+                http_port = l1_cfg.http_port,
+                "launching embedded L1 reth (testing)",
+            );
+            // Block timestamps on a 5 s grid, so a stall near a second
+            // boundary does not move a pinned postBatch's block.
+            let attributes = TestingL1Attributes::new(node_cfg.chain.clone());
+            let handle = reth_node_builder::NodeBuilder::new(node_cfg)
+                .with_database(db)
+                .with_launch_context(runtime.clone())
+                .node(EthereumNode::default())
+                .extend_rpc_modules(crate::bundle_rpc::install_dev_bundle_rpc)
+                .launch_with_debug_capabilities()
+                .with_payload_attributes_builder(attributes)
+                .await?;
+            let (provider, chain_spec) = (handle.node.provider.clone(), handle.node.chain_spec());
+            EmbeddedL1::new(
+                "testing",
+                runtime,
+                handle,
+                provider,
+                chain_spec,
+                l1_rollup_id,
+                eez_registry,
+            )
+        }
+        L1ChainKind::Chiado => {
+            let node_cfg = build_chiado_node_config(&l1_cfg)?;
+            let db = open_db(node_cfg.datadir().db(), "L1 chiado init_db")?;
+            event!(
+                name: "eez.node.l1_embedded.launching",
+                Level::INFO,
+                kind = "chiado",
+                http_port = l1_cfg.http_port,
+                auth_port = l1_cfg.auth_port,
+                datadir = ?l1_cfg.datadir,
+                "launching embedded L1 reth (chiado via reth_gnosis::GnosisNode); \
+                 external lighthouse CL must connect to authrpc",
+            );
+            let handle = reth_node_builder::NodeBuilder::new(node_cfg)
+                .with_database(db)
+                .with_launch_context(runtime.clone())
+                .node(reth_gnosis::GnosisNode::default())
+                .launch_with_debug_capabilities()
+                .await?;
+            // The standard reth chain spec inside the Gnosis one, for the
+            // standard EVM's simulation envs; the provider reads Gnosis
+            // headers as alloy headers.
+            let chain_spec: Arc<ChainSpec> = Arc::new(handle.node.chain_spec().inner.clone());
+            let provider = GnosisL1Adapter::new(handle.node.provider.clone());
+            EmbeddedL1::new(
+                "chiado",
+                runtime,
+                handle,
+                provider,
+                chain_spec,
+                l1_rollup_id,
+                eez_registry,
+            )
+        }
+    }
 }
 
 fn build_network_rpc_args(cfg: &EmbeddedL1Config) -> Result<(NetworkArgs, RpcServerArgs)> {

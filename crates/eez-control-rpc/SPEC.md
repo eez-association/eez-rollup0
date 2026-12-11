@@ -73,7 +73,7 @@ A ClientFrame contains exactly one operation and an unambiguous outstanding
 request_id. Every response echoes that ID. Begin is the first frame on an
 unbound stream, with an empty session_id and epoch zero. Its Ready returns a
 new opaque 32-byte session ID, a nonzero epoch and the exact anchor cursor.
-Thereafter frames carry that stream's binding; the baseline simply echoes the
+Ordinary frames then carry that stream's binding. Section 4 defines the early-window exception. The baseline echoes the
 same epoch throughout. A session ID is not a block/proof identity or an
 authentication credential. Shared deployments must authenticate and isolate
 Composers independently of these fields.
@@ -365,6 +365,32 @@ RollupX conformance; those settlement profiles need separate implementations.
 
 ## 4. Optional advanced session controls
 
+### Sending the first window before Ready
+
+After `Begin`, a targeted `Resume`, or a bound `Rewind`, the client may send every available
+`Block` and the optional `Finalize` before receiving `Ready`. Each frame uses
+a distinct request ID, an empty session ID and epoch zero. Each block remains a
+separate gRPC message. Stream flow control and signer queue, witness and batch
+limits apply throughout. A later frame may already be in flight when an earlier
+frame is rejected. A rejected block leaves the validated prefix unchanged.
+The first bound frame or control ends the allowance. A client can always wait for `Ready` and
+use the issued binding immediately.
+
+`Begin` starts at its anchor. `Resume` takes an optional target:
+
+- With no target, wait for `Ready` to discover the authoritative tip.
+- `checkpoint` selects a retained ancestor by number and hash, discards its
+  suffix and fences the previous attachment in the same operation.
+- `expected_tip` requires that number and hash to still be the current tip.
+  Background capture uses this to append without rewinding.
+
+The signer returns `Ready` at the selected cursor before replying to early
+work. A missing session returns `NOT_FOUND`. An unavailable checkpoint or
+changed tip returns `FAILED_PRECONDITION` and preserves the old attachment.
+A rejected opener leaves the new stream unbound, so its early frames are rejected.
+
+### Retained sessions
+
 Resume retains progress subject to published limits. It is the first frame
 on a new stream, with the retained ID and epoch zero. Ready returns the same
 ID, a fresh nonzero epoch and the retained cursor. This atomically fences the old
@@ -376,7 +402,8 @@ than the client saw; reconcile both cursor number and hash.
 Rewind accepts only the anchor or a fully validated ancestor in this session's
 active prefix, not a block merely cached elsewhere. It truncates the suffix,
 fences pending old-prefix work, advances the epoch and returns Ready at the
-ancestor. It cannot replace the anchor. A rejected rewind changes neither
+ancestor. Consecutive unbound work after Rewind is bound to the new epoch only
+if the rewind succeeds. It cannot replace the anchor. A rejected rewind changes neither
 epoch nor prefix. Without Rewind support, replace the stream and backfill instead.
 
 Cancel atomically retires the bound session, fences pending work, returns the
@@ -407,7 +434,12 @@ Rejected.code is the standard numeric gRPC status code; message is diagnostic,
 not machine-readable control flow. details may contain the existing ProveFailure
 encoding when an actionable settlement candidate is known. Clients must bind
 such details to the exact request's index/hash before changing candidates.
-RPC transport errors and operation rejections never constitute proofs.
+RPC transport errors and operation rejections never constitute proofs. A client
+treats a status that its own transport made up from a transport error, which the
+prover did not send (a lost connection, an HTTP/2 reset or GOAWAY with an error
+code, a cancelled request), as UNAVAILABLE, whatever its code. A status the
+client made up with no transport error under it (a stream that ends inside a
+message, a code inferred from a proxy's HTTP status) counts by its code.
 
 UNAVAILABLE, DEADLINE_EXCEEDED and ABORTED may permit bounded retries after
 reconciliation. NOT_FOUND permits session-loss recovery. UNIMPLEMENTED means
@@ -437,7 +469,7 @@ the current Rollup0 [conditional-proof rules](#parent-authorization-by-profile);
 stateful fork selection additionally obeys Reth's safe/finalized ancestry.
 
 Rollup0's Composer requires a pipelining-capable server and retains a live stream,
-limiting outstanding requests to eight while draining responses concurrently.
+streaming each available suffix under transport backpressure while checking responses concurrently.
 Unsupported session controls and subrange selection fall back to fresh Begin/backfill without
 changing the requested settlement. An exchange, including reconnect and EOF,
 has a five-second transport deadline; the Composer's proof cutoff can be shorter.

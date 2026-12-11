@@ -8,7 +8,7 @@ use alloy_consensus::Header;
 use alloy_eips::Encodable2718;
 use alloy_primitives::{Address, B256, Bytes, TxHash, U256};
 use async_trait::async_trait;
-use eez_driver::BUILDER_GAS_LIMIT;
+use eez_driver::L1BlockRef;
 use eez_evm::EezEvmConfig;
 use eez_l1::BundleTarget;
 use reth_primitives_traits::{AlloyBlockHeader, SealedHeader};
@@ -19,9 +19,7 @@ use super::budget::{
     BatchBudget, BlockGasFit, PostBatchGasBudget, block_gas_fit, declared_gas_limit,
     gas_limit_violation,
 };
-use super::nonces::{
-    inbound_source_nonces_for_drain, outbound_source_nonces_for_drain, partition_stale,
-};
+use super::nonces::{partition_stale, source_nonces_in_state};
 use super::{
     CandidateOutcome, Composer, CrossChainWiring, RichSyncBlock, SlotTarget, SyncDrain, SyncTicket,
 };
@@ -33,10 +31,12 @@ use crate::in_flight::{
 };
 use crate::ingress::Direction;
 use crate::local::{
-    BuildError, InboundL2TargetSession, L1SlotState, L1TargetSession,
+    BuildError, BuiltSyncBlock, InboundL2TargetSession, L1ParentError, L1SlotState,
+    L1TargetSession,
     build::{SyncBlockState, truncated_hex},
     build_sync_block, sync_block_candidates,
 };
+use crate::optimistic::AttemptCharge;
 use crate::prover_retry::partition_retryable;
 use crate::rollup::RollupPool;
 
@@ -60,12 +60,27 @@ pub struct LocalComposer<L2> {
 struct Candidate {
     parent: SealedHeader<Header>,
     timestamp: u64,
+    l1_parent: L1BlockRef,
     target: BundleTarget,
     survivors: Vec<HeldTx>,
 }
 
 /// A rich Sync block and the bodies of the txs it carries.
 type Composed = (RichSyncBlock, Vec<HeldTx>);
+
+/// What [`LocalComposer::requeue_in_flight`] returned to the pool.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InFlightRequeued {
+    /// Txs of the rich Sync block that awaited its outcome.
+    pub candidate_txs: usize,
+    /// Batches whose txs were in flight.
+    pub batches: usize,
+    /// Txs of those batches whose nonces were still reserved.
+    pub batch_txs: usize,
+    /// Txs of those batches already released, kept only in case an L1 reorg
+    /// returned them; dropped, since their nonces are spent.
+    pub spent: usize,
+}
 
 impl<L2> LocalComposer<L2> {
     /// Constructs the composer. Synchronous — does no I/O.
@@ -111,7 +126,11 @@ where
         rollup_id: u64,
         outcome: CandidateOutcome,
     ) -> Result<Option<RichSyncBlock>, String> {
-        self.settle_candidate(rollup_id, outcome).await
+        let (rollup, candidate) = self.take_candidate(rollup_id, &outcome)?;
+        match self.settle(rollup_id, rollup, candidate, outcome) {
+            Some((rest, budget)) => Box::pin(self.recompose(rollup_id, rollup, rest, budget)).await,
+            None => Ok(None),
+        }
     }
 
     fn dispose(&self, rollup_id: u64, dispositions: Vec<BatchDisposition>) {
@@ -144,10 +163,53 @@ fn unknown_rollup(rollup_id: u64, call: &'static str) {
     );
 }
 
+/// Evicts the nonce-chain suffix of `poison`, a culprit the prover named,
+/// from `survivors` and from `pool`; returns the other survivors.
+fn evict_culprit(
+    rollup_id: u64,
+    pool: &HeldPool,
+    survivors: Vec<HeldTx>,
+    poison: &HeldTx,
+) -> Vec<HeldTx> {
+    let (retry, evicted) = partition_retryable(survivors, poison);
+    for in_flight in &evicted {
+        event!(
+            name: "eez.composer.prover.poison_in_flight_evicted",
+            Level::ERROR,
+            rollup_id,
+            tx_hash = %in_flight.hash,
+            sender = %in_flight.sender,
+            direction = ?in_flight.direction,
+            nonce = in_flight.nonce,
+            gap_at = poison.nonce,
+            "transaction belongs to a prover-attributed nonce-chain suffix; evicting for liveness",
+        );
+    }
+    for queued in pool.evict_chain_at_or_above(poison.sender, poison.direction, poison.nonce) {
+        event!(
+            name: "eez.composer.prover.poison_queued_evicted",
+            Level::ERROR,
+            rollup_id,
+            tx_hash = %queued.hash,
+            sender = %queued.sender,
+            direction = ?queued.direction,
+            nonce = queued.nonce,
+            gap_at = poison.nonce,
+            "queued transaction depends on a prover-attributed nonce; evicting suffix for liveness",
+        );
+    }
+    retry
+}
+
 /// Count one opaque settlement failure for every tx of a rejected candidate.
 fn charge_opaque_rejection(pool: &HeldPool, rollup_id: u64, txs: Vec<HeldTx>) {
-    let recovery =
-        recover_settlement_failure(pool, rollup_id, txs, SettlementFailureSource::Prover);
+    let recovery = recover_settlement_failure(
+        pool,
+        rollup_id,
+        txs,
+        SettlementFailureSource::Prover,
+        AttemptCharge::Settlement,
+    );
     event!(
         name: "eez.composer.prover.failure_recovered",
         Level::WARN,
@@ -569,12 +631,17 @@ where
 {
     /// Steady Sync slot: drain the held pool and compose its transactions
     /// into a rich Sync block, re-queueing the drain if composition fails
-    /// before classifying it.
+    /// before classifying it. Nothing is drained unless this composer's L1
+    /// node holds the ticket's L1 parent as its best block when the drain
+    /// starts.
+    /// A rich Sync block still awaiting its outcome goes back to the pool
+    /// first.
     async fn drain_and_compose(&self, ticket: SyncTicket) -> Result<SyncDrain, String> {
         let SyncTicket {
             rollup_id,
             parent,
             timestamp,
+            l1_parent,
             target,
             budget,
             cursor,
@@ -584,17 +651,26 @@ where
             .get(&rollup_id)
             .ok_or_else(|| format!("unknown rollup_id {rollup_id} in compose_sync"))?;
         let pool = rollup.held_pool.as_ref();
+        self.release_unanswered(rollup_id, pool);
         let parent_number = parent.number();
         let pool_len_before = pool.len();
+        // Only a drain composes against L1, so an empty pool pins nothing.
+        let l1_state = if pool_len_before == 0 {
+            None
+        } else {
+            self.pin_l1_parent(rollup_id, l1_parent)
+        };
         // Caps how many held transactions one bundle attempts and therefore how
         // many an atomic-relay drop re-queues. L1 block gas remains the hard
         // protocol constraint, so deployments may need a lower cap.
-        let drained = pool.pop_n(budget.max_user_txs);
-        // When the pool is empty, do not return early. This slot attempts a
-        // minimal postBatch whose leading immediate entry advances L1's stored
-        // root to the empty Sync block's final state root. Without it, L1's view
-        // would stop advancing while L2 continues producing blocks. The L1
-        // bundle contains only `postBatch` in this path.
+        let drained = match l1_state {
+            Some(_) => pool.pop_n(budget.max_user_txs),
+            None => Vec::new(),
+        };
+        // An empty drain composes nothing, and the batcher posts a minimal
+        // postBatch whose leading immediate entry advances L1's stored root to
+        // the empty Sync block's final state root, so L1's view keeps pace with
+        // L2.
         let drained_count = drained.len();
         // Per-slot drain visibility (pool depth vs how many txs this bundle
         // took).
@@ -605,10 +681,18 @@ where
             rollup_id,
             cursor,
             parent_number,
+            l1_parent.number = l1_parent.number,
+            l1_parent.hash = %l1_parent.hash,
             pool_len_before,
             drained_count,
             "drained held pool at Sync slot",
         );
+        let Some(l1_state) = l1_state else {
+            return Ok(SyncDrain {
+                drained: 0,
+                block: None,
+            });
+        };
 
         // Process held transactions through direction-specific nonce preflight
         // and simulation. The cross-chain path computes per-effect roots and
@@ -633,6 +717,7 @@ where
             rollup_id,
             drained.clone(),
             slot,
+            l1_state,
             budget,
         ))
         .await;
@@ -643,6 +728,7 @@ where
                     Candidate {
                         parent,
                         timestamp,
+                        l1_parent,
                         target,
                         survivors,
                     },
@@ -663,9 +749,9 @@ where
     }
 
     /// Compose the drained transactions in canonical order over the slot's
-    /// chained execution contexts and build the rich Sync block, returned with
-    /// the bodies of the txs it carries. `None` when nothing survived or a
-    /// systemic step failed, after the pool work is done.
+    /// chained execution contexts, the L1 one `l1_state`, and build the rich
+    /// Sync block, returned with the bodies of the txs it carries. `None` when
+    /// nothing survived or a systemic step failed, after the pool work is done.
     ///
     /// Cadence: `CompositionBuilder::finalize` runs once per drained tx (via
     /// [`CrossChainDrain::compose_outbound`] and
@@ -682,6 +768,7 @@ where
         rollup_id: u64,
         drained: Vec<HeldTx>,
         slot: SlotTarget<'_>,
+        l1_state: L1SlotState,
         budget: BatchBudget,
     ) -> Result<Option<Composed>, String> {
         let SlotTarget {
@@ -730,16 +817,16 @@ where
         }
 
         let outbound_source_nonces =
-            outbound_source_nonces_for_drain(state.as_ref(), rollup_id, &drained);
+            source_nonces_in_state(state.as_ref(), rollup_id, &drained, Direction::Outbound);
         drop(state);
         // Applied here, before classification, so a blob budget that could not
         // be sized requeues the drain untouched.
         let budget = PostBatchGasBudget::try_from(budget)?;
         // ── Slot execution contexts (design §2) ──────────────────────
         // One L1 state pinned at the anchor and one live Sync-block prefix,
-        // both advanced only by accepted transactions. Failing to open either
-        // is transient: nothing has been consumed, so the whole drain goes
-        // back to the pool untouched.
+        // both advanced only by accepted transactions. Failing to open the
+        // prefix, the L1 parent's state or the gas cap is transient: nothing
+        // has been consumed, so the whole drain goes back to the pool untouched.
         let local = &cc.local;
         let l2_dyn: Arc<dyn crate::local::provider::StateSnapshotProvider> =
             rollup.l2_provider.clone();
@@ -756,37 +843,38 @@ where
                 txs,
             )
         };
-        let slot_ctx = L1SlotState::open(&local.l1_entry)
-            .map_err(|e| format!("L1SlotState::open: {e}"))
-            .and_then(|state| {
-                reopen(&[])
-                    .map(|draft| (state, draft))
-                    .map_err(|e| format!("SyncBlockState::open: {e}"))
-            })
-            .and_then(|(state, draft)| {
+        let slot_ctx = reopen(&[])
+            .map_err(|e| format!("SyncBlockState::open: {e}"))
+            .and_then(|draft| {
                 if let BundleTarget::Exact { block, .. } = bundle_target
-                    && state.anchor.number().checked_add(1) != Some(block)
+                    && l1_state.anchor.number().checked_add(1) != Some(block)
                 {
                     return Err("live settlement must extend its intended L1 parent".into());
                 }
                 let cap = match bundle_target {
                     BundleTarget::Exact { timestamp, .. } => local
                         .l1_entry
-                        .next_declared_tx_gas_limit_cap(state.anchor.header(), timestamp),
+                        .next_declared_tx_gas_limit_cap(l1_state.anchor.header(), timestamp),
                     // A target without a timestamp inherits the anchor's rules.
                     BundleTarget::NextBlock | BundleTarget::ExactBlock { .. } => local
                         .l1_entry
-                        .declared_tx_gas_limit_cap_at(state.anchor.header()),
+                        .declared_tx_gas_limit_cap_at(l1_state.anchor.header()),
                 }
                 .map_err(|error| format!("resolve L1 transaction gas cap: {error}"))?;
                 let live_source = eez_protocol::native_source::SourceEntry::new(
                     ctx.l2_chain_id,
-                    state.anchor.hash(),
+                    l1_state.anchor.hash(),
                     0,
                 )?;
-                Ok((state, draft, cap, live_source))
+                let l1_parent_state = local
+                    .l1_entry
+                    .chain_provider()
+                    .provider
+                    .state_by_block_hash(l1_state.anchor.hash())
+                    .map_err(|e| format!("L1 parent state: {e}"))?;
+                Ok((draft, cap, live_source, l1_parent_state))
             });
-        let (l1_state, draft, inbound_gas_limit_cap, live_source) = match slot_ctx {
+        let (draft, inbound_gas_limit_cap, live_source, l1_parent_state) = match slot_ctx {
             Ok(contexts) => contexts,
             Err(e) => {
                 event!(
@@ -801,19 +889,22 @@ where
                 return Ok(None);
             }
         };
-        let mut source_nonces = inbound_source_nonces_for_drain(
-            &ctx.l1_provider,
+        // Inbound nonces are read at the pinned L1 parent, the state the source
+        // simulation checks them against: a nonce spent there is stale.
+        let mut source_nonces = source_nonces_in_state(
+            l1_parent_state.as_ref(),
             rollup_id,
             &drained,
-            alloy_eips::BlockId::latest(),
-        )
-        .await;
+            Direction::Inbound,
+        );
+        drop(l1_parent_state);
         source_nonces.extend(outbound_source_nonces);
         let (drained, stale) = partition_stale(drained, &source_nonces);
         for tx in &stale {
             event!(
                 name: "eez.composer.cc_compose.stale_nonce_evicted",
                 Level::WARN,
+                event_name = "eez.composer.cc_compose.stale_nonce_evicted",
                 rollup_id,
                 tx_hash = %tx.hash,
                 sender = %tx.sender,
@@ -1128,8 +1219,16 @@ where
             .collect();
         // The composer keeps the bodies; the ledger keeps what recovery decides on.
         let txs = survivors.iter().map(BatchTx::from).collect();
+        let BuiltSyncBlock {
+            payload,
+            header,
+            block,
+            tx_successes: _,
+        } = built;
         let rich = RichSyncBlock {
-            built,
+            payload,
+            header,
+            block,
             candidates,
             compositions: survivor_comps,
             outbound_entries,
@@ -1150,32 +1249,55 @@ where
     /// Hold `rollup_id`'s rich Sync block until the batcher says what became
     /// of it.
     fn hold(&self, rollup_id: u64, candidate: Candidate) {
-        let unanswered = self
+        let replaced = self
             .candidates
             .lock()
             .expect("candidates mutex poisoned")
             .insert(rollup_id, candidate);
-        // The batcher answers every rich Sync block before it asks for the next.
-        if let Some(unanswered) = unanswered {
+        // A drain releases the last one first: two compositions ran at once.
+        if let Some(replaced) = replaced {
             event!(
-                name: "eez.composer.candidate.unanswered",
+                name: "eez.composer.candidate.replaced",
                 Level::ERROR,
                 rollup_id,
-                txs = unanswered.survivors.len(),
-                "a rich Sync block got no outcome before the next one; re-queueing its txs",
+                txs = replaced.survivors.len(),
+                "a rich Sync block was held while another awaited its outcome; re-queueing the other's txs",
             );
             if let Some(rollup) = self.rollups.get(&rollup_id) {
-                rollup.held_pool.push_front_batch(unanswered.survivors);
+                rollup.held_pool.push_front_batch(replaced.survivors);
             }
         }
     }
 
-    /// Carry out what became of `rollup_id`'s rich Sync block on its txs.
-    async fn settle_candidate(
+    /// Returns the txs of `rollup_id`'s rich Sync block still awaiting its
+    /// outcome to `pool`, uncharged. The outcome comes before the next Sync
+    /// ticket, so a block still held when one arrives gets none.
+    fn release_unanswered(&self, rollup_id: u64, pool: &HeldPool) {
+        let unanswered = self
+            .candidates
+            .lock()
+            .expect("candidates mutex poisoned")
+            .remove(&rollup_id);
+        if let Some(unanswered) = unanswered {
+            event!(
+                name: "eez.composer.candidate.unanswered",
+                Level::WARN,
+                event_name = "eez.composer.candidate.unanswered",
+                rollup_id,
+                txs = unanswered.survivors.len(),
+                "a rich Sync block got no outcome before the next Sync ticket; re-queued its {{txs}} txs uncharged",
+            );
+            pool.push_front_batch(unanswered.survivors);
+        }
+    }
+
+    /// Takes `rollup_id`'s rich Sync block awaiting `outcome`, logged when
+    /// there is none.
+    fn take_candidate(
         &self,
         rollup_id: u64,
-        outcome: CandidateOutcome,
-    ) -> Result<Option<RichSyncBlock>, String> {
+        outcome: &CandidateOutcome,
+    ) -> Result<(&RollupPool<L2>, Candidate), String> {
         let Some(rollup) = self.rollups.get(&rollup_id) else {
             unknown_rollup(rollup_id, "candidate_outcome");
             return Err(format!(
@@ -1199,15 +1321,43 @@ where
                 "no rich Sync block of rollup {rollup_id} awaits an outcome"
             ));
         };
+        Ok((rollup, candidate))
+    }
+
+    /// Carries out what became of `rollup_id`'s rich Sync block `candidate`
+    /// on its txs. After a rejection naming one of them, the culprit's nonce
+    /// suffix is evicted and the rest returned, with the budget to recompose
+    /// it against.
+    fn settle(
+        &self,
+        rollup_id: u64,
+        rollup: &RollupPool<L2>,
+        candidate: Candidate,
+        outcome: CandidateOutcome,
+    ) -> Option<(Candidate, BatchBudget)> {
         let pool = rollup.held_pool.as_ref();
         match outcome {
             CandidateOutcome::Staged { batch_id } => {
                 rollup.in_flight.begin(batch_id, candidate.survivors);
-                Ok(None)
             }
-            CandidateOutcome::NotPosted => {
-                pool.push_front_batch(candidate.survivors);
-                Ok(None)
+            CandidateOutcome::NotPosted => pool.push_front_batch(candidate.survivors),
+            CandidateOutcome::BlockRefused => {
+                let recovery = recover_settlement_failure(
+                    pool,
+                    rollup_id,
+                    candidate.survivors,
+                    SettlementFailureSource::Reth,
+                    AttemptCharge::Settlement,
+                );
+                event!(
+                    name: "eez.composer.candidate.block_refused",
+                    Level::WARN,
+                    event_name = "eez.composer.candidate.block_refused",
+                    rollup_id,
+                    requeued = recovery.requeued,
+                    evicted = recovery.evicted,
+                    "the sequencer's reth refused the rich Sync block; each of its txs is charged an attempt: {{requeued}} re-queued, {{evicted}} evicted",
+                );
             }
             CandidateOutcome::ProverFailed { charge_attempt } => {
                 let recovery =
@@ -1220,11 +1370,9 @@ where
                     evicted = recovery.evicted,
                     "prover failure recovered",
                 );
-                Ok(None)
             }
             CandidateOutcome::Rejected { culprit: None, .. } => {
                 charge_opaque_rejection(pool, rollup_id, candidate.survivors);
-                Ok(None)
             }
             CandidateOutcome::Rejected {
                 culprit: Some(culprit),
@@ -1244,57 +1392,136 @@ where
                         "the named culprit is not among the candidate's txs; counting one opaque settlement failure",
                     );
                     charge_opaque_rejection(pool, rollup_id, candidate.survivors);
-                    return Ok(None);
+                    return None;
                 };
-                Box::pin(self.recompose(rollup_id, rollup, candidate, &poison, budget)).await
+                let rest = evict_culprit(rollup_id, pool, candidate.survivors, &poison);
+                return Some((
+                    Candidate {
+                        survivors: rest,
+                        ..candidate
+                    },
+                    budget,
+                ));
             }
+        }
+        None
+    }
+
+    /// Carries out what became of `rollup_id`'s rich Sync block on its txs,
+    /// as [`Composer::candidate_outcome`] does, and composes nothing: after a
+    /// rejection naming a culprit, the rest of its txs go back to the pool
+    /// uncharged, for the next Sync slot. A composer process does this; its
+    /// sequencer proves another composer's block in the meantime.
+    pub fn settle_candidate(&self, rollup_id: u64, outcome: CandidateOutcome) {
+        let Ok((rollup, candidate)) = self.take_candidate(rollup_id, &outcome) else {
+            return;
+        };
+        if let Some((rest, _)) = self.settle(rollup_id, rollup, candidate, outcome) {
+            event!(
+                name: "eez.composer.candidate.rejected",
+                Level::INFO,
+                event_name = "eez.composer.candidate.rejected",
+                rollup_id,
+                requeued = rest.survivors.len(),
+                "the prover rejected the rich Sync block naming a culprit; re-queued its {{requeued}} other txs uncharged for the next Sync slot",
+            );
+            rollup.held_pool.push_front_batch(rest.survivors);
         }
     }
 
-    /// Evict the culprit's nonce-chain suffix from the candidate and the pool,
-    /// then recompose the rest for the same slot.
+    /// Returns every tx `rollup_id` holds in flight to the front of its held
+    /// pool, with no attempt or exclusion counted and those counted before
+    /// kept: those of its rich Sync block awaiting an outcome, and those of
+    /// its batches in flight whose nonces are still reserved, in the order
+    /// they were drained. The batcher they were held for is gone and will say
+    /// nothing more of them. A tx that landed meanwhile is dropped by the next
+    /// drain's stale-nonce check.
+    pub fn requeue_in_flight(&self, rollup_id: u64) -> InFlightRequeued {
+        let Some(rollup) = self.rollups.get(&rollup_id) else {
+            unknown_rollup(rollup_id, "requeue_in_flight");
+            return InFlightRequeued::default();
+        };
+        let candidate = self
+            .candidates
+            .lock()
+            .expect("candidates mutex poisoned")
+            .remove(&rollup_id)
+            .map(|candidate| candidate.survivors)
+            .unwrap_or_default();
+        let batches = rollup.in_flight.take_all();
+        let pool = rollup.held_pool.as_ref();
+        let (reserved, spent) =
+            pool.partition_reserved(batches.iter().flat_map(|(_, txs)| txs.clone()).collect());
+        let requeued = InFlightRequeued {
+            candidate_txs: candidate.len(),
+            batches: batches.len(),
+            batch_txs: reserved.len(),
+            spent: spent.len(),
+        };
+        // Batches began before the candidate was drained.
+        pool.push_front_batch(reserved.into_iter().chain(candidate).collect());
+        requeued
+    }
+
+    /// Whether composing `rollup_id`'s Sync block against `l1_parent` should
+    /// wait: the rollup holds txs to drain, queued or in a rich Sync block the
+    /// next drain releases, and this composer's L1 node has no block at the
+    /// parent's number yet.
+    pub fn awaits_l1_parent(&self, rollup_id: u64, l1_parent: L1BlockRef) -> bool {
+        let holds_txs = self
+            .rollups
+            .get(&rollup_id)
+            .is_some_and(|rollup| !rollup.held_pool.is_empty())
+            || self
+                .candidates
+                .lock()
+                .expect("candidates mutex poisoned")
+                .contains_key(&rollup_id);
+        holds_txs
+            && matches!(
+                L1SlotState::open(&self.cross_chain.local.l1_entry, l1_parent),
+                Err(L1ParentError::NotBest { best }) if best.number < l1_parent.number
+            )
+    }
+
+    /// This composer's L1 state pinned at `l1_parent`, the block a slot's
+    /// bundle is built on. `None`, logged, when this composer's L1 node does
+    /// not hold it as its best block.
+    fn pin_l1_parent(&self, rollup_id: u64, l1_parent: L1BlockRef) -> Option<L1SlotState> {
+        let error = match L1SlotState::open(&self.cross_chain.local.l1_entry, l1_parent) {
+            Ok(l1_state) => return Some(l1_state),
+            Err(error) => error,
+        };
+        event!(
+            name: "eez.composer.l1_parent.unavailable",
+            Level::WARN,
+            event_name = "eez.composer.l1_parent.unavailable",
+            rollup_id,
+            l1_parent.number = l1_parent.number,
+            l1_parent.hash = %l1_parent.hash,
+            %error,
+            "not composing against L1 parent #{{l1_parent.number}}: {{error}}",
+        );
+        None
+    }
+
+    /// Recompose `candidate`, the rest of a rejected rich Sync block, for the
+    /// same slot against `budget`.
     async fn recompose(
         &self,
         rollup_id: u64,
         rollup: &RollupPool<L2>,
         candidate: Candidate,
-        poison: &HeldTx,
         budget: BatchBudget,
     ) -> Result<Option<RichSyncBlock>, String> {
         let pool = rollup.held_pool.as_ref();
         let Candidate {
             parent,
             timestamp,
+            l1_parent,
             target,
-            survivors,
+            survivors: retry,
         } = candidate;
-        let (retry, evicted) = partition_retryable(survivors, poison);
-        for in_flight in &evicted {
-            event!(
-                name: "eez.composer.prover.poison_in_flight_evicted",
-                Level::ERROR,
-                rollup_id,
-                tx_hash = %in_flight.hash,
-                sender = %in_flight.sender,
-                direction = ?in_flight.direction,
-                nonce = in_flight.nonce,
-                gap_at = poison.nonce,
-                "transaction belongs to a prover-attributed nonce-chain suffix; evicting for liveness",
-            );
-        }
-        for queued in pool.evict_chain_at_or_above(poison.sender, poison.direction, poison.nonce) {
-            event!(
-                name: "eez.composer.prover.poison_queued_evicted",
-                Level::ERROR,
-                rollup_id,
-                tx_hash = %queued.hash,
-                sender = %queued.sender,
-                direction = ?queued.direction,
-                nonce = queued.nonce,
-                gap_at = poison.nonce,
-                "queued transaction depends on a prover-attributed nonce; evicting suffix for liveness",
-            );
-        }
 
         // Each recursive attempt receives strictly fewer held
         // transactions, bounding recomposition by the original drain
@@ -1303,6 +1530,10 @@ where
         // The recursive call owns `retry`; retain this level's exact
         // set so a pre-classification error can requeue it locally.
         let retry_after_error = retry.clone();
+        let Some(l1_state) = self.pin_l1_parent(rollup_id, l1_parent) else {
+            pool.push_front_batch(retry);
+            return Ok(None);
+        };
         let slot = SlotTarget {
             parent_header: &parent,
             timestamp,
@@ -1314,6 +1545,7 @@ where
             rollup_id,
             retry,
             slot,
+            l1_state,
             budget,
         ))
         .await;
@@ -1324,6 +1556,7 @@ where
                     Candidate {
                         parent,
                         timestamp,
+                        l1_parent,
                         target,
                         survivors,
                     },
@@ -1454,7 +1687,7 @@ impl CrossChainDrain {
                     deferred_count,
                     gas_used,
                     declared,
-                    block_gas_limit = BUILDER_GAS_LIMIT,
+                    block_gas_limit = self.draft.gas_limit(),
                     "Sync block gas limit reached; {{deferred_count}} held tx(s) stay queued for a later Sync slot",
                 );
             } else {
@@ -1669,7 +1902,7 @@ impl CrossChainDrain {
                     // Native loads use the remaining budget. The append below
                     // checks the user's declared limit after actual load gas.
                     let declared = user_declared;
-                    match block_gas_fit(self.draft.gas_used(), declared, BUILDER_GAS_LIMIT) {
+                    match block_gas_fit(self.draft.gas_used(), declared, self.draft.gas_limit()) {
                         BlockGasFit::Accept => {}
                         BlockGasFit::Defer => {
                             self.end = DrainEnd::Cut {
@@ -1689,7 +1922,7 @@ impl CrossChainDrain {
                                 tx_idx = idx,
                                 tx_hash = %held.hash,
                                 declared,
-                                block_gas_limit = BUILDER_GAS_LIMIT,
+                                block_gas_limit = self.draft.gas_limit(),
                                 "outbound [load, user] pair declares more gas than a whole L2 block; no slot can ever take it — evicting (resubmit with a lower gas limit)",
                             );
                             push_poison_root(&mut self.poison, &mut self.poison_gaps, held);
@@ -2181,7 +2414,10 @@ impl CrossChainDrain {
                             self.end = DrainEnd::Cut {
                                 cut: BudgetCut::BlockGas(BlockGasCut {
                                     gas_used: self.draft.gas_used(),
-                                    declared: eez_primitives::SYSTEM_TX_GAS_CAP,
+                                    declared: eez_primitives::system_tx_gas_limit(
+                                        self.draft.gas_limit(),
+                                        0,
+                                    ),
                                 }),
                                 rest: abort_rest(Some((idx, held)), &mut in_iter, Vec::new()),
                             };
@@ -2245,7 +2481,10 @@ impl CrossChainDrain {
                     self.end = DrainEnd::Cut {
                         cut: BudgetCut::BlockGas(BlockGasCut {
                             gas_used: self.draft.gas_used(),
-                            declared: eez_primitives::SYSTEM_TX_GAS_CAP,
+                            declared: eez_primitives::system_tx_gas_limit(
+                                self.draft.gas_limit(),
+                                0,
+                            ),
                         }),
                         rest: abort_rest(Some((idx, held)), &mut in_iter, Vec::new()),
                     };

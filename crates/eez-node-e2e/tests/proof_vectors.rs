@@ -502,7 +502,9 @@ async fn rewinds_reproduce_live_proofs() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn blob_carriers_reproduce_recorded_proofs() -> Result<()> {
-    on_every_chain(|chain| async move {
+    // Each fresh signer initializes KZG. Run chains serially so competing
+    // signers don't consume the client's exchange deadline on CI runners.
+    for chain in chains()? {
         for a in chain.attesters() {
             let signer = chain.signer(a).await?;
             for (i, ctx) in chain.contexts.iter().enumerate() {
@@ -518,10 +520,8 @@ async fn blob_carriers_reproduce_recorded_proofs() -> Result<()> {
                 );
             }
         }
-        Ok(())
-    })
-    .await
-    .map(drop)
+    }
+    Ok(())
 }
 
 /// Every tampered window is refused as a backend rejection: no signature, and

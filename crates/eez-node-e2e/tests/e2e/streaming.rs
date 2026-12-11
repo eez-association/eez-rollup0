@@ -1,4 +1,4 @@
-//! Real-engine regression: an unselected fork is not an evicted fork.
+//! End-to-end proving stream regressions.
 use std::time::Duration;
 
 use alloy_primitives::{B256, U256};
@@ -8,6 +8,26 @@ use eez_testkit::*;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn composer_posts_signed_batch_with_early_window_disabled() -> Result<()> {
+    let harness = Harness::fresh().await?;
+    let chain = harness.chain();
+    let mut env = harness.env().await?;
+    env.push(("EEZ_PROVER_EARLY_WINDOW", "false".into()));
+    let composer = NodeHandle::start("wait-for-ready", &NodeConfig::default(), &env).await?;
+    chain
+        .wait_for_batches_or_node_failure(1, &[&composer], super::DEFAULT_TIMEOUT)
+        .await?;
+    let attester = harness.attesters()[0].attester;
+    assert_latest_batch_signature(chain.rpc_url(), &harness.dep, attester).await?;
+    // Finalize can backfill a block even if the signer rejected the first window.
+    ensure!(
+        composer.count_signal("eez.composer.attestation.prevalidate_failed")? == 0,
+        "the batch settled after a block prevalidation failure"
+    );
+    Ok(())
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shared_stateless_prover_composers_recover_from_l1_reorg() -> Result<()> {
@@ -138,6 +158,8 @@ async fn shared_prover_reorg(stateful: bool) -> Result<()> {
         )
     })
     .await?;
+    a.assert_pair_converged().await;
+    b.assert_pair_converged().await;
     a.assert_no_process_death();
     b.assert_no_process_death();
     if let Some(prover) = stateful_node.as_ref() {
@@ -402,6 +424,8 @@ async fn stateful_sessions_can_extend_and_finalize_an_unselected_branch() -> Res
         tonic::Code::from_i32(rejection.code) == tonic::Code::InvalidArgument,
         "{rejection:?}"
     );
+    a.assert_pair_converged().await;
+    b.assert_pair_converged().await;
     prover.assert_no_process_death();
     Ok(())
 }

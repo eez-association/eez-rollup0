@@ -24,7 +24,7 @@ pub use payload::EezPayloadBuilder;
 mod payload_builder;
 mod pool;
 mod pool_transaction;
-pub use pool::{EezPoolBuilder, HeldTxs};
+pub use pool::{EezPoolBuilder, PoolRefusals};
 
 /// Per M-MIMALLOC-APPS — meaningful win on allocation-heavy workloads.
 #[global_allocator]
@@ -144,7 +144,7 @@ pub(crate) fn read_checkpoint_dir() -> Option<std::path::PathBuf> {
             name: "eez.node.checkpoint.disabled",
             Level::INFO,
             configured = ?std::env::var("EEZ_L2_DATADIR").ok(),
-            "no usable EEZ_L2_DATADIR; boot will rescan L1 from the deploy block",
+            "no usable EEZ_L2_DATADIR, so no boot checkpoint: an L1-only node behind L1 finality rescans from the deploy block",
         );
     }
     dir

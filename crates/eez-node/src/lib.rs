@@ -1,18 +1,28 @@
-//! Launcher for the production eez Composer node.
+//! Launchers for the production eez nodes.
 //!
-//! Wraps reth with our composer stack: reth provides the EVM, storage,
+//! Wraps reth with our stack: reth provides the EVM, storage,
 //! networking, RPC, and engine; we provide block production
 //! (Sequencer + Scheduler), L1 anchoring (`L1Watcher` + Deriver), and
 //! batch submission (Composer umbrella).
 //!
 //! The stack is cut in two sides that talk only through the `Composer` and
-//! `BlockBuilder` traits: `composer` (held pool, fronts, composition, block
-//! building) and `sequencer` (commit, L1, batching, proving, posting,
-//! recovery). `launch_composer` starts both in order and hands each the
-//! `Shared` handles of the one L2 reth and L1 this process runs.
+//! `BlockBuilder` traits: `composer` (embedded L1, held pool, fronts,
+//! composition, block building) and `sequencer` (commit, L1 over RPC,
+//! batching, proving, posting, recovery). Each side's handles of the one L2
+//! reth it runs on are the `Shared` ones.
 //!
+//! [`run_composer`] runs both sides in one process or, with
+//! `EEZ_SEQUENCER_URL` set, the composer role: the composer side on the
+//! follower's launch, fed by that sequencer's `compose.v1` stream, building
+//! and composing the blocks it asks for. [`run_sequencer`] runs the sequencer
+//! side and serves `compose.v1` to the composers that follow it; it asks them
+//! for every block but its empty Sync blocks, through
+//! `eez_compose_rpc::RemoteComposers`, and builds the block itself, from its
+//! own pool, when none gives one it accepts.
 mod bundle_rpc;
+mod compose_server;
 mod composer;
+mod composer_role;
 mod composer_rpc;
 mod head_signer;
 mod ingress;
@@ -23,36 +33,68 @@ mod witness_source;
 use std::{env, str::FromStr, sync::Arc};
 
 use alloy_primitives::Address;
-use eez_composer::{HeldPool, RollupConfig};
-use eez_driver::{BlockCommitterHandle, RollupTiming};
+use eez_compose_rpc::check_sync_compose_time;
+use eez_composer::{FallbackBuilder, RollupConfig};
+use eez_driver::{BlockCommitterHandle, EthAttributesBuilder, LocalBlockBuilder, RollupTiming};
 use eez_l1::{L1WatcherConfig, SubmitterConfig};
-use eez_node_common::EezNode;
+use eez_node_common::{EezNode, PoolRefusals};
 use eez_node_common::{
     L2NodeBuilder, NoRoleArgs, boot, node_cli, sync_mode_from_env, wait_for_idle_engine,
     wait_for_l1_ready, warn_on_deprecated_env,
 };
-use reth_ethereum_cli::chainspec::EthereumChainSpecParser;
+use reth_chainspec::EthChainSpec as _;
 use reth_network::{NetworkInfo as _, PeersInfo as _};
-use reth_node_ethereum::EthereumNode;
 use tracing::{Level, event};
 
-/// Embedded L1 reth handle — owned by `main` for the node lifetime so
-/// the L1 stays alive (drop tears it down). Generic over both variants'
-/// `NodeHandle` params because the AddOns type differs between
-/// EthereumNode (Devnet/Testing) and GnosisNode (Chiado).
-///
-/// Downstream matches `.as_ref()` for the chain_spec / provider /
-/// evm_config to build the cross-chain composer; the Chiado provider
-/// goes through `eez_composer::GnosisL1Adapter` to translate
-/// `GnosisHeader → alloy_consensus::Header` on each read.
-enum EmbeddedL1<Ethereum, Chiado> {
-    Ethereum(Ethereum),
-    Chiado(Chiado),
+use crate::compose_server::ComposeListener;
+use crate::composer::{ComposerHandles, ComposerSide, ComposerStart};
+
+/// Launch a production composer node: the whole stack in one process, or with
+/// `EEZ_SEQUENCER_URL` set, the composer role following that sequencer.
+pub fn run_composer() -> eyre::Result<()> {
+    node_cli::<NoRoleArgs>()?.run(|builder, _| async move {
+        match optional_env("EEZ_SEQUENCER_URL")? {
+            None => Box::pin(launch_stack(builder, Role::Single)).await,
+            Some(url) => composer_role::launch(builder, url).await,
+        }
+    })
 }
 
-/// Launch a production composer node.
-pub fn run_composer() -> eyre::Result<()> {
-    node_cli::<NoRoleArgs>()?.run(launch_composer)
+/// Launch a sequencer node: the whole stack, serving `compose.v1` on
+/// `EEZ_COMPOSE_LISTEN` to the composers that follow it, which build its Live,
+/// Future and plain Sync blocks. It refuses to start with a timing whose Sync
+/// trigger leaves a rich Sync ticket under 100 ms ([`check_sync_compose_time`]).
+pub fn run_sequencer() -> eyre::Result<()> {
+    node_cli::<NoRoleArgs>()?
+        .run(|builder, _| async move { Box::pin(launch_stack(builder, Role::Sequencer)).await })
+}
+
+/// What a whole-stack launch runs as.
+#[derive(Clone, Copy, Debug)]
+enum Role {
+    /// Composer and sequencer in one process.
+    Single,
+    /// The sequencer side alone, serving `compose.v1` to the composers that
+    /// follow its chain and asking them for every block but its empty Sync
+    /// blocks.
+    Sequencer,
+}
+
+impl Role {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::Sequencer => "sequencer",
+        }
+    }
+}
+
+/// What a whole-stack launch runs beside its sequencer side, at each stage
+/// of the launch: `Local`, the composer side in this process, or `Remote`,
+/// what serves the composers of other processes.
+enum Side<Local, Remote> {
+    Local(Local),
+    Remote(Remote),
 }
 
 /// What both sides hold for the one L2 reth and the L1 this process runs
@@ -64,7 +106,7 @@ struct Shared<P> {
     eez_registry: Address,
     /// The `EEZL2` predeploy on L2.
     eezl2_address: Address,
-    /// The embedded L1's chain id.
+    /// The L1 chain id.
     l1_source_chain_id: u64,
     /// The L2 chain spec.
     chain_spec: Arc<reth_chainspec::ChainSpec>,
@@ -72,19 +114,20 @@ struct Shared<P> {
     provider: P,
     /// The L2 EVM config, the one the engine validates with.
     evm_config: eez_evm::EezEvmConfig,
-    /// The L1 RPC: postBatch submission and inbound source-chain reads.
+    /// The L1 RPC: postBatch submission, the escrow read and recovery's
+    /// inbound nonce reads.
     l1_provider: alloy_provider::RootProvider,
     /// The L2 node's task executor.
     task_executor: reth_tasks::TaskExecutor,
 }
 
 #[allow(clippy::too_many_lines)]
-async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Result<()> {
+async fn launch_stack(builder: L2NodeBuilder, role: Role) -> eyre::Result<()> {
     event!(
         name: "eez.node.launching",
         Level::INFO,
-        mode = "composer",
-        "launching eez composer",
+        mode = role.name(),
+        "launching eez {{mode}}",
     );
 
     warn_on_deprecated_env();
@@ -94,153 +137,54 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
         event!(
             name: "eez.node.head_signer.disabled",
             Level::WARN,
-            "EEZ_SEQUENCER_KEY not set; this composer does not sign heads",
+            "EEZ_SEQUENCER_KEY not set; this sequencer does not sign heads",
         );
     }
     // Fail before launching either reth if no usable prover is configured.
     let proving = sequencer::proving_from_env()?;
-    let eez_registry: Address =
-        Address::from_str(&env::var("EEZ_REGISTRY_ADDRESS").map_err(|_| {
-            eyre::eyre!(
-                "EEZ_REGISTRY_ADDRESS required for the cross-chain composer (set by deploy.sh)"
+    let (eez_registry, eezl2_address) = contracts_from_env()?;
+    let l2_chain_id = builder.config().chain.chain().id();
+    // The L1 chain spec, read without a node: the blob schedule and, where no
+    // L1 is embedded, the L1 chain id the readiness gate checks.
+    let l1_chain_spec = l1_embedded::chain_spec_from_env()?;
+    // Read before the sequencer's ticket timeout, which must stay below a block.
+    let timing = RollupTiming::from_env()?;
+    // A single process launches its embedded L1 first: its state backs the
+    // source-tx simulation, and it runs until this node shuts down. The held
+    // pool exists before the L2 launch, whose pool filter reads it.
+    let side: Side<ComposerStart, ComposeListener> = match role {
+        Role::Single => {
+            let (l1, start) =
+                ComposerStart::launch(eez_registry, eezl2_address, l2_chain_id).await?;
+            l1.stop_with(builder.task_executor());
+            Side::Local(start)
+        }
+        Role::Sequencer => {
+            // A Sync trigger that leaves a rich Sync ticket too little time
+            // would have no composer compose a cross-chain block.
+            check_sync_compose_time(timing)?;
+            Side::Remote(
+                compose_server::bind_from_env(sequencer_key.as_ref(), timing.l2_block_time())
+                    .await?,
             )
-        })?)?;
-    let eezl2_address: Address = Address::from_str(&env::var("EEZL2_ADDRESS").map_err(|_| {
-        eyre::eyre!("EEZL2_ADDRESS required for the cross-chain composer (set by deploy.sh)")
-    })?)?;
-    // Launch the embedded L1 reth first in composer mode — its
-    // `StateProviderFactory` backs `LocalChainClient::new_entry` for
-    // L1 source-tx simulation. Inline (not in `l1_embedded.rs`)
-    // because the `NodeHandle` AddOns type resists a typed return.
-    // Shared L1-reth tokio runtime — built once, used by whichever
-    // L1 path runs.
-    let build_l1_runtime = || {
-        reth_tasks::RuntimeBuilder::new(reth_tasks::RuntimeConfig::default().with_tokio(
-            reth_tasks::TokioConfig::existing_handle(tokio::runtime::Handle::current()),
-        ))
-        .build()
-        .map_err(|e| eyre::eyre!("L1 embedded RuntimeBuilder: {e}"))
-    };
-    // Testing = vanilla EthereumNode (5s auto-mine); Devnet = vanilla
-    // EthereumNode + external CL; Chiado = reth_gnosis::GnosisNode +
-    // external CL, its provider wrapped by `GnosisL1Adapter` for the
-    // alloy-Header bound. Returns an `EmbeddedL1` owning the NodeHandle so
-    // the L1 outlives the node.
-    let embedded_l1: EmbeddedL1<_, _> = {
-        let l1_cfg = build_embedded_l1_config()?;
-        match l1_cfg.kind {
-            l1_embedded::L1ChainKind::Devnet => {
-                let node_cfg = l1_embedded::build_devnet_node_config(&l1_cfg)?;
-                let db = reth_db::init_db(
-                    node_cfg.datadir().db(),
-                    reth_db::mdbx::DatabaseArguments::default(),
-                )
-                .map_err(|e| eyre::eyre!("L1 embedded init_db: {e}"))?;
-                event!(
-                    name: "eez.node.l1_embedded.launching",
-                    Level::INFO,
-                    kind = "devnet",
-                    http_port = l1_cfg.http_port,
-                    auth_port = l1_cfg.auth_port,
-                    "launching embedded L1 reth (devnet); external consensus client must connect to authrpc",
-                );
-                let l1_handle = reth_node_builder::NodeBuilder::new(node_cfg)
-                    .with_database(db)
-                    .with_launch_context(build_l1_runtime()?)
-                    .node(EthereumNode::default())
-                    .launch_with_debug_capabilities()
-                    .await?;
-                event!(
-                    name: "eez.node.l1_embedded.ready",
-                    Level::INFO,
-                    kind = "devnet",
-                    l1_chain_id = %l1_handle.node.chain_spec().chain(),
-                    "embedded L1 reth (devnet) ready",
-                );
-                EmbeddedL1::Ethereum(l1_handle)
-            }
-            l1_embedded::L1ChainKind::Testing => {
-                let node_cfg = l1_embedded::build_testing_node_config(&l1_cfg)?;
-                let db = reth_db::init_db(
-                    node_cfg.datadir().db(),
-                    reth_db::mdbx::DatabaseArguments::default(),
-                )
-                .map_err(|e| eyre::eyre!("L1 embedded init_db: {e}"))?;
-                event!(
-                    name: "eez.node.l1_embedded.launching",
-                    Level::INFO,
-                    kind = "testing",
-                    http_port = l1_cfg.http_port,
-                    "launching embedded L1 reth (testing)",
-                );
-                // Block timestamps on a 5 s grid, so a stall near a second
-                // boundary does not move a pinned postBatch's block.
-                let attributes = l1_embedded::TestingL1Attributes::new(node_cfg.chain.clone());
-                let l1_handle = reth_node_builder::NodeBuilder::new(node_cfg)
-                    .with_database(db)
-                    .with_launch_context(build_l1_runtime()?)
-                    .node(EthereumNode::default())
-                    .extend_rpc_modules(bundle_rpc::install_dev_bundle_rpc)
-                    .launch_with_debug_capabilities()
-                    .with_payload_attributes_builder(attributes)
-                    .await?;
-                event!(
-                    name: "eez.node.l1_embedded.ready",
-                    Level::INFO,
-                    kind = "testing",
-                    l1_chain_id = %l1_handle.node.chain_spec().chain(),
-                    "embedded L1 reth (testing) ready",
-                );
-                EmbeddedL1::Ethereum(l1_handle)
-            }
-            l1_embedded::L1ChainKind::Chiado => {
-                let node_cfg = l1_embedded::build_chiado_node_config(&l1_cfg)?;
-                let db = reth_db::init_db(
-                    node_cfg.datadir().db(),
-                    reth_db::mdbx::DatabaseArguments::default(),
-                )
-                .map_err(|e| eyre::eyre!("L1 chiado init_db: {e}"))?;
-                event!(
-                    name: "eez.node.l1_embedded.launching",
-                    Level::INFO,
-                    kind = "chiado",
-                    http_port = l1_cfg.http_port,
-                    auth_port = l1_cfg.auth_port,
-                    datadir = ?l1_cfg.datadir,
-                    "launching embedded L1 reth (chiado via reth_gnosis::GnosisNode); \
-                     external lighthouse CL must connect to authrpc",
-                );
-                let chiado_handle = reth_node_builder::NodeBuilder::new(node_cfg)
-                    .with_database(db)
-                    .with_launch_context(build_l1_runtime()?)
-                    .node(reth_gnosis::GnosisNode::default())
-                    .launch_with_debug_capabilities()
-                    .await?;
-                event!(
-                    name: "eez.node.l1_embedded.ready",
-                    Level::INFO,
-                    kind = "chiado",
-                    l1_chain_id = %chiado_handle.node.chain_spec().inner.chain(),
-                    "embedded L1 reth (chiado) ready — cross-chain composer \
-                     wraps the provider via eez_composer::GnosisL1Adapter",
-                );
-                EmbeddedL1::Chiado(chiado_handle)
-            }
         }
     };
-
-    // L2 reth. `EezPayloadBuilder` writes `gas_limit`/`extra_data` from
-    // shared `eez-driver` constants so deriver replay and sequencer builds
-    // yield identical headers.
-    let l1_source_chain_id = match &embedded_l1 {
-        EmbeddedL1::Ethereum(l1_handle) => l1_handle.node.chain_spec().chain().id(),
-        EmbeddedL1::Chiado(chiado_handle) => chiado_handle.node.chain_spec().inner.chain().id(),
+    // The pool turns away the cross-chain user txs of the Sync blocks this
+    // node drops: a composer side's held pool refuses them, else the
+    // sequencer's own set, which its `RemoteComposers` fills.
+    let (l1_source_chain_id, refusals, composer_info) = match &side {
+        Side::Local(start) => (
+            start.l1_chain_id,
+            start.pool_refusals(),
+            Some(start.info.clone()),
+        ),
+        Side::Remote(listener) => (
+            l1_chain_spec.chain().id(),
+            PoolRefusals::new(listener.refused.clone()),
+            None,
+        ),
     };
-    let l2_chain_id = builder.config().chain.chain().id();
     let blob_da = eez_l1::config::blob_da_enabled()?;
-    let composer_info =
-        composer::composer_info(eez_registry, eezl2_address, l1_source_chain_id, l2_chain_id)?;
-    let front_composer_info = Arc::new(serde_json::to_value(&composer_info)?);
     let rollup_config = RollupConfig::from_env(
         eez_evm::fee_collector(&builder.config().chain.genesis.config)?.unwrap_or_default(),
     )?;
@@ -250,14 +194,11 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
         rollup_config.rollup_id,
         sequencer_key.is_some(),
     )?;
-    // Before launch: the L2 pool refuses the cross-chain txs this pool holds.
-    let held_pool = Arc::new(HeldPool::new());
     let handle = builder
-        .node(EezNode {
-            held: Some(composer::l2_pool_filter(&held_pool)),
-        })
-        .extend_rpc_modules(move |ctx| {
-            composer_rpc::install_composer_rpc(ctx, composer_info.clone())
+        .node(EezNode::new(refusals))
+        .extend_rpc_modules(move |ctx| match composer_info {
+            Some(info) => composer_rpc::install_composer_rpc(ctx, info),
+            None => Ok(()),
         })
         .launch_with_debug_capabilities()
         .await?;
@@ -275,7 +216,7 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
         proving,
         blob_da,
         p2p_config,
-        timing: RollupTiming::from_env()?,
+        timing,
         submitter_config: SubmitterConfig::from_env()?,
         l1_watcher_config: L1WatcherConfig::from_env()?,
     };
@@ -285,53 +226,6 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
     // the engine uses, so blocks produced here pass validation
     // when reth ingests them via newPayload.
     let evm_config = eez_evm::EezEvmConfig::new_l2(chain_spec.clone())?;
-
-    use eez_composer::{GnosisL1Adapter, LocalChainClient};
-    use eez_protocol::rollup_id::RollupId;
-    let l1_rollup_id = RollupId(composer::read_l1_rollup_id()?);
-
-    // Source simulation uses EezEvmConfig's transaction EVM, not its L2 block executor.
-    // L1 consensus still uses the upstream Ethereum/Gnosis node executor;
-    // the EEZ envelope is used here only by the local composition client.
-    let l1_entry_client: Arc<LocalChainClient> = match &embedded_l1 {
-        EmbeddedL1::Ethereum(l1_handle) => {
-            let l1_provider = l1_handle.node.provider.clone();
-            let l1_evm_config = eez_evm::EezEvmConfig::new(l1_handle.node.chain_spec())?;
-            LocalChainClient::new_entry(
-                l1_provider,
-                l1_evm_config,
-                l1_rollup_id,
-                eez_registry,
-                eez_protocol::ChainDialect::EvmL1Style,
-            )
-        }
-        EmbeddedL1::Chiado(chiado_handle) => {
-            // `GnosisChainSpec.inner` is the standard
-            // reth `ChainSpec` (via `#[deref]`); wrap it
-            // fresh as `Arc<ChainSpec>` for the
-            // standard `EthEvmConfig` simulation envs.
-            let gnosis_chain_spec = chiado_handle.node.chain_spec();
-            let l1_chain_spec: Arc<reth_chainspec::ChainSpec> =
-                Arc::new(gnosis_chain_spec.inner.clone());
-            let l1_provider = GnosisL1Adapter::new(chiado_handle.node.provider.clone());
-            let l1_evm_config = eez_evm::EezEvmConfig::new(Arc::clone(&l1_chain_spec))?;
-            LocalChainClient::new_entry(
-                l1_provider,
-                l1_evm_config,
-                l1_rollup_id,
-                eez_registry,
-                eez_protocol::ChainDialect::EvmL1Style,
-            )
-        }
-    };
-
-    // Submission RPC for postBatch and inbound source-chain reads. This can
-    // differ from the embedded L1 used for local source simulation (the E2E
-    // harness deliberately uses Anvil here).
-    let l1_rpc_url: reqwest::Url = env::var("EEZ_L1_RPC_URL")
-        .map_err(|_| eyre::eyre!("EEZ_L1_RPC_URL required for L1 forwarding"))?
-        .parse()
-        .map_err(|e| eyre::eyre!("EEZ_L1_RPC_URL malformed: {e}"))?;
     let shared = Shared {
         rollup_config,
         eez_registry,
@@ -340,16 +234,13 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
         chain_spec,
         provider,
         evm_config,
-        l1_provider: alloy_provider::RootProvider::new_http(l1_rpc_url),
+        l1_provider: l1_provider_from_env()?,
         task_executor,
     };
-    let composer_side = composer::ComposerSide::bind(
-        &shared,
-        held_pool,
-        l1_rollup_id,
-        l1_entry_client,
-        front_composer_info,
-    )?;
+    let side = match side {
+        Side::Local(start) => Side::Local(ComposerSide::bind(&start, &shared)?),
+        Side::Remote(listener) => Side::Remote(listener),
+    };
 
     // The committer reads reth's head, which a resumed backfill is still moving.
     wait_for_idle_engine(|| network.is_syncing()).await;
@@ -360,11 +251,37 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
         Some(settings.witness_sender()),
     )?;
 
-    let handles = composer_side.build(&shared, &block_committer)?;
-    // Blob posting uses the fork schedule of the embedded L1.
-    let l1_chain_spec: Arc<reth_chainspec::ChainSpec> = match &embedded_l1 {
-        EmbeddedL1::Ethereum(handle) => handle.node.chain_spec(),
-        EmbeddedL1::Chiado(handle) => Arc::new(handle.node.chain_spec().inner.clone()),
+    // A sequencer's blocks come from the composers that follow it; when none
+    // gives one, the sequencer builds it itself, from its own pool.
+    let (side, handles) = match side {
+        Side::Local(local) => {
+            let (composer, block_builder) = local.build(&shared, &block_committer)?;
+            let handles = ComposerHandles {
+                composer,
+                block_builder,
+            };
+            (Side::Local(local), handles)
+        }
+        Side::Remote(listener) => {
+            let remote = listener.remote_composers(&shared, &block_committer, timing);
+            let handles = ComposerHandles {
+                composer: Arc::new(remote.clone()),
+                block_builder: Arc::new(FallbackBuilder::new(
+                    remote.clone(),
+                    LocalBlockBuilder::new(
+                        EthAttributesBuilder::new(Arc::clone(&shared.chain_spec))
+                            .with_fee_recipient(shared.rollup_config.fee_recipient),
+                        block_committer.clone(),
+                    ),
+                    Arc::new(shared.provider.clone()),
+                    shared.evm_config.clone(),
+                    shared.rollup_config.fee_recipient,
+                    // ERROR once a whole L1 slot's blocks came from no composer.
+                    timing.k(),
+                )),
+            };
+            (Side::Remote((listener, remote)), handles)
+        }
     };
     let sequencer_side = sequencer::SequencerSide::build(
         &shared,
@@ -379,7 +296,9 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
     let l1_reader = sequencer_side.submitter.reader();
     let probe = sync_mode.readiness_probe(sequencer_side.deploy_block);
     wait_for_l1_ready(&l1_reader, probe, shared.l1_source_chain_id).await?;
-    composer_side.validate_fronts().await?;
+    if let Side::Local(local) = &side {
+        local.validate_fronts().await?;
+    }
 
     let l1_seed = boot(
         sync_mode,
@@ -398,95 +317,56 @@ async fn launch_composer(builder: L2NodeBuilder, _ext: NoRoleArgs) -> eyre::Resu
     )
     .await?;
 
-    sequencer_side.spawn(&shared, &block_committer, network, l1_seed)?;
-    composer_side.open_fronts();
+    let signed_heads = sequencer_side.spawn(&shared, &block_committer, network, l1_seed)?;
+    match side {
+        Side::Local(local) => local.open_fronts(),
+        Side::Remote((listener, remote)) => {
+            let heads = signed_heads.expect("a sequencer serving composers has a key, so it signs");
+            listener.spawn(&shared, timing, heads, remote)?;
+        }
+    }
 
     handle.wait_for_node_exit().await
 }
 
-/// Build the `EmbeddedL1Config` from env; all vars optional, with testing
-/// defaults so the smoke harness only overrides what it needs.
+/// The value of the environment variable `name`; `None` when it is unset.
 ///
-///   - `EEZ_L1_HTTP_PORT` — default `18545` (WS = http_port + 1)
-///   - `EEZ_L1_AUTH_PORT` — default `http_port + 6`
-///   - `EEZ_L1_P2P_PORT`  — default `30444` (P2P + discv4)
-///   - `EEZ_L1_DISCV5_PORT` — default `p2p_port + 10` (discv5 UDP)
-///   - `EEZ_L1_DATADIR`   — default `$TMPDIR/eez-l1-embedded` (ephemeral)
-///   - `EEZ_L1_CHAIN_PATH` — L1 genesis JSON; unset → reth's `dev`
-///     chainspec (all forks at genesis, no funded accounts)
-fn build_embedded_l1_config() -> eyre::Result<l1_embedded::EmbeddedL1Config> {
-    use reth_cli::chainspec::ChainSpecParser;
+/// # Errors
+///
+/// The value is not unicode.
+fn optional_env(name: &str) -> eyre::Result<Option<String>> {
+    match env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => Err(eyre::eyre!("{name} is not valid unicode")),
+    }
+}
 
-    let http_port = env::var("EEZ_L1_HTTP_PORT")
-        .ok()
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(18545);
-    // Auth RPC port — kept clear of the WS port (which
-    // build_network_rpc_args derives as http_port + 1) and configurable
-    // so it can dodge a default-port collision with other nodes on the
-    // host. Defaults to http_port + 6.
-    let auth_port = env::var("EEZ_L1_AUTH_PORT")
-        .ok()
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(http_port.wrapping_add(6));
-    let p2p_port = env::var("EEZ_L1_P2P_PORT")
-        .ok()
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(30444);
-    // discv5 UDP port — kept separate from p2p_port (discv4) and
-    // configurable so it can dodge a default-port collision with other
-    // nodes on the host. Defaults to p2p_port + 10.
-    let discv5_port = env::var("EEZ_L1_DISCV5_PORT")
-        .ok()
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(p2p_port.wrapping_add(10));
-    let datadir = env::var("EEZ_L1_DATADIR").map_or_else(
-        |_| std::env::temp_dir().join("eez-l1-embedded"),
-        std::path::PathBuf::from,
-    );
+/// `EEZ_REGISTRY_ADDRESS` and `EEZL2_ADDRESS`, both set by `deploy.sh`.
+///
+/// # Errors
+///
+/// Either is missing or not an address.
+fn contracts_from_env() -> eyre::Result<(Address, Address)> {
+    let read = |name: &str| -> eyre::Result<Address> {
+        let raw =
+            env::var(name).map_err(|_| eyre::eyre!("{name} is required (set by deploy.sh)"))?;
+        Address::from_str(&raw).map_err(|e| eyre::eyre!("{name}={raw:?}: {e}"))
+    };
+    Ok((read("EEZ_REGISTRY_ADDRESS")?, read("EEZL2_ADDRESS")?))
+}
 
-    // Chain spec: explicit path wins. Otherwise default to reth's
-    // built-in `dev` chainspec — same shape `reth --chain dev` uses,
-    // which has all forks (including Cancun/Prague where supported)
-    // active at genesis with a couple of pre-funded dev EOAs.
-    let chain_arg = env::var("EEZ_L1_CHAIN_PATH").unwrap_or_else(|_| "dev".to_string());
-    let dev_chain_spec = EthereumChainSpecParser::parse(&chain_arg)
-        .map_err(|e| eyre::eyre!("EEZ_L1_CHAIN_PATH={chain_arg}: {e}"))?;
-
-    // L1 chain selector: `testing` (vanilla EthereumNode, auto-mine 5s),
-    // `devnet` (EthereumNode + external CL), or `chiado`
-    // (reth_gnosis::GnosisNode, real chiado state). The
-    // `dev_chain_spec` is consumed by testing/devnet paths.
-    let kind = l1_embedded::L1ChainKind::from_env();
-
-    // JWT secret path — required for chiado/devnet (lighthouse engine API
-    // auth); optional for testing mode (no external CL).
-    let jwtsecret = env::var("EEZ_L1_JWT_SECRET")
-        .ok()
-        .map(std::path::PathBuf::from);
-
-    let trusted_peers = env::var("EEZ_L1_TRUSTED_PEERS")
-        .ok()
-        .map(|peers| {
-            peers
-                .split([',', ' '])
-                .map(str::trim)
-                .filter(|peer| !peer.is_empty())
-                .map(str::parse)
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .transpose()?
-        .unwrap_or_default();
-
-    Ok(l1_embedded::EmbeddedL1Config {
-        dev_chain_spec,
-        kind,
-        datadir,
-        http_port,
-        auth_port,
-        p2p_port,
-        discv5_port,
-        jwtsecret,
-        trusted_peers,
-    })
+/// The L1 RPC at `EEZ_L1_RPC_URL`: postBatch submission, the escrow read and
+/// recovery's inbound nonce reads. It can differ from the embedded L1 the
+/// composer simulates on; the e2e harness uses Anvil here.
+///
+/// # Errors
+///
+/// The variable is missing or not a URL.
+fn l1_provider_from_env() -> eyre::Result<alloy_provider::RootProvider> {
+    let url: reqwest::Url = env::var("EEZ_L1_RPC_URL")
+        .map_err(|_| eyre::eyre!("EEZ_L1_RPC_URL required for L1 forwarding"))?
+        .parse()
+        .map_err(|e| eyre::eyre!("EEZ_L1_RPC_URL malformed: {e}"))?;
+    Ok(alloy_provider::RootProvider::new_http(url))
 }

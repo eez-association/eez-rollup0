@@ -19,8 +19,8 @@ use eez_protocol::abi::{
 use eez_protocol::signer::EcdsaProofSigner;
 
 use eez_testkit::{
-    ANVIL_ATTESTER_KEY, ANVIL_KEY_1, Chain, Harness, NodeConfig, NodeHandle, signals, wait_for,
-    wait_for_latest_height,
+    ANVIL_ATTESTER_KEY, ANVIL_KEY_1, Chain, Harness, NodeBinary, NodeConfig, NodeHandle, signals,
+    wait_for, wait_for_latest_height, wait_for_safe_chain_contains,
 };
 
 const TIMEOUT: Duration = Duration::from_mins(5);
@@ -240,6 +240,55 @@ async fn resumed_batch_settles_only_its_new_suffix() {
         .wait_for_batches(batches_now + 2, TIMEOUT)
         .await
         .expect("composer stopped settling after observing a resumed batch");
+    node.assert_pair_converged().await;
     node.assert_no_divergence_failure_logs();
     node.assert_no_process_death();
+
+    // A follower started now derives the resumed batch on its boot catch-up
+    // scan, not the live path, and must reach the same settled block.
+    let follower_cfg = NodeConfig {
+        binary: NodeBinary::Follower,
+        ..Default::default()
+    };
+    let follower_env = harness.follower_env().await.unwrap();
+    let follower = NodeHandle::start("resume-follower", &follower_cfg, &follower_env)
+        .await
+        .unwrap();
+    let commitment = chain.commitment().await.unwrap();
+    let l2 = ProviderBuilder::new().connect_http(node.l2_rpc_url().parse().unwrap());
+    let number = wait_for(TIMEOUT, || async {
+        Ok(l2
+            .get_block_by_hash(commitment)
+            .await?
+            .map(|b| b.header.number))
+    })
+    .await
+    .expect("composer holds L1's commitment");
+    wait_for_safe_chain_contains(&follower, number, commitment, TIMEOUT)
+        .await
+        .expect("catch-up follower never reached L1's commitment past the resumed batch");
+    assert!(
+        follower
+            .count_signal(signals::DERIVER_RESUMED_PLACEMENT)
+            .unwrap_or_default()
+            > 0,
+        "the catch-up follower never took the resumed branch"
+    );
+    // It must be the boot catch-up scan that handled it, not the live path:
+    // between the first catch-up start and the first catch-up completion.
+    let start = "eez.deriver.catch_up.start";
+    let done = "catch-up replay complete";
+    let lines = wait_for(TIMEOUT, || async {
+        let lines = follower
+            .log_lines_matching(&[start, "eez.deriver.resumed.placement", done], usize::MAX);
+        Ok(lines.contains(done).then_some(lines))
+    })
+    .await
+    .unwrap_or_else(|e| panic!("the follower's boot catch-up never completed: {e:#}"));
+    let first = |needle: &str| lines.lines().position(|l| l.contains(needle));
+    assert!(
+        matches!((first(start), first("eez.deriver.resumed.placement"), first(done)), (Some(s), Some(r), Some(d)) if s < r && r < d),
+        "the resumed batch was not handled during boot catch-up:\n{lines}"
+    );
+    follower.assert_no_divergence_failure_logs();
 }

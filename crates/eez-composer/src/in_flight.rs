@@ -6,7 +6,6 @@
 //! transaction. Recovery decides each one's fate and hands it over as a
 //! [`BatchDisposition`]; [`dispose`] carries it out here.
 
-use std::collections::HashMap;
 use std::sync::Mutex;
 
 use alloy_primitives::{Address, B256, TxHash};
@@ -15,12 +14,11 @@ use tracing::{Level, event};
 use crate::disposition::{BatchDisposition, TxDisposition};
 use crate::held_pool::{HeldPool, HeldTx};
 use crate::ingress::Direction;
+use crate::optimistic::AttemptCharge;
 
-/// Failed inclusion attempts before a held user_tx is evicted as probable
-/// poison. This covers funding deferrals, relay drops, and proof requests that
-/// still fail after their retry episode. After this many failures, the
-/// transaction and its nonce-dependent suffix are evicted so they cannot block
-/// the FIFO queue indefinitely.
+/// Settlement failures, funding deferrals and failed proof episodes allowed
+/// before a held user_tx is evicted as probable poison. Eviction also removes
+/// the nonce-dependent suffix so it cannot block the FIFO queue.
 ///
 /// Drain-time simulations are chained per chain in canonical order
 /// (`compose_crosschain` over the slot's L1 state and the Sync block under
@@ -29,11 +27,16 @@ use crate::ingress::Direction;
 /// backstops is the residual: L1 state that moves between compose time and the
 /// bundle's inclusion block.
 pub const MAX_BUNDLE_ATTEMPTS: u32 = 3;
+/// Accepted bundles that missed their target allowed before a held user_tx and
+/// its nonce suffix are evicted: about two minutes of 5 second Gnosis slots.
+pub const MAX_EXCLUSIONS: u32 = 24;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum SettlementFailureSource {
     Prover,
     Relay,
+    /// The sequencer's reth refused the block.
+    Reth,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,28 +53,56 @@ pub(crate) fn recover_settlement_failure(
     rollup_id: u64,
     txs: Vec<HeldTx>,
     source: SettlementFailureSource,
+    charge: AttemptCharge,
 ) -> SettlementFailureOutcome {
+    debug_assert_ne!(charge, AttemptCharge::None);
     let mut retry = Vec::with_capacity(txs.len());
     let mut evicted = Vec::new();
     let mut evicted_chains: Vec<(Address, Direction, u64)> = Vec::new();
 
     for mut tx in txs {
-        tx.attempts = tx.attempts.saturating_add(1);
-        if tx.attempts >= MAX_BUNDLE_ATTEMPTS {
+        let exhausted = match charge {
+            AttemptCharge::Settlement => {
+                tx.attempts = tx.attempts.saturating_add(1);
+                tx.attempts >= MAX_BUNDLE_ATTEMPTS
+            }
+            AttemptCharge::Excluded => {
+                tx.exclusions = tx.exclusions.saturating_add(1);
+                tx.exclusions >= MAX_EXCLUSIONS
+            }
+            AttemptCharge::None => false,
+        };
+        if exhausted {
             evicted_chains.push((tx.sender, tx.direction, tx.nonce));
-            event!(
-                name: "eez.composer.recovery.poison_evicted",
-                Level::ERROR,
-                event_name = "eez.composer.recovery.poison_evicted",
-                rollup_id,
-                source = ?source,
-                tx_hash = %tx.hash,
-                sender = %tx.sender,
-                direction = ?tx.direction,
-                nonce = tx.nonce,
-                attempts = tx.attempts,
-                "potentially valid user_tx evicted after MAX_BUNDLE_ATTEMPTS failed settlement episodes to preserve chain liveness; repeated component disagreement requires investigation; resubmit required",
-            );
+            if charge == AttemptCharge::Settlement {
+                event!(
+                    name: "eez.composer.recovery.poison_evicted",
+                    Level::ERROR,
+                    event_name = "eez.composer.recovery.poison_evicted",
+                    rollup_id,
+                    source = ?source,
+                    tx_hash = %tx.hash,
+                    sender = %tx.sender,
+                    direction = ?tx.direction,
+                    nonce = tx.nonce,
+                    attempts = tx.attempts,
+                    "potentially valid user_tx evicted after MAX_BUNDLE_ATTEMPTS failed settlement episodes to preserve chain liveness; repeated component disagreement requires investigation; resubmit required",
+                );
+            } else {
+                event!(
+                    name: "eez.composer.recovery.exclusion_evicted",
+                    Level::ERROR,
+                    event_name = "eez.composer.recovery.exclusion_evicted",
+                    rollup_id,
+                    tx_hash = %tx.hash,
+                    sender = %tx.sender,
+                    direction = ?tx.direction,
+                    nonce = tx.nonce,
+                    attempts = tx.attempts,
+                    exclusions = tx.exclusions,
+                    "user_tx evicted after MAX_EXCLUSIONS excluded bundles; resubmit required",
+                );
+            }
             evicted.push(tx);
         } else {
             retry.push(tx);
@@ -147,15 +178,26 @@ pub(crate) fn recover_prover_failure(
             evicted: 0,
         };
     }
-    recover_settlement_failure(pool, rollup_id, txs, SettlementFailureSource::Prover)
+    recover_settlement_failure(
+        pool,
+        rollup_id,
+        txs,
+        SettlementFailureSource::Prover,
+        AttemptCharge::Settlement,
+    )
 }
 
-/// The bodies of each in-flight batch's transactions, keyed by batch id (the
-/// postBatch hash). One per cross-chain rollup, alongside its `HeldPool`.
+/// The bodies of each in-flight batch's transactions, by batch id (the
+/// postBatch hash), in the order the batches began. One per cross-chain
+/// rollup, alongside its `HeldPool`.
 #[derive(Debug, Default)]
 pub struct InFlightBatches {
-    by_batch: Mutex<HashMap<B256, Vec<HeldTx>>>,
+    batches: Mutex<Vec<(B256, Vec<HeldTx>)>>,
 }
+
+/// The bodies a disposition names, with their fates, and the txs it names
+/// that have no body here.
+type DisposedBodies = (Vec<(HeldTx, TxDisposition)>, Vec<(TxHash, TxDisposition)>);
 
 impl InFlightBatches {
     /// Empty table.
@@ -166,27 +208,40 @@ impl InFlightBatches {
 
     /// Hold the bodies of `txs` while batch `batch_id` is in flight.
     pub(crate) fn begin(&self, batch_id: B256, txs: Vec<HeldTx>) {
-        let mut by_batch = self
-            .by_batch
+        let mut batches = self
+            .batches
             .lock()
             .expect("in-flight batches mutex poisoned");
-        by_batch.insert(batch_id, txs);
+        match batches.iter_mut().find(|(id, _)| *id == batch_id) {
+            Some((_, bodies)) => *bodies = txs,
+            None => batches.push((batch_id, txs)),
+        }
+    }
+
+    /// Every batch's bodies, in the order the batches began; the table is
+    /// left empty.
+    pub(crate) fn take_all(&self) -> Vec<(B256, Vec<HeldTx>)> {
+        std::mem::take(
+            &mut *self
+                .batches
+                .lock()
+                .expect("in-flight batches mutex poisoned"),
+        )
     }
 
     /// The bodies `disposition` names, in its order, with their fates, and the
-    /// named txs that have no body here. A body leaves the table unless it is
-    /// released under `keep_released`; a batch with no body left leaves too.
-    fn take(
-        &self,
-        disposition: &BatchDisposition,
-    ) -> (Vec<(HeldTx, TxDisposition)>, Vec<(TxHash, TxDisposition)>) {
-        let mut by_batch = self
-            .by_batch
+    /// named txs that have no body here; `None` when the table holds no batch
+    /// `disposition` names. A body leaves the table unless it is released
+    /// under `keep_released`; a batch with no body left leaves too.
+    fn take(&self, disposition: &BatchDisposition) -> Option<DisposedBodies> {
+        let mut batches = self
+            .batches
             .lock()
             .expect("in-flight batches mutex poisoned");
-        let Some(bodies) = by_batch.get_mut(&disposition.batch_id) else {
-            return (Vec::new(), disposition.txs.clone());
-        };
+        let at = batches
+            .iter()
+            .position(|(id, _)| *id == disposition.batch_id)?;
+        let bodies = &mut batches[at].1;
         let mut taken = Vec::with_capacity(disposition.txs.len());
         let mut missing = Vec::new();
         for &(hash, fate) in &disposition.txs {
@@ -202,21 +257,24 @@ impl InFlightBatches {
             taken.push((body, fate));
         }
         if bodies.is_empty() {
-            by_batch.remove(&disposition.batch_id);
+            batches.remove(at);
         }
-        (taken, missing)
+        Some((taken, missing))
     }
 }
 
 /// Carry out recovery's decisions on the held pool in one pass: refuse each
 /// batch's txs at its `refuse_at`, release the `Release` txs, re-queue the
-/// `Requeue` txs at the front in one push, then charge the `Charge` txs. A
-/// `Forget` tx only loses its body.
+/// `Requeue` txs at the front in one push, then charge the `Charge` txs an
+/// attempt and the `Exclude` txs an exclusion. A `Forget` tx only loses its
+/// body.
 ///
 /// A pass that refuses reports the txs it released (`nonce_burned`) and its
 /// totals (`re_pushed`); recovery hands such a pass one batch. A `Release`
-/// needs only the tx's hash. A `Requeue` or `Charge` tx with no body here (an
-/// unknown or already disposed batch) is left alone.
+/// needs only the tx's hash. A `Requeue`, `Charge` or `Exclude` tx with no
+/// body here is left alone and logged: one line per disposition of a batch
+/// this table does not hold, with the count of such txs; one line per known
+/// batch with txs missing.
 pub(crate) fn dispose(
     rollup_id: u64,
     pool: &HeldPool,
@@ -228,6 +286,7 @@ pub(crate) fn dispose(
     let mut release = Vec::new();
     let mut requeue = Vec::new();
     let mut charge = Vec::new();
+    let mut exclude = Vec::new();
     for disposition in &dispositions {
         if let Some(sync_height) = disposition.refuse_at {
             // Releasing or evicting a tx can come before reth re-adds it from the
@@ -250,12 +309,17 @@ pub(crate) fn dispose(
                 );
             }
         }
-        let (taken, missing) = batches.take(disposition);
+        let Some((taken, missing)) = batches.take(disposition) else {
+            release.extend(unknown_batch(rollup_id, disposition));
+            continue;
+        };
         let mut unknown = 0usize;
         for (hash, fate) in missing {
             match fate {
                 TxDisposition::Release => release.push(hash),
-                TxDisposition::Requeue | TxDisposition::Charge => unknown += 1,
+                TxDisposition::Requeue | TxDisposition::Charge | TxDisposition::Exclude => {
+                    unknown += 1;
+                }
                 TxDisposition::Forget => {}
             }
         }
@@ -275,6 +339,7 @@ pub(crate) fn dispose(
                 TxDisposition::Release => release.push(tx.hash),
                 TxDisposition::Requeue => requeue.push(tx),
                 TxDisposition::Charge => charge.push(tx),
+                TxDisposition::Exclude => exclude.push(tx),
                 TxDisposition::Forget => {}
             }
         }
@@ -282,10 +347,22 @@ pub(crate) fn dispose(
     pool.release_by_hash(release);
     let requeued = requeue.len();
     pool.push_front_batch(requeue);
-    let charged =
-        recover_settlement_failure(pool, rollup_id, charge, SettlementFailureSource::Relay);
-    let re_pushed = requeued + charged.requeued;
-    dropped += charged.evicted;
+    let charged = recover_settlement_failure(
+        pool,
+        rollup_id,
+        charge,
+        SettlementFailureSource::Relay,
+        AttemptCharge::Settlement,
+    );
+    let excluded = recover_settlement_failure(
+        pool,
+        rollup_id,
+        exclude,
+        SettlementFailureSource::Relay,
+        AttemptCharge::Excluded,
+    );
+    let re_pushed = requeued + charged.requeued + excluded.requeued;
+    dropped += charged.evicted + excluded.evicted;
     if let Some(sync_height) = refused_at
         && (re_pushed > 0 || dropped > 0)
     {
@@ -302,6 +379,41 @@ pub(crate) fn dispose(
     }
 }
 
+/// A disposition of a batch the table does not hold, one whose `Staged`
+/// outcome this composer never applied: logs it and returns the hashes to
+/// release. The txs that did not land are left alone: the composer returns
+/// the txs of a rich Sync block whose outcome it never applied to the pool
+/// itself, uncharged.
+fn unknown_batch(rollup_id: u64, disposition: &BatchDisposition) -> Vec<TxHash> {
+    let mut released = Vec::new();
+    let (mut unlanded, mut forgotten) = (0usize, 0usize);
+    for &(hash, fate) in &disposition.txs {
+        match fate {
+            TxDisposition::Release => released.push(hash),
+            TxDisposition::Requeue | TxDisposition::Charge | TxDisposition::Exclude => {
+                unlanded += 1;
+            }
+            TxDisposition::Forget => forgotten += 1,
+        }
+    }
+    if !disposition.txs.is_empty() {
+        event!(
+            name: "eez.composer.recovery.unknown_batch",
+            Level::WARN,
+            event_name = "eez.composer.recovery.unknown_batch",
+            rollup_id,
+            batch_id = %disposition.batch_id,
+            refuse_at = ?disposition.refuse_at,
+            txs = disposition.txs.len(),
+            released = released.len(),
+            unlanded,
+            forgotten,
+            "a disposition names batch {{batch_id}}, which this composer never began; the {{unlanded}} txs that did not land are left alone, as it returns the txs of a rich Sync block whose outcome it never applied to the pool itself, uncharged",
+        );
+    }
+    released
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,6 +423,7 @@ mod tests {
     use eez_prover::{ProverError, RetryableProverError};
 
     const BATCH: B256 = B256::repeat_byte(0xb1);
+    const NEXT_BATCH: B256 = B256::repeat_byte(0xb2);
 
     /// Admit `txs` and drain them into batch `batch_id`, as the drain and the
     /// rich-batch begin do. Nonces start at zero per sender.
@@ -337,10 +450,58 @@ mod tests {
 
     /// The bodies the table holds for `batch_id`, in order.
     fn bodies(batches: &InFlightBatches, batch_id: B256) -> Option<Vec<TxHash>> {
-        let by_batch = batches.by_batch.lock().unwrap();
-        by_batch
-            .get(&batch_id)
-            .map(|txs| txs.iter().map(|tx| tx.hash).collect())
+        let batches = batches.batches.lock().unwrap();
+        batches
+            .iter()
+            .find(|(id, _)| *id == batch_id)
+            .map(|(_, txs)| txs.iter().map(|tx| tx.hash).collect())
+    }
+
+    /// Hash and attempts of every queued tx, front first; leaves the pool empty.
+    fn drain(pool: &HeldPool) -> Vec<(TxHash, u32)> {
+        let queued = pool.pop_all();
+        pool.release_in_flight_batch(&queued);
+        queued.iter().map(|tx| (tx.hash, tx.attempts)).collect()
+    }
+
+    /// A composer that never began the batch holds none of its txs in the
+    /// table: the disposition's releases free reservations by hash, and
+    /// nothing else in the pool or the table moves.
+    #[test]
+    fn a_batch_this_table_does_not_hold_moves_nothing_else() {
+        let pool = HeldPool::new();
+        let batches = InFlightBatches::new();
+        let mine = held(Address::repeat_byte(1), Direction::Inbound, 0, 0x01);
+        begin(&pool, &batches, BATCH, &[&mine]);
+        // A tx of the unknown batch whose nonce this pool reserves by hash.
+        let spent = held(Address::repeat_byte(3), Direction::Inbound, 0, 0x03);
+        pool.push_contiguous(spent.clone(), 0).unwrap();
+        let _reserved = pool.pop_all();
+        let queued = held(Address::repeat_byte(2), Direction::Outbound, 0, 0x02);
+        pool.push_contiguous(queued.clone(), 0).unwrap();
+        let lost = held(Address::repeat_byte(4), Direction::Inbound, 0, 0x04);
+        let charged = held(Address::repeat_byte(5), Direction::Outbound, 0, 0x05);
+
+        let fates = [(&spent, Release), (&lost, Requeue), (&charged, Charge)];
+        dispose(
+            1,
+            &pool,
+            &batches,
+            vec![decided(NEXT_BATCH, None, &fates, false)],
+        );
+
+        assert!(!pool.contains(&spent.hash), "a release needs only the hash");
+        assert!(!pool.contains(&lost.hash) && !pool.contains(&charged.hash));
+        assert_eq!(bodies(&batches, BATCH), Some(vec![mine.hash]));
+        assert!(
+            pool.contains(&mine.hash),
+            "the known batch keeps its reservation"
+        );
+        assert_eq!(
+            drain(&pool),
+            vec![(queued.hash, 0)],
+            "the queue is untouched"
+        );
     }
 
     #[test]
@@ -376,8 +537,13 @@ mod tests {
         pool.push_contiguous(first.clone(), 0).unwrap();
         pool.push_contiguous(second.clone(), 0).unwrap();
 
-        let first_failure =
-            recover_settlement_failure(&pool, 1, pool.pop_all(), SettlementFailureSource::Prover);
+        let first_failure = recover_settlement_failure(
+            &pool,
+            1,
+            pool.pop_all(),
+            SettlementFailureSource::Prover,
+            AttemptCharge::Settlement,
+        );
         assert_eq!(
             first_failure,
             SettlementFailureOutcome {
@@ -392,8 +558,13 @@ mod tests {
         );
         assert!(after_first.iter().all(|tx| tx.attempts == 1));
 
-        let second_failure =
-            recover_settlement_failure(&pool, 1, after_first, SettlementFailureSource::Relay);
+        let second_failure = recover_settlement_failure(
+            &pool,
+            1,
+            after_first,
+            SettlementFailureSource::Relay,
+            AttemptCharge::Settlement,
+        );
         assert_eq!(
             second_failure,
             SettlementFailureOutcome {
@@ -506,10 +677,23 @@ mod tests {
 
     #[test]
     fn settlement_failure_limit_evicts_current_and_queued_nonce_suffix() {
+        assert_failure_limit_evicts_nonce_suffix(AttemptCharge::Settlement);
+    }
+
+    #[test]
+    fn exclusion_bound_evicts_with_nonce_suffix() {
+        assert_failure_limit_evicts_nonce_suffix(AttemptCharge::Excluded);
+    }
+
+    fn assert_failure_limit_evicts_nonce_suffix(charge: AttemptCharge) {
         let pool = HeldPool::new();
         let sender = Address::repeat_byte(0xa);
         let mut root = held(sender, Direction::Inbound, 0, 1);
-        root.attempts = MAX_BUNDLE_ATTEMPTS - 1;
+        match charge {
+            AttemptCharge::Settlement => root.attempts = MAX_BUNDLE_ATTEMPTS - 1,
+            AttemptCharge::Excluded => root.exclusions = MAX_EXCLUSIONS - 1,
+            AttemptCharge::None => unreachable!(),
+        }
         let in_flight_suffix = held(sender, Direction::Inbound, 1, 2);
         let queued_suffix = held(sender, Direction::Inbound, 2, 3);
         let opposite_direction = held(sender, Direction::Outbound, 0, 4);
@@ -522,7 +706,7 @@ mod tests {
         pool.push_contiguous(independent.clone(), 0).unwrap();
 
         let recovery =
-            recover_settlement_failure(&pool, 1, failed, SettlementFailureSource::Prover);
+            recover_settlement_failure(&pool, 1, failed, SettlementFailureSource::Prover, charge);
         assert_eq!(
             recovery,
             SettlementFailureOutcome {

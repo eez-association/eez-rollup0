@@ -15,9 +15,9 @@ use alloy_sol_types::SolCall;
 use async_trait::async_trait;
 use eez_control_rpc::v1::{
     Begin as StreamBegin, Block as StreamBlock, ClientFrame, Finalize as StreamFinalize,
-    Resume as StreamResume, Rewind as StreamRewind, ServerFrame,
+    Ready as WireCursor, Resume as StreamResume, Rewind as StreamRewind, ServerFrame,
     SettlementInput as StreamSettlement, client_frame,
-    prover_client::ProverClient as StreamingProverClient, server_frame,
+    prover_client::ProverClient as StreamingProverClient, resume, server_frame,
 };
 use eez_control_rpc::v1::{
     BlockWitness as WireBlockWitness, ExecutionWitness as WireWitness, prove_failure,
@@ -30,8 +30,6 @@ use tokio::sync::{Mutex, watch};
 use tonic::{Code, Status};
 use tracing::{Level, event};
 
-// Rollup0 clients require bounded pipelining support from the streaming server.
-const MAX_IN_FLIGHT: usize = 8;
 // Leave room for rejection diagnostics without allocating witness-sized replies.
 const MAX_STREAMING_RESPONSE_BYTES: usize = 64 * 1024;
 
@@ -51,6 +49,7 @@ struct Inner {
     /// rejected (a wrong/malicious prover cannot forge an attestation).
     attester: Address,
     streaming: Mutex<StreamingState>,
+    early_window: bool,
     // Counts queued/active proofs so best-effort prevalidation yields to all of them.
     proving: watch::Sender<usize>,
     exchange_timeout: Duration,
@@ -75,6 +74,10 @@ struct StreamingState {
         ServerFrame,
     )>,
     next_request_id: u64,
+    // Checkpoints from the last proof and subsequent acknowledged captures.
+    proven: Vec<(u64, B256)>,
+    // The signer may have accepted this block before capture lost its ACK.
+    pending_capture: Option<(u64, B256)>,
 }
 
 #[derive(Debug)]
@@ -90,11 +93,18 @@ impl RemoteProver {
     /// the registered `attester`.
     #[must_use]
     pub fn new(url: impl Into<String>, attester: Address) -> Self {
+        Self::with_early_window(url, attester, true)
+    }
+
+    /// Choose whether this client offers work before Ready on known checkpoints.
+    #[must_use]
+    pub fn with_early_window(url: impl Into<String>, attester: Address, enabled: bool) -> Self {
         Self {
             inner: Arc::new(Inner {
                 url: url.into(),
                 attester,
-                streaming: Mutex::new(StreamingState::default()),
+                streaming: Mutex::default(),
+                early_window: enabled,
                 proving: watch::channel(0).0,
                 // Bound a stalled transport even outside Composer's shorter proof budget.
                 exchange_timeout: Duration::from_secs(5),
@@ -144,34 +154,108 @@ fn wire_block(block: &BlockWitness) -> WireBlockWitness {
     }
 }
 
-impl StreamingState {
-    async fn send(
-        &mut self,
-        requests: &tokio::sync::mpsc::Sender<ClientFrame>,
-        kind: client_frame::Kind,
-    ) -> ProverResult<u64> {
-        let message = match &kind {
-            client_frame::Kind::Rewind(_) => "ProveStream closed while sending Rewind",
-            client_frame::Kind::Block(_) => "ProveStream closed while sending a block",
-            client_frame::Kind::Finalize(_) => "ProveStream closed while sending Finalize",
-            _ => unreachable!("only bound block, rewind and finalize requests use this path"),
-        };
-        let request_id = self.next_id();
-        let session = self.session.as_ref().expect("ready session exists");
-        requests
-            .send(ClientFrame {
-                session_id: session.id.clone(),
-                request_id,
-                epoch: session.epoch,
-                kind: Some(kind),
-            })
-            .await
-            .map_err(|_| ProverError::Retryable {
-                kind: RetryableProverError::Unavailable,
-                message: message.into(),
-            })?;
-        Ok(request_id)
+#[derive(Clone, Copy)]
+enum Upload<'a> {
+    Ready(&'a [BlockWitness]),
+    Preparing(&'a [eez_prover::PendingWitness]),
+}
+
+impl Upload<'_> {
+    fn len(self) -> usize {
+        match self {
+            Self::Ready(b) => b.len(),
+            Self::Preparing(b) => b.len(),
+        }
     }
+
+    fn suffix(self, skip: usize) -> Self {
+        match self {
+            Self::Ready(b) => Self::Ready(&b[skip..]),
+            Self::Preparing(b) => Self::Preparing(&b[skip..]),
+        }
+    }
+
+    fn get(self, index: usize) -> Option<eez_prover::WitnessBlock> {
+        match self {
+            Self::Ready(b) => b.get(index).map(BlockWitness::identity),
+            Self::Preparing(b) => b.get(index).map(|p| p.block),
+        }
+    }
+
+    fn iter(self) -> impl DoubleEndedIterator<Item = eez_prover::WitnessBlock> + ExactSizeIterator {
+        (0..self.len()).map(move |i| self.get(i).expect("index is in range"))
+    }
+
+    async fn next_frame<'a>(
+        self,
+        requests: &'a tokio::sync::mpsc::Sender<ClientFrame>,
+        index: usize,
+        finalize: Option<&StreamFinalize>,
+    ) -> ProverResult<
+        Option<(
+            tokio::sync::mpsc::Permit<'a, ClientFrame>,
+            client_frame::Kind,
+        )>,
+    > {
+        let Ok(permit) = requests.reserve().await else {
+            return Ok(None);
+        };
+        let kind = if index == self.len() {
+            client_frame::Kind::Finalize(finalize.expect("last frame is Finalize").clone())
+        } else {
+            let data = match self {
+                Self::Ready(blocks) => wire_block(&blocks[index]),
+                Self::Preparing(blocks) => wire_block(blocks[index].witness().await?.as_ref()),
+            };
+            client_frame::Kind::Block(StreamBlock { data: Some(data) })
+        };
+        Ok(Some((permit, kind)))
+    }
+}
+
+impl StreamingState {
+    // All hints are verified by the signer. Only a proof may replace a suffix.
+    fn known_checkpoint(
+        &self,
+        anchor: ProvingAnchor,
+        blocks: Upload<'_>,
+        proving: bool,
+    ) -> Option<(usize, u64, B256)> {
+        if !proving {
+            let &(height, hash) = self.proven.last()?;
+            let block = blocks.get(0)?;
+            return (height.checked_add(1) == Some(block.number) && hash == block.parent_hash)
+                .then_some((0, height, hash));
+        }
+        blocks
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(i, b)| (i + 1, b.number, b.hash))
+            .chain(std::iter::once((0, anchor.number, anchor.hash)))
+            .find(|&(_, n, h)| {
+                self.pending_capture == Some((n, h))
+                    || self
+                        .proven
+                        .binary_search_by_key(&n, |&(height, _)| height)
+                        .is_ok_and(|i| self.proven[i].1 == h)
+            })
+    }
+
+    // An interrupted capture becomes a checkpoint hint only once its frame is sent.
+    fn record_capture(
+        &mut self,
+        blocks: Upload<'_>,
+        index: usize,
+        finalize: Option<&StreamFinalize>,
+    ) {
+        if finalize.is_none()
+            && let Some(block) = blocks.get(index)
+        {
+            self.pending_capture = Some((block.number, block.hash));
+        }
+    }
+
     async fn response(
         &mut self,
         responses: &mut tonic::Streaming<ServerFrame>,
@@ -191,9 +275,13 @@ impl StreamingState {
         Ok(response)
     }
     fn next_id(&mut self) -> u64 {
-        self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
+        self.next_request_id = next_request_id(self.next_request_id);
         self.next_request_id
     }
+}
+
+fn next_request_id(id: u64) -> u64 {
+    id.wrapping_add(1).max(1)
 }
 
 async fn next_stream_response(
@@ -266,14 +354,13 @@ impl RemoteProver {
         ctx: &ProvingContext,
         public_inputs_hash: Vec<u8>,
         signature: Vec<u8>,
+        hashes: &[B256],
     ) -> ProverResult<Bytes> {
         let hash = verify_attestation(&signature, &public_inputs_hash, self.inner.attester)?;
-        let hashes = eez_blob::versioned_hashes(&ctx.blobs)
-            .map_err(|error| ProverError::Backend(format!("request blobs: {error}")))?;
         let expected = eez_protocol::public_inputs::public_inputs_hashes_with_blobs_and_context(
             &ctx.batch,
             ctx.verification_key.unwrap_or_else(|| self.vkey()),
-            &hashes,
+            hashes,
             ctx.l1_context,
         )
         .map_err(|error| {
@@ -296,26 +383,23 @@ impl RemoteProver {
         Ok(Bytes::from(signature))
     }
 
-    /// Reuse the live stream, or open Begin/Resume and correlate its first response.
+    /// Upload at transport speed while the peer resolves the opener. Encode one frame per permit.
     async fn open_stream(
         &self,
         state: &mut StreamingState,
-        begin: Option<StreamBegin>,
-        from_block: u64,
-        to_block: u64,
+        initial: client_frame::Kind,
+        early: (Upload<'_>, Option<&StreamFinalize>),
+        range: (u64, u64),
     ) -> Result<
         (
             tokio::sync::mpsc::Sender<ClientFrame>,
             tonic::Streaming<ServerFrame>,
             ServerFrame,
+            usize,
         ),
         ProverError,
     > {
-        if begin.is_none()
-            && let Some(connection) = state.connection.take()
-        {
-            return Ok(connection);
-        }
+        use tokio_stream::StreamExt;
         let mut client = StreamingProverClient::connect(self.inner.url.clone())
             .await
             .map_err(|error| ProverError::Retryable {
@@ -330,38 +414,134 @@ impl RemoteProver {
             session_id: expected_session.clone().unwrap_or_default(),
             request_id,
             epoch: 0,
-            kind: Some(begin.map_or(
-                client_frame::Kind::Resume(StreamResume {}),
-                client_frame::Kind::Begin,
-            )),
+            kind: Some(initial),
         };
         let (requests, request_stream) = tokio::sync::mpsc::channel(1);
-        requests
-            .send(initial)
+        let opening = async {
+            let input = tokio_stream::once(initial)
+                .chain(tokio_stream::wrappers::ReceiverStream::new(request_stream));
+            let mut responses = client
+                .prove_stream(input)
+                .await
+                .map_err(|status| map_rpc_status(range.0, range.1, status))?
+                .into_inner();
+            let ready = next_stream_response(
+                &mut responses,
+                request_id,
+                expected_session.as_deref(),
+                None,
+                range.0,
+                range.1,
+            )
+            .await?;
+            Ok::<_, ProverError>((responses, ready))
+        };
+        let ((responses, ready), sent) =
+            Self::send_before_ready(state, &requests, early, opening).await?;
+        Ok((requests, responses, ready, sent))
+    }
+
+    async fn send_before_ready<T>(
+        state: &mut StreamingState,
+        requests: &tokio::sync::mpsc::Sender<ClientFrame>,
+        early: (Upload<'_>, Option<&StreamFinalize>),
+        opening: impl std::future::Future<Output = Result<T, ProverError>>,
+    ) -> Result<(T, usize), ProverError> {
+        tokio::pin!(opening);
+        let (blocks, finalize) = early;
+        let total = blocks.len() + usize::from(finalize.is_some());
+        let mut sent = 0;
+        let ready = loop {
+            tokio::select! {
+                biased;
+                result = &mut opening => break result?,
+                frame = blocks.next_frame(requests, sent, finalize), if sent < total => {
+                    // A server can stop reading after rejecting the control. Preserve its response.
+                    let Some((permit, kind)) = frame? else { break opening.await? };
+                    state.record_capture(blocks, sent, finalize);
+                    permit.send(ClientFrame {
+                        request_id: state.next_id(),
+                        kind: Some(kind),
+                        ..Default::default()
+                    });
+                    sent += 1;
+                }
+            }
+        };
+        Ok((ready, sent))
+    }
+
+    async fn prove_window(
+        &self,
+        ctx: &ProvingContext,
+        blocks: Upload<'_>,
+        shared: Option<&eez_prover::PendingBlobHashes>,
+    ) -> ProverResult<Bytes> {
+        self.inner.proving.send_modify(|count| *count += 1);
+        let _priority = ProofPriority(&self.inner.proving);
+        let abi_calldata = eez_protocol::abi::postAndVerifyBatchCall {
+            batch: ctx.batch.clone(),
+        }
+        .abi_encode();
+        let settlement = StreamSettlement {
+            abi_calldata,
+            blobs: ctx.blobs.iter().map(|bytes| bytes.to_vec()).collect(),
+            posting_context: ctx
+                .l1_context
+                .map(|context| eez_control_rpc::v1::L1PostingContext {
+                    parent_hash: context.parent_hash.to_vec(),
+                    target_timestamp: context.timestamp,
+                    chain_id: 0,
+                    parent_number: 0,
+                }),
+        };
+        // Computing KZG commitments only needs the locally supplied blobs.
+        let hashes = (shared.is_none() && !ctx.blobs.is_empty()).then(|| {
+            let blobs = ctx.blobs.clone();
+            tokio::task::spawn_blocking(move || eez_blob::versioned_hashes(&blobs))
+        });
+        match self
+            .stream_exchange(
+                ctx.rollup_id,
+                ctx.anchor,
+                blocks,
+                Some((ctx.from_block, ctx.to_block, settlement)),
+            )
             .await
-            .map_err(|_| ProverError::Backend("unable to open ProveStream".into()))?;
-        let mut responses = client
-            .prove_stream(tokio_stream::wrappers::ReceiverStream::new(request_stream))
-            .await
-            .map_err(|status| map_rpc_status(from_block, to_block, status))?
-            .into_inner();
-        let ready = next_stream_response(
-            &mut responses,
-            request_id,
-            expected_session.as_deref(),
-            None,
-            from_block,
-            to_block,
-        )
-        .await?;
-        Ok((requests, responses, ready))
+        {
+            Ok(Some((hash, proof))) => {
+                if let Some(mut ready) = shared.cloned() {
+                    let hashes = ready.wait_for(Option::is_some).await.map_err(|_| {
+                        ProverError::Backend("local blob commitment task stopped".into())
+                    })?;
+                    return self.verify_proof(
+                        ctx,
+                        hash,
+                        proof,
+                        hashes.as_deref().expect("commitments ready"),
+                    );
+                }
+                let hashes = match hashes {
+                    Some(task) => task
+                        .await
+                        .map_err(|e| ProverError::Backend(format!("blob hash worker: {e}")))?
+                        .map_err(|e| ProverError::Backend(format!("request blobs: {e}")))?,
+                    None => Vec::new(),
+                };
+                self.verify_proof(ctx, hash, proof, &hashes)
+            }
+            Ok(None) => Err(ProverError::Backend(
+                "ProveStream Finalize returned no proof".into(),
+            )),
+            Err(error) => Err(error),
+        }
     }
 
     async fn stream_exchange(
         &self,
         rollup_id: u64,
         anchor: ProvingAnchor,
-        blocks: &[BlockWitness],
+        blocks: Upload<'_>,
         finalize: Option<(u64, u64, StreamSettlement)>,
     ) -> Result<Option<(Vec<u8>, Vec<u8>)>, ProverError> {
         // One deadline covers lock acquisition, connect, both stream directions and EOF.
@@ -375,12 +555,13 @@ impl RemoteProver {
         {
             state.session = None;
             state.connection = None;
+            state.proven.clear();
         }
         let range = finalize.as_ref().map_or_else(
             || {
                 (
-                    blocks.first().map_or(anchor.number, |block| block.number),
-                    blocks.last().map_or(anchor.number, |block| block.number),
+                    blocks.get(0).map_or(anchor.number, |block| block.number),
+                    blocks.iter().next_back().map_or(anchor.number, |block| block.number),
                 )
             },
             |(from, to, _)| (*from, *to),
@@ -408,27 +589,68 @@ impl RemoteProver {
         let mut retry_at_anchor = state.session.is_some()
             && finalize.as_ref().is_some_and(|f| anchor.number.checked_add(1) == Some(f.from_block));
         'attempt: loop {
-        // Only the server retains the validated prefix. A fresh Ready determines
-        // what to send, including work completed after a previous response was lost.
-        let (requests, mut responses, blocks, mut cursor) = loop {
+        // Ready always confirms the authoritative prefix, including after a lost ACK.
+        let (requests, mut responses, remaining, mut cursor, mut sent, mut last_reply) = loop {
             let creating = state.session.is_none();
-            if creating {
-                retry_at_anchor = false; // Already starting at the requested anchor.
+            let mut expected_cursor = creating.then_some((anchor.number, anchor.hash));
+            let mut early_skip = None;
+            let checkpoint = if !self.inner.early_window || state.connection.is_some() {
+                None
+            } else if creating {
+                Some((0, anchor.number, anchor.hash))
+            } else {
+                state.known_checkpoint(anchor, blocks, finalize.is_some())
+            };
+            // A new session or an authoritative proof can replace the entire prefix.
+            if creating || finalize.is_some() {
+                state.proven.clear();
+                state.pending_capture = None;
             }
-            let begin = creating.then(|| StreamBegin {
-                rollup_id,
-                anchor_number: anchor.number,
-                anchor_hash: anchor.hash.to_vec(),
-                anchor_state_root: anchor.state_root.to_vec(),
-            });
-            let (requests, mut responses, response) =
-                self.open_stream(&mut state, begin, range.0, range.1).await?;
+            let (requests, mut responses, response, mut sent) = if let Some((requests, responses, cursor)) = state.connection.take() {
+                (requests, responses, cursor, 0)
+            } else {
+                let mut target = None;
+                let mut early = (Upload::Ready(&[]), None);
+                if let Some((skip, n, h)) = checkpoint.filter(|&(skip, n, h)| {
+                    blocks.get(skip).is_none_or(|b| n.checked_add(1) == Some(b.number) && b.parent_hash == h)
+                }) {
+                    if !creating {
+                        let cursor = WireCursor { validated_through: n, validated_hash: h.to_vec() };
+                        target = Some(if finalize.is_some() { resume::Target::Checkpoint(cursor) }
+                            else { resume::Target::ExpectedTip(cursor) });
+                        expected_cursor = Some((n, h));
+                    }
+                    early_skip = Some(skip);
+                    early = (blocks.suffix(skip), finalize.as_ref());
+                }
+                let initial = if creating {
+                    retry_at_anchor = false;
+                    client_frame::Kind::Begin(StreamBegin {
+                        rollup_id,
+                        anchor_number: anchor.number,
+                        anchor_hash: anchor.hash.to_vec(),
+                        anchor_state_root: anchor.state_root.to_vec(),
+                    })
+                } else {
+                    client_frame::Kind::Resume(StreamResume { target })
+                };
+                self.open_stream(&mut state, initial, early, range).await?
+            };
+            // Rediscover what survived pruning before deciding to backfill.
+            if !creating && expected_cursor.is_some() && matches!(&response.kind, Some(server_frame::Kind::Rejected(r))
+                if Code::from_i32(r.code) == Code::FailedPrecondition) {
+                state.proven.clear();
+                state.pending_capture = None;
+                continue;
+            }
             if !creating
                 && matches!(&response.kind,
                     Some(server_frame::Kind::Rejected(rejected)) if matches!(Code::from_i32(rejected.code), Code::NotFound | Code::Unimplemented)
                 )
             {
                 state.session = None;
+                state.proven.clear();
+                state.pending_capture = None;
                 continue; // The server evicted the session or restarted; begin at the supplied anchor.
             }
             if let Some(error) = rejection_error(&response, range.0, range.1) {
@@ -446,13 +668,9 @@ impl RemoteProver {
                     "ProveStream returned an invalid Ready binding".into(),
                 ));
             }
-            if creating
-                && (ready.validated_through != anchor.number
-                    || ready.validated_hash != anchor.hash.as_slice())
-            {
-                return Err(ProverError::Backend(
-                    "ProveStream Begin acknowledged another anchor".into(),
-                ));
+            if let Some((n, h)) = expected_cursor
+                && (ready.validated_through != n || ready.validated_hash != h.as_slice()) {
+                return Err(ProverError::Backend("Ready acknowledged another cursor".into()));
             }
             state.session = Some(StreamingSession {
                 rollup_id,
@@ -460,15 +678,15 @@ impl RemoteProver {
                 epoch: response.epoch,
             });
 
-            let skip = blocks
+            let skip = early_skip.unwrap_or_else(|| blocks
                 .iter()
                 .position(|block| {
                     block.number == ready.validated_through
                         && block.hash.as_slice() == ready.validated_hash
                 })
-                .map_or(0, |index| index + 1);
-            let remaining = &blocks[skip..];
-            if let Some(first) = remaining.first()
+                .map_or(0, |index| index + 1));
+            let remaining = blocks.suffix(skip);
+            if let Some(first) = remaining.get(0)
                 && (ready.validated_through.checked_add(1) != Some(first.number)
                     || ready.validated_hash != first.parent_hash.as_slice())
             {
@@ -495,24 +713,26 @@ impl RemoteProver {
                 }
                 // Without a matching cursor, let the server resolve the requested
                 // parent. Any resent blocks reuse the backend's validation cache.
-                let request_id = state
-                    .send(
-                        &requests,
-                        client_frame::Kind::Rewind(StreamRewind {
-                            ancestor_hash: first.parent_hash.to_vec(),
-                        }),
-                    )
-                    .await?;
+                let request_id = state.next_id();
                 let session = state.session.as_ref().expect("ready session exists");
-                let response = next_stream_response(
-                    &mut responses,
+                requests.send(ClientFrame {
                     request_id,
-                    Some(&session.id),
-                    None,
-                    range.0,
-                    range.1,
-                )
-                .await?;
+                    session_id: session.id.clone(),
+                    epoch: session.epoch,
+                    kind: Some(client_frame::Kind::Rewind(StreamRewind {
+                        ancestor_hash: first.parent_hash.to_vec(),
+                    })),
+                }).await.map_err(|_| ProverError::Retryable {
+                    kind: RetryableProverError::Unavailable,
+                    message: "ProveStream closed while sending Rewind".into(),
+                })?;
+                let session_id = session.id.clone();
+                let ready = next_stream_response(&mut responses, request_id, Some(&session_id), None, range.0, range.1);
+                let early = if self.inner.early_window && finalize.is_some() {
+                    (remaining, finalize.as_ref())
+                } else { (Upload::Ready(&[]), None) };
+                let (response, uploaded) = Self::send_before_ready(&mut state, &requests, early, ready).await?;
+                sent = uploaded;
                 if !creating
                     && matches!(&response.kind,
                         Some(server_frame::Kind::Rejected(rejected)) if matches!(Code::from_i32(rejected.code), Code::FailedPrecondition | Code::Unimplemented)
@@ -541,42 +761,30 @@ impl RemoteProver {
                 }
                 state.session.as_mut().expect("ready session exists").epoch = response.epoch;
             }
-            break (requests, responses, remaining, cursor);
+            // Work IDs are consecutive on this stream. With early work, the opener is
+            // their predecessor. Otherwise any cursor discovery/rewind has already completed.
+            let last_reply = if sent == 0 { state.next_request_id } else { cursor.request_id };
+            break (requests, responses, remaining, cursor, sent, last_reply);
         };
 
-        // Poll both directions: a slow reader must not deadlock our request sender.
-        // Keep outstanding frames bounded while draining acknowledgements.
-        let total = blocks.len() + usize::from(finalize.is_some());
-        let mut pending_finalize = finalize.clone();
-        let mut next = 0;
-        let mut pending = std::collections::VecDeque::new();
+        // A permit bounds encoding to transport capacity. ACKs correlate in order,
+        // so only the next reply ID and two counters are needed, regardless of batch length.
+        let total = remaining.len() + usize::from(finalize.is_some());
+        let mut received = 0;
         let mut proof = None;
-        while next < total || !pending.is_empty() {
-            let request_id = pending.front().map_or(0, |&(id, _)| id);
+        let mut write_closed = false;
+        while received < total {
             tokio::select! {
-                permit = requests.reserve(), if next < total && pending.len() < MAX_IN_FLIGHT => {
-                    let permit = permit.map_err(|_| ProverError::Retryable {
-                        kind: RetryableProverError::Unavailable,
-                        message: "ProveStream request stream closed".into(),
-                    })?;
-                    let kind = if next < blocks.len() {
-                        client_frame::Kind::Block(StreamBlock { data: Some(wire_block(&blocks[next])) })
-                    } else {
-                        client_frame::Kind::Finalize(pending_finalize.take().expect("last request is Finalize"))
-                    };
-                    let id = state.next_id();
-                    let session = state.session.as_ref().expect("Ready established a session");
-                    permit.send(ClientFrame { session_id: session.id.clone(), epoch: session.epoch, request_id: id, kind: Some(kind) });
-                    pending.push_back((id, next));
-                    next += 1;
-                }
-                response = state.response(&mut responses, request_id, range), if !pending.is_empty() => {
+                biased;
+                response = state.response(&mut responses, next_request_id(last_reply), range), if received < sent => {
                     let response = response?;
-                    let (_, index) = pending.pop_front().expect("response has an outstanding request");
+                    last_reply = response.request_id;
+                    let index = received;
+                    received += 1;
                     if retry_at_anchor && !response.session_id.is_empty()
                         && matches!(&response.kind, Some(server_frame::Kind::Rejected(rejected))
                             if Code::from_i32(rejected.code) == Code::ResourceExhausted
-                                || (index == blocks.len() && matches!(Code::from_i32(rejected.code),
+                                || (index == remaining.len() && matches!(Code::from_i32(rejected.code),
                                     Code::OutOfRange | Code::Unimplemented))) {
                         state.session = None;
                         continue 'attempt;
@@ -588,11 +796,22 @@ impl RemoteProver {
                         }
                         return Err(error);
                     }
-                    if let Some(block) = blocks.get(index) {
+                    if let Some(block) = remaining.get(index) {
                         if !matches!(&response.kind, Some(server_frame::Kind::Validated(validated))
                             if validated.number == block.number && validated.hash == block.hash.as_slice()
                                 && validated.post_state_root.len() == 32) {
                             return Err(ProverError::Backend("ProveStream Validated response identity mismatch".into()));
+                        }
+                        if finalize.is_none() {
+                            state.pending_capture = None;
+                            if self.inner.early_window {
+                                // A fresh or rediscovered session may have a different prefix.
+                                if state.proven.last().is_some_and(|&(n, h)|
+                                    n.checked_add(1) != Some(block.number) || h != block.parent_hash) {
+                                    state.proven.clear();
+                                }
+                                state.proven.push((block.number, block.hash));
+                            }
                         }
                         cursor = ServerFrame { kind: Some(server_frame::Kind::Ready(eez_control_rpc::v1::Ready {
                             validated_through: block.number, validated_hash: block.hash.to_vec(),
@@ -604,6 +823,22 @@ impl RemoteProver {
                         proof = Some((result.public_inputs_hash, result.proof));
                     }
                 }
+                frame = remaining.next_frame(&requests, sent, finalize.as_ref()), if sent < total && !write_closed => {
+                    if let Some((permit, kind)) = frame? {
+                        state.record_capture(remaining, sent, finalize.as_ref());
+                        let id = state.next_id();
+                        let session = state.session.as_ref().expect("Ready established a session");
+                        permit.send(ClientFrame { session_id: session.id.clone(), epoch: session.epoch, request_id: id, kind: Some(kind) });
+                        sent += 1;
+                    } else {
+                        // Drain outstanding replies, including an actionable rejection.
+                        write_closed = true;
+                    }
+                }
+                else => return Err(ProverError::Retryable {
+                    kind: RetryableProverError::Unavailable,
+                    message: "ProveStream request stream closed".into(),
+                }),
             }
         }
         if proof.is_none() {
@@ -612,7 +847,13 @@ impl RemoteProver {
         }
         drop(requests);
         return match responses.message().await {
-            Ok(None) => Ok(proof),
+            Ok(None) => {
+                if self.inner.early_window {
+                    state.proven = std::iter::once((anchor.number, anchor.hash))
+                        .chain(blocks.iter().map(|b| (b.number, b.hash))).collect();
+                }
+                Ok(proof)
+            },
             Ok(Some(_)) => Err(ProverError::Backend(
                 "ProveStream returned an unsolicited response".into(),
             )),
@@ -651,7 +892,7 @@ impl Prover for RemoteProver {
                 // Skipping this optimization is success, not a validation acknowledgement.
                 return Ok(());
             }
-            result = self.stream_exchange(rollup_id, anchor, &blocks, None) => result,
+            result = self.stream_exchange(rollup_id, anchor, Upload::Ready(&blocks), None) => result,
         };
         match result {
             Ok(None) => Ok(()),
@@ -663,39 +904,22 @@ impl Prover for RemoteProver {
     }
 
     async fn prove(&self, ctx: ProvingContext) -> ProverResult<Bytes> {
-        self.inner.proving.send_modify(|count| *count += 1);
-        let _priority = ProofPriority(&self.inner.proving);
-        let abi_calldata = eez_protocol::abi::postAndVerifyBatchCall {
-            batch: ctx.batch.clone(),
-        }
-        .abi_encode();
-        let settlement = StreamSettlement {
-            abi_calldata,
-            blobs: ctx.blobs.iter().map(|bytes| bytes.to_vec()).collect(),
-            posting_context: ctx
-                .l1_context
-                .map(|context| eez_control_rpc::v1::L1PostingContext {
-                    parent_hash: context.parent_hash.to_vec(),
-                    target_timestamp: context.timestamp,
-                    chain_id: 0,
-                    parent_number: 0,
-                }),
-        };
-        match self
-            .stream_exchange(
-                ctx.rollup_id,
-                ctx.anchor,
-                &ctx.blocks,
-                Some((ctx.from_block, ctx.to_block, settlement)),
-            )
+        self.prove_window(&ctx, Upload::Ready(&ctx.blocks), None)
             .await
-        {
-            Ok(Some((hash, proof))) => self.verify_proof(&ctx, hash, proof),
-            Ok(None) => Err(ProverError::Backend(
-                "ProveStream Finalize returned no proof".into(),
-            )),
-            Err(error) => Err(error),
-        }
+    }
+
+    async fn prove_preparing(
+        &self,
+        ctx: ProvingContext,
+        preparation: eez_prover::WindowPreparation<'_>,
+    ) -> ProverResult<Bytes> {
+        let blocks = if preparation.witnesses.is_empty() {
+            Upload::Ready(&ctx.blocks)
+        } else {
+            Upload::Preparing(preparation.witnesses)
+        };
+        self.prove_window(&ctx, blocks, preparation.blob_hashes)
+            .await
     }
 
     fn vkey(&self) -> B256 {
@@ -705,8 +929,12 @@ impl Prover for RemoteProver {
 }
 
 /// Preserve the Composer profile's closed retryable-status allowlist across
-/// the transport-neutral [`Prover`] boundary. Every other non-OK status is a
-/// non-retryable backend rejection for the unchanged request.
+/// the transport-neutral [`Prover`] boundary. A status this side's transport
+/// made up, which the prover did not send (a lost connection, an HTTP/2 reset
+/// or GOAWAY with an error code, a cancelled request), carries the
+/// transport's error as its source and is the prover unavailable whatever its
+/// code. Every other non-OK status is a non-retryable backend rejection for
+/// the unchanged request.
 fn map_rpc_status(from_block: u64, to_block: u64, status: Status) -> ProverError {
     let kind = match status.code() {
         Code::Unavailable => Some(RetryableProverError::Unavailable),
@@ -717,6 +945,12 @@ fn map_rpc_status(from_block: u64, to_block: u64, status: Status) -> ProverError
     let message = format!("Prove {from_block}-{to_block}: {status}");
     match kind {
         Some(kind) => ProverError::Retryable { kind, message },
+        None if std::error::Error::source(&status).is_some() => ProverError::Retryable {
+            kind: RetryableProverError::Unavailable,
+            message: format!(
+                "Prove {from_block}-{to_block}: no answer from the prover: the transport failed: {status}"
+            ),
+        },
         None if status.code() == Code::FailedPrecondition => {
             match decode_actionable_failure(status.details()) {
                 Some(failure) => ProverError::Actionable { failure, message },
@@ -821,8 +1055,9 @@ mod tests {
     use tokio_stream::Stream;
     use tonic::{Request, Response, Streaming, transport::Server};
 
+    /// Answers every stream with a status of its code.
     #[derive(Debug, Clone, Copy)]
-    struct UnavailableProver;
+    struct StatusProver(Code);
 
     #[derive(Clone)]
     struct RejectedStream {
@@ -880,17 +1115,17 @@ mod tests {
         let result = prover
             .open_stream(
                 &mut StreamingState::default(),
-                Some(StreamBegin {
+                client_frame::Kind::Begin(StreamBegin {
                     rollup_id: 1,
                     anchor_number: anchor.number,
                     anchor_hash: anchor.hash.to_vec(),
                     anchor_state_root: anchor.state_root.to_vec(),
                 }),
-                11,
-                11,
+                (Upload::Ready(&[]), None),
+                (11, 11),
             )
             .await
-            .map(|(_, _, response)| response);
+            .map(|(_, _, response, _)| response);
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
         result
@@ -1013,7 +1248,7 @@ mod tests {
                 .stream_exchange(
                     1,
                     test_anchor(),
-                    std::slice::from_ref(&input),
+                    Upload::Ready(std::slice::from_ref(&input)),
                     Some((11, 11, StreamSettlement::default())),
                 )
                 .await
@@ -1056,7 +1291,7 @@ mod tests {
         cross_wire_block_response: bool,
         baseline_only: bool,
         begins: Arc<AtomicUsize>,
-        stall_first_block: Option<Arc<tokio::sync::Notify>>,
+        stall_first_block: Option<(Arc<tokio::sync::Notify>, bool)>,
     }
 
     #[tonic::async_trait]
@@ -1073,16 +1308,14 @@ mod tests {
             let this = self.clone();
             tokio::spawn(async move {
                 let mut anchor_number = None;
+                let mut attached = false;
+                let mut early_work = false;
                 while let Ok(Some(frame)) = input.message().await {
                     let request_id = frame.request_id;
-                    let mut epoch = frame.epoch;
-                    let mut session_id = frame.session_id;
                     let kind = match frame.kind {
                         Some(client_frame::Kind::Begin(begin)) => {
                             anchor_number = Some(begin.anchor_number);
                             this.begins.fetch_add(1, Ordering::SeqCst);
-                            session_id = vec![0x77; 32];
-                            epoch = 1;
                             *this.cursor.lock().await =
                                 (begin.anchor_number, B256::from_slice(&begin.anchor_hash));
                             let cursor = *this.cursor.lock().await;
@@ -1092,19 +1325,38 @@ mod tests {
                             })
                         }
                         Some(client_frame::Kind::Resume(_)) if !this.baseline_only => {
-                            epoch = epoch.saturating_add(1).max(1);
-                            let cursor = *this.cursor.lock().await;
-                            server_frame::Kind::Ready(Ready {
-                                validated_through: cursor.0,
-                                validated_hash: cursor.1.to_vec(),
+                            if this.begins.load(Ordering::SeqCst) == 0 {
+                                server_frame::Kind::Rejected(eez_control_rpc::v1::Rejected {
+                                    code: Code::NotFound as i32,
+                                    ..Default::default()
+                                })
+                            } else {
+                                let cursor = *this.cursor.lock().await;
+                                server_frame::Kind::Ready(Ready {
+                                    validated_through: cursor.0,
+                                    validated_hash: cursor.1.to_vec(),
+                                })
+                            }
+                        }
+                        Some(client_frame::Kind::Block(block))
+                            if attached
+                                && block.data.as_ref().is_some_and(|b| b.rlp.is_empty()) =>
+                        {
+                            this.blocks.fetch_add(1, Ordering::SeqCst);
+                            server_frame::Kind::Rejected(eez_control_rpc::v1::Rejected {
+                                code: i32::from(Code::InvalidArgument),
+                                message: "missing block RLP".into(),
+                                ..Default::default()
                             })
                         }
-                        Some(client_frame::Kind::Block(block)) => {
+                        Some(client_frame::Kind::Block(block))
+                            if attached && (!frame.session_id.is_empty() || early_work) =>
+                        {
                             let block = block.data.unwrap();
                             let first = this.blocks.fetch_add(1, Ordering::SeqCst) == 0;
                             let hash = B256::from_slice(&block.hash);
                             *this.cursor.lock().await = (block.number, hash);
-                            if first && let Some(reached) = &this.stall_first_block {
+                            if first && let Some((reached, _)) = &this.stall_first_block {
                                 reached.notify_one();
                                 sender.closed().await; // Accepted, but its ACK never reaches the client.
                                 return;
@@ -1117,9 +1369,11 @@ mod tests {
                             })
                         }
                         Some(client_frame::Kind::Finalize(finalize))
-                            if !this.baseline_only
-                                || anchor_number.and_then(|n| n.checked_add(1))
-                                    == Some(finalize.from_block) =>
+                            if attached
+                                && (!frame.session_id.is_empty() || early_work)
+                                && (!this.baseline_only
+                                    || anchor_number.and_then(|n| n.checked_add(1))
+                                        == Some(finalize.from_block)) =>
                         {
                             server_frame::Kind::Proof(StreamProof {
                                 public_inputs_hash: this.hash.to_vec(),
@@ -1132,17 +1386,33 @@ mod tests {
                             ..Default::default()
                         }),
                     };
+                    if matches!(kind, server_frame::Kind::Rejected(_))
+                        || !frame.session_id.is_empty()
+                    {
+                        early_work = false;
+                    }
+                    if matches!(kind, server_frame::Kind::Ready(_)) {
+                        attached = true;
+                        early_work = true;
+                        if matches!(this.stall_first_block, Some((_, true)))
+                            && this.blocks.load(Ordering::SeqCst) == 0
+                        {
+                            continue; // The server accepted Begin but the client never sees its binding.
+                        }
+                    }
                     if sender
                         .send(Ok(ServerFrame {
                             session_id: if this.cross_wire_block_response
                                 && matches!(&kind, server_frame::Kind::Validated(_))
                             {
                                 vec![0x88; 32]
+                            } else if attached {
+                                vec![0x77; 32]
                             } else {
-                                session_id
+                                Vec::new()
                             },
                             request_id,
-                            epoch,
+                            epoch: u64::from(attached),
                             kind: Some(kind),
                         }))
                         .await
@@ -1158,8 +1428,19 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PipelineCase {
+        WaitForReady,
+        ReplacedCapture,
+        AcceptedCapture,
+        MissingCapture,
+    }
+
     #[derive(Clone)]
     struct PipeliningStub {
+        case: PipelineCase,
+        reject_block: Option<u64>,
+        capture_received: Arc<tokio::sync::Notify>,
         signer: PrivateKeySigner,
         hash: B256,
     }
@@ -1180,67 +1461,155 @@ mod tests {
                 let Some(begin) = input.message().await.ok().flatten() else {
                     return;
                 };
-                let Some(client_frame::Kind::Begin(begin_data)) = begin.kind else {
-                    let _ = sender
-                        .send(Err(Status::invalid_argument("expected Begin")))
-                        .await;
-                    return;
-                };
+                use PipelineCase::*;
                 let session_id = vec![0x71; 32];
-                let epoch = 1;
-                if sender
-                    .send(Ok(ServerFrame {
+                let reply = |id, epoch, kind| {
+                    Ok(ServerFrame {
                         session_id: session_id.clone(),
-                        request_id: begin.request_id,
                         epoch,
-                        kind: Some(server_frame::Kind::Ready(Ready {
-                            validated_through: begin_data.anchor_number,
-                            validated_hash: begin_data.anchor_hash,
-                        })),
-                    }))
-                    .await
-                    .is_err()
-                {
+                        request_id: id,
+                        kind: Some(kind),
+                    })
+                };
+                let validated = |number, hash| {
+                    server_frame::Kind::Validated(StreamValidated {
+                        number,
+                        hash,
+                        post_state_root: vec![0x99; 32],
+                        reused: false,
+                    })
+                };
+                let (tip, epoch, early) = match begin.kind {
+                    Some(client_frame::Kind::Begin(b)) => (
+                        Ready {
+                            validated_through: b.anchor_number,
+                            validated_hash: b.anchor_hash,
+                        },
+                        1,
+                        this.case != WaitForReady,
+                    ),
+                    Some(client_frame::Kind::Resume(StreamResume {
+                        target: Some(resume::Target::ExpectedTip(tip)),
+                    })) => {
+                        assert_eq!(tip.validated_through, 34);
+                        sender
+                            .send(reply(begin.request_id, 2, server_frame::Kind::Ready(tip)))
+                            .await
+                            .unwrap();
+                        for number in 35..=37 {
+                            let frame = input.message().await.unwrap().unwrap();
+                            let Some(client_frame::Kind::Block(block)) = frame.kind else {
+                                panic!("expected capture");
+                            };
+                            let block = block.data.unwrap();
+                            assert_eq!(block.number, number);
+                            if number == 37 {
+                                this.capture_received.notify_one();
+                                sender.closed().await;
+                                break;
+                            }
+                            sender
+                                .send(reply(frame.request_id, 2, validated(number, block.hash)))
+                                .await
+                                .unwrap();
+                        }
+                        return;
+                    }
+                    Some(client_frame::Kind::Resume(StreamResume {
+                        target: Some(resume::Target::Checkpoint(tip)),
+                    })) => {
+                        let expected = if this.case == ReplacedCapture { 36 } else { 37 };
+                        assert_eq!(tip.validated_through, expected, "reuse matching captures");
+                        assert_eq!(tip.validated_hash, vec![expected as u8; 32]);
+                        if this.case == MissingCapture {
+                            sender
+                                .send(Ok(ServerFrame {
+                                    request_id: begin.request_id,
+                                    kind: Some(server_frame::Kind::Rejected(
+                                        eez_control_rpc::v1::Rejected {
+                                            code: Code::FailedPrecondition as i32,
+                                            ..Default::default()
+                                        },
+                                    )),
+                                    ..Default::default()
+                                }))
+                                .await
+                                .unwrap();
+                            return;
+                        }
+                        (tip, 3, true)
+                    }
+                    Some(client_frame::Kind::Resume(StreamResume { target: None })) => {
+                        assert!(this.case == MissingCapture);
+                        (
+                            Ready {
+                                validated_through: 36,
+                                validated_hash: vec![36; 32],
+                            },
+                            3,
+                            false,
+                        )
+                    }
+                    _ => panic!("unexpected opener"),
+                };
+                let number = tip.validated_through;
+                let ready = ServerFrame {
+                    session_id: session_id.clone(),
+                    request_id: begin.request_id,
+                    epoch,
+                    kind: Some(server_frame::Kind::Ready(tip)),
+                };
+                if !early && sender.send(Ok(ready.clone())).await.is_err() {
                     return;
                 }
-
-                let Some(first) = input.message().await.ok().flatten() else {
-                    return;
-                };
-                let Ok(Ok(Some(second))) =
-                    tokio::time::timeout(std::time::Duration::from_millis(250), input.message())
-                        .await
-                else {
-                    let _ = sender
-                        .send(Err(Status::deadline_exceeded(
-                            "client waited for the first Validated response",
-                        )))
-                        .await;
-                    return;
-                };
-                let Some(finalize) = input.message().await.ok().flatten() else {
-                    return;
-                };
-                let blocks = [first, second];
-                for frame in blocks {
-                    let Some(client_frame::Kind::Block(block)) = frame.kind else {
+                // Withhold every validation response until the entire upload arrives.
+                let mut blocks = Vec::new();
+                let finalize = loop {
+                    let Ok(Ok(Some(frame))) =
+                        tokio::time::timeout(Duration::from_secs(1), input.message()).await
+                    else {
                         let _ = sender
-                            .send(Err(Status::invalid_argument("expected Block")))
+                            .send(Err(Status::deadline_exceeded(
+                                "upload waited for a response",
+                            )))
                             .await;
                         return;
                     };
-                    let block = block.data.expect("test block carries data");
+                    if early {
+                        assert!(frame.session_id.is_empty() && frame.epoch == 0);
+                    } else {
+                        assert_eq!((&frame.session_id, frame.epoch), (&session_id, epoch));
+                    }
+                    match frame.kind {
+                        Some(client_frame::Kind::Block(b)) => {
+                            blocks.push((frame.request_id, b.data.unwrap()))
+                        }
+                        Some(client_frame::Kind::Finalize(_)) => break frame.request_id,
+                        other => panic!("unexpected upload frame {other:?}"),
+                    }
+                };
+                if early && sender.send(Ok(ready)).await.is_err() {
+                    return;
+                }
+                let terminal = if number == 10 { 34 } else { 58 };
+                assert_eq!(blocks.len() as u64, terminal - number);
+                for (index, (request_id, block)) in blocks.into_iter().enumerate() {
+                    assert_eq!(block.number, number + 1 + index as u64);
+                    let kind = if Some(block.number) == this.reject_block {
+                        server_frame::Kind::Rejected(eez_control_rpc::v1::Rejected {
+                            code: Code::InvalidArgument as i32,
+                            message: format!("invalid witness for block {}", block.number),
+                            ..Default::default()
+                        })
+                    } else {
+                        validated(block.number, block.hash)
+                    };
                     if sender
                         .send(Ok(ServerFrame {
                             session_id: session_id.clone(),
-                            request_id: frame.request_id,
+                            request_id,
                             epoch,
-                            kind: Some(server_frame::Kind::Validated(StreamValidated {
-                                number: block.number,
-                                hash: block.hash,
-                                post_state_root: vec![0x99; 32],
-                                reused: false,
-                            })),
+                            kind: Some(kind),
                         }))
                         .await
                         .is_err()
@@ -1248,16 +1617,10 @@ mod tests {
                         return;
                     }
                 }
-                if !matches!(finalize.kind, Some(client_frame::Kind::Finalize(_))) {
-                    let _ = sender
-                        .send(Err(Status::invalid_argument("expected Finalize")))
-                        .await;
-                    return;
-                }
                 let _ = sender
                     .send(Ok(ServerFrame {
                         session_id,
-                        request_id: finalize.request_id,
+                        request_id: finalize,
                         epoch,
                         kind: Some(server_frame::Kind::Proof(StreamProof {
                             public_inputs_hash: this.hash.to_vec(),
@@ -1273,13 +1636,13 @@ mod tests {
     }
 
     #[tonic::async_trait]
-    impl StreamingProverService for UnavailableProver {
+    impl StreamingProverService for StatusProver {
         type ProveStreamStream = Pin<Box<dyn Stream<Item = Result<ServerFrame, Status>> + Send>>;
         async fn prove_stream(
             &self,
             _request: Request<Streaming<ClientFrame>>,
         ) -> Result<Response<Self::ProveStreamStream>, Status> {
-            Err(Status::unavailable("test prover is busy"))
+            Err(Status::new(self.0, "test prover failed"))
         }
     }
 
@@ -1313,12 +1676,12 @@ mod tests {
         format!("http://{addr}")
     }
 
-    async fn spawn_unavailable_stub() -> String {
+    async fn spawn_status_stub(code: Code) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             Server::builder()
-                .add_service(StreamingProverServer::new(UnavailableProver))
+                .add_service(StreamingProverServer::new(StatusProver(code)))
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
                 .await
                 .unwrap();
@@ -1519,16 +1882,78 @@ mod tests {
         );
     }
 
+    /// A status the prover sends keeps its code's meaning: UNAVAILABLE is
+    /// retryable, UNKNOWN a rejection.
     #[tokio::test]
-    async fn unavailable_rpc_status_surfaces_as_retryable() {
-        let prover = RemoteProver::new(spawn_unavailable_stub().await, Address::ZERO);
+    async fn a_status_the_prover_sends_maps_by_its_code() {
+        for (code, retryable) in [
+            (Code::Unavailable, Some(RetryableProverError::Unavailable)),
+            (Code::Unknown, None),
+        ] {
+            let prover = RemoteProver::new(spawn_status_stub(code).await, Address::ZERO);
 
-        let error = prover.prove(test_context()).await.unwrap_err();
+            let error = prover.prove(test_context()).await.unwrap_err();
 
+            assert_eq!(error.retryable_kind(), retryable, "{error}");
+            assert_eq!(
+                matches!(error, ProverError::Backend(_)),
+                retryable.is_none(),
+                "{error}"
+            );
+        }
+    }
+
+    /// The prover's connection is lost while it proves, as when its process
+    /// is killed: the status this side's transport makes for it, whatever its
+    /// code, is the prover unavailable.
+    #[tokio::test]
+    async fn a_connection_lost_during_a_proof_is_the_prover_unavailable() {
+        use tokio_stream::StreamExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Phase 4: Ready and Validated, then Finalize is never answered.
+        let reached = Arc::new(AtomicUsize::new(0));
+        let service = StalledStream {
+            phase: 4,
+            reached: Arc::clone(&reached),
+        };
+        let sockets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let accepted = Arc::clone(&sockets);
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener).map(
+            move |stream| -> std::io::Result<tokio::net::TcpStream> {
+                let stream = stream?.into_std()?;
+                accepted.lock().unwrap().push(stream.try_clone()?);
+                tokio::net::TcpStream::from_std(stream)
+            },
+        );
+        let server = tokio::spawn(
+            Server::builder()
+                .add_service(StreamingProverServer::new(service))
+                .serve_with_incoming(incoming),
+        );
+        let prover = RemoteProver::new(format!("http://{addr}"), Address::ZERO);
+        let proof = tokio::spawn(async move { prover.prove(test_context()).await });
+        while reached.load(Ordering::SeqCst) != 4 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        for socket in sockets.lock().unwrap().iter() {
+            socket.shutdown(std::net::Shutdown::Both).unwrap();
+        }
+
+        let error = proof.await.unwrap().unwrap_err();
         assert_eq!(
             error.retryable_kind(),
-            Some(RetryableProverError::Unavailable)
+            Some(RetryableProverError::Unavailable),
+            "{error}"
         );
+        assert!(
+            error
+                .to_string()
+                .contains("no answer from the prover: the transport failed"),
+            "{error}"
+        );
+        server.abort();
     }
 
     /// `RemoteProver` must not retain a dead transport. Each proof call
@@ -1644,7 +2069,7 @@ mod tests {
 
     #[tokio::test]
     async fn proof_interrupts_stalled_prevalidation_and_recovers_accepted_progress() {
-        for baseline_only in [false, true] {
+        for (baseline_only, lose_ready) in [(false, false), (true, false), (false, true)] {
             let key = test_key();
             let attester = key.address();
             let hash = eez_protocol::public_inputs::public_inputs_hashes(
@@ -1663,10 +2088,10 @@ mod tests {
                 cross_wire_block_response: false,
                 baseline_only,
                 begins: Arc::clone(&begins),
-                stall_first_block: Some(Arc::clone(&reached)),
+                stall_first_block: Some((Arc::clone(&reached), lose_ready)),
             })
             .await;
-            let prover = RemoteProver::new(endpoint, attester);
+            let prover = RemoteProver::with_early_window(endpoint, attester, lose_ready);
             let anchor = test_anchor();
             let block = test_block(11, anchor.hash, 0x22);
             let prevalidation = tokio::spawn({
@@ -1697,15 +2122,10 @@ mod tests {
             assert_eq!(proof.len(), 65);
             prevalidation.await.unwrap().unwrap();
             assert_eq!(*prover.inner.proving.borrow(), 0);
-            // Resume recovers the lost ACK; baseline-only servers receive the complete window.
-            assert_eq!(
-                begins.load(Ordering::SeqCst),
-                if baseline_only { 2 } else { 1 }
-            );
-            assert_eq!(
-                blocks.load(Ordering::SeqCst),
-                if baseline_only { 2 } else { 1 }
-            );
+            // Only a client that received Ready can resume the accepted block.
+            let attempts = if baseline_only || lose_ready { 2 } else { 1 };
+            assert_eq!(begins.load(Ordering::SeqCst), attempts);
+            assert_eq!(blocks.load(Ordering::SeqCst), attempts);
         }
     }
 
@@ -1966,45 +2386,182 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn contiguous_blocks_and_finalize_are_pipelined_before_the_first_ack() {
-        let key = test_key();
-        let attester = key.address();
-        let signed_hash =
-            eez_protocol::public_inputs::public_inputs_hashes(&test_batch(), attester.into_word())
-                .unwrap()[0];
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            Server::builder()
-                .add_service(StreamingProverServer::new(PipeliningStub {
-                    signer: key,
-                    hash: signed_hash,
-                }))
-                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
-                .await
-                .unwrap();
-        });
-        let anchor = test_anchor();
-        let block_11 = test_block(11, anchor.hash, 0x22);
-        let block_12 = test_block(12, block_11.hash, 0x23);
-        let prover = RemoteProver::new(format!("http://{addr}"), attester);
-
-        let proof = prover
-            .prove(ProvingContext {
-                rollup_id: 1,
-                from_block: 11,
-                to_block: 12,
-                anchor,
-                batch: test_batch(),
-                blocks: vec![block_11, block_12],
-                l1_context: None,
-                blobs: Vec::new(),
-                verification_key: None,
+    async fn pending_witnesses_stream_and_do_not_mask_an_earlier_rejection() {
+        for reject in [false, true] {
+            let key = test_key();
+            let attester = key.address();
+            let mut ctx = test_context();
+            let mut first = ctx.blocks.pop().unwrap();
+            if reject {
+                first.rlp = Bytes::new();
+            }
+            let second = test_block(12, first.hash, 0x23);
+            ctx.to_block = second.number;
+            let count = Arc::new(AtomicUsize::new(0));
+            let endpoint = spawn_streaming_stub(StreamingStub {
+                signer: key,
+                hash: eez_protocol::public_inputs::public_inputs_hashes(
+                    &ctx.batch,
+                    attester.into_word(),
+                )
+                .unwrap()[0],
+                cursor: Arc::new(Mutex::new((0, B256::ZERO))),
+                blocks: Arc::clone(&count),
+                begins: Arc::new(AtomicUsize::new(0)),
+                baseline_only: false,
+                cross_wire_block_response: false,
+                stall_first_block: None,
+            })
+            .await;
+            let prover = RemoteProver::new(endpoint, attester);
+            let (one, first_slot) = eez_prover::PendingWitness::channel(first.identity());
+            let (two, second_slot) = eez_prover::PendingWitness::channel(second.identity());
+            one.send_replace(Some(Arc::new(first)));
+            let pending = [first_slot, second_slot];
+            let proof = async {
+                prover
+                    .prove_preparing(
+                        ctx,
+                        eez_prover::WindowPreparation {
+                            witnesses: &pending,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+            };
+            let result = tokio::time::timeout(Duration::from_secs(1), async {
+                if reject {
+                    return proof.await;
+                }
+                let publish = async {
+                    while count.load(Ordering::SeqCst) == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                    two.send_replace(Some(Arc::new(second)));
+                };
+                tokio::join!(proof, publish).0
             })
             .await
             .unwrap();
+            if reject {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("missing block RLP")
+                );
+                assert_eq!(count.load(Ordering::SeqCst), 1);
+            } else {
+                assert_eq!(result.unwrap().len(), 65);
+                assert_eq!(count.load(Ordering::SeqCst), 2);
+            }
+        }
+    }
 
-        assert_eq!(proof.len(), 65);
+    #[tokio::test]
+    async fn contiguous_blocks_and_finalize_are_pipelined_before_the_first_ack() {
+        use PipelineCase::*;
+        for (case, reject_block) in [
+            (WaitForReady, None),
+            (ReplacedCapture, None),
+            (AcceptedCapture, None),
+            (MissingCapture, None),
+            (ReplacedCapture, Some(19)),
+            (WaitForReady, Some(19)),
+        ] {
+            let early = case != WaitForReady;
+            let key = test_key();
+            let attester = key.address();
+            let signed_hash = eez_protocol::public_inputs::public_inputs_hashes(
+                &test_batch(),
+                attester.into_word(),
+            )
+            .unwrap()[0];
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let capture_received = Arc::new(tokio::sync::Notify::new());
+            let signal = Arc::clone(&capture_received);
+            tokio::spawn(async move {
+                Server::builder()
+                    .add_service(StreamingProverServer::new(PipeliningStub {
+                        case,
+                        reject_block,
+                        capture_received: signal,
+                        signer: key,
+                        hash: signed_hash,
+                    }))
+                    .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                    .await
+                    .unwrap();
+            });
+            let anchor = test_anchor();
+            let mut parent = anchor.hash;
+            let blocks = (11..=34)
+                .map(|n| {
+                    let block = test_block(n, parent, n as u8);
+                    parent = block.hash;
+                    block
+                })
+                .collect();
+            let prover = RemoteProver::with_early_window(format!("http://{addr}"), attester, early);
+
+            let mut ctx = ProvingContext {
+                rollup_id: 1,
+                from_block: 11,
+                to_block: 34,
+                anchor,
+                batch: test_batch(),
+                blocks,
+                ..Default::default()
+            };
+            if let Some(number) = reject_block {
+                let err = prover.prove(ctx).await.unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains(&format!("invalid witness for block {number}")),
+                    "{err}"
+                );
+                continue;
+            }
+            assert_eq!(prover.prove(ctx.clone()).await.unwrap().len(), 65);
+            if early {
+                // A proof interrupts capture after the first two blocks were acknowledged.
+                ctx.anchor = ProvingAnchor {
+                    number: 34,
+                    hash: parent,
+                    state_root: B256::repeat_byte(0x99),
+                };
+                ctx.from_block = 35;
+                ctx.to_block = 58;
+                ctx.blocks = (35..=58)
+                    .map(|n| {
+                        let block = test_block(n, parent, n as u8);
+                        parent = block.hash;
+                        block
+                    })
+                    .collect();
+                for block in &ctx.blocks[..2] {
+                    prover
+                        .prevalidate(1, ctx.anchor, block.clone())
+                        .await
+                        .unwrap();
+                }
+                let mut interrupted = ctx.blocks[2].clone();
+                if case == ReplacedCapture {
+                    interrupted.hash = B256::repeat_byte(0xff);
+                }
+                let capture = tokio::spawn({
+                    let p = prover.clone();
+                    let anchor = ctx.anchor;
+                    async move { p.prevalidate(1, anchor, interrupted).await }
+                });
+                tokio::time::timeout(Duration::from_secs(1), capture_received.notified())
+                    .await
+                    .unwrap();
+                assert_eq!(prover.prove(ctx).await.unwrap().len(), 65);
+                capture.await.unwrap().unwrap();
+            }
+        }
     }
 
     #[tokio::test]

@@ -8,11 +8,12 @@ description            = "Engine-API consumer that drives a reth node to produce
 
 [features]
 default = []
+# Blocks and a recording refuse hook for other crates' tests.
+test-utils = []
 witness = [
-    "dep:eez-primitives",
     "dep:eez-prover",
     "dep:eyre",
-    "dep:reth-evm",
+    "reth-evm/witness",
     "dep:evm2",
     "dep:reth-trie",
     "dep:alloy-rlp",
@@ -21,16 +22,16 @@ witness = [
 
 [dependencies]
 # eez — enabled only for the Composer's per-block proving witness path.
-eez-primitives = { workspace = true, optional = true }
 eez-prover = { workspace = true, optional = true }
 
 eez-l1.workspace = true
+eez-primitives.workspace = true
 eez-timing.workspace = true
 # reth
 reth-chainspec.workspace                  = true
 reth-engine-primitives.workspace          = true
 reth-ethereum-engine-primitives.workspace = true
-reth-evm = { workspace = true, features = ["witness"], optional = true }
+reth-evm.workspace                        = true
 evm2 = { workspace = true, optional = true }
 reth-payload-builder.workspace            = true
 reth-payload-primitives.workspace         = true
@@ -40,6 +41,7 @@ reth-trie = { workspace = true, optional = true }
 
 # alloy
 alloy-consensus.workspace        = true
+alloy-eips.workspace             = true
 alloy-primitives.workspace       = true
 alloy-rlp = { workspace = true, optional = true }
 alloy-rpc-types-debug = { workspace = true, optional = true }
@@ -54,6 +56,7 @@ tracing.workspace     = true
 
 [dev-dependencies]
 reth-ethereum-primitives.workspace = true
+reth-provider = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

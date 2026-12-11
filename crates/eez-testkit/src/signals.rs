@@ -41,6 +41,10 @@ pub const FOLLOWER_HEAD_ADVANCED: &str = "eez.node.follower.head.advanced";
 pub const FOLLOWER_HEAD_REJECTED: &str = "eez.node.follower.head.rejected";
 pub const P2P_MESSAGE_REJECTS: &str = "eez.p2p.message.rejects";
 pub const L1_REORG_DETECTED: &str = "eez.l1_watcher.reorg.detected";
+/// Where an L1-only boot seeded its index; `case` names which seed.
+pub const DERIVER_L1_ONLY_SEED: &str = "eez.deriver.l1_only.seed";
+/// The L1 watcher holds its seed block and polls; boot is done.
+pub const L1_WATCHER_STARTED: &str = "eez.l1_watcher.started";
 pub const TX_NONCE_CHAIN_EVICTED: &str = "eez.composer.recovery.nonce_chain_evicted";
 /// L1 kept only some of a batch's entries — the composer's partial verdict.
 pub const COMPOSER_SETTLED_PARTIAL: &str = "eez.composer.recovery.settled_partial";
@@ -49,7 +53,16 @@ pub const COMPOSER_NONCE_BURNED: &str = "eez.composer.recovery.nonce_burned";
 /// The deriver rebuilt only the entries L1 ran.
 pub const DERIVER_PARTIAL_CONSUMPTION: &str = "eez.deriver.reconcile.partial_consumption";
 pub const TX_POISON_EVICTED: &str = "eez.composer.recovery.poison_evicted";
+/// Rollback charged an exclusion to at least one recovered user transaction.
+pub const COMPOSER_EXCLUSION_CHARGED: &str = "eez.composer.recovery.exclusion_charged";
+pub const TX_EXCLUSION_EVICTED: &str = "eez.composer.recovery.exclusion_evicted";
 pub const COMPOSER_RECOVERY_SUBSTITUTED: &str = "eez.composer.recovery.substituted";
+/// A composer process subscribed to the sequencer in a new session.
+pub const SEQUENCER_COMPOSER_JOINED: &str = "eez.sequencer.composer.joined";
+/// The sequencer got a block for one of its tickets.
+pub const SEQUENCER_TICKET_ANSWERED: &str = "eez.sequencer.ticket.answered";
+/// No composer gave a block for a ticket; the sequencer built it itself.
+pub const SEQUENCER_BLOCK_FALLBACK: &str = "eez.sequencer.block.fallback";
 
 pub const FATAL: &[&str] = &[
     NODE_BOOT_CATCH_UP_FAILED,
@@ -59,6 +72,27 @@ pub const FATAL: &[&str] = &[
     DERIVER_STATE_DIVERGED_PRE,
     DERIVER_STATE_DIVERGED_POST,
 ];
+
+/// Event name prefixes of the components both processes of a pair run on
+/// the same chain: the Deriver, the L1 watcher and the boot sequence. Their
+/// events are read from the sequencer alone, so one step is never counted
+/// twice. Every other event is read from every process, so a test finds it
+/// wherever it is emitted; one emitted by both, such as
+/// `eez.node.pool.tx_rejected`, counts each process's.
+const SEQUENCER_ONLY_PREFIXES: &[&str] = &[
+    "eez.deriver.",
+    "eez.l1_watcher.",
+    "eez.node.deriver.",
+    "eez.node.sync.",
+];
+
+/// Whether the tests read the event `name` from the sequencer process of a
+/// pair alone rather than from every process.
+pub fn read_from_sequencer_only(name: &str) -> bool {
+    SEQUENCER_ONLY_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
 
 /// One machine-readable tracing record emitted by an EEZ process.
 #[derive(Clone, Debug)]
@@ -94,10 +128,20 @@ impl NodeSignal {
 /// Parse one JSON tracing line using the stable event schema shared by the
 /// node and proof signer. Non-JSON and ordinary tracing records are ignored.
 pub(crate) fn parse(line: &str) -> Option<NodeSignal> {
+    parse_timed(line).map(|(_, signal)| signal)
+}
+
+/// [`parse`], with the record's timestamp.
+pub(crate) fn parse_timed(line: &str) -> Option<(String, NodeSignal)> {
     let record = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    let timestamp = record
+        .get("timestamp")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
     let fields = record.get("fields")?.as_object()?.clone();
     let name = fields.get("event_name")?.as_str()?.to_owned();
-    Some(NodeSignal { name, fields })
+    Some((timestamp, NodeSignal { name, fields }))
 }
 
 #[cfg(test)]

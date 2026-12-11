@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::attestation_quorum::AttestationQuorum;
-use crate::composer::tests::held;
+use crate::composer::tests::{chain_spec, held};
 use crate::composer::{CrossChainExecCtx, CrossChainWiring, L1Posting, LocalComposer};
 use crate::held_pool::{HeldPool, HeldTx};
 use crate::in_flight::{InFlightBatches, MAX_BUNDLE_ATTEMPTS};
@@ -16,7 +16,6 @@ use eez_driver::{BlockCommitterHandle, RollupTiming};
 use eez_evm::EezEvmConfig;
 use eez_l1::{BatchRecord, L1CanonicalHead, L1ReaderConfig, SubmitterConfig, scan::PostId};
 use eez_prover::{ProverError, ProvingContext};
-use reth_chainspec::ChainSpecBuilder;
 use reth_engine_primitives::{BeaconEngineMessage, ConsensusEngineHandle, OnForkChoiceUpdated};
 use reth_payload_builder::PayloadBuilderHandle;
 use reth_primitives_traits::SealedHeader;
@@ -77,10 +76,7 @@ impl Drop for Fixture {
 impl Fixture {
     fn new(l1_provider: RootProvider) -> Self {
         let l2 = Arc::new(MockEthProvider::new());
-        let evm_config = EezEvmConfig::new(Arc::new(
-            ChainSpecBuilder::mainnet().cancun_activated().build(),
-        ))
-        .unwrap();
+        let evm_config = EezEvmConfig::new(Arc::new(chain_spec())).unwrap();
         let (engine_tx, mut engine_rx) = mpsc::unbounded_channel();
         let engine = tokio::spawn(async move {
             while let Some(message) = engine_rx.recv().await {
@@ -216,12 +212,25 @@ impl Fixture {
         direction: Direction,
         canonical_batch: B256,
     ) -> (Vec<HeldTx>, crate::optimistic::FailedBatch) {
+        let txs = self.prepare_pending(direction);
+        let rollup = self.rollup();
+        rollup.l1_head.append(record(101, 10, canonical_batch));
+        rollup.optimistic.resolve_below_cursor(10);
+        rollup
+            .l2_provider
+            .add_account(SENDER, ExtendedAccount::new(1, U256::ZERO));
+        let partial = rollup.optimistic.partial_to_dispose(10).unwrap();
+        (txs, partial)
+    }
+
+    fn prepare_pending(&self, direction: Direction) -> Vec<HeldTx> {
         let rollup = self.rollup();
         let txs: Vec<_> = (0..3u8)
             .map(|n| HeldTx {
                 raw_tx: Bytes::from(vec![n]),
                 hash: B256::with_last_byte(n + 1),
                 attempts: if n == 0 { MAX_BUNDLE_ATTEMPTS - 1 } else { 0 },
+                exclusions: 0,
                 sender: SENDER,
                 nonce: u64::from(n),
                 direction,
@@ -242,13 +251,7 @@ impl Fixture {
         rollup
             .l1_head
             .append(record(100, 9, B256::repeat_byte(0x90)));
-        rollup.l1_head.append(record(101, 10, canonical_batch));
-        rollup.optimistic.resolve_below_cursor(10);
-        rollup
-            .l2_provider
-            .add_account(SENDER, ExtendedAccount::new(1, U256::ZERO));
-        let partial = rollup.optimistic.partial_to_dispose(10).unwrap();
-        (txs, partial)
+        txs
     }
 
     /// The real shared index mutation and committer FCU used by Deriver rollback.
@@ -285,7 +288,16 @@ impl Fixture {
         let queued = pool.pop_all();
         let identity = |txs: &[HeldTx]| {
             txs.iter()
-                .map(|tx| (tx.hash, tx.sender, tx.direction, tx.nonce, tx.attempts))
+                .map(|tx| {
+                    (
+                        tx.hash,
+                        tx.sender,
+                        tx.direction,
+                        tx.nonce,
+                        tx.attempts,
+                        tx.exclusions,
+                    )
+                })
                 .collect::<Vec<_>>()
         };
         assert_eq!(
@@ -507,6 +519,62 @@ async fn own_partial_batch_still_charges_the_culprit() {
     }
 }
 
+#[tokio::test]
+async fn excluded_failure_before_rival_is_indexed_does_not_evict() {
+    for direction in [Direction::Inbound, Direction::Outbound] {
+        let fixture =
+            Fixture::new(ProviderBuilder::default().connect_mocked_client(Asserter::new()));
+        let mut expected = fixture.prepare_pending(direction);
+        let rollup = fixture.rollup();
+        assert_eq!(rollup.l1_head.cursor(), 9);
+
+        // The rival's bundle won the target block, so the builder left ours out.
+        let sent = SentBundle {
+            reply: RelayReply::Accepted,
+            outcome: SendOutcome::Dropped {
+                tx_hash: BATCH,
+                target_block: 101,
+                reason: DropReason::PinnedSlotExcluded,
+            },
+        };
+        let verdict = bundle_verdict(&sent, B256::ZERO, false);
+        let BundleVerdict::Failed { charge } = verdict else {
+            panic!("expected an excluded bundle, got {verdict:?}");
+        };
+        assert_eq!(charge, AttemptCharge::Excluded);
+        rollup.optimistic.mark_failed(10, BATCH, charge);
+        let failed = rollup.optimistic.take_failed_for_recovery(9).unwrap();
+
+        // Exercise disposition directly: rollback receipt checks use a separate
+        // HTTP client that is outside the fixture's mocked provider.
+        let disposition = recovered_disposition(
+            failed.post_batch_hash,
+            failed.sync_height,
+            &failed.txs,
+            &[],
+            failed.charge,
+            false,
+        );
+        fixture.batcher.inner.composer.dispose(1, vec![disposition]);
+
+        // The rival's batch is indexed only after our failure was recovered. It
+        // must not reach partial disposition and charge a culprit.
+        rollup
+            .l1_head
+            .append(record(101, 10, B256::repeat_byte(0xb2)));
+        assert!(rollup.optimistic.resolve_below_cursor(10).is_empty());
+        assert!(rollup.optimistic.partial_to_dispose(10).is_none());
+        assert!(rollup.optimistic.take_failed_for_recovery(9).is_none());
+
+        // tx0 was one strike from MAX_BUNDLE_ATTEMPTS; only the batched txs
+        // pay an exclusion, and the queued suffix is untouched.
+        for tx in &mut expected[..2] {
+            tx.exclusions = 1;
+        }
+        fixture.assert_requeued(&expected);
+    }
+}
+
 /// A batch replaced at its height leaves the ledger, so its bodies go and its
 /// reservation stays; the same batch begun again keeps its bodies.
 #[tokio::test]
@@ -539,7 +607,7 @@ async fn a_batch_replaced_at_its_height_is_forgotten() {
         vec![kept.hash]
     );
     assert!(
-        fixture.pool.holds(&replaced.hash),
+        fixture.pool.contains(&replaced.hash),
         "the replaced batch's reservation stays"
     );
 }
@@ -575,7 +643,10 @@ async fn txs_released_before_finality_return_on_an_l1_reorg() {
 
     let outcome = fixture.batcher.reconcile_slot_batches(1, rollup, 12).await;
     assert!(outcome.is_none(), "nothing failed");
-    assert!(!fixture.pool.holds(&settled.hash), "the cursor released it");
+    assert!(
+        !fixture.pool.contains(&settled.hash),
+        "the cursor released it"
+    );
     assert!(
         rollup.optimistic.partial_to_dispose(12).is_none(),
         "the partial sweep disposed its batch"
