@@ -603,7 +603,25 @@ impl ProofSignerHandle {
         )
     }
 
-    fn endpoint(&self) -> &str {
+    /// Start a stateless signer for a recorded chain, outside any [`Harness`].
+    pub async fn spawn_standalone(
+        chain_config: &std::path::Path,
+        rollup_id: u64,
+        signer_key: &str,
+        vkey: B256,
+        proof_system: Address,
+    ) -> Result<Self> {
+        Self::spawn(&ProofSignerConfig {
+            chain_config,
+            rollup_id,
+            signer_key,
+            vkey,
+            proof_system,
+        })
+        .await
+    }
+
+    pub fn endpoint(&self) -> &str {
         &self.endpoint
     }
 
