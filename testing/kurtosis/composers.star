@@ -30,15 +30,15 @@ PEER_FLAGS = "--p2p-secret-key=/identity/p2p.key --trusted-peers=$TRUSTED_PEERS"
 
 def count_from_args(eez):
     """`eez.composers`: 0 for the single process, else the number of composers,
-    which needs `eez.sequencer_key` and `eez.compose_time_ms`."""
+    which needs `eez.sequencer_key` and `eez.compose_time_ms` (main.star checks
+    the value of a set `eez.compose_time_ms` in either topology)."""
     count = eez.get("composers", 0)
     if type(count) != "int" or count < 0 or count > MAX_COMPOSERS:
         fail("eez.composers must be an integer from 0 to {}".format(MAX_COMPOSERS))
     if count > 0:
         if eez.get("sequencer_key", "") in ["", "0xCHANGE_ME"]:
             fail("eez.composers needs eez.sequencer_key, the key that signs the heads")
-        compose_ms = eez.get("compose_time_ms", 0)
-        if type(compose_ms) != "int" or compose_ms <= 0:
+        if "compose_time_ms" not in eez:
             fail(
                 "eez.composers needs eez.compose_time_ms, the composers' time per Sync slot, as a positive integer of milliseconds"
             )

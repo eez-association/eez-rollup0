@@ -49,6 +49,11 @@ def run(plan, args):
         fail(
             "set eez.poster_key, eez.proof_signer_key, and eez.recovery_address in the args file"
         )
+    # Either topology: the single process takes its layout from it too.
+    if "compose_time_ms" in eez and (
+        type(eez["compose_time_ms"]) != "int" or eez["compose_time_ms"] <= 0
+    ):
+        fail("eez.compose_time_ms must be a positive integer of milliseconds")
     composers = composers_star.count_from_args(eez)
 
     # Pair B: canonical L1, validators, and MEV stack.
