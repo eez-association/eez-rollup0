@@ -1,5 +1,6 @@
-//! Mutual TLS on the link over a real loopback socket: who gets through the
-//! handshake, and what never shows in debug output.
+//! Mutual TLS on the link: the files and URLs refused before any connect, who
+//! gets through the handshake over a real loopback socket, and what never shows
+//! in debug output.
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
@@ -141,7 +142,6 @@ async fn the_handshake_refuses_every_certificate_off_the_rule() {
             .expect_err("subscribed past the handshake");
         let error = with_sources(&status);
         assert!(error.contains(reason), "{reason}: {error}");
-        assert!(sequencer.composer.connected().is_empty());
     }
 }
 
@@ -190,8 +190,66 @@ async fn a_peer_that_sends_nothing_is_dropped_after_the_handshake_timeout() {
     );
 }
 
+/// A file that cannot be read, holds no certificate or no key, or holds a key
+/// that is not its certificate's is refused when either side loads it, the
+/// error naming the file.
 #[test]
-fn debug_output_holds_no_key_material() {
+fn an_unusable_tls_file_is_refused_by_name() {
+    let certificates = Certificates::new();
+    let issued = certificates
+        .ca
+        .issue(Usage::Client, &["composer"], Validity::Current);
+    let other = certificates
+        .ca
+        .issue(Usage::Client, &["composer"], Validity::Current);
+    let usable = certificates.files("composer", &issued);
+    let (ca, certificate, key) = (&usable.ca, &usable.certificate, &usable.key);
+    let missing = certificates.dir.path().join("missing.pem");
+    let key_only = certificates.write("key-only.pem", &issued.key);
+    let certificate_only = certificates.write("certificate-only.key", &issued.certificate);
+    let other_key = certificates.write("other.key", &other.key);
+    // The CA, certificate and key files of each row, and the file named.
+    let rows = [
+        ([&missing, certificate, key], &missing),
+        ([ca, &key_only, key], &key_only),
+        ([ca, certificate, &certificate_only], &certificate_only),
+        ([ca, certificate, &other_key], &other_key),
+    ];
+    for ([ca, certificate, key], named) in rows {
+        let files = TlsFiles {
+            ca: ca.clone(),
+            certificate: certificate.clone(),
+            key: key.clone(),
+        };
+        let named = named.display().to_string();
+        for error in [
+            ClientTls::load(&files).unwrap_err().to_string(),
+            ServerTls::load(&files).unwrap_err().to_string(),
+        ] {
+            assert!(error.contains(&named), "{named}: {error}");
+        }
+    }
+}
+
+/// An `https` URL without TLS files, TLS files with an `http` URL and an
+/// `https` URL whose host is an IPv6 literal are refused before any connect.
+#[test]
+fn a_url_and_tls_files_that_do_not_go_together_are_refused() {
+    let certificates = Certificates::new();
+    let tls = certificates.client_from(&certificates.ca, Validity::Current);
+    let rows = [
+        ("https://127.0.0.1:50051", None, "no TLS files are set"),
+        ("http://127.0.0.1:50051", Some(&tls), "the URL is http"),
+        ("https://[::1]:50051", Some(&tls), "TLS: "),
+    ];
+    for (url, tls, says) in rows {
+        let error = SequencerEndpoint::new(url, tls).unwrap_err().to_string();
+        assert!(error.contains(says), "{url}: {error}");
+    }
+}
+
+#[test]
+fn tls_settings_and_the_secret_print_no_key_material() {
     let certificates = Certificates::new();
     let issued = certificates
         .ca

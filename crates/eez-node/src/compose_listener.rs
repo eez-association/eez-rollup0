@@ -179,7 +179,7 @@ impl ComposeListener {
         let Self { listener, tls, .. } = self;
         shared
             .task_executor
-            .spawn_critical_task("eez-compose-server", async move {
+            .spawn_critical_task("eez-compose-listener", async move {
                 let result = server.serve(listener, tls).await;
                 event!(
                     name: "eez.node.compose_listen.stopped",
