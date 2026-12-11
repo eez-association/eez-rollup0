@@ -10,6 +10,7 @@ description            = "libp2p gossip of sequencer-signed head envelopes: wire
 alloy-primitives.workspace = true
 alloy-rlp.workspace        = true
 eez-seq-sig.workspace      = true
+eez-timing.workspace       = true
 eyre.workspace             = true
 futures-util.workspace     = true
 libp2p.workspace           = true

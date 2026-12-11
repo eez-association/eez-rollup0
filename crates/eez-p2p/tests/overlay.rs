@@ -1,15 +1,13 @@
 //! In-process overlay nodes gossiping over loopback TCP.
 
-use std::{
-    net::TcpListener,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{net::TcpListener, time::Duration};
 
 use alloy_consensus::Header;
 use alloy_primitives::{Address, Bytes};
 use alloy_signer_local::PrivateKeySigner;
 use eez_p2p::{Overlay, P2pConfig, Validator, keypair, topic};
 use eez_seq_sig::{Envelope, HeadDomain, HeadSigner, VerifiedHead};
+use eez_timing::{Clock as _, SystemClock};
 use libp2p::Multiaddr;
 use reth_primitives_traits::SealedHeader;
 use tokio::{
@@ -29,17 +27,10 @@ fn key(i: u8) -> PrivateKeySigner {
     PrivateKeySigner::from_slice(&[i + 1; 32]).unwrap()
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
-}
-
 /// Signs `count` heads with key `signer`, one every `every`.
 fn heads(signer: u8, every: Duration, count: u64) -> watch::Receiver<Option<Envelope>> {
     let (tx, rx) = watch::channel(None);
-    let mut signer = HeadSigner::new(key(signer), DOMAIN, now_ms());
+    let mut signer = HeadSigner::new(key(signer), DOMAIN, SystemClock.now_unix_ms());
     tokio::spawn(async move {
         for number in 1..=count {
             let block = eez_primitives::Block {

@@ -37,7 +37,7 @@ mod test_engine;
 pub mod witness;
 
 #[doc(inline)]
-pub use block_builder::{BlockBuilder, EthAttributesBuilder, LocalBlockBuilder};
+pub use block_builder::{BlockBuilder, EthAttributesBuilder, LocalBlockBuilder, MIN_TICKET_TIME};
 #[doc(inline)]
 pub use block_committer::{BlockCommitterHandle, BuiltBlock, DeriveOutcome, ForkchoiceOutcome};
 #[doc(inline)]
@@ -48,7 +48,10 @@ pub use eez_timing::{
 #[doc(inline)]
 pub use error::{DriverError, DriverResult};
 #[doc(inline)]
-pub use header_rule::{BUILDER_EXTRA_DATA, next_block_attributes};
+pub use header_rule::{
+    BLOCK_RULES_VERSION, BUILDER_EXTRA_DATA, HeaderField, HeaderMismatch, check_next_header,
+    next_block_attributes,
+};
 #[doc(inline)]
 pub use refused::{REFUSED_BLOCKS, RefuseTxs, RefusedTxs, cross_chain_user_txs};
 #[doc(inline)]

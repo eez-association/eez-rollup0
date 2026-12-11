@@ -2,7 +2,7 @@
 
 use core::fmt;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Source of the current unix time in milliseconds.
 pub trait Clock: Send + Sync + fmt::Debug {
@@ -13,19 +13,23 @@ pub trait Clock: Send + Sync + fmt::Debug {
 /// Shared handle to a [`Clock`].
 pub type SharedClock = Arc<dyn Clock>;
 
+/// `duration` in whole milliseconds; `u64::MAX` when it is longer.
+#[must_use]
+pub fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// The system wall clock.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemClock;
 
 impl Clock for SystemClock {
     fn now_unix_ms(&self) -> u64 {
-        u64::try_from(
+        millis(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis(),
+                .unwrap_or_default(),
         )
-        .unwrap_or(u64::MAX)
     }
 }
 
@@ -62,15 +66,13 @@ impl Default for TokioClock {
 
 impl Clock for TokioClock {
     fn now_unix_ms(&self) -> u64 {
-        let elapsed = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        self.unix_ms_at_start.saturating_add(elapsed)
+        self.unix_ms_at_start
+            .saturating_add(millis(self.start.elapsed()))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     #[tokio::test(start_paused = true)]

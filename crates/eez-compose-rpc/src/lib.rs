@@ -1,0 +1,37 @@
+//! `compose.v1` over gRPC: a composer follows the chain of the sequencer it
+//! dials and builds the blocks that sequencer asks for.
+//!
+//! The sequencer's [`ComposeServer`] streams its signed heads and the
+//! [`Ticket`]s of its [`RemoteComposers`], which takes the best answer its
+//! reth accepts.
+
+mod config;
+mod remote_composers;
+mod secret;
+mod selection;
+#[cfg(test)]
+mod selection_tests;
+mod server;
+mod sessions;
+#[cfg(test)]
+mod support;
+mod ticket;
+#[cfg(test)]
+mod ticket_tests;
+
+use std::time::Duration;
+
+pub use config::{ComposeConfig, Mismatch, chain_spec_digest};
+pub use remote_composers::RemoteComposers;
+pub use server::ComposeServer;
+pub use ticket::{Ticket, TicketKind};
+
+/// The `compose.v1` protocol version both sides must speak.
+pub const COMPOSE_VERSION: u32 = 1;
+
+/// Cap on one message, on encode and on decode.
+pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// HTTP/2 keepalive on both sides: a dead peer is noticed in about 3 s.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
+const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(2);

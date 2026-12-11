@@ -7,7 +7,7 @@
 //! sets.
 
 use core::fmt;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use alloy_consensus::Header;
 use alloy_eips::eip4895::Withdrawals;
@@ -21,21 +21,36 @@ use reth_primitives_traits::{AlloyBlockHeader, NodePrimitives, SealedHeader};
 use crate::block_committer::{BlockCommitterHandle, BuiltBlock};
 use crate::error::DriverResult;
 use crate::header_rule::next_block_attributes;
+use eez_timing::SlotKind;
+
+/// A builder that asks other processes for a block does not ask with less
+/// than this: too short to be worth a ticket, as a composer that has yet to
+/// adopt the parent could only answer that it is not ready.
+pub const MIN_TICKET_TIME: Duration = Duration::from_millis(100);
 
 /// Builds the Live, Future and plain Sync blocks the Sequencer commits.
 #[async_trait]
 pub trait BlockBuilder<T: PayloadTypes>: Send + Sync + 'static {
-    /// Builds a child of `parent` at `timestamp`. Imports and adopts nothing.
+    /// Builds the `kind` block that is a child of `parent` at `timestamp`.
+    /// The head does not move; an implementation may import the block it
+    /// returns. `within`, when set, is the most time the builder may wait for
+    /// the block from others, which may be less than it would otherwise wait;
+    /// a block it builds itself, the import of a block it takes and the
+    /// commit come on top.
     ///
     /// # Errors
     ///
-    /// [`DriverError::StaleParent`](crate::DriverError::StaleParent) when
-    /// `parent` is no longer the head the builder builds on; otherwise any
-    /// build failure.
+    /// - [`DriverError::StaleParent`](crate::DriverError::StaleParent) when
+    ///   `parent` is no longer the head the builder builds on.
+    /// - [`DriverError::ComposerUnavailable`](crate::DriverError::ComposerUnavailable)
+    ///   when the composer that builds it gave no usable block.
+    /// - Any other build failure.
     async fn build(
         &self,
+        kind: SlotKind,
         parent: SealedHeader<Header>,
         timestamp: u64,
+        within: Option<Duration>,
     ) -> DriverResult<BuiltBlock<T>>;
 }
 
@@ -97,7 +112,7 @@ where
 }
 
 /// [`BlockBuilder`] on the shared committer: reth's payload service builds
-/// each block on the committer's head.
+/// each block on the committer's head, whatever its kind.
 pub struct LocalBlockBuilder<T: PayloadTypes, ChainSpec> {
     attributes: EthAttributesBuilder<ChainSpec>,
     committer: BlockCommitterHandle<T>,
@@ -133,10 +148,13 @@ where
         NodePrimitives<BlockHeader = Header> + Send + Sync + 'static,
     ChainSpec: EthChainSpec<Header = Header> + EthereumHardforks + Send + Sync + 'static,
 {
+    /// Ignores `within`: a local build takes milliseconds.
     async fn build(
         &self,
+        _kind: SlotKind,
         parent: SealedHeader<Header>,
         timestamp: u64,
+        _within: Option<Duration>,
     ) -> DriverResult<BuiltBlock<T>> {
         let attrs = self.attributes.build(&parent, timestamp);
         self.committer.build(parent.hash(), attrs).await

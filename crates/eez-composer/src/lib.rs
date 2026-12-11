@@ -72,8 +72,8 @@ pub use inspector::{SessionInspector, SessionInspectorFactory};
 
 #[doc(inline)]
 pub use local::{
-    BuildError, BuiltSyncBlock, GnosisL1Adapter, LocalChainClient, LocalComposeClients,
-    build_sync_block,
+    BuildError, BuiltSyncBlock, FallbackBuilder, GnosisL1Adapter, LocalChainClient,
+    LocalComposeClients, build_sync_block,
 };
 pub use optimistic::OptimisticallyIncluded;
 #[doc(inline)]
