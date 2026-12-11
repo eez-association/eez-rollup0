@@ -48,10 +48,11 @@ Startup rules:
 - It refuses to start with discovery on and no `--bootnodes`. Otherwise reth
   would dial Ethereum mainnet's bootnodes for a custom chain.
 
-It does not add `--disable-tx-gossip`: L2 nodes that are devp2p peers gossip
-pure L2 transactions unless the operator passes it. Cross-chain transactions
-enter only through a composer's fronts, and an L2 pool turns away the ones its
-node holds or has refused.
+L2 nodes gossip pure L2 transactions to their devp2p peers unless the operator
+passes `--disable-tx-gossip`. A transaction is cross-chain when it is sent to a
+composer's fronts, the only way into its held pool; a call to a cross-chain
+proxy sent to a plain L2 RPC enters as a plain transaction. An L2 pool turns
+away a transaction its node's held pool holds or its node has refused.
 
 ## Composer
 

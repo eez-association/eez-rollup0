@@ -447,7 +447,10 @@ from its parent's, so a composer's choices never push a batch over the budget.
 ## Mutual TLS
 
 The link runs in plaintext or with mutual TLS. Plaintext is for loopback or a private network:
-anyone who reaches the port can subscribe as a composer.
+anyone who reaches the port can subscribe as a composer. With mutual TLS only the holders of a
+certificate that chains to `EEZ_COMPOSE_TLS_CLIENT_CA` are served, and the port still belongs on
+a private network: nothing caps the handshakes in progress (see "Pending TLS handshakes are not
+capped" in the limits).
 
 - Each side's three TLS variables are set together, or none of them for plaintext. An empty value
   counts as unset; a partial set is a startup error naming the missing variables. On the
@@ -535,10 +538,17 @@ certificate that does not name the URL's host, are all refused at the handshake:
   `EEZ_COMPOSE_TIME_MS` it is less than one L2 block time and `EEZ_SUBMISSION_SLACK_MS` moves it;
   when `EEZ_PROOF_TIME_MS` plus `EEZ_SUBMISSION_SLACK_MS` is a whole multiple of the L2 block time
   it would be zero: the trigger would fire at the cutoff and every Sync slot would be deferred as
-  late, posting no batch of its own, so every node refuses that timing at startup and asks for an
-  `EEZ_COMPOSE_TIME_MS` of 1 or more, or another proof time or slack. A rich Sync answer is due by
-  the compose deadline, 200 ms before the cutoff, and a rich Sync ticket is not issued with
-  under 100 ms left to it, so the sequencer also refuses to start with a trigger that fires less
+  late, posting no batch of its own, so every node refuses that timing at startup. The refusal
+  asks for an `EEZ_COMPOSE_TIME_MS` of 1 or more, or another proof time or slack, when a compose
+  time of 1 ms fits the timing; when `EEZ_PROOF_TIME_MS` plus `EEZ_SUBMISSION_SLACK_MS` already
+  equals the L1 block time less one L2 block time, none fits, and it asks for a lower proof time
+  or slack. No other time fails that check, however short. The single process defers a Sync slot
+  as late (the WARN `eez.sequencer.sync_slot.deferred_late`: an empty Sync block, the pool held)
+  when the proof-start cutoff has passed by the time its trigger has made the blocks before the
+  Sync block; with 1 ms from the trigger to the cutoff, that is every slot where the trigger's
+  delay and those blocks take more than 1 ms. The sequencer has its own floor: a rich Sync answer
+  is due by the compose deadline, 200 ms before the cutoff, and a rich Sync ticket is not issued
+  with under 100 ms left to it, so the sequencer refuses to start with a trigger that fires less
   than 300 ms before the cutoff, and asks for an `EEZ_COMPOSE_TIME_MS` of at least 300 ms, which
   clears it, or, when none fits the timing, a lower proof time or slack. With 5 s L1 and 1 s L2
   blocks, a 2500 ms proof time, 1300 ms of slack and no compose time fire the trigger 200 ms
