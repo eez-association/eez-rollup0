@@ -327,7 +327,6 @@ fn classify_claimed_entry(
     if !entry.l2ToL1Calls.is_empty() {
         return if entry.l2ToL1Calls.len() == 1
             && entry.l2ToL1Calls[0].revertNextNCalls == 0
-            && !entry.l2ToL1Calls[0].isStatic
             && entry.l2ToL1Calls[0].gas == 0
         {
             ClaimedEntryShape::Outbound

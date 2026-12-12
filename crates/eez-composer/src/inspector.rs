@@ -283,9 +283,10 @@ impl Inspector<EezEvmTypes> for SessionInspector<'_> {
             answered: None,
         });
 
-        // Only mutable CALLs can represent cross-chain proxy calls.
+        // Only CALLs and STATICCALLs can represent cross-chain proxy calls.
         // Leave all other call shapes to the EVM.
-        if self.has_error() || message.is_static() || message.kind != MessageKind::Call {
+        if self.has_error() || !matches!(message.kind, MessageKind::Call | MessageKind::StaticCall)
+        {
             return None;
         }
 
@@ -316,8 +317,16 @@ impl Inspector<EezEvmTypes> for SessionInspector<'_> {
                 }
             };
 
+        // A proxy in a static frame routes to `staticCrossChainCall`. Only an
+        // L2-to-L1 read is supported; other static proxy calls stay with the
+        // EVM, whose lookup misses exactly as it does on chain.
+        let call_mode = CallMode::from_is_static(message.is_static());
+        if call_mode == CallMode::Static && !info.original_rollup_id.is_mainnet() {
+            return None;
+        }
+
         let req = eez_protocol::ExecutionRequest {
-            call_mode: CallMode::Mutable,
+            call_mode,
             target_address: info.original_address,
             data: calldata,
             value: message.value,

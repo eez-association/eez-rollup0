@@ -3920,6 +3920,7 @@ sol! {
     #[sol(rpc)]
     interface IReturnDataWrapper {
         function callAndRecord(bytes calldata data) external;
+        function staticCallAndRecord(bytes calldata data) external;
         function lastReturnDataLength() external view returns (uint256);
         function lastReturnDataHash() external view returns (bytes32);
     }

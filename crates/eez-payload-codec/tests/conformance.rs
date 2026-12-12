@@ -86,6 +86,7 @@ fn error_class(error: &CodecError) -> &'static str {
         CodecError::UnknownMessage(_) => "UNKNOWN_MESSAGE",
         CodecError::NonEmptyTransactionData => "NON_EMPTY_TRANSACTION_DATA",
         CodecError::InvalidTargetRollup { .. } => "INVALID_TARGET_ROLLUP",
+        CodecError::StaticCallWithValue => "STATIC_CALL_WITH_VALUE",
         CodecError::ActionAfterFailure => "ACTION_AFTER_FAILURE",
         CodecError::InvalidBlobLength { .. } => "INVALID_BLOB_LENGTH",
         CodecError::NonCanonicalFieldElement { .. } => "NON_CANONICAL_FIELD_ELEMENT",
@@ -148,6 +149,7 @@ fn action(fixture: &ActionFixture) -> Action {
         value: bytes(&fixture.value).try_into().unwrap_or_else(|_| {
             panic!("fixture value must be exactly 32 bytes: {}", fixture.value)
         }),
+        is_static: false,
         gas: fixture.gas,
         data: bytes(&fixture.data),
         success: fixture.success,

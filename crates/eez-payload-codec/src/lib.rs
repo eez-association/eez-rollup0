@@ -155,6 +155,9 @@ pub enum CodecError {
         /// Rollup named by the action's `Call.to_chain`.
         actual: u64,
     },
+    /// A `StaticCall` action carried value, which its message cannot encode.
+    #[error("static call action carries value")]
+    StaticCallWithValue,
     /// A bracket followed a failed return, which terminates the manifest.
     #[error("an action bracket follows a failed return")]
     ActionAfterFailure,

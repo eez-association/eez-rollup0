@@ -1519,6 +1519,36 @@ async fn outbound_dynamic_and_empty_bytes_returns_are_preserved_distinctly() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outbound_static_read_returns_l1_data_and_settles() {
+    let w = setup_cross_chain_outbound_return_data().await.unwrap();
+    let payload = Bytes::from(vec![0x5a; 96]);
+    let wrapper = w.return_data_wrapper;
+    run_scenarios(
+        &w,
+        [Scenario::new("outbound static read")
+            .outbound(
+                ScenarioCall::new(
+                    wrapper,
+                    IReturnDataWrapper::staticCallAndRecordCall {
+                        data: IReturnData::echoCall {
+                            value: payload.clone(),
+                        }
+                        .abi_encode()
+                        .into(),
+                    }
+                    .abi_encode(),
+                )
+                .with_gas_limit(1_200_000),
+            )
+            .expect_l2_state(return_length_read(wrapper), 160u64)
+            .expect_l2_state(return_hash_read(wrapper), keccak256(payload.abi_encode()))
+            .expect_settled_fully()],
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn outbound_multiple_proxy_calls_in_one_transaction_are_evicted() {
     let w = setup_cross_chain().await.unwrap();
     let l1_rpc = w.l1_rpc();

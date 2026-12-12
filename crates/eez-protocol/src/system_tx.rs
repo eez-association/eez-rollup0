@@ -9,10 +9,12 @@ use alloy_sol_types::SolCall;
 use eez_primitives::{EEZL2_ADDRESS, SystemTransaction};
 
 use crate::RollupId;
-use crate::abi::{ExecutionEntrySol, L2ExecutionEntrySol, loadExecutionTableCall};
+use crate::abi::{
+    ExecutionEntrySol, L2ExecutionEntrySol, L2StaticExecutionEntrySol, loadExecutionTableCall,
+};
 use crate::entries::{
     InboundSidecar, OutboundEntry, build_l2_incoming_entry, build_l2_outbound_entry,
-    encode_execute_incoming,
+    build_l2_static_outbound_entry, encode_execute_incoming,
 };
 
 pub use eez_primitives::ExecutionGroupState;
@@ -97,6 +99,30 @@ pub fn build_outbound_load_table_txs(
         out.push(raw);
     }
     Ok(out)
+}
+
+/// Reconstruct the table load for one outbound static read: an empty mutable
+/// table and one top-level static entry, consumed by the user tx right after.
+///
+/// # Errors
+/// Reject invalid targets.
+fn build_outbound_static_load_tx(
+    entry: &L2StaticExecutionEntrySol,
+    cfg: &SystemTxContext,
+    source: SourceEntry,
+) -> Result<NativeTransactionPlan, String> {
+    let calldata = loadExecutionTableCall {
+        _entries: Vec::new(),
+        _staticEntries: vec![entry.clone()],
+    }
+    .abi_encode();
+    encode_system_tx(
+        source.hash(),
+        cfg.eezl2_address,
+        calldata,
+        U256::ZERO, // loadExecutionTable carries no value
+        cfg.l2_chain_id,
+    )
 }
 
 /// A locally reconstructed native call, never a received envelope. Source identity
@@ -223,11 +249,16 @@ pub fn check_entry_shape(entry: &ExecutionEntrySol, dir: &str) -> Result<(), Str
     if entry
         .l2ToL1Calls
         .iter()
-        .any(|call| call.isStatic || call.revertNextNCalls != 0 || call.gas != 0)
+        .any(|call| call.revertNextNCalls != 0 || call.gas != 0)
     {
         return Err(format!(
-            "{dir} entry uses static, revert-span, or explicit-gas semantics that are not supported"
+            "{dir} entry uses revert-span or explicit-gas semantics that are not supported"
         ));
+    }
+    // Only an outbound immediate (`proxyEntryHash == 0`) lowers a static call:
+    // the L2 user tx reads it from the loaded static pool.
+    if entry.proxyEntryHash != B256::ZERO && entry.l2ToL1Calls.iter().any(|call| call.isStatic) {
+        return Err(format!("static {dir} entry is not supported"));
     }
     Ok(())
 }
@@ -247,7 +278,7 @@ pub fn build_outbound_pair(
         .l2ToL1Calls
         .first()
         .ok_or_else(|| "outbound entry must contain exactly one l2ToL1Call; found 0".to_string())?;
-    let l2_entry = build_l2_outbound_entry(OutboundEntry {
+    let outbound = OutboundEntry {
         target: call.targetAddress,
         source: call.sourceAddress,
         value: call.value,
@@ -255,9 +286,15 @@ pub fn build_outbound_pair(
         l2_rollup_id: RollupId(cfg.this_rollup_id),
         return_data: entry.returnData.clone(),
         success: entry.success,
-    })
-    .map_err(|error| error.to_string())?;
-    let loads = build_outbound_load_table_txs(std::slice::from_ref(&l2_entry), cfg, source)?;
+    };
+    let loads = if call.isStatic {
+        let static_entry =
+            build_l2_static_outbound_entry(outbound).map_err(|error| error.to_string())?;
+        vec![build_outbound_static_load_tx(&static_entry, cfg, source)?]
+    } else {
+        let l2_entry = build_l2_outbound_entry(outbound).map_err(|error| error.to_string())?;
+        build_outbound_load_table_txs(std::slice::from_ref(&l2_entry), cfg, source)?
+    };
     Ok(loads
         .into_iter()
         .map(|load| SyncPair {
@@ -550,6 +587,48 @@ mod tests {
         let err = build_cross_chain_sync_pairs(&[], &[inbound], &cfg, source(0))
             .expect_err("unsuccessful inbound entries are outside the supported profile");
         assert!(err.contains("unsuccessful inbound"), "err: {err}");
+    }
+
+    #[test]
+    fn static_outbound_read_loads_one_static_entry() {
+        use alloy_eips::eip2718::Decodable2718 as _;
+        use alloy_sol_types::SolValue as _;
+        let cfg = ctx();
+        let mut outbound = outbound_entry();
+        outbound.l2ToL1Calls[0].isStatic = true;
+        let user = Bytes::from_static(&[0x01]);
+
+        let pairs = build_outbound_pair(&outbound, &user, &cfg, source(0)).unwrap();
+        let [pair] = pairs.as_slice() else {
+            panic!("one [load, user] pair");
+        };
+        assert_eq!(pair.user_tx.as_ref(), Some(&user));
+        let raw = pair.system_tx.at_position(30_000_000, 0).unwrap();
+        let TransactionSigned::System(tx) = TransactionSigned::decode_2718_exact(&raw).unwrap()
+        else {
+            panic!("expected native")
+        };
+        let load = loadExecutionTableCall::abi_decode(&tx.input).unwrap();
+        assert!(load._entries.is_empty());
+        let call = &outbound.l2ToL1Calls[0];
+        let expected = build_l2_static_outbound_entry(OutboundEntry {
+            target: call.targetAddress,
+            source: call.sourceAddress,
+            value: call.value,
+            data: call.data.clone(),
+            l2_rollup_id: RollupId(cfg.this_rollup_id),
+            return_data: outbound.returnData.clone(),
+            success: true,
+        })
+        .unwrap();
+        assert_eq!(load._staticEntries.len(), 1);
+        assert_eq!(load._staticEntries[0].abi_encode(), expected.abi_encode());
+
+        let mut inbound = inbound_entry();
+        inbound.l2ToL1Calls[0].isStatic = true;
+        let err = build_cross_chain_sync_pairs(&[], &[inbound], &cfg, source(0))
+            .expect_err("a static inbound entry is outside the supported profile");
+        assert!(err.contains("static inbound"), "err: {err}");
     }
 
     /// Single-direction degenerates EXACTLY to the per-direction builds, so
