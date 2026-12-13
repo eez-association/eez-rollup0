@@ -201,6 +201,13 @@ Changing leader can reset a composer session. A body already released by its
 composer cannot be reconstructed from a ledger entry on the successor.
 An admission response gives no quorum durability guarantee.
 
-The database records its storage format (currently `v3`) with the cluster identity,
+The database records its storage format (currently `v4`) with the cluster identity,
 and a member refuses a database written in another format. All voters must run the
 same build; rolling upgrades from earlier draft formats are unsupported.
+
+
+Format `v4` embeds valid JSON payloads directly and keeps base64 for
+other byte strings. Old readers may fail on the embedded representation.
+Do not reuse a v3 database. Begin with a coordinated cutover and fresh storage
+after outstanding work has settled. Peer requests above 1 KiB use zstd.
+The receiver limits inflated bodies to 64 MiB.

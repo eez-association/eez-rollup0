@@ -12,7 +12,7 @@ async fn legacy_checkpoint_storage_is_rejected_before_joining() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("raft.db");
     drop(
-        storage::Store::open(path.clone(), "v2:previous:1".into())
+        storage::Store::open(path.clone(), "v3:previous:1".into())
             .await
             .unwrap(),
     );
@@ -26,7 +26,7 @@ async fn legacy_checkpoint_storage_is_rejected_before_joining() {
     assert!(
         error
             .to_string()
-            .contains("format v2; this build requires v3"),
+            .contains("format v3; this build requires v4"),
         "{error}"
     );
 }
