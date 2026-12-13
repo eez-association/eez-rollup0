@@ -708,22 +708,24 @@ where
         // the deferred ones atomically as ancestors instead.
         // Bound the branch one write carries: a long Catchup journals every
         // MAX_DEFERRED blocks instead of in one oversized Raft entry.
-        let outcome = if defer && self.deferred_count < MAX_DEFERRED {
-            let deferred = (payload.clone(), header.clone());
-            let outcome = Box::pin(self.committer.commit_produced_deferred(payload, header)).await;
-            if outcome.is_ok() {
-                self.deferred = Some(deferred);
-                self.deferred_count += 1;
-            }
-            outcome
-        } else {
-            // Cleared even on failure: the write may have landed before the
-            // adopt failed, and flushing an ancestor would move the agreed head
-            // back. The error path reconciles instead.
-            self.deferred = None;
-            self.deferred_count = 0;
-            Box::pin(self.committer.commit_produced(payload, header)).await
-        };
+        let outcome =
+            if defer && self.deferred_count < MAX_DEFERRED && self.committer.journal().is_some() {
+                let deferred = (payload.clone(), header.clone());
+                let outcome =
+                    Box::pin(self.committer.commit_produced_deferred(payload, header)).await;
+                if outcome.is_ok() {
+                    self.deferred = Some(deferred);
+                    self.deferred_count += 1;
+                }
+                outcome
+            } else {
+                // Cleared even on failure: the write may have landed before the
+                // adopt failed, and flushing an ancestor would move the agreed head
+                // back. The error path reconciles instead.
+                self.deferred = None;
+                self.deferred_count = 0;
+                Box::pin(self.committer.commit_produced(payload, header)).await
+            };
         match (&outcome, release) {
             (Ok(imported), Some(release)) => release.committed(imported.block_hash),
             // Reth rejected the block; any other error drops the release.

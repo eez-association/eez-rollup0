@@ -256,6 +256,7 @@ async fn launch_stack(builder: L2NodeBuilder, role: Role) -> eyre::Result<()> {
 
     // Env reads come first so a bad L1 env fails at startup, not after a backfill.
     let settings = sequencer::Settings {
+        replicated: matches!(&role, Role::Sequencer(Some(_))),
         sequencer_key,
         proving,
         blob_da,

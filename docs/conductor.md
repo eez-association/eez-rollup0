@@ -99,7 +99,8 @@ the composers. Ordinary Reth RPC reads remain available on replicas.
    parents. Public gossip and L1 submission wait for commitment. A shortened
    burst flushes its last adopted head. Catch-up flushes its Live tail before a
    historical chunk can settle it. After uncertain writes, recovery uses the
-   committed branch.
+   committed branch. A replicated sequencer also withholds a Live tick less
+   than half an L2 interval before the armed trigger to leave time for Sync.
    A head update also includes any missing parents adopted locally by the Deriver.
    The state machine checks a contiguous path to the L1-settled L2 base before
    accepting the head or its delivery. This also covers a produced child racing
