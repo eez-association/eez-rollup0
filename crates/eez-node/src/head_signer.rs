@@ -58,7 +58,8 @@ pub(crate) async fn run_head_signer<P>(
     }
 }
 
-/// Sign a local head once the journal has committed it. The journal may advance
+/// Sign the local parent for composers immediately. Publish it on the
+/// overlay only when the same hash has committed. The journal may advance
 /// without another local head notification, and vice versa.
 pub(crate) async fn run_replicated_signer<P>(
     mut heads: watch::Receiver<SealedHeader<Header>>,
@@ -67,6 +68,7 @@ pub(crate) async fn run_replicated_signer<P>(
     domain: eez_seq_sig::HeadDomain,
     authority: std::sync::Arc<dyn eez_driver::block_committer::Authority>,
     public: SignedHeadStore,
+    private: SignedHeadStore,
 ) where
     P: BlockReader<Block = eez_primitives::Block>,
 {
@@ -83,19 +85,19 @@ pub(crate) async fn run_replicated_signer<P>(
         let Ok(session) = authority.session().await else {
             if last.take().is_some() {
                 public.send_replace(None);
+                private.send_replace(None);
             }
             continue;
         };
         let header = heads.borrow_and_update().clone();
         let (epoch, committed) = authority.published_head();
-        if committed != Some(header.hash()) {
-            public.send_if_modified(|old| old.take().is_some());
-            last = None;
-            continue;
-        }
-        let version = (epoch, generation, header.hash());
+        let publish = committed == Some(header.hash());
+        let version = (epoch, generation, header.hash(), publish);
         if last == Some(version) {
             continue;
+        }
+        if !publish {
+            public.send_if_modified(|old| old.take().is_some());
         }
         // An unreadable block must not delay observing a pause.
         let Ok(Some(block)) = blocks.block_by_hash(header.hash()) else {
@@ -117,9 +119,17 @@ pub(crate) async fn run_replicated_signer<P>(
             *current = HeadSigner::new(key.clone(), domain, epoch);
         }
         let bytes = Bytes::from(alloy_rlp::encode(&block));
-        match current.sign(&header, bytes) {
+        let signed = if publish {
+            current.sign(&header, bytes)
+        } else {
+            current.sign_provisional(&header, bytes)
+        };
+        match signed {
             Ok(envelope) => {
-                public.send_replace(Some(envelope));
+                if publish {
+                    public.send_replace(Some(envelope.clone()));
+                }
+                private.send_replace(Some(envelope));
                 last = Some(version);
             }
             Err(err) => tracing::error!(%err, "signing replicated head failed"),
@@ -310,5 +320,105 @@ mod tests {
         provider.add_block(hc.hash(), c);
         advance(10).await;
         assert_eq!(signed(&store), Some((hd.hash(), 3)));
+    }
+
+    #[tokio::test]
+    async fn provisional_parent_stays_private_and_pause_does_not_reuse_versions() {
+        use eez_conductor::{
+            Authority as _,
+            state::{Branch, Change, Head},
+        };
+        use eez_p2p::{Validator, Verdict, encode};
+        let cluster = eez_conductor::testing::leader_cluster("publish").await;
+        let provider = Mock::new();
+        let child = block(1);
+        let header = sealed(&child);
+        provider.add_block(header.hash(), child);
+        let (_tx, rx) = watch::channel(header.clone());
+        let key = PrivateKeySigner::random();
+        let domain = HeadDomain {
+            l2_chain_id: 1,
+            registry: Default::default(),
+            rollup_id: 1,
+        };
+        let mut overlay = Validator::new(domain, key.address());
+        let mut composer = Validator::new(domain, key.address());
+        let (public, mut gossip) = watch::channel(None);
+        let (private, mut link) = watch::channel(None);
+        let task = tokio::spawn(run_replicated_signer(
+            rx,
+            provider,
+            key,
+            domain,
+            std::sync::Arc::new(cluster.leader.clone()),
+            public,
+            private,
+        ));
+        let wait = Duration::from_secs(5);
+        tokio::time::timeout(wait, link.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let provisional = encode(link.borrow().as_ref().unwrap()).unwrap();
+        assert!(matches!(
+            overlay.check(&provisional, 1000),
+            Verdict::Reject(_)
+        ));
+        assert!(matches!(
+            composer.check_composer(&provisional, 1000),
+            Verdict::Accept(_)
+        ));
+        assert!(gossip.borrow().is_none());
+        cluster
+            .leader
+            .write(
+                cluster.session,
+                Change::Head {
+                    expected: None,
+                    branch: Branch {
+                        settled: (0, header.parent_hash.to_string()),
+                        blocks: vec![Head {
+                            hash: header.hash().to_string(),
+                            parent: header.parent_hash.to_string(),
+                            number: 1,
+                            anchor: None,
+                            payload: vec![1],
+                            header: vec![1],
+                        }],
+                    },
+                    checkpoint: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        for resumed in [false, true] {
+            if resumed {
+                cluster.leader.pause();
+                tokio::time::timeout(wait, gossip.changed())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(gossip.borrow().is_none());
+                cluster
+                    .leader
+                    .activate(cluster.session, 2, cluster.leader.state().revision)
+                    .await
+                    .unwrap();
+            }
+            tokio::time::timeout(wait, gossip.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            let env = gossip.borrow().clone().unwrap();
+            assert_eq!(env.head.epoch_ms, 1);
+            let bytes = encode(&env).unwrap();
+            assert!(matches!(overlay.check(&bytes, 1000), Verdict::Accept(_)));
+            assert!(matches!(
+                composer.check_composer(&bytes, 1000),
+                Verdict::Accept(_)
+            ));
+        }
+        task.abort();
+        cluster.shutdown().await;
     }
 }

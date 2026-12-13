@@ -109,6 +109,10 @@ the composers. Ordinary Reth RPC reads remain available on replicas.
    production until the committed checkpoint is restored, including failure to
    resolve an exact target. A fallback block cannot preserve an orphaned batch.
 4. The leader signs public heads only after commitment and a quorum check.
+   During a local rewind, a remote composer may need the parent before the
+   journal catches up. That signature uses the separate `EEZ Composer Head`
+   EIP-712 domain. Public followers reject it. The two signatures share a counter
+   that survives a same-term pause. A different term advances the epoch.
 5. Standbys import committed payloads through the existing block committer.
    They produce no new blocks or signed heads. A health watchdog quarantines a
    stalled producer, disabling its elections and leader heartbeats so the other

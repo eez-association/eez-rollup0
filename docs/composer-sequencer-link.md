@@ -92,6 +92,13 @@ welcome. A subscription refused with another code, `INVALID_ARGUMENT` for a requ
 cannot read among them, or a malformed welcome, counts as a lost link, and the composer tries
 again (250 ms, doubling to 5 s between tries).
 
+For [replicated sequencers](conductor.md), direct this link to the ready
+leader. Each subscription retry dials a new connection. Demotion ends the
+session, and reactivation starts a new numbering even on the same process.
+A provisional parent on this link uses the `EEZ Composer Head` signing
+domain. Only the committed head can carry a public overlay signature.
+Upgrade the composers to support this domain before enabling replication.
+
 ## Sessions and identity
 
 A composer process chooses a **secret** of 32 random bytes when it starts and never logs it;

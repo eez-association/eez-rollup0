@@ -459,7 +459,10 @@ impl SequencerClient {
                     };
                 }
             };
-            if !self.forward(validator.check(&bytes, SystemClock.now_unix_ms()), heads) {
+            if !self.forward(
+                validator.check_composer(&bytes, SystemClock.now_unix_ms()),
+                heads,
+            ) {
                 return Ended::Closed;
             }
         }
