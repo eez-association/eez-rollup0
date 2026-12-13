@@ -78,7 +78,9 @@ The same authenticated listener serves the following endpoints.
 
 Route compose.v1 to the member passing `/ready`. A standby ends subscriptions,
 rejects new ones with a retryable response and discards old tickets and answers.
-Transaction admission and the transaction bodies stay with
+The client opens a fresh HTTP/2 connection on retry so a TCP proxy can select
+the new leader. Use the same backend for the subscription, answers, acknowledgments
+and block requests. Transaction admission and the transaction bodies stay with
 the composers. Ordinary Reth RPC reads remain available on replicas.
 
 ## Commit and takeover behavior
@@ -163,7 +165,8 @@ installation after log compaction, restart, prepared-data survival, rewinds,
 quorum loss, and a suspended former leader resuming after takeover. Test children
 are killed/reaped and their temporary databases removed, including on failure.
 Driver tests use a mocked engine to check validation and authorization order.
-
+A loopback RPC test pins one connection to a standby and redirects the next to
+the leader. A signer test uses three voters and a mock block provider.
 HTTP relay tests check that HA never uses the mempool fallback or resubmits an
 expired target.
 

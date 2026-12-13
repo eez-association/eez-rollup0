@@ -106,3 +106,54 @@ async fn blocks_come_back_newest_first_up_to_the_cap() {
     let numbers: Vec<u64> = got.iter().map(|block| block.number).collect();
     assert_eq!(numbers, (36..=99).rev().collect::<Vec<_>>());
 }
+
+#[tokio::test]
+async fn old_disconnect_cannot_remove_reactivated_subscription() {
+    let server = Sequencer::start(WAIT).await;
+    let remote = server.composer;
+    let instance = alloy_primitives::B128::repeat_byte(1);
+    let old = remote.subscribe(instance, "first").unwrap();
+    remote.stand_by();
+    assert!(old.ended.await.is_ok());
+    assert_eq!(
+        remote.subscribe(instance, "standby").err().unwrap().code(),
+        tonic::Code::Unavailable
+    );
+    remote.resume();
+    let new = remote.subscribe(instance, "next").unwrap();
+    assert_ne!(old.numbering, new.numbering);
+    remote.unsubscribe(old.id);
+    assert!(remote.is_current(new.id));
+}
+
+#[tokio::test]
+async fn resubscribe_redials_a_proxy_that_pinned_the_old_leader() {
+    use tokio::net::{TcpListener, TcpStream};
+    let standby = Sequencer::start(WAIT).await;
+    standby.composer.stand_by();
+    let mut leader = Sequencer::start(WAIT).await;
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", proxy.local_addr().unwrap());
+    let targets = [standby.url.clone(), leader.url.clone()];
+    let accept = tokio::spawn(async move {
+        for target in targets {
+            let (mut down, _) = proxy.accept().await.unwrap();
+            let mut up = TcpStream::connect(target.strip_prefix("http://").unwrap())
+                .await
+                .unwrap();
+            tokio::spawn(async move {
+                let _ = tokio::io::copy_bidirectional(&mut up, &mut down).await;
+            });
+        }
+    });
+    let (mut heads, _requests, task) = follow(SequencerClient::new(
+        &plaintext(&url),
+        leader.signer.address(),
+        config(),
+    ));
+    let block = chain(3)[2].clone();
+    leader.publish(&block);
+    assert_eq!(next_head(&mut heads).await.block.hash(), block.hash());
+    accept.await.unwrap();
+    task.abort();
+}
