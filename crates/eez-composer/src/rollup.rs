@@ -188,7 +188,7 @@ pub struct CommittedDa {
 pub(crate) struct CommittedRange {
     pub(crate) parent: B256,
     pub(crate) from: u64,
-    pub(crate) blocks: Arc<[eez_payload_codec::SpanBlock]>,
+    pub(crate) blocks: Arc<[(eez_prover::WitnessBlock, eez_payload_codec::SpanBlock)]>,
 }
 
 /// The held transactions of one rollup the

@@ -13,14 +13,12 @@ use reth_storage_api::{BlockReader, StateProviderFactory, TransactionsProvider};
 use tokio::sync::broadcast;
 use tracing::{Level, event};
 
-use super::nonces::{
-    inbound_source_nonces_for_drain, outbound_source_nonces_for_drain, partition_stale,
-};
+use super::nonces::{inbound_source_nonces_for_recovery, partition_stale, source_nonces_in_state};
 use super::{Batcher, Inner};
 use crate::disposition::{BatchDisposition, BatchTx, TxDisposition};
 use crate::ingress::Direction;
 use crate::local::build_sync_block;
-use crate::optimistic::OptimisticallyIncluded;
+use crate::optimistic::{AttemptCharge, OptimisticallyIncluded};
 use crate::rollup::RollupState;
 
 /// Whether [`Batcher::recover_failed_batch`] moved the head, so the caller knows
@@ -35,20 +33,20 @@ pub(super) enum RecoveryOutcome {
 }
 
 /// A recovered batch's disposition: a spent nonce (`landed`) releases the tx,
-/// anything else returns it to the pool, charged an attempt if
-/// `charge_attempt`. The txs are refused at the Sync block they came from.
+/// anything else returns it to the pool with `charge` applied. The txs are
+/// refused at the Sync block they came from.
 fn recovered_disposition(
     batch_id: B256,
     sync_height: u64,
     txs: &[BatchTx],
     landed: &[TxHash],
-    charge_attempt: bool,
+    charge: AttemptCharge,
     keep_released: bool,
 ) -> BatchDisposition {
-    let unspent = if charge_attempt {
-        TxDisposition::Charge
-    } else {
-        TxDisposition::Requeue
+    let unspent = match charge {
+        AttemptCharge::None => TxDisposition::Requeue,
+        AttemptCharge::Excluded => TxDisposition::Exclude,
+        AttemptCharge::Settlement => TxDisposition::Charge,
     };
     BatchDisposition {
         batch_id,
@@ -239,13 +237,17 @@ where
             let Some(fin_l2) = rollup.l1_head.highest_l2_at_or_below_l1(block_number) else {
                 continue;
             };
+            let finalized = rollup.optimistic.finalized_batches(fin_l2);
+            if finalized.is_empty() {
+                continue;
+            }
             let rollup_id = *rollup_id;
             let submitter = self.submitter.clone();
             let composer = self.composer.clone();
             let optimistic = rollup.optimistic.clone();
-            let conductor = self.committer.journal().map(|j| j.conductor().clone());
+            let authority = self.committer.journal().map(|j| j.authority());
             tokio::spawn(async move {
-                let session = if let Some(c) = &conductor {
+                let session = if let Some(c) = &authority {
                     match c.session().await {
                         Ok(s) => Some(s),
                         Err(_) => return,
@@ -254,51 +256,77 @@ where
                     None
                 };
                 let mut audited = Vec::new();
-                for (height, post) in optimistic.finalized_batches(fin_l2) {
-                    let budget = conductor.as_ref().map_or(
-                        std::time::Duration::from_secs(30),
-                        eez_conductor::Conductor::timeout,
-                    );
-                    match tokio::time::timeout(budget, submitter.receipt_exists(post)).await {
-                        Ok(Ok(included)) => audited.push((height, post, included)),
-                        error => {
-                            tracing::warn!(?error, %post, "finality audit inconclusive; retaining ledger entry")
+                for (sync_height, post_batch_hash) in finalized {
+                    let budget = authority
+                        .as_ref()
+                        .map_or(std::time::Duration::from_secs(30), |a| a.timeout());
+                    let err = match tokio::time::timeout(
+                        budget,
+                        submitter.receipt_exists(post_batch_hash),
+                    )
+                    .await
+                    {
+                        Ok(Ok(included)) => {
+                            audited.push((sync_height, post_batch_hash, included));
+                            continue;
                         }
-                    }
+                        Ok(Err(error)) => error.to_string(),
+                        Err(error) => error.to_string(),
+                    };
+                    event!(
+                        name: "eez.composer.finality_audit.check_failed",
+                        Level::ERROR,
+                        rollup_id,
+                        sync_height,
+                        post_batch_hash = %post_batch_hash,
+                        error = %err,
+                        "finality-audit receipt lookup failed; retaining ledger entry for the next audit",
+                    );
                 }
-                let _operation = if let Some(c) = &conductor {
-                    Some(c.operations.lock().await)
+                let _operation = if let Some(c) = &authority {
+                    Some(c.operations().lock().await)
                 } else {
                     None
                 };
-                if let (Some(c), Some(session)) = (&conductor, session)
+                if let (Some(c), Some(session)) = (&authority, session)
                     && !c.is_current(session)
                 {
                     return;
                 }
                 let mut changed = false;
-                for (height, post, included) in audited {
-                    let Some(txs) = optimistic.take_finalized(height, post) else {
+                for (sync_height, post_batch_hash, included) in audited {
+                    let Some(txs) = optimistic.take_finalized(sync_height, post_batch_hash) else {
                         continue;
                     };
                     changed = true;
+                    let all = |fate| vec![whole_batch(post_batch_hash, &txs, fate, false)];
                     if included {
-                        composer.dispose(
+                        composer.dispose(rollup_id, all(TxDisposition::Release));
+                        event!(
+                            name: "eez.composer.finality_audit.ok",
+                            Level::DEBUG,
                             rollup_id,
-                            vec![whole_batch(post, &txs, TxDisposition::Release, false)],
+                            sync_height,
+                            post_batch_hash = %post_batch_hash,
+                            "finalized batch audited: postBatch receipt present; ledger entry dropped",
                         );
                     } else {
-                        tracing::error!(rollup_id, height, %post, "finalized batch has no L1 receipt; re-queueing transactions");
-                        composer.dispose(
+                        event!(
+                            name: "eez.composer.finality_audit.rolled_out",
+                            Level::ERROR,
                             rollup_id,
-                            vec![whole_batch(post, &txs, TxDisposition::Requeue, false)],
+                            sync_height,
+                            post_batch_hash = %post_batch_hash,
+                            tx_count = txs.len(),
+                            "finalized batch has NO postBatch receipt on L1 — reorg rolled it out unobserved; re-queueing its user_txs (front)",
                         );
+                        composer.dispose(rollup_id, all(TxDisposition::Requeue));
                     }
                 }
                 if !changed {
                     return;
                 }
-                if let (Some(c), Some(session)) = (&conductor, session)
+                if let (Some(c), Some(session)) = (&authority, session)
                     && let Err(error) = c.save_checkpoint(session).await
                 {
                     c.pause();
@@ -498,9 +526,23 @@ where
         // The ledger keeps the spent txs until L1 finality, so their bodies stay.
         let batch_id = partial.post_batch_hash;
         let composer = &self.inner.composer;
-        let rest = recovered_disposition(batch_id, sync_height, &rest, &spent, false, true);
+        let rest = recovered_disposition(
+            batch_id,
+            sync_height,
+            &rest,
+            &spent,
+            AttemptCharge::None,
+            true,
+        );
         composer.dispose(rollup_id, vec![rest]);
-        let charged = recovered_disposition(batch_id, sync_height, &charged, &[], true, true);
+        let charged = recovered_disposition(
+            batch_id,
+            sync_height,
+            &charged,
+            &[],
+            AttemptCharge::Settlement,
+            true,
+        );
         composer.dispose(rollup_id, vec![charged]);
     }
 
@@ -516,7 +558,9 @@ where
         head: B256,
     ) -> Option<HashMap<(Address, Direction), u64>> {
         let mut nonces = match rollup.l2_provider.state_by_block_hash(head) {
-            Ok(state) => outbound_source_nonces_for_drain(state.as_ref(), rollup_id, txs),
+            Ok(state) => {
+                source_nonces_in_state(state.as_ref(), rollup_id, txs, Direction::Outbound)
+            }
             Err(error) => {
                 event!(
                     name: "eez.composer.recovery.l2_head_unreadable",
@@ -530,7 +574,7 @@ where
             }
         };
         nonces.extend(
-            inbound_source_nonces_for_drain(
+            inbound_source_nonces_for_recovery(
                 &self.inner.posting.l1_provider,
                 rollup_id,
                 txs,
@@ -620,7 +664,23 @@ where
             }
             // Still under the reconcile guard. Committed while the failed branch is
             // canonical, the sibling is a reorg, so reth's pool takes back its pure
-            // L2 txs. Head elsewhere → nothing to substitute.
+            // L2 txs; its cross-chain ones are refused first, so the pool keeps
+            // them out until the head passes the last dropped block by the
+            // window. Those are the batch's outbound txs: every user tx of the
+            // failed block follows a table load and is in the ledger, and no
+            // block above it holds a table load, since the gate let no rich Sync
+            // block past it. Head elsewhere → nothing to substitute.
+            if replaces {
+                let outbound = failed
+                    .txs
+                    .iter()
+                    .filter(|tx| tx.direction == Direction::Outbound)
+                    .map(|tx| tx.hash)
+                    .collect();
+                self.inner
+                    .composer
+                    .refuse(rollup_id, outbound, head.number());
+            }
             if replaces || head.hash() == failed.parent.hash() {
                 outcome = self
                     .replace_failed_sync_block(rollup_id, rollup, &failed, &guard)
@@ -638,18 +698,29 @@ where
         {
             return outcome;
         }
+        let exclusion_charged = failed.charge == AttemptCharge::Excluded
+            && failed.txs.iter().any(|tx| !landed.contains(&tx.hash));
         let disposition = recovered_disposition(
             failed.post_batch_hash,
             sync_height,
             &failed.txs,
             &landed,
-            // A drop the txs caused counts toward poison-eviction; a skipped L1
-            // slot or relay transport failure does not.
-            !failed.slot_skipped,
+            failed.charge,
             // The ledger has dropped the batch.
             false,
         );
         self.inner.composer.dispose(rollup_id, vec![disposition]);
+        if exclusion_charged {
+            event!(
+                name: "eez.composer.recovery.exclusion_charged",
+                Level::INFO,
+                event_name = "eez.composer.recovery.exclusion_charged",
+                rollup_id,
+                sync_height,
+                post_batch_hash = %failed.post_batch_hash,
+                "charged an exclusion to the recovered batch",
+            );
+        }
         outcome
     }
 
@@ -836,8 +907,8 @@ pub(super) enum BundleVerdict {
     Settled,
     /// L1 kept part of the batch; the height stays canonical.
     SettledPartial,
-    /// L1 ran nothing of the batch. `charge_attempt` counts an attempt toward eviction.
-    Failed { charge_attempt: bool },
+    /// L1 ran nothing of the batch. Apply this charge on rollback.
+    Failed { charge: AttemptCharge },
     /// The post landed in `l1_block` but its settlement is unread; the cursor decides.
     Unresolved { l1_block: u64 },
 }
@@ -845,13 +916,15 @@ pub(super) enum BundleVerdict {
 /// The verdict L1's outcome gives. The relay's answer never decides it: only a
 /// bundle the relay accepted is charged, and a skipped pinned slot or
 /// `waive_charge` (the target block's timestamp differs from the pin, or the
-/// node sent the bundle late) waives that.
+/// node sent the bundle late) waives that. L1 picks the budget: a drop costs
+/// an exclusion, a landed post that applied nothing an attempt.
 pub(super) fn bundle_verdict(
     sent: &SentBundle,
     expected_final_root: B256,
     waive_charge: bool,
 ) -> BundleVerdict {
-    let charge_attempt = sent.reply == RelayReply::Accepted && !waive_charge;
+    let charged = sent.reply == RelayReply::Accepted && !waive_charge;
+    let charge_if = |charge| if charged { charge } else { AttemptCharge::None };
     match &sent.outcome {
         SendOutcome::Included { settlement, .. }
             if settlement.final_state == Some(expected_final_root) =>
@@ -863,15 +936,18 @@ pub(super) fn bundle_verdict(
         SendOutcome::Included { settlement, .. } if !settlement.is_empty() => {
             BundleVerdict::SettledPartial
         }
+        SendOutcome::Included { .. } => BundleVerdict::Failed {
+            charge: charge_if(AttemptCharge::Settlement),
+        },
         SendOutcome::Dropped {
             reason: DropReason::PinnedSlotSkipped,
             ..
         } => BundleVerdict::Failed {
-            charge_attempt: false,
+            charge: AttemptCharge::None,
         },
-        SendOutcome::Included { .. } | SendOutcome::Dropped { .. } => {
-            BundleVerdict::Failed { charge_attempt }
-        }
+        SendOutcome::Dropped { .. } => BundleVerdict::Failed {
+            charge: charge_if(AttemptCharge::Excluded),
+        },
         SendOutcome::IncludedUnread { l1_block, .. } => BundleVerdict::Unresolved {
             l1_block: *l1_block,
         },
@@ -894,6 +970,31 @@ async fn pin_mismatch(submitter: &Submitter, block: u64, pin: u64) -> bool {
         }
     }
     true
+}
+
+/// [`bundle_verdict`], with a charge at an `Exact` target waived when
+/// `pin_mismatch` finds the target block's timestamp differs from the pin. A
+/// drop and a landed post that applied nothing are both checked.
+async fn pin_checked_verdict<F: std::future::Future<Output = bool>>(
+    sent: &SentBundle,
+    expected_final_root: B256,
+    sent_late: bool,
+    target: BundleTarget,
+    pin_mismatch: impl FnOnce(u64, u64) -> F,
+) -> BundleVerdict {
+    let verdict = bundle_verdict(sent, expected_final_root, sent_late);
+    // Only a charge can be waived, and only an Exact target carries a pin.
+    if let (
+        BundleVerdict::Failed {
+            charge: AttemptCharge::Excluded | AttemptCharge::Settlement,
+        },
+        BundleTarget::Exact { block, timestamp },
+    ) = (verdict, target)
+        && pin_mismatch(block, timestamp).await
+    {
+        return bundle_verdict(sent, expected_final_root, true);
+    }
+    verdict
 }
 
 /// Background bundle observer — verdict recording ONLY. Marks the ledger
@@ -925,7 +1026,7 @@ pub(super) async fn observe_bundle_outcome(
     let tip_deadline =
         tokio::time::Instant::now() + tip_budget.min(std::time::Duration::from_millis(100));
     if let Some(a) = &authority
-        && (!a.is_current() || a.conductor.confirm(a.session).await.is_err())
+        && (!a.is_current() || a.authority.confirm(a.session).await.is_err())
     {
         return;
     }
@@ -959,22 +1060,18 @@ pub(super) async fn observe_bundle_outcome(
                 error = %err,
                 "bundle was not sent; re-queueing transactions without charging an attempt",
             );
-            optimistic.mark_failed(sync_height, post_batch_hash, true);
+            optimistic.mark_failed(sync_height, post_batch_hash, AttemptCharge::None);
             return;
         }
     };
-    let mut verdict = bundle_verdict(&sent, expected_final_root, sent_late);
-    // Only a charge can be waived, and only an Exact target carries a pin.
-    if let (
-        BundleVerdict::Failed {
-            charge_attempt: true,
-        },
-        BundleTarget::Exact { block, timestamp },
-    ) = (verdict, target)
-        && pin_mismatch(&submitter, block, timestamp).await
-    {
-        verdict = bundle_verdict(&sent, expected_final_root, true);
-    }
+    let verdict = pin_checked_verdict(
+        &sent,
+        expected_final_root,
+        sent_late,
+        target,
+        |block, pin| pin_mismatch(&submitter, block, pin),
+    )
+    .await;
     log_bundle_verdict(rollup_id, sync_height, &sent, verdict);
     if let Some(l1_block) = awaits_cursor(verdict, &sent.outcome, authority.is_some()) {
         watch_unresolved(
@@ -1061,7 +1158,7 @@ pub(super) async fn watch_unresolved(
                 sync_height,
                 post_batch_hash,
                 Some(BundleVerdict::Failed {
-                    charge_attempt: false,
+                    charge: AttemptCharge::None,
                 }),
                 authority,
             )
@@ -1140,15 +1237,15 @@ fn log_bundle_verdict(rollup_id: u64, sync_height: u64, sent: &SentBundle, verdi
 /// The term that authorized the exact bytes; an old task may not record a
 /// verdict after reconciliation has installed another term's checkpoint.
 pub(super) struct DeliveryAuthority {
-    pub(super) conductor: eez_conductor::Conductor,
-    pub(super) session: eez_conductor::state::Session,
+    pub(super) authority: Arc<dyn eez_driver::block_committer::Authority>,
+    pub(super) session: eez_driver::block_committer::Session,
     pub(super) generation: u64,
     pub(super) id: String,
 }
 
 impl DeliveryAuthority {
     fn is_current(&self) -> bool {
-        self.conductor.generation() == self.generation && self.conductor.is_current(self.session)
+        self.authority.generation() == self.generation && self.authority.is_current(self.session)
     }
 }
 
@@ -1160,12 +1257,12 @@ pub(super) async fn record_verdict(
     authority: Option<&DeliveryAuthority>,
 ) {
     let _operation = if let Some(a) = authority {
-        Some(a.conductor.operations.lock().await)
+        Some(a.authority.operations().lock().await)
     } else {
         None
     };
     if let Some(a) = authority
-        && (!a.is_current() || !a.conductor.state().deliveries.contains_key(&a.id))
+        && (!a.is_current() || !a.authority.has_delivery(&a.id))
     {
         return;
     }
@@ -1196,32 +1293,30 @@ pub(super) async fn record_verdict(
     match verdict {
         Some(BundleVerdict::Settled) => optimistic.mark_settled(height, post),
         Some(BundleVerdict::SettledPartial) => optimistic.mark_settled_partial(height, post),
-        Some(BundleVerdict::Failed { charge_attempt }) => {
-            optimistic.mark_failed(height, post, !charge_attempt)
-        }
+        Some(BundleVerdict::Failed { charge }) => optimistic.mark_failed(height, post, charge),
         None => {}
         Some(BundleVerdict::Unresolved { .. }) => {
             unreachable!("unresolved verdict is still being observed")
         }
     }
-    if let Some(a) = authority {
-        let result = async {
-            a.conductor
-                .write(
-                    a.session,
-                    eez_conductor::state::Change::RetireDelivery {
-                        id: a.id.clone(),
-                        checkpoint: a.conductor.checkpoint_data()?,
-                    },
-                )
-                .await
-        }
-        .await;
-        if let Err(error) = result {
-            a.conductor.pause();
-            tracing::warn!(%error, "could not commit delivery outcome");
-        }
+    if let Some(a) = authority
+        && let Err(error) = a.authority.retire(a.session, a.id.clone()).await
+    {
+        a.authority.pause();
+        tracing::warn!(%error, "could not commit delivery outcome");
     }
+}
+
+/// Contains completed proofs inside the signed transactions. Replaying this
+/// record never regenerates a proof, signs a transaction, or changes its target.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Delivery {
+    pub rollup_id: u64,
+    pub sync_height: u64,
+    pub bundle: Vec<alloy_primitives::Bytes>,
+    pub post_batch_hash: B256,
+    pub expected_final_root: B256,
+    pub target: eez_l1::BundleTarget,
 }
 
 #[cfg(test)]
@@ -1233,7 +1328,7 @@ mod tests {
     use super::*;
     use crate::composer::tests::held;
     use crate::held_pool::{HeldPool, HeldTx};
-    use crate::in_flight::{InFlightBatches, MAX_BUNDLE_ATTEMPTS, dispose};
+    use crate::in_flight::{InFlightBatches, MAX_BUNDLE_ATTEMPTS, MAX_EXCLUSIONS, dispose};
 
     /// The ledger's record of a held tx.
     fn record(sender: Address, direction: Direction, nonce: u64, hash_byte: u8) -> BatchTx {
@@ -1245,21 +1340,20 @@ mod tests {
         pool: &HeldPool,
         drained: Vec<HeldTx>,
         landed: &[TxHash],
-        charge_attempt: bool,
+        charge: AttemptCharge,
     ) {
         let batch_id = B256::repeat_byte(0xba);
         let records: Vec<BatchTx> = drained.iter().map(BatchTx::from).collect();
         let batches = InFlightBatches::new();
         batches.begin(batch_id, drained);
-        let disposition =
-            recovered_disposition(batch_id, 100, &records, landed, charge_attempt, false);
+        let disposition = recovered_disposition(batch_id, 100, &records, landed, charge, false);
         dispose(1, pool, &batches, vec![disposition]);
     }
 
-    /// Every relay answer, L1 outcome and pin reading. The verdict differs from
-    /// a table where the relay's answer decides only in the rows listed.
+    /// Every relay answer, L1 outcome and waiver: only an accepted, unwaived
+    /// bundle is charged, and L1's outcome picks which budget.
     #[test]
-    fn relay_reply_only_waives_the_charge() {
+    fn bundle_verdict_selects_the_retry_budget() {
         use eez_l1::scan::{AppliedEntry, EntryRole, Settlement};
         let root = B256::repeat_byte(0xaa);
         let applied = |final_state| {
@@ -1303,60 +1397,72 @@ mod tests {
             RelayReply::Accepted,
             RelayReply::Rejected(String::new()),
             RelayReply::Unanswered(String::new()),
+            RelayReply::Unsupported,
         ];
-        // The contrasting table, where the relay decides: one that did not accept
-        // fails the batch uncharged, and an unread settlement fails instead of `Unresolved`.
-        let relay_decides = |reply: &RelayReply, outcome: &SendOutcome, pin_mismatch: bool| match (
-            reply, outcome,
-        ) {
-            (RelayReply::Rejected(_) | RelayReply::Unanswered(_), _) => BundleVerdict::Failed {
-                charge_attempt: false,
-            },
-            (_, SendOutcome::Included { settlement, .. })
-                if settlement.final_state == Some(root) =>
-            {
-                BundleVerdict::Settled
-            }
-            (_, SendOutcome::Included { settlement, .. }) if !settlement.is_empty() => {
-                BundleVerdict::SettledPartial
-            }
-            _ => BundleVerdict::Failed {
-                charge_attempt: !pin_mismatch,
-            },
-        };
         for reply in &replies {
             for (case, outcome) in &outcomes {
-                for pin_mismatch in [false, true] {
-                    // A skipped slot always mismatches its pin, an excluded one never.
-                    let reason = match outcome {
-                        SendOutcome::Dropped { reason, .. } => Some(*reason),
-                        _ => None,
-                    };
-                    if (reason == Some(DropReason::PinnedSlotSkipped) && !pin_mismatch)
-                        || (reason == Some(DropReason::PinnedSlotExcluded) && pin_mismatch)
-                    {
-                        continue;
-                    }
+                for waive_charge in [false, true] {
                     let sent = SentBundle {
                         reply: reply.clone(),
                         outcome: outcome.clone(),
                     };
-                    let got = bundle_verdict(&sent, root, pin_mismatch);
-                    let want = match (reply, *case) {
-                        // L1 decides, whatever the relay answered.
-                        (RelayReply::Rejected(_) | RelayReply::Unanswered(_), "settled") => {
-                            BundleVerdict::Settled
+                    let got = bundle_verdict(&sent, root, waive_charge);
+                    let want = match *case {
+                        "settled" => BundleVerdict::Settled,
+                        "partial" => BundleVerdict::SettledPartial,
+                        "unread" => BundleVerdict::Unresolved { l1_block: 7 },
+                        "nothing applied" if !waive_charge && *reply == RelayReply::Accepted => {
+                            BundleVerdict::Failed {
+                                charge: AttemptCharge::Settlement,
+                            }
                         }
-                        (RelayReply::Rejected(_) | RelayReply::Unanswered(_), "partial") => {
-                            BundleVerdict::SettledPartial
+                        "slot excluded" | "target passed"
+                            if !waive_charge && *reply == RelayReply::Accepted =>
+                        {
+                            BundleVerdict::Failed {
+                                charge: AttemptCharge::Excluded,
+                            }
                         }
-                        // A landed post is never a failure.
-                        (_, "unread") => BundleVerdict::Unresolved { l1_block: 7 },
-                        _ => relay_decides(reply, outcome, pin_mismatch),
+                        _ => BundleVerdict::Failed {
+                            charge: AttemptCharge::None,
+                        },
                     };
-                    assert_eq!(got, want, "{reply:?} {case} pin_mismatch={pin_mismatch}");
+                    assert_eq!(got, want, "{reply:?} {case} waive_charge={waive_charge}");
                 }
             }
+        }
+    }
+
+    /// A landed post that applied nothing is charged an attempt only if the
+    /// target block's timestamp matches the pin.
+    #[tokio::test]
+    async fn empty_settlement_checks_the_pin_before_charging() {
+        let sent = SentBundle {
+            reply: RelayReply::Accepted,
+            outcome: SendOutcome::Included {
+                tx_hash: TxHash::ZERO,
+                l1_block: 9,
+                settlement: eez_l1::scan::Settlement::NONE,
+            },
+        };
+        let target = BundleTarget::Exact {
+            block: 9,
+            timestamp: 1,
+        };
+        for (mismatch, want) in [
+            (false, AttemptCharge::Settlement),
+            (true, AttemptCharge::None),
+        ] {
+            let got = pin_checked_verdict(&sent, B256::ZERO, false, target, |block, pin| {
+                assert_eq!((block, pin), (9, 1));
+                std::future::ready(mismatch)
+            })
+            .await;
+            assert_eq!(
+                got,
+                BundleVerdict::Failed { charge: want },
+                "pin_mismatch={mismatch}"
+            );
         }
     }
 
@@ -1375,7 +1481,7 @@ mod tests {
 
         // L1 consumed the first two entries; the third never ran.
         let landed = [TxHash::repeat_byte(0xA1), TxHash::repeat_byte(0xA2)];
-        dispose_recovered(&pool, drained, &landed, false);
+        dispose_recovered(&pool, drained, &landed, AttemptCharge::None);
 
         let queued = pool.pop_all();
         assert_eq!(
@@ -1473,7 +1579,12 @@ mod tests {
             "an in-flight reservation must block the nonce before disposition",
         );
 
-        dispose_recovered(&pool, drained, &[TxHash::repeat_byte(0xB1)], false);
+        dispose_recovered(
+            &pool,
+            drained,
+            &[TxHash::repeat_byte(0xB1)],
+            AttemptCharge::None,
+        );
         pool.push_contiguous(resubmission, 1)
             .expect("the nonce must be free once the burned tx releases its reservation");
         assert_eq!(pool.len(), 1);
@@ -1490,11 +1601,51 @@ mod tests {
         pool.push_contiguous(tx, 1).unwrap();
         let drained = pool.pop_n(1);
 
-        dispose_recovered(&pool, drained, &[], true);
+        dispose_recovered(&pool, drained, &[], AttemptCharge::Settlement);
         assert_eq!(pool.len(), 0, "at MAX_BUNDLE_ATTEMPTS the tx is evicted");
         assert!(
-            pool.holds(&TxHash::repeat_byte(0xD1)),
+            pool.refused().refuses(&TxHash::repeat_byte(0xD1)),
             "an evicted tx stays refused, so reth cannot re-add it from the dropped block",
         );
+    }
+
+    #[test]
+    fn settlement_charge_preserves_exclusions_and_none_preserves_both_counters() {
+        let pool = HeldPool::new();
+        let mut tx = held(Address::repeat_byte(0xa), Direction::Inbound, 0, 1);
+        tx.exclusions = MAX_EXCLUSIONS - 1;
+        let hash = tx.hash;
+        dispose_recovered(&pool, vec![tx], &[], AttemptCharge::Settlement);
+        let queued = pool.pop_all();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(
+            (queued[0].hash, queued[0].attempts, queued[0].exclusions),
+            (hash, 1, MAX_EXCLUSIONS - 1)
+        );
+        dispose_recovered(&pool, queued, &[], AttemptCharge::None);
+        let queued = pool.pop_all();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(
+            (queued[0].hash, queued[0].attempts, queued[0].exclusions),
+            (hash, 1, MAX_EXCLUSIONS - 1)
+        );
+    }
+
+    #[test]
+    fn excluded_drops_do_not_use_the_settlement_bound() {
+        let pool = HeldPool::new();
+        let mut tx = held(Address::repeat_byte(0xa), Direction::Inbound, 0, 1);
+        tx.attempts = MAX_BUNDLE_ATTEMPTS - 1;
+        let hash = tx.hash;
+        let mut queued = vec![tx];
+        for exclusions in 1..=3 {
+            dispose_recovered(&pool, queued, &[], AttemptCharge::Excluded);
+            queued = pool.pop_all();
+            assert_eq!(queued.len(), 1, "exclusion {exclusions} evicted the tx");
+            assert_eq!(
+                (queued[0].hash, queued[0].attempts, queued[0].exclusions),
+                (hash, MAX_BUNDLE_ATTEMPTS - 1, exclusions)
+            );
+        }
     }
 }

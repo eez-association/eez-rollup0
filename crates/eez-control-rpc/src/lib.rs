@@ -1,10 +1,17 @@
-//! Streaming proof-signing wire contract: Begin, Block, Finalize and session recovery.
-//! Generated types and tonic stubs; execution and settlement live in the prover crates.
+//! Wire contracts. `prove.v1`: streaming proof signing (Begin, Block, Finalize
+//! and session recovery). `compose.v1`: a composer following its sequencer's
+//! signed heads and answering its tickets for blocks, with the presence checks
+//! for its fields ([`presence`]). Generated types and tonic stubs; execution
+//! and settlement live elsewhere.
 
 mod generated;
 
+/// Tonic-generated module for the `compose.v1` package.
+pub use generated::compose;
 /// Tonic-generated protobuf module for the `prove.v1` package.
 pub use generated::v1;
+
+pub mod presence;
 
 use prost::Message;
 

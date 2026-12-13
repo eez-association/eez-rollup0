@@ -7,6 +7,30 @@ use std::{
     time::Instant,
 };
 
+#[tokio::test]
+async fn legacy_checkpoint_storage_is_rejected_before_joining() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("raft.db");
+    drop(
+        storage::Store::open(path.clone(), "v2:previous:1".into())
+            .await
+            .unwrap(),
+    );
+    let config = serde_json::from_value(serde_json::json!({
+        "id":1, "cluster":"previous", "listen":"127.0.0.1:0",
+        "peers":{"1":"http://127.0.0.1:1","2":"http://127.0.0.1:2","3":"http://127.0.0.1:3"},
+        "storage":path, "token":"trusted-test-cluster-secret-token"
+    }))
+    .unwrap();
+    let error = Conductor::start(config).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("format v2; this build requires v3-ledger"),
+        "{error}"
+    );
+}
+
 struct Builder;
 
 #[tokio::test(start_paused = true)]
@@ -22,6 +46,7 @@ async fn work_budget_bounds_slow_proofs_and_does_not_renew_failed_work() {
     let session = Session { term: 1, node: 1 };
     let budget = Duration::from_secs(22);
     conductor
+        .operations()
         .scope(session, budget, async {
             tokio::time::advance(Duration::from_secs(11)).await;
             assert!(
@@ -39,6 +64,7 @@ async fn work_budget_bounds_slow_proofs_and_does_not_renew_failed_work() {
         })
         .await;
     conductor
+        .operations()
         .scope(session, budget, async {
             assert!(
                 conductor.stalled().await,
@@ -49,7 +75,9 @@ async fn work_budget_bounds_slow_proofs_and_does_not_renew_failed_work() {
         })
         .await;
     // Cancelling a future removes its exemption too.
-    let work = conductor.scope(session, budget, std::future::pending::<()>());
+    let work = conductor
+        .operations()
+        .scope(session, budget, std::future::pending::<()>());
     assert!(
         tokio::time::timeout(Duration::from_secs(11), work)
             .await

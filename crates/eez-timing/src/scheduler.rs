@@ -13,7 +13,17 @@
 
 use std::time::Duration;
 
+use alloy_primitives::B256;
+
 use crate::timing::RollupTiming;
+
+/// An L1 block, named by its hash with its number and timestamp alongside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct L1BlockRef {
+    pub number: u64,
+    pub hash: B256,
+    pub timestamp: u64,
+}
 
 /// Classification of the slot a single block is being produced for.
 ///
@@ -59,9 +69,9 @@ pub enum SlotEvent {
         /// Wall-clock unix timestamp the Sync block will advertise.
         /// = `L1.timestamp_of_anchor + L1_block_time`.
         timestamp: u64,
-        /// L1 block this slot is anchored to; the postBatch targets
-        /// `l1_head + 1` in steady state.
-        l1_head: u64,
+        /// L1 head this slot is anchored to; the postBatch targets its
+        /// child in steady state.
+        l1_head: L1BlockRef,
     },
     /// L1-anchored wall-clock tick — commit exactly one Live block,
     /// but only while the head is below the live region of the next
@@ -88,10 +98,8 @@ pub struct SyncSlotTrigger {
     pub block_height: u64,
     /// Unix timestamp the Sync block will advertise.
     pub timestamp: u64,
-    /// L1 block of the anchoring head; carried into [`SlotEvent::SyncSlot`].
-    pub l1_head: u64,
-    /// L1 block timestamp of the anchoring head (logging only).
-    pub l1_timestamp: u64,
+    /// The anchoring L1 head; carried into [`SlotEvent::SyncSlot`].
+    pub l1_head: L1BlockRef,
 }
 
 impl SyncSlotTrigger {
@@ -134,12 +142,13 @@ impl SlotScheduler {
         }
     }
 
-    /// Arm the trigger for the L1 head `number` at unix `timestamp`.
+    /// Arm the trigger for the L1 head `head`.
     /// Returns the armed trigger it supersedes, if one had not fired.
     ///
-    /// The Sync height is `(timestamp + L1_block_time − genesis) / L2_block_time`,
+    /// The Sync height is `(head.timestamp + L1_block_time − genesis) / L2_block_time`,
     /// the same on every node with the same genesis.
-    pub fn on_l1_head(&mut self, number: u64, timestamp: u64) -> Option<SyncSlotTrigger> {
+    pub fn on_l1_head(&mut self, head: L1BlockRef) -> Option<SyncSlotTrigger> {
+        let timestamp = head.timestamp;
         let trigger_at_ms = timestamp
             .saturating_add(self.timing.proof_window_open().as_secs())
             .saturating_mul(1_000);
@@ -151,8 +160,7 @@ impl SlotScheduler {
             trigger_at_ms,
             block_height,
             timestamp: sync_slot_timestamp,
-            l1_head: number,
-            l1_timestamp: timestamp,
+            l1_head: head,
         })
     }
 
@@ -197,17 +205,26 @@ mod tests {
 
     const GENESIS: u64 = 1_700_000_000;
 
+    /// The L1 head `number` at `timestamp`, its hash made from the number.
+    fn head(number: u64, timestamp: u64) -> L1BlockRef {
+        L1BlockRef {
+            number,
+            hash: B256::left_padding_from(&number.to_be_bytes()),
+            timestamp,
+        }
+    }
+
     #[test]
     fn scheduler_triggers_at_proof_window_open() {
         let mut s = SlotScheduler::new(mainnet(), GENESIS);
         let head_ts = GENESIS + 120;
-        assert_eq!(s.on_l1_head(42, head_ts), None);
+        assert_eq!(s.on_l1_head(head(42, head_ts)), None);
 
         let armed = s.pending().unwrap();
         assert_eq!(armed.trigger_at_ms, (head_ts + 6) * 1_000);
         assert_eq!(armed.timestamp, head_ts + 12);
         assert_eq!(armed.block_height, 66);
-        assert_eq!((armed.l1_head, armed.l1_timestamp), (42, head_ts));
+        assert_eq!(armed.l1_head, head(42, head_ts));
 
         assert_eq!(s.wait(head_ts * 1_000), Some(Duration::from_secs(6)));
         assert_eq!(
@@ -221,13 +238,13 @@ mod tests {
     #[test]
     fn newer_head_supersedes_pending_trigger() {
         let mut s = SlotScheduler::new(mainnet(), GENESIS);
-        s.on_l1_head(1, GENESIS);
+        s.on_l1_head(head(1, GENESIS));
         let first = s.pending().unwrap();
 
-        let stale = s.on_l1_head(2, GENESIS + 12);
+        let stale = s.on_l1_head(head(2, GENESIS + 12));
         assert_eq!(stale, Some(first));
         let second = s.pending().unwrap();
-        assert_eq!(second.l1_head, 2);
+        assert_eq!(second.l1_head, head(2, GENESIS + 12));
         assert_eq!(second.block_height, first.block_height + 6);
         assert_eq!(
             s.live_tick(),
@@ -244,7 +261,7 @@ mod tests {
         assert_eq!(s.wait(0), None);
         assert_eq!(s.fire(), None);
 
-        s.on_l1_head(7, GENESIS);
+        s.on_l1_head(head(7, GENESIS));
         assert_eq!(
             s.live_tick(),
             Some(SlotEvent::LiveTick {
@@ -256,14 +273,14 @@ mod tests {
     #[test]
     fn fire_clears_the_pending_trigger() {
         let mut s = SlotScheduler::new(mainnet(), GENESIS);
-        s.on_l1_head(7, GENESIS);
+        s.on_l1_head(head(7, GENESIS));
         let fired = s.fire().unwrap();
         assert_eq!(
             fired.event(),
             SlotEvent::SyncSlot {
                 block_height: 6,
                 timestamp: GENESIS + 12,
-                l1_head: 7,
+                l1_head: head(7, GENESIS),
             }
         );
         assert_eq!(s.pending(), None);
@@ -307,7 +324,7 @@ mod tests {
                 sync_slot_timestamp.saturating_sub(genesis) / timing.l2_block_time().as_secs();
 
             let mut s = SlotScheduler::new(timing, genesis);
-            s.on_l1_head(i, head_ts);
+            s.on_l1_head(head(i, head_ts));
             let armed = s.pending().unwrap();
             assert_eq!(armed.trigger_at_ms, trigger_at.saturating_mul(1_000));
             assert_eq!(armed.timestamp, sync_slot_timestamp);

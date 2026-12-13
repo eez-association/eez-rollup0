@@ -69,12 +69,7 @@ pub struct Branch {
     pub blocks: Vec<Head>,
 }
 
-/// A fence captured before starting work. Never refreshed midway through a job.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Session {
-    pub term: u64,
-    pub node: u64,
-}
+pub use crate::coordination::Session;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Command {

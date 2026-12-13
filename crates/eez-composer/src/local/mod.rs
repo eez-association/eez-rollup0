@@ -5,6 +5,8 @@
 //! reth-backed implementation of the protocol traits the orchestrator drives:
 //!
 //! - [`LocalChainClient`] — unified chain client impl (entry or follower)
+//! - [`FallbackBuilder`] — the sequencer's own block when no composer gives
+//!   one
 //! - `LocalExecutionSession` — stateful per-source-tx target session
 //! - `slot` — slot-scoped execution contexts driving the real contract paths
 //! - `sim` — the simulation state every execution path runs on
@@ -13,6 +15,7 @@
 
 pub(crate) mod build;
 pub(crate) mod client;
+pub(crate) mod fallback_builder;
 pub mod gnosis_adapter;
 pub(crate) mod provider;
 pub(crate) mod session;
@@ -26,11 +29,13 @@ pub use build::{
 #[doc(inline)]
 pub use client::LocalChainClient;
 #[doc(inline)]
+pub use fallback_builder::FallbackBuilder;
+#[doc(inline)]
 pub use gnosis_adapter::GnosisL1Adapter;
 #[doc(inline)]
 pub use slot::LocalComposeClients;
 // Slot execution contexts are driven only by `composer.rs`.
-pub(crate) use slot::{InboundL2TargetSession, L1SlotState, L1TargetSession};
+pub(crate) use slot::{InboundL2TargetSession, L1ParentError, L1SlotState, L1TargetSession};
 // `Role` + `LocalExecutionSession` are implementation details of
 // `local.rs` and `session.rs`; not re-exported beyond the crate.
 #[allow(unused_imports, reason = "future test/public consumers")]

@@ -13,10 +13,11 @@ use eez_testkit::signals;
 use eez_testkit::{
     ANVIL_ADDR, ANVIL_ADDR_3, ANVIL_ATTESTER_KEY, ANVIL_KEY, ANVIL_KEY_1, ANVIL_KEY_2, ANVIL_KEY_3,
     ANVIL_KEY_4, ANVIL_KEY_6, BuilderStubMode, Harness, INVALID_PROOF_SELECTOR,
-    INVALID_PROOF_SYSTEM_CONFIG_SELECTOR, NodeBinary, NodeConfig, NodeHandle, QuorumSigner,
-    SEED_KEY, STAGING_USER_KEY, block_number_and_hash_at, enode, overlay_follower, overlay_seed,
-    override_env, peers_mode, posted_batches, rollup_root_at, safe_block_hash,
-    send_l2_value_transfer, send_l2_value_transfer_confirmed, verify_batch_proofs, wait_for,
+    INVALID_PROOF_SYSTEM_CONFIG_SELECTOR, NodeBinary, NodeConfig, NodeHandle,
+    PAIR_COMPOSER_FEE_RECIPIENT, QuorumSigner, SEED_KEY, STAGING_USER_KEY, Topology,
+    block_number_and_hash_at, enode, overlay_follower, overlay_seed, override_env, peers_mode,
+    posted_batches, rollup_root_at, safe_block_hash, send_l2_value_transfer,
+    send_l2_value_transfer_confirmed, verify_batch_proofs, wait_for, wait_for_l2_success,
     wait_for_latest_height, wait_for_new_attested_safe_block, wait_for_safe_chain_contains,
     wait_for_safe_prefix_convergence, wait_for_safe_state,
 };
@@ -25,7 +26,10 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_mins(5);
 
 // A follower replaces the full divergent suffix of an intra-batch fork.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn multi_composer_intra_batch_suffix_replay_converges() {
+async fn single_multi_composer_intra_batch_suffix_replay_converges() {
+    // A follower restarts on a composer's datadir to replace the suffix that
+    // composer staged.
+    eez_testkit::require_topology(Topology::Single);
     let harness = Harness::fresh().await.unwrap();
     let chain = harness.chain();
     let genesis = harness.l2_genesis_path();
@@ -171,20 +175,18 @@ async fn two_composers_one_winner_loser_resyncs() {
     let composer_a_rpc = composer_a.l2_rpc_url();
     let composer_b_rpc = composer_b.l2_rpc_url();
     let (tx_a, tx_b) = tokio::try_join!(
-        send_l2_value_transfer_confirmed(
-            &composer_a_rpc,
-            ANVIL_KEY_1,
-            ANVIL_ADDR,
-            U256::from(1u64),
-            DEFAULT_TIMEOUT,
-        ),
-        send_l2_value_transfer_confirmed(
-            &composer_b_rpc,
-            ANVIL_KEY_2,
-            ANVIL_ADDR_3,
-            U256::from(2u64),
-            DEFAULT_TIMEOUT,
-        ),
+        send_l2_value_transfer(&composer_a_rpc, ANVIL_KEY_1, ANVIL_ADDR, U256::from(1u64)),
+        send_l2_value_transfer(&composer_b_rpc, ANVIL_KEY_2, ANVIL_ADDR_3, U256::from(2u64)),
+    )
+    .expect("failed to send distinct transfers to the Composers");
+    // With L1 stopped, a sequencer builds only the blocks that catch it up at
+    // boot, which a transfer sent once the node is ready can miss. One L1
+    // block on the slot grid gives each sequencer its next slot; the
+    // postBatches they sent at boot target a later block.
+    chain.mine_slot().await.unwrap();
+    tokio::try_join!(
+        wait_for_l2_success(&composer_a_rpc, tx_a, DEFAULT_TIMEOUT),
+        wait_for_l2_success(&composer_b_rpc, tx_b, DEFAULT_TIMEOUT),
     )
     .expect("failed to stage distinct Composer candidates");
     assert_ne!(
@@ -258,6 +260,8 @@ async fn two_composers_one_winner_loser_resyncs() {
         canonical.1 == candidate_a.1 || canonical.1 == candidate_b.1,
         "the canonical history must be one of the two candidates selected by L1"
     );
+    composer_a.assert_pair_converged().await;
+    composer_b.assert_pair_converged().await;
     composer_a.assert_no_process_death();
     composer_b.assert_no_process_death();
 }
@@ -285,6 +289,7 @@ async fn two_composers_alternate_without_safe_chain_gaps() {
         .wait_for_batches_or_node_failure(2, &[&composer_a], DEFAULT_TIMEOUT)
         .await
         .expect("Composer A did not establish the first canonical segment");
+    composer_a.assert_pair_converged().await;
     composer_a.assert_no_process_death();
     drop(composer_a);
 
@@ -296,6 +301,7 @@ async fn two_composers_alternate_without_safe_chain_gaps() {
         .wait_for_batches_or_node_failure(after_a + 2, &[&composer_b], DEFAULT_TIMEOUT)
         .await
         .expect("Composer B did not extend Composer A's canonical segment");
+    composer_b.assert_pair_converged().await;
     composer_b.assert_no_process_death();
     drop(composer_b);
 
@@ -331,6 +337,7 @@ async fn two_composers_alternate_without_safe_chain_gaps() {
             "safe chain has a missing block at height {height}"
         );
     }
+    composer_a.assert_pair_converged().await;
     composer_a.assert_no_process_death();
 }
 
@@ -462,6 +469,7 @@ async fn happy_case_composer_sustained() {
     .await
     .expect("restarted node and replay follower did not converge on safe block hashes");
     follower.assert_no_process_death();
+    node.assert_pair_converged().await;
     node.assert_no_process_death();
 }
 
@@ -533,6 +541,7 @@ async fn builder_silent_drop_preserves_safety_and_recovers_progress() {
     wait_for_safe_chain_contains(&node, block_number, block_hash, DEFAULT_TIMEOUT)
         .await
         .expect("fresh post-recovery transaction never entered the safe chain");
+    node.assert_pair_converged().await;
     node.assert_no_divergence_failure_logs();
 }
 
@@ -572,6 +581,7 @@ async fn failure_wrong_rollup_id() {
     assert_eq!(snapshot.batches_posted, 0);
     assert_eq!(snapshot.executions_performed, 0);
     assert_eq!(snapshot.rollup_commitment, chain.initial_commitment());
+    node.assert_pair_converged().await;
     node.assert_no_process_death();
 }
 
@@ -627,6 +637,7 @@ async fn failure_poster_funds_recovery() {
         .wait_for_batches(outage_baseline + 1, Duration::from_mins(1))
         .await
         .expect("composer did not recover after balance restored");
+    node.assert_pair_converged().await;
     node.assert_no_process_death();
 }
 
@@ -667,6 +678,7 @@ async fn failure_prover_signer_mismatch() {
     assert_eq!(snapshot.batches_posted, 0);
     assert_eq!(snapshot.executions_performed, 0);
     assert_eq!(snapshot.rollup_commitment, chain.initial_commitment());
+    node.assert_pair_converged().await;
     node.assert_no_process_death();
 }
 
@@ -731,6 +743,7 @@ async fn happy_case_quorum_two_of_two() {
         chain.initial_commitment(),
         "the commitment must have moved off genesis",
     );
+    node.assert_pair_converged().await;
     node.assert_no_process_death();
 }
 
@@ -804,6 +817,7 @@ async fn quorum_settles_without_an_attester_signing_the_wrong_digest() {
         );
         verify_batch_proofs(&posted.batch, &attesters, None).unwrap();
     }
+    node.assert_pair_converged().await;
     node.assert_no_process_death();
 }
 
@@ -885,6 +899,7 @@ async fn quorum_two_of_three_settles_with_an_unresponsive_attester() {
         chain.initial_commitment(),
         "the healthy quorum must advance the L1 commitment",
     );
+    node.assert_pair_converged().await;
     node.assert_no_process_death();
 }
 
@@ -966,6 +981,7 @@ async fn quorum_prover_rejects_a_foreign_rollup_identity() {
         }
         drop(requests);
     }
+    node.assert_pair_converged().await;
     node.assert_no_process_death();
 }
 
@@ -1074,6 +1090,8 @@ async fn happy_case_two_composers_l1_reorg_recovers() {
     c1.wait_for_reorg_seen(DEFAULT_TIMEOUT).await.unwrap();
     c2.wait_for_reorg_seen(DEFAULT_TIMEOUT).await.unwrap();
 
+    c1.assert_pair_converged().await;
+    c2.assert_pair_converged().await;
     c1.assert_no_process_death();
     c2.assert_no_process_death();
 }
@@ -1180,6 +1198,9 @@ async fn multi_composer_steady_state_stays_converged_with_l1() {
         "only {compared} root comparisons (floor {floor}) across {SETTLEMENTS} settlements × \
          {COMPOSERS} composers — the soundness check was mostly skipped, so this proves little",
     );
+    for (_, node) in &nodes {
+        node.assert_pair_converged().await;
+    }
 }
 
 // A composer in based mode classifies a peer's batch as expected external work.
@@ -1221,6 +1242,8 @@ async fn based_mode_logs_peer_batch_as_expected_external() {
         0,
         "based-mode peer traffic must not be logged as a sequenced-mode violation",
     );
+    observer.assert_pair_converged().await;
+    peer.assert_pair_converged().await;
     observer.assert_no_process_death();
     peer.assert_no_process_death();
 }
@@ -1244,6 +1267,7 @@ async fn spawn_follower(
 }
 
 /// An L1-only follower reconstructs an attested safe state without a sequencer RPC.
+/// In pair topology each block keeps the fee recipient of the process that built it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn happy_case_follower_l1_derived() {
     let harness = Harness::fresh().await.unwrap();
@@ -1269,6 +1293,39 @@ async fn happy_case_follower_l1_derived() {
         .await
         .expect("follower safe chain did not converge with the sequencer");
 
+    if Topology::current() == Topology::Pair {
+        // Each process of the pair pays its own fee recipient: the sequencer
+        // builds the empty Sync block a minimal batch settles, the composer
+        // the blocks it answers tickets with. The follower rebuilt both from L1.
+        let l2 = ProviderBuilder::new().connect_http(follower.l2_rpc_url().parse().unwrap());
+        let sync = l2
+            .get_block_by_number(BlockNumberOrTag::Safe)
+            .await
+            .unwrap()
+            .expect("the follower has a safe block");
+        let composed = wait_for(DEFAULT_TIMEOUT, || async {
+            for signal in seq.signals_since(eez_testkit::SignalCursor::START)? {
+                let block_answer = signal.name == signals::SEQUENCER_TICKET_ANSWERED
+                    && signal.fields.get("answer").and_then(|a| a.as_str()) == Some("block");
+                if !block_answer {
+                    continue;
+                }
+                if let Some(block) = l2.get_block_by_hash(signal.b256("block.hash")?).await? {
+                    return Ok(Some(block));
+                }
+            }
+            Ok(None)
+        })
+        .await
+        .expect("the follower derived no block the composer built");
+        assert_eq!(
+            (sync.header.beneficiary, composed.header.beneficiary),
+            (ANVIL_ADDR, PAIR_COMPOSER_FEE_RECIPIENT),
+            "the beneficiaries of the empty Sync block and of a block the composer built"
+        );
+    }
+
+    seq.assert_pair_converged().await;
     follower.assert_no_process_death();
     seq.assert_no_process_death();
 }
@@ -1295,7 +1352,7 @@ async fn follower_follows_over_p2p() {
     // `imported >= 2` means the ancestors came from devp2p peers.
     let seq_rpc = seq.l2_rpc_url();
     wait_for(DEFAULT_TIMEOUT, || async {
-        for s in b.signals_since(0)? {
+        for s in b.signals_since(eez_testkit::SignalCursor::START)? {
             if s.name != signals::FOLLOWER_HEAD_ADVANCED || s.u64("imported")? < 2 {
                 continue;
             }
@@ -1310,6 +1367,7 @@ async fn follower_follows_over_p2p() {
     .await
     .expect("follower B never adopted a gossiped head with peer-fetched ancestors");
 
+    seq.assert_pair_converged().await;
     for node in [&seq, &a, &b] {
         node.assert_no_process_death();
     }
@@ -1400,6 +1458,7 @@ async fn happy_case_follower_l1_reorg_recovers() {
     })
     .await
     .expect("the L2 tx the L1 reorg dropped was not mined again");
+    seq.assert_pair_converged().await;
     follower.assert_no_process_death();
     seq.assert_no_process_death();
 }
@@ -1422,13 +1481,16 @@ async fn relanded_batch_after_l1_reorg_keeps_settling() {
     seq.run_tx_spammer(ANVIL_KEY_1);
     chain.wait_for_batches(3, DEFAULT_TIMEOUT).await.unwrap();
     chain.set_interval_mining(0).await.unwrap();
-    // The node settles the newest batch before L1 drops its block.
+    // The node settles the newest batch before L1 drops its block. Both
+    // processes of a pair do, so each one's L1 watcher holds the dropped block.
     let settled = chain.commitment().await.unwrap();
-    wait_for(DEFAULT_TIMEOUT, || async {
-        Ok((safe_block_hash(&seq.l2_rpc_url()).await? == Some(settled)).then_some(()))
-    })
-    .await
-    .unwrap();
+    for url in [seq.l2_rpc_url(), seq.sequencer_rpc_url()] {
+        wait_for(DEFAULT_TIMEOUT, || async {
+            Ok((safe_block_hash(&url).await? == Some(settled)).then_some(()))
+        })
+        .await
+        .unwrap();
+    }
     let l1 = ProviderBuilder::new().connect_http(chain.rpc_url().parse().unwrap());
     let tx_hash = chain
         .settling_tx(settled)
@@ -1472,6 +1534,7 @@ async fn relanded_batch_after_l1_reorg_keeps_settling() {
     })
     .await
     .expect("the deriver did not retreat past the dropped batch");
+    seq.assert_pair_converged().await;
     seq.assert_no_process_death();
 }
 
@@ -1505,6 +1568,7 @@ async fn happy_case_follower_cross_safe_parity() {
         .await
         .expect("followers never shared a sequencer safe block");
 
+    seq.assert_pair_converged().await;
     f_l1.assert_no_process_death();
     f_seq.assert_no_process_death();
     seq.assert_no_process_death();
@@ -1611,6 +1675,7 @@ async fn happy_case_follower_rogue_sequencer_safe_head_holds() {
         "rogue heads must not move the L1-derived safe head",
     );
 
+    seq.assert_pair_converged().await;
     follower.assert_no_process_death();
     seq.assert_no_process_death();
 }
@@ -1655,6 +1720,7 @@ async fn happy_case_follower_deep_backfill_late_join() {
             panic!("follower did not replay full backlog to block {backlog_depth}")
         });
 
+    seq.assert_pair_converged().await;
     follower.assert_no_process_death();
     seq.assert_no_process_death();
 }
@@ -1689,7 +1755,7 @@ async fn fresh_follower_syncs_history_from_peers() {
         .unwrap();
     let waiting = wait_for(Duration::from_secs(40), || async {
         Ok(lonely
-            .signals_since(0)?
+            .signals_since(eez_testkit::SignalCursor::START)?
             .into_iter()
             .find(|s| s.name == signals::NODE_SYNC_WAITING_FOR_PEERS))
     })
@@ -1733,7 +1799,7 @@ async fn fresh_follower_syncs_history_from_peers() {
     // reth reports the synced root as safe before boot reaches the L1 scan.
     let first_scan = wait_for(DEFAULT_TIMEOUT, || async {
         Ok(synced
-            .signals_since(0)?
+            .signals_since(eez_testkit::SignalCursor::START)?
             .into_iter()
             .find(|s| s.name == signals::DERIVER_CATCH_UP_START))
     })
@@ -1754,6 +1820,7 @@ async fn fresh_follower_syncs_history_from_peers() {
         .expect("synced follower never reconciled an L1 batch past its seed");
 
     still_waiting().await;
+    composer.assert_pair_converged().await;
     for node in [&composer, &lonely, &synced] {
         node.assert_no_process_death();
     }
@@ -1820,7 +1887,10 @@ async fn follower_restart_below_finalized_resyncs_from_peers() {
     let first_signal = |name: &'static str| {
         let node = &restarted;
         wait_for(DEFAULT_TIMEOUT, move || async move {
-            Ok(node.signals_since(0)?.into_iter().find(|s| s.name == name))
+            Ok(node
+                .signals_since(eez_testkit::SignalCursor::START)?
+                .into_iter()
+                .find(|s| s.name == name))
         })
     };
     // Waiting for peers means the Sync path, not Seed; a best block above 0 means it rewound to f > 0.
@@ -1841,8 +1911,105 @@ async fn follower_restart_below_finalized_resyncs_from_peers() {
     wait_for_safe_prefix_convergence(&[&composer, &restarted], height + 1, DEFAULT_TIMEOUT)
         .await
         .expect("restarted follower never reconciled an L1 batch past the root");
+    composer.assert_pair_converged().await;
     restarted.assert_no_process_death();
     composer.assert_no_process_death();
+}
+
+/// While its composer process is paused, the sequencer builds the blocks
+/// itself: L2 keeps its cadence, a minimal batch settles the blocks on L1 and
+/// the L1-derived follower derives them. Its L1 is Anvil, so the sequencer
+/// keeps its slots while the composer is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pair_the_sequencer_builds_the_blocks_while_its_composer_is_down() {
+    eez_testkit::require_topology(Topology::Pair);
+    let harness = Harness::fresh().await.unwrap();
+    let chain = harness.chain();
+    let cfg = NodeConfig {
+        genesis_path: Some(harness.l2_genesis_path()),
+        ..Default::default()
+    };
+    let node = NodeHandle::start("composer-outage", &cfg, &harness.env().await.unwrap())
+        .await
+        .unwrap();
+    node.run_tx_spammer(ANVIL_KEY_1);
+    let sequencer_rpc = node.sequencer_rpc_url();
+    let l2 = ProviderBuilder::new().connect_http(sequencer_rpc.parse().unwrap());
+    wait_for(DEFAULT_TIMEOUT, || async {
+        Ok((node.count_signal(signals::SEQUENCER_TICKET_ANSWERED)? >= 3).then_some(()))
+    })
+    .await
+    .expect("the composer never built the sequencer's blocks");
+    let follower_cfg = NodeConfig {
+        binary: NodeBinary::Follower,
+        ..Default::default()
+    };
+    let follower = NodeHandle::start(
+        "follower",
+        &follower_cfg,
+        &harness.follower_env().await.unwrap(),
+    )
+    .await
+    .unwrap();
+    let after = |cursor, name: &'static str| {
+        let node = &node;
+        wait_for(DEFAULT_TIMEOUT, move || async move {
+            Ok(node
+                .signals_since(cursor)?
+                .into_iter()
+                .find(|signal| signal.name == name))
+        })
+    };
+
+    let cursor = node.signal_cursor().unwrap();
+    node.composer(0).unwrap().pause().unwrap();
+    let first = after(cursor, signals::SEQUENCER_BLOCK_FALLBACK)
+        .await
+        .expect("the sequencer never built a block itself");
+    let from = first.u64("block.number").unwrap();
+    // Each L1 block is a Sync slot: the chain keeps its cadence through them.
+    chain.wait_for_l1_blocks(3, DEFAULT_TIMEOUT).await.unwrap();
+    let to = l2.get_block_number().await.unwrap();
+    assert!(
+        to >= from + 4,
+        "the chain did not keep its cadence without its composer: blocks {from}..={to} over 3 L1 blocks",
+    );
+    let mut previous = l2
+        .get_block_by_number((from - 1).into())
+        .await
+        .unwrap()
+        .unwrap()
+        .header;
+    for number in from..=to {
+        let block = l2
+            .get_block_by_number(number.into())
+            .await
+            .unwrap()
+            .unwrap()
+            .header;
+        assert_eq!(
+            block.timestamp,
+            previous.timestamp + 2,
+            "block {number} is off the harness's 2 s L2 block time"
+        );
+        previous = block;
+    }
+    let (settled, root) = wait_for(DEFAULT_TIMEOUT, || async {
+        let root = chain.commitment().await?;
+        let block = l2.get_block_by_hash(root).await?;
+        Ok(block
+            .filter(|block| block.header.number >= from)
+            .map(|block| (block.header.number, root)))
+    })
+    .await
+    .expect("L1 never settled the blocks the sequencer built itself");
+    node.composer(0).unwrap().resume().unwrap();
+    wait_for_safe_chain_contains(&follower, settled, root, DEFAULT_TIMEOUT)
+        .await
+        .expect("the follower did not derive the blocks the sequencer built itself");
+    follower.assert_no_process_death();
+    node.assert_pair_converged().await;
+    node.assert_no_process_death();
 }
 
 /// A peers-mode composer under [`SEED_KEY`], with traffic.

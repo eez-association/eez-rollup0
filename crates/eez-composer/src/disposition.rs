@@ -34,6 +34,10 @@ pub enum TxDisposition {
     /// [`MAX_BUNDLE_ATTEMPTS`](crate::composer::MAX_BUNDLE_ATTEMPTS) it and its
     /// nonce suffix are evicted instead.
     Charge,
+    /// Back to the front of the pool with one exclusion counted; at
+    /// [`MAX_EXCLUSIONS`](crate::composer::MAX_EXCLUSIONS) it and its
+    /// nonce suffix are evicted instead.
+    Exclude,
     /// The ledger no longer holds it: its body goes and its nonce reservation
     /// stays held.
     Forget,

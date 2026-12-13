@@ -1,8 +1,9 @@
-//! The composer side of the composer node: the held pool and the L2 pool's
-//! filter, the cross-chain fronts, the simulation clients, the
-//! [`LocalComposer`] and the [`LocalBlockBuilder`]. It gives the sequencer
-//! side only [`ComposerHandles`]; everything else it shares is the node's
-//! [`Shared`] handles.
+//! The composer side: the embedded L1, the held pool and the L2 pool's
+//! filter, `eez_composerInfo`, the cross-chain fronts, the simulation
+//! clients, the [`LocalComposer`] and the [`LocalBlockBuilder`]. A single
+//! process hands the sequencer side only [`ComposerHandles`]; the composer
+//! role hands its composer and builder to the block producer. Everything else
+//! it shares is the node's [`Shared`] handles.
 
 use std::{
     collections::HashMap,
@@ -18,20 +19,15 @@ use eez_composer::composer::CrossChainWiring;
 use eez_composer::{Composer, HeldPool, LocalChainClient, LocalComposer, RollupPool};
 use eez_driver::{BlockBuilder, BlockCommitterHandle, EthAttributesBuilder, LocalBlockBuilder};
 use eez_engine::EezEngineTypes;
-use eez_node_common::HeldTxs;
+use eez_node_common::PoolRefusals;
 use eez_protocol::rollup_id::RollupId;
 use reth_storage_api::{
     BlockNumReader, BlockReader, HeaderProvider, StateProviderFactory, TransactionsProvider,
 };
 use tracing::{Level, event};
 
+use crate::l1_embedded::{self, EmbeddedL1, L1Node};
 use crate::{Shared, composer_rpc, ingress};
-
-/// The L2 pool's filter: it refuses the cross-chain txs `held_pool` holds.
-pub(crate) fn l2_pool_filter(held_pool: &Arc<HeldPool>) -> HeldTxs {
-    let held = Arc::clone(held_pool);
-    HeldTxs(Arc::new(move |hash| held.holds(hash)))
-}
 
 /// What `eez_composerInfo` serves: this composer's contracts and networks.
 pub(crate) fn composer_info(
@@ -65,10 +61,59 @@ fn optional_address_from_env(name: &str) -> eyre::Result<Option<Address>> {
     }
 }
 
+/// What the composer side has before the L2 node launches: the embedded L1's
+/// entry client its simulations run on, the held pool the L2 pool's filter
+/// reads, and what `eez_composerInfo` serves.
+pub(crate) struct ComposerStart {
+    /// The embedded L1's chain id.
+    pub(crate) l1_chain_id: u64,
+    l1_entry_client: Arc<LocalChainClient>,
+    pub(crate) held_pool: Arc<HeldPool>,
+    pub(crate) info: composer_rpc::ComposerInfo,
+    l1_rollup_id: RollupId,
+}
+
+impl ComposerStart {
+    /// Launches the embedded L1, which runs as long as the returned node
+    /// lives, and opens an empty held pool.
+    ///
+    /// # Errors
+    ///
+    /// `EEZ_L1_ROLLUP_ID` or a composer-info address is malformed, or the
+    /// embedded L1 fails to launch.
+    pub(crate) async fn launch(
+        eez_registry: Address,
+        eezl2_address: Address,
+        l2_chain_id: u64,
+    ) -> eyre::Result<(L1Node, Self)> {
+        let l1_rollup_id = RollupId(read_l1_rollup_id()?);
+        let EmbeddedL1 {
+            node,
+            chain_spec,
+            entry_client,
+        } = l1_embedded::launch(l1_rollup_id, eez_registry).await?;
+        let l1_chain_id = chain_spec.chain().id();
+        let info = composer_info(eez_registry, eezl2_address, l1_chain_id, l2_chain_id)?;
+        let start = Self {
+            l1_chain_id,
+            l1_entry_client: entry_client,
+            held_pool: Arc::new(HeldPool::new()),
+            info,
+            l1_rollup_id,
+        };
+        Ok((node, start))
+    }
+
+    /// What the L2 pool turns away: the cross-chain txs the held pool holds
+    /// queued or in flight, or refused.
+    pub(crate) fn pool_refusals(&self) -> PoolRefusals {
+        let held = Arc::clone(&self.held_pool);
+        PoolRefusals::new(self.held_pool.refused()).with_held(move |hash| held.contains(hash))
+    }
+}
+
 /// What the composer side gives the sequencer side.
 pub(crate) struct ComposerHandles {
-    pub(crate) held_pool: Arc<HeldPool>,
-    pub(crate) in_flight: Arc<eez_composer::InFlightBatches>,
     /// Composes rich Sync blocks and carries out recovery's pool decisions.
     pub(crate) composer: Arc<dyn Composer>,
     /// Builds the Live, Future and plain Sync blocks.
@@ -90,7 +135,7 @@ pub(crate) struct ComposerSide {
 }
 
 impl ComposerSide {
-    /// Opens the L2 entry client and binds the cross-chain fronts.
+    /// Opens the L2 entry client and binds the cross-chain fronts of `start`.
     ///
     /// Bind before the sync and L1 waits, so a restarted node answers
     /// "starting up" instead of resetting the connection. Submissions are
@@ -101,14 +146,7 @@ impl ComposerSide {
     /// # Errors
     ///
     /// A front's port or upstream URL is missing or malformed.
-    pub(crate) fn bind<P>(
-        shared: &Shared<P>,
-        held_pool: Arc<HeldPool>,
-        l1_rollup_id: RollupId,
-        l1_entry_client: Arc<LocalChainClient>,
-        front_composer_info: Arc<serde_json::Value>,
-        conductor: Option<Arc<std::sync::OnceLock<eez_conductor::Conductor>>>,
-    ) -> eyre::Result<Self>
+    pub(crate) fn bind<P>(start: &ComposerStart, shared: &Shared<P>) -> eyre::Result<Self>
     where
         P: StateProviderFactory
             + HeaderProvider<Header = Header>
@@ -129,6 +167,14 @@ impl ComposerSide {
             eez_protocol::ChainDialect::EvmL2Style,
         );
 
+        let ComposerStart {
+            l1_entry_client,
+            held_pool,
+            info,
+            l1_rollup_id,
+            ..
+        } = start;
+        let front_composer_info = Arc::new(serde_json::to_value(info)?);
         let l2_source_chain_id = shared.chain_spec.chain().id();
         let xchain_ready = Arc::new(AtomicBool::new(false));
         let mut xchain_checks = Vec::new();
@@ -136,16 +182,15 @@ impl ComposerSide {
             let (port, url, parsed) = read_xchain_front_config(spec.port_env, spec.url_env)?;
             let validation_provider = alloy_provider::RootProvider::new_http(parsed);
             xchain_checks.push((spec.expected_source_chain_id, validation_provider.clone()));
-            let pool = Arc::clone(&held_pool);
+            let pool = Arc::clone(held_pool);
             let ready = Arc::clone(&xchain_ready);
             let cap_source = match spec.direction {
-                eez_composer::Direction::Inbound => Arc::clone(&l1_entry_client),
+                eez_composer::Direction::Inbound => Arc::clone(l1_entry_client),
                 eez_composer::Direction::Outbound => Arc::clone(&l2_entry_client),
             };
             let tx_gas_limit_cap: ingress::TxGasLimitCapResolver =
                 Arc::new(move || cap_source.current_declared_tx_gas_limit_cap());
             let front_info = Arc::clone(&front_composer_info);
-            let conductor = conductor.clone();
             shared
                 .task_executor
                 .spawn_critical_task(spec.task, async move {
@@ -159,7 +204,6 @@ impl ComposerSide {
                         tx_gas_limit_cap,
                         ready,
                         front_info,
-                        conductor,
                     )
                     .await
                     .unwrap_or_else(|e| panic!("configured cross-chain front exited: {e:#}"));
@@ -167,9 +211,9 @@ impl ComposerSide {
         }
 
         Ok(Self {
-            held_pool,
-            l1_rollup_id,
-            l1_entry_client,
+            held_pool: Arc::clone(held_pool),
+            l1_rollup_id: *l1_rollup_id,
+            l1_entry_client: Arc::clone(l1_entry_client),
             l2_entry_client,
             xchain_checks,
             xchain_ready,
@@ -183,11 +227,12 @@ impl ComposerSide {
     ///
     /// `EEZ_ROLLUP_ID` collides with `EEZ_L1_ROLLUP_ID`, or the L2 system
     /// transaction gas limit exceeds the active transaction gas limit cap.
+    #[allow(clippy::type_complexity)]
     pub(crate) fn build<P>(
         &self,
         shared: &Shared<P>,
         block_committer: &BlockCommitterHandle<EezEngineTypes>,
-    ) -> eyre::Result<ComposerHandles>
+    ) -> eyre::Result<(Arc<LocalComposer<P>>, Arc<dyn BlockBuilder<EezEngineTypes>>)>
     where
         P: BlockReader<Header = Header>
             + StateProviderFactory
@@ -205,12 +250,11 @@ impl ComposerSide {
         let eez_registry = shared.eez_registry;
         let eezl2_address = shared.eezl2_address;
 
-        let in_flight = Arc::new(eez_composer::InFlightBatches::new());
         let rollup_pool = RollupPool {
             config: shared.rollup_config.clone(),
             l2_provider: Arc::new(shared.provider.clone()),
             held_pool: Arc::clone(&self.held_pool),
-            in_flight: in_flight.clone(),
+            in_flight: Arc::new(eez_composer::InFlightBatches::new()),
         };
         let mut pools = HashMap::with_capacity(1);
         pools.insert(rollup_id, rollup_pool);
@@ -267,7 +311,7 @@ impl ComposerSide {
         // CrossChainExecCtx: the L2 addresses needed to wrap
         // EvmComposer's `(load_table, execute)` calldata pairs
         // into unsigned native L2 system txs at Sync-slot time,
-        // and the L1 RPC for inbound source-chain reads.
+        // and the L1 RPC where the drain reads the rollup's escrow.
         let exec_ctx = Arc::new(eez_composer::CrossChainExecCtx {
             eezl2_address,
             l2_chain_id: shared.chain_spec.chain().id(),
@@ -292,12 +336,11 @@ impl ComposerSide {
                 l2_entry: Arc::clone(&self.l2_entry_client),
             },
         };
-        let composer: Arc<dyn Composer> = Arc::new(LocalComposer::new(
+        let composer = Arc::new(LocalComposer::new(
             pools,
             shared.evm_config.clone(),
             cross_chain,
         ));
-
         let attributes = EthAttributesBuilder::new(shared.chain_spec.clone())
             .with_fee_recipient(shared.rollup_config.fee_recipient);
         let block_builder: Arc<dyn BlockBuilder<EezEngineTypes>> =
@@ -315,12 +358,7 @@ impl ComposerSide {
             ));
         }
 
-        Ok(ComposerHandles {
-            held_pool: self.held_pool.clone(),
-            in_flight,
-            composer,
-            block_builder,
-        })
+        Ok((composer, block_builder))
     }
 
     /// Checks that each front's upstream serves the chain it fronts.

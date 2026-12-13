@@ -99,7 +99,7 @@ where
     Ok(())
 }
 
-fn composer_rpc_module(info: ComposerInfo) -> eyre::Result<RpcModule<ComposerInfo>> {
+pub(crate) fn composer_rpc_module(info: ComposerInfo) -> eyre::Result<RpcModule<ComposerInfo>> {
     let mut module = RpcModule::new(info);
     module.register_method(METHOD, |params, info, _ext| {
         // Accept the standard zero-argument forms while rejecting actual

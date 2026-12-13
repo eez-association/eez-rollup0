@@ -1,21 +1,21 @@
 # Trusted sequencer high availability
 
-`EEZ_CONDUCTOR_CONFIG=/absolute/path/member.json` enables embedded OpenRaft
-coordination in `eez-composer`. Without it, the existing standalone path runs.
-This follows op-conductor's commit-before-publication pattern, with application
-state specific to Rollup0. It does not change L1 settlement or tolerate malicious
-sequencers.
+Set `EEZ_CONDUCTOR_CONFIG=/absolute/path/member.json` on each
+`eez-sequencer` replica. Only this role starts OpenRaft. Without that
+variable it runs with local production. Both the combined and remote
+`eez-composer` roles reject it, including an empty value. Build the node
+binaries with `cargo build --locked -p eez-node --bins`.
 
-Run three complete composer replicas in separate failure domains. Each needs its
-own L2 database, embedded L1 node, conductor database, ports, and prover access.
-They must follow the same L1 and use the same genesis, registry, rollup ID,
-sequencer signing key, poster account, and composition settings. Two voters must
-remain reachable. Kubernetes can restart processes; OpenRaft coordinates which
-healthy replica may produce.
+Run at least three trusted sequencers with separate L2 and conductor databases,
+ports and prover access. Use a shared L1, genesis, registry, rollup ID, sequencer
+signing key, poster account and timing. Run composers separately and point
+`EEZ_SEQUENCER_URL` at an endpoint routing to the ready sequencer. See
+[the composer link](composer-sequencer-link.md) for the division of work.
+L1 remains authoritative for settlement. A majority of voters must be reachable.
 
 ## Configuration
 
-Example for member 1:
+Example for member 1
 
 ```json
 {
@@ -68,7 +68,7 @@ The resulting identity is also bound to the database. Peer requests require both
 The identity format is
 `<cluster>:<chain ID>:<registry address>:<rollup ID>:<genesis hash>`.
 
-The same authenticated listener provides:
+The same authenticated listener serves the following endpoints.
 
 | Endpoint | Behavior |
 | --- | --- |
@@ -76,17 +76,17 @@ The same authenticated listener provides:
 | `GET /status` | Raft metrics, readiness, and the committed application state |
 | `POST /admin/transfer/<member ID>` | Pause this producer and request leadership transfer |
 
-Route transaction submissions to the member passing `/ready`. Standby
-cross-chain fronts return a retryable JSON-RPC error; they do not forward writes
-to another member. Ordinary Reth RPC reads remain available on replicas.
+Route compose.v1 to the member passing `/ready`. A standby ends subscriptions,
+rejects new ones with a retryable response and discards old tickets and answers.
+Transaction admission and the transaction bodies stay with
+the composers. Ordinary Reth RPC reads remain available on replicas.
 
 ## Commit and takeover behavior
 
 1. A member joins Raft only after its initial engine/L1 catch-up, so a booting
-   replica cannot displace a working leader. Raft elects a candidate. The application confirms quorum, restores committed
-   payloads and the held-pool, in-flight transaction-body, and optimistic-ledger
-   checkpoint, and checks its L1
-   settlement ancestry. Unfinished local candidates are discarded before restore. Activation compares the restored state revision and
+   replica cannot displace a working leader. The candidate confirms quorum,
+   restores the optimistic batch ledger, imports
+   committed payloads and checks L1 ancestry. Activation checks the revision and
    commits a monotonically increasing signed-head epoch.
 2. Each production operation captures `(term, member ID)` before starting.
    The block committer first requires engine validation, then commits the complete
@@ -106,19 +106,7 @@ to another member. Ordinary Reth RPC reads remain available on replicas.
    Failure anywhere after staging but before delivery authorization pauses
    production until the committed checkpoint is restored, including failure to
    resolve an exact target. A fallback block cannot preserve an orphaned batch.
-4. Cross-chain admission commits the checkpoint before returning success.
-   If that write fails after it may have committed, the front returns JSON-RPC
-   error `-32050` with the transaction hash in `data.txHash`: the outcome is
-   unknown and the transaction may still be included, so clients should poll
-   for it rather than resubmit a different transaction at the same nonce. A write
-   refused before proposal, or applied as a rejection, is an ordinary `-32000` rejection.
-   The shared operation lock serializes admissions, composition, restoration,
-   and observer/finality-audit mutations. Admission validation and finality
-   receipt reads run outside it and recheck leadership or the audited batch's
-   identity before mutation. Unrelated Raft revisions do not invalidate admission;
-   nonce reservations are checked atomically. Bounded checkpoint writes remain
-   serialized. Composition can
-   still delay admission while it owns the mutable pool and ledger.
+4. The leader signs public heads only after commitment and a quorum check.
 5. Standbys import committed payloads through the existing block committer.
    They produce no new blocks or signed heads. A health watchdog quarantines a
    stalled producer, disabling its elections and leader heartbeats so the other
@@ -163,7 +151,7 @@ the full L1 slot for those bundles to be submitted.
 
 ## Validation and current scope
 
-Run coordinator tests with local loopback networking enabled:
+Run coordinator tests with local loopback networking enabled.
 
 ```sh
 CARGO_INCREMENTAL=0 cargo test --locked -p eez-conductor --lib -- --nocapture
@@ -174,9 +162,8 @@ HTTP peer RPCs and temporary redb databases. They cover leader death, snapshot
 installation after log compaction, restart, prepared-data survival, rewinds,
 quorum loss, and a suspended former leader resuming after takeover. Test children
 are killed/reaped and their temporary databases removed, including on failure.
-Driver tests check engine validation before durable authorization and quorum
-authorization before forkchoice publication, using a mocked engine. Composer
-tests restore queued/in-flight transactions and failed verdicts.
+Driver tests use a mocked engine to check validation and authorization order.
+
 HTTP relay tests check that HA never uses the mempool fallback or resubmits an
 expired target.
 
@@ -192,10 +179,11 @@ are not migrated. All replicas must retain enough L2 state to replay the unsafe
 tail and regenerate witnesses. This is an operational HA layer for trusted
 replicas, not decentralized sequencing.
 
-L1-driven refusal obligations also arise on standbys. Restore preserves those
-local obligations alongside the committed refusals, while replacing queued and
-in-flight ownership with the committed checkpoint.
+Composer sessions, candidate queues and held bodies are outside this log.
+Changing leader can reset a composer session. A body already released by its
+composer cannot be reconstructed from a ledger entry on the successor.
+An admission response gives no quorum durability guarantee.
 
-The database records its storage format (currently `v2`) with the cluster identity,
+The database records its storage format (currently `v3-ledger`) with the cluster identity,
 and a member refuses a database written in another format. All voters must run the
 same build; rolling upgrades from earlier draft formats are unsupported.

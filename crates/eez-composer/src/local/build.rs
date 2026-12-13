@@ -15,16 +15,14 @@ use alloy_consensus::Transaction as _;
 use alloy_eips::Decodable2718;
 use alloy_primitives::{Address, B256, Bytes};
 use alloy_rpc_types_engine::ExecutionData;
-use eez_driver::{BUILDER_EXTRA_DATA, BUILDER_GAS_LIMIT};
+use eez_driver::next_block_attributes;
 use eez_engine::EezEngineTypes;
 use eez_evm::{EezEvmConfig, EezEvmTx, EezEvmTypes, ensure_supported_transaction};
 use eez_primitives::{Block, EezTxEnvelope as TransactionSigned};
 use eez_protocol::system_tx::ExecutionGroupState;
 use evm2::{Inspector, TxResult, evm::Cache, registry::HandlerError};
-use reth_chainspec::EthereumHardforks;
 use reth_evm::{
-    ConfigureEvm, Evm as _, EvmEnvFor, NextBlockEnvAttributes, database::StateProviderDatabase,
-    execute::BlockBuilder,
+    ConfigureEvm, Evm as _, EvmEnvFor, database::StateProviderDatabase, execute::BlockBuilder,
 };
 use reth_payload_primitives::PayloadTypes;
 use reth_primitives_traits::{Recovered, RecoveredBlock, SealedHeader, SignedTransaction};
@@ -75,37 +73,6 @@ pub struct BuiltSyncBlock {
     /// dispatch on every system tx and outbound user tx having succeeded — a
     /// reverted delivery means the block's claims contradict its execution.
     pub tx_successes: Vec<bool>,
-}
-
-/// The next-block attributes every Sync-block execution path shares.
-///
-/// `prev_randao` is L1-derived (protocol §13.14); left zero here to match the
-/// Deriver's path. Hardfork-gated fields (parent_beacon_block_root,
-/// withdrawals) and `extra_data` / `gas_limit` mirror the Deriver's
-/// `execute_block` attrs so all three STF paths (sequencer pool, deriver
-/// replay, sync-slot composer) produce identical headers — otherwise
-/// `check_claimed_state` diverges where Cancun/Shanghai isn't active at
-/// genesis.
-fn next_block_attributes(
-    evm_config: &EezEvmConfig,
-    timestamp: u64,
-    suggested_fee_recipient: Address,
-) -> NextBlockEnvAttributes {
-    let chain_spec = evm_config.chain_spec();
-    NextBlockEnvAttributes {
-        timestamp,
-        suggested_fee_recipient,
-        prev_randao: B256::ZERO,
-        gas_limit: BUILDER_GAS_LIMIT,
-        parent_beacon_block_root: chain_spec
-            .is_cancun_active_at_timestamp(timestamp)
-            .then_some(B256::ZERO),
-        withdrawals: chain_spec
-            .is_shanghai_active_at_timestamp(timestamp)
-            .then(alloy_eips::eip4895::Withdrawals::default),
-        extra_data: Bytes::from_static(BUILDER_EXTRA_DATA),
-        slot_number: None,
-    }
 }
 
 /// Decode a raw EIP-2718 tx and recover its signer. `idx` is the tx's position
@@ -172,7 +139,11 @@ where
         .map_err(|e| BuildError::Provider(format!("state_by_block_hash({parent_hash}): {e}")))?;
     let db = StateProviderDatabase::new(state_provider.as_ref().into_evm_state_provider());
 
-    let attributes = next_block_attributes(evm_config, timestamp, suggested_fee_recipient);
+    let attributes = next_block_attributes(
+        evm_config.chain_spec().as_ref(),
+        timestamp,
+        suggested_fee_recipient,
+    );
 
     let mut builder = evm_config
         .builder_for_next_block(db, parent, attributes)
@@ -215,7 +186,7 @@ where
 /// Outcome of one transaction executed on a live prefix state.
 ///
 /// A reverted tx normally returns `success == false`. A clamped native tx whose
-/// full-cap reference fails is rejected with [`BuildError::ExecuteTx`] before
+/// full-gas reference fails is rejected with [`BuildError::ExecuteTx`] before
 /// committing either execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TxOutcome {
@@ -290,15 +261,17 @@ fn execute_and_commit(
     if recovered.gas_limit() > remaining {
         return Err(BuildError::Capacity);
     }
-    // A reduced native budget must preserve execution at the full cap. A
-    // successful outer call can still catch an inner out-of-gas failure or
-    // branch on GAS, so status alone cannot establish that the group fits.
+    // A reduced native budget must preserve execution at the most gas the
+    // block can give a native tx. A successful outer call can still catch an
+    // inner out-of-gas failure or branch on GAS, so status alone cannot
+    // establish that the group fits.
     let tx = recovered.convert::<EezEvmTx>();
-    let reference = if is_native && tx.gas_limit() < eez_primitives::SYSTEM_TX_GAS_CAP {
+    let full_gas = eez_primitives::system_tx_gas_limit(evm_env.block.gas_limit.to(), 0);
+    let reference = if is_native && tx.gas_limit() < full_gas {
         let EezEvmTx::System(mut native) = tx.inner().clone() else {
             unreachable!("native envelope converted to an ordinary transaction")
         };
-        native.gas_limit = eez_primitives::SYSTEM_TX_GAS_CAP;
+        native.gas_limit = full_gas;
         let reference = Recovered::new_unchecked(EezEvmTx::System(native), tx.signer());
         let reference = state
             .transact(evm_config, evm_env, &reference, None)
@@ -309,14 +282,14 @@ fn execute_and_commit(
                     msg: other.to_string(),
                 },
             })?;
-        // A fresh block cannot offer more than this cap. A failing reference
+        // A fresh block cannot offer more than this. A failing reference
         // must reach rejection even if the reduced run would fail differently
         // or succeed; neither execution may commit speculative effects.
         if !reference.result.is_success() {
             return Err(BuildError::ExecuteTx {
                 idx,
                 msg: format!(
-                    "native transaction failed at full gas cap: {}",
+                    "native transaction failed at full gas: {}",
                     truncated_hex(&reference.result.output)
                 ),
             });
@@ -402,7 +375,11 @@ impl SyncBlockState {
     ) -> Result<Self, BuildError> {
         let parent_hash = parent.hash();
         let mut state = open_draft_state(provider.as_ref(), parent_hash, Cache::default())?;
-        let attributes = next_block_attributes(evm_config, timestamp, suggested_fee_recipient);
+        let attributes = next_block_attributes(
+            evm_config.chain_spec().as_ref(),
+            timestamp,
+            suggested_fee_recipient,
+        );
         let evm_env = evm_config
             .next_evm_env(parent, &attributes)
             .map_err(|e| BuildError::Builder(format!("next_evm_env: {e}")))?;
@@ -467,6 +444,12 @@ impl SyncBlockState {
     #[must_use]
     pub fn gas_used(&self) -> u64 {
         self.cumulative_gas_used.last().copied().unwrap_or(0)
+    }
+
+    /// The block's gas limit, the header rule's.
+    #[must_use]
+    pub fn gas_limit(&self) -> u64 {
+        self.evm_env.block.gas_limit.to()
     }
 
     /// Materialize a local plan using this draft's execution environment.
@@ -611,10 +594,11 @@ impl SyncBlockFork {
         Ok(outcome)
     }
 
-    /// Discover a native delivery's claim at its full gas cap without committing
-    /// state, gas, or group progress. Placeholder claims can intentionally revert
-    /// after the inspected inner frame succeeds. The finalized delivery must
-    /// still pass [`Self::execute_tx`]'s full-cap and remaining-gas checks.
+    /// Discover a native delivery's claim at the most gas the block can give a
+    /// native tx, without committing state, gas, or group progress. Placeholder
+    /// claims can intentionally revert after the inspected inner frame
+    /// succeeds. The finalized delivery must still pass [`Self::execute_tx`]'s
+    /// full-gas and remaining-gas checks.
     ///
     /// # Errors
     ///
@@ -631,7 +615,8 @@ impl SyncBlockFork {
                 msg: "inbound probe requires a native transaction".into(),
             });
         };
-        native.gas_limit = eez_primitives::SYSTEM_TX_GAS_CAP;
+        native.gas_limit =
+            eez_primitives::system_tx_gas_limit(self.evm_env.block.gas_limit.to(), 0);
         let tx = Recovered::new_unchecked(EezEvmTx::System(native), recovered.signer());
         self.state
             .transact(&self.evm_config, &self.evm_env, &tx, Some(inspector))
@@ -743,10 +728,11 @@ mod tests {
     use alloy_network::TxSignerSync;
     use alloy_primitives::{TxKind, U256, address, bytes};
     use alloy_signer_local::PrivateKeySigner;
-    use reth_chainspec::ChainSpecBuilder;
+    use reth_chainspec::{ChainSpecBuilder, MAINNET};
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
 
     const TIMESTAMP: u64 = 1_012;
+    const GAS_LIMIT: u64 = 45_000_000;
     const FEE_RECIPIENT: Address = address!("0000000000000000000000000000000000000f00");
     const BOB: Address = address!("000000000000000000000000000000000000b0b0");
     const STORE: Address = address!("00000000000000000000000000000000005107e0");
@@ -787,9 +773,13 @@ mod tests {
         Bytes::from(buf)
     }
 
-    fn fixture() -> Fixture {
+    /// The fixture on a genesis whose gas limit is `gas_limit`.
+    fn fixture(gas_limit: u64) -> Fixture {
         let evm_config = EezEvmConfig::new(Arc::new(
-            ChainSpecBuilder::mainnet().cancun_activated().build(),
+            ChainSpecBuilder::mainnet()
+                .genesis(MAINNET.genesis().clone().with_gas_limit(gas_limit))
+                .cancun_activated()
+                .build(),
         ))
         .unwrap();
 
@@ -814,7 +804,7 @@ mod tests {
         let parent = SealedHeader::seal_slow(Header {
             number: 1,
             timestamp: 1_000,
-            gas_limit: BUILDER_GAS_LIMIT,
+            gas_limit,
             base_fee_per_gas: Some(0),
             excess_blob_gas: Some(0),
             blob_gas_used: Some(0),
@@ -872,9 +862,40 @@ mod tests {
         }
     }
 
+    /// On a block whose gas limit is below the native gas cap, an inbound
+    /// delivery on reduced gas is probed, accepted and built: its reference
+    /// run gets the most gas the block can give, not the cap.
+    #[test]
+    fn an_inbound_delivery_fits_a_block_below_the_native_gas_cap() {
+        const SMALL_GAS_LIMIT: u64 = 10_000_000;
+        let f = fixture(SMALL_GAS_LIMIT);
+        let transfer = f.txs[0].clone();
+        let mut draft = f.open(std::slice::from_ref(&transfer));
+        let delivery = Bytes::from(
+            eez_primitives::EezTxEnvelope::from(eez_primitives::SystemTransaction {
+                chain_id: 1,
+                source_hash: B256::repeat_byte(1),
+                gas_limit: eez_primitives::system_tx_gas_limit(SMALL_GAS_LIMIT, draft.gas_used()),
+                to: eez_primitives::EEZL2_ADDRESS,
+                value: U256::ZERO,
+                input: Bytes::from(eez_primitives::EXECUTE_INCOMING_SELECTOR.to_vec()),
+            })
+            .encoded_2718(),
+        );
+        let mut inspector = crate::local::slot::ProbeInspector::new(eez_primitives::EEZL2_ADDRESS);
+        let probe = draft
+            .fork()
+            .unwrap()
+            .probe_native_tx(&delivery, &mut inspector)
+            .unwrap();
+        assert!(probe.success);
+        assert!(draft.execute_tx(&delivery).unwrap().success);
+        assert_eq!(f.build(&[transfer, delivery]).tx_successes, [true, true]);
+    }
+
     #[test]
     fn sync_build_and_incremental_execution_reject_blobs_before_spending_nonce() {
-        let f = fixture();
+        let f = fixture(GAS_LIMIT);
         let mut tx = TxEip4844 {
             chain_id: 1,
             gas_limit: 21_000,
@@ -928,7 +949,7 @@ mod tests {
     /// intermediate states.
     #[test]
     fn prefix_state_execution_matches_build_sync_block() {
-        let f = fixture();
+        let f = fixture(GAS_LIMIT);
         let full = f.build(&f.txs);
         assert_eq!(
             full.tx_successes,
@@ -975,7 +996,7 @@ mod tests {
     /// pre-block system calls write state.
     #[test]
     fn the_anchor_candidate_is_the_empty_prefix_not_the_parent() {
-        let f = fixture();
+        let f = fixture(GAS_LIMIT);
         let candidates = sync_block_candidates(
             &f.provider,
             &f.evm_config,
@@ -1013,7 +1034,7 @@ mod tests {
     /// for every k — builder-executed prefix, `transact`-executed tail.
     #[test]
     fn prefix_open_matches_the_same_position_in_the_block() {
-        let f = fixture();
+        let f = fixture(GAS_LIMIT);
         let full = f.build(&f.txs);
         let builder_gas = f.builder_gas();
 
@@ -1028,7 +1049,7 @@ mod tests {
     /// real restore point — for the cache and for the tx position.
     #[test]
     fn fork_is_isolated_and_snapshot_restore_rewinds() {
-        let f = fixture();
+        let f = fixture(GAS_LIMIT);
         let builder_gas = f.builder_gas();
         let mut prefix = f.open(&f.txs[..1]);
 
@@ -1066,7 +1087,7 @@ mod tests {
     /// block's total and a rollback must give it back.
     #[test]
     fn fork_inherits_and_restores_gas_used() {
-        let f = fixture();
+        let f = fixture(GAS_LIMIT);
         let builder_gas = f.builder_gas();
 
         let mut prefix = f.open(&f.txs[..2]);
@@ -1102,7 +1123,7 @@ mod tests {
     /// it — `txs[2]` reverts and is charged all the same.
     #[test]
     fn reverted_txs_are_charged_to_the_block() {
-        let f = fixture();
+        let f = fixture(GAS_LIMIT);
         let mut prefix = f.open(&[]);
         for raw in &f.txs {
             prefix.execute_tx(raw).expect("execute on prefix");

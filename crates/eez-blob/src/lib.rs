@@ -9,6 +9,6 @@
 mod transport;
 
 pub use transport::{
-    BYTES_PER_BLOB, BlobSidecarEncoding, TransportError, post_batch_tx_hash, prepare_blob_sidecar,
-    versioned_hashes,
+    BYTES_PER_BLOB, BlobSidecarEncoding, CommittedBlobs, TransportError, post_batch_tx_hash,
+    prepare_blob_sidecar, versioned_hashes,
 };

@@ -133,6 +133,14 @@ struct BoundSession {
     epoch: u64,
 }
 
+/// Plain resume discovers the current tip. Background capture may only append
+/// there, while an authoritative proof can explicitly select a retained ancestor.
+enum Attachment {
+    Current,
+    ExpectedTip(u64, B256),
+    Ancestor { number: Option<u64>, hash: B256 },
+}
+
 type FrameError = (Option<BoundSession>, Status);
 
 /// Shared by every service clone. Session state is private; only immutable,
@@ -179,6 +187,7 @@ impl SessionRuntime {
         }
 
         let mut bound_session = None;
+        let mut allow_early_work = false;
         let mut pending: VecDeque<(ClientFrame, usize, usize)> = VecDeque::new();
         let mut pending_bytes = 0usize;
         let mut pending_items = 0usize;
@@ -237,12 +246,21 @@ impl SessionRuntime {
 
             match event {
                 // Queue dependent work so it cannot overtake earlier blocks or Finalize.
-                Event::Input(Ok(Some(message)))
+                Event::Input(Ok(Some(mut message)))
                     if matches!(
                         message.kind,
                         Some(client_frame::Kind::Block(_) | client_frame::Kind::Finalize(_))
                     ) =>
                 {
+                    // Resolve early frames at ingress, freezing the actual attachment
+                    // before queueing. Workers still check its epoch before publishing.
+                    if allow_early_work && message.session_id.is_empty() && message.epoch == 0 {
+                        let bound: BoundSession = bound_session.expect("accepted window opener");
+                        message.session_id = bound.id.to_vec();
+                        message.epoch = bound.epoch;
+                    } else {
+                        allow_early_work = false;
+                    }
                     // Bound decoded requests before they reach per-session admission.
                     // Allow one window plus its Finalize calldata; keep reading controls
                     // while work runs, but close an overflowing stream explicitly.
@@ -280,9 +298,12 @@ impl SessionRuntime {
                 // Handle control frames directly so Rewind and Cancel can fence active work.
                 Event::Input(Ok(Some(message))) => {
                     let request_id = message.request_id;
+                    let opens_window = matches!(message.kind, Some(client_frame::Kind::Begin(_)))
+                        || matches!(&message.kind, Some(client_frame::Kind::Resume(r)) if r.target.is_some());
                     let is_rewind = matches!(message.kind, Some(client_frame::Kind::Rewind(_)));
                     let response = self.handle_frame(&mut bound_session, message).await;
                     let rewound = is_rewind && response.is_ok();
+                    allow_early_work = (opens_window || is_rewind) && response.is_ok();
                     let should_close = matches!(response, Ok((_, true)));
                     let frame = match response {
                         Ok((frame, _)) => frame,
@@ -457,7 +478,7 @@ impl SessionRuntime {
                 ))
             }
             // Reattach to retained progress with a new epoch that fences the previous attachment.
-            client_frame::Kind::Resume(_) => {
+            client_frame::Kind::Resume(resume) => {
                 if bound_session.is_some() || epoch != 0 {
                     return Err((
                         None,
@@ -465,7 +486,10 @@ impl SessionRuntime {
                     ));
                 }
                 let id = parse_session_id(&session_id).map_err(|status| (None, status))?;
-                let (bound, ready) = self.resume(id).await.map_err(|status| (None, status))?;
+                let (bound, ready) = self
+                    .resume(id, resume.target)
+                    .await
+                    .map_err(|status| (None, status))?;
                 *bound_session = Some(bound);
                 Ok((
                     server_frame(bound, request_id, server_frame::Kind::Ready(ready)),
@@ -631,15 +655,90 @@ impl SessionRuntime {
     }
 
     /// Reattach to retained progress with a new epoch, cancelling work from the previous attachment.
-    async fn resume(&self, id: SessionId) -> Result<(BoundSession, Ready), Status> {
-        // Keep the registry locked until attachment so eviction cannot remove
-        // a disconnected session while it is being resumed.
+    async fn resume(
+        &self,
+        id: SessionId,
+        target: Option<eez_control_rpc::v1::resume::Target>,
+    ) -> Result<(BoundSession, Ready), Status> {
+        use eez_control_rpc::v1::resume::Target;
+        let at = match target {
+            None => Attachment::Current,
+            Some(Target::Checkpoint(c)) => Attachment::Ancestor {
+                number: Some(c.validated_through),
+                hash: parse_b256("checkpoint hash", &c.validated_hash)?,
+            },
+            Some(Target::ExpectedTip(c)) => Attachment::ExpectedTip(
+                c.validated_through,
+                parse_b256("expected tip hash", &c.validated_hash)?,
+            ),
+        };
+        self.attach(id, None, at).await
+    }
+
+    async fn rewind(
+        &self,
+        bound: BoundSession,
+        ancestor_hash: B256,
+    ) -> Result<(BoundSession, Ready), Status> {
+        self.attach(
+            bound.id,
+            Some(bound.epoch),
+            Attachment::Ancestor {
+                number: None,
+                hash: ancestor_hash,
+            },
+        )
+        .await
+    }
+
+    /// Validate the requested cursor before changing the prefix or fencing its owner.
+    async fn attach(
+        &self,
+        id: SessionId,
+        current_epoch: Option<u64>,
+        at: Attachment,
+    ) -> Result<(BoundSession, Ready), Status> {
         let registry = self.registry.lock().await;
         let session = registry
             .sessions
             .get(&id)
             .ok_or_else(|| Status::not_found("prover session is not retained"))?;
         let mut session = session.lock().await;
+        if let Some(epoch) = current_epoch {
+            require_epoch(&session, epoch)?;
+        }
+        let tip = session.tip();
+        match at {
+            Attachment::Current => {}
+            Attachment::ExpectedTip(number, hash) => {
+                if (tip.number, tip.hash) != (number, hash) {
+                    return Err(Status::failed_precondition("the retained tip has advanced"));
+                }
+            }
+            Attachment::Ancestor { number, hash } => {
+                let matches = |n, h| hash == h && number.is_none_or(|expected| expected == n);
+                if !matches(tip.number, tip.hash) {
+                    let retained = if matches(session.anchor.number, session.anchor.hash) {
+                        0
+                    } else {
+                        session
+                            .blocks
+                            .iter()
+                            .position(|block| {
+                                matches(block.validated.number(), block.validated.hash())
+                            })
+                            .map(|i| i + 1)
+                            .ok_or_else(|| {
+                                Status::failed_precondition(
+                                    "checkpoint is not in the session's validated active prefix",
+                                )
+                            })?
+                    };
+                    session.blocks.truncate(retained);
+                    session.proved_through = session.proved_through.min(session.tip().number);
+                }
+            }
+        }
         session.cancellation.cancel();
         session.epoch = next_epoch(session.epoch);
         session.connected = true;
@@ -654,46 +753,6 @@ impl SessionRuntime {
                 validated_hash: session.tip().hash.to_vec(),
             },
         ))
-    }
-
-    /// Truncate to a retained ancestor and advance the epoch to invalidate old-prefix work.
-    async fn rewind(
-        &self,
-        bound: BoundSession,
-        ancestor_hash: B256,
-    ) -> Result<(BoundSession, Ready), Status> {
-        let session = self.session(bound.id).await?;
-        let mut session = session.lock().await;
-        require_epoch(&session, bound.epoch)?;
-
-        let retained = if ancestor_hash == session.anchor.hash {
-            0
-        } else {
-            session
-                .blocks
-                .iter()
-                .position(|block| block.validated.hash() == ancestor_hash)
-                .map(|index| index + 1)
-                .ok_or_else(|| {
-                    Status::failed_precondition(
-                        "Rewind ancestor is not in the session's validated active prefix",
-                    )
-                })?
-        };
-        session.blocks.truncate(retained);
-        session.proved_through = session.proved_through.min(session.tip().number);
-        session.cancellation.cancel();
-        session.epoch = next_epoch(session.epoch);
-        session.cancellation = CancellationToken::default();
-        let rewound = BoundSession {
-            id: bound.id,
-            epoch: session.epoch,
-        };
-        let ready = Ready {
-            validated_through: session.tip().number,
-            validated_hash: session.tip().hash.to_vec(),
-        };
-        Ok((rewound, ready))
     }
 
     async fn session(&self, id: SessionId) -> Result<Arc<Mutex<Session>>, Status> {
@@ -2013,7 +2072,7 @@ mod tests {
         );
 
         // Resuming the remaining candidate must protect it from eviction.
-        let (resumed, _) = runtime.resume(sessions[8].id).await.unwrap();
+        let (resumed, _) = runtime.resume(sessions[8].id, None).await.unwrap();
         assert_ne!(resumed.epoch, sessions[8].epoch);
         assert!(
             runtime
@@ -2063,7 +2122,7 @@ mod tests {
                 session_id: original.session_id.clone(),
                 request_id: 2,
                 epoch: 0,
-                kind: Some(client_frame::Kind::Resume(eez_control_rpc::v1::Resume {})),
+                kind: Some(client_frame::Kind::Resume(Default::default())),
             },
         )
         .await;
@@ -2352,6 +2411,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pipelined_backfill_rejects_a_gap_and_signs_the_corrected_suffix() {
+        let mut limits = limits();
+        limits.max_blocks = 12;
+        let validations = Arc::new(AtomicUsize::new(0));
+        let server =
+            TestServer::with_service(ProveSvc::new(state(validations.clone()), limits)).await;
+        let mut client = server.client().await;
+        let (requests, mut responses) = open_stream(
+            &mut client,
+            ClientFrame {
+                request_id: 1,
+                kind: Some(client_frame::Kind::Begin(begin())),
+                ..Default::default()
+            },
+        )
+        .await;
+        let anchor = B256::repeat_byte(0x11);
+        let mut parent = anchor;
+        let mut blocks = Vec::new();
+        for number in 11..=22 {
+            let block = block_after(number, parent, number as u8);
+            parent = B256::from_slice(&block.data.as_ref().unwrap().hash);
+            blocks.push(block);
+        }
+        let finalize = client_frame::Kind::Finalize(eez_control_rpc::v1::Finalize {
+            from_block: 11,
+            to_block: 22,
+            terminal_hash: parent.to_vec(),
+            settlement: Some(post_batch(anchor, parent, blocks.len())),
+        });
+        let mut submitted = blocks.clone();
+        submitted[8] = block_after(19, B256::repeat_byte(0xee), 19);
+        for (i, kind) in submitted
+            .into_iter()
+            .map(client_frame::Kind::Block)
+            .chain([finalize.clone()])
+            .enumerate()
+        {
+            requests
+                .send(ClientFrame {
+                    request_id: 2 + i as u64,
+                    kind: Some(kind),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        let ready = responses.message().await.unwrap().unwrap();
+        assert!(matches!(ready.kind, Some(server_frame::Kind::Ready(_))));
+        let last_valid = blocks[7].data.as_ref().unwrap();
+        for i in 0..=blocks.len() {
+            let response = responses.message().await.unwrap().unwrap();
+            assert_eq!(response.request_id, 2 + i as u64);
+            assert_eq!(
+                (&response.session_id, response.epoch),
+                (&ready.session_id, ready.epoch)
+            );
+            if i < 8 {
+                assert!(
+                    matches!(response.kind, Some(server_frame::Kind::Validated(v)) if v.number == 11 + i as u64)
+                );
+            } else {
+                assert!(
+                    matches!(response.kind, Some(server_frame::Kind::Rejected(r))
+                    if r.validated_through == last_valid.number && r.validated_hash == last_valid.hash)
+                );
+            }
+        }
+        assert_eq!(validations.load(Ordering::SeqCst), 8);
+        // Retry the four dependent blocks and Finalize on the same checked prefix.
+        for (i, kind) in blocks
+            .into_iter()
+            .skip(8)
+            .map(client_frame::Kind::Block)
+            .chain([finalize])
+            .enumerate()
+        {
+            requests
+                .send(ClientFrame {
+                    request_id: 15 + i as u64,
+                    epoch: ready.epoch,
+                    session_id: ready.session_id.clone(),
+                    kind: Some(kind),
+                })
+                .await
+                .unwrap();
+        }
+        drop(requests);
+        for id in 15..=19 {
+            let response = responses.message().await.unwrap().unwrap();
+            assert_eq!(response.request_id, id);
+            if id == 19 {
+                assert!(
+                    matches!(response.kind, Some(server_frame::Kind::Proof(p)) if p.proof.len() == 65)
+                );
+            } else {
+                assert!(
+                    matches!(response.kind, Some(server_frame::Kind::Validated(v)) if v.number == id + 4)
+                );
+            }
+        }
+        assert!(responses.message().await.unwrap().is_none());
+        assert_eq!(validations.load(Ordering::SeqCst), 12);
+    }
+
+    #[tokio::test]
     async fn rejected_control_does_not_discard_queued_blocks() {
         let service = ProveSvc::new(
             state_with_delay(Arc::new(AtomicUsize::new(0)), Duration::from_millis(100)),
@@ -2410,9 +2575,17 @@ mod tests {
                 .await
                 .unwrap();
         }
+        requests
+            .send(ClientFrame {
+                request_id: 6,
+                kind: Some(client_frame::Kind::Block(block())),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
         drop(requests);
         let mut validated = Vec::new();
-        let mut rejected_rewind = false;
+        let mut rejections = Vec::new();
         while let Some(response) = timeout(Duration::from_secs(1), responses.message())
             .await
             .unwrap()
@@ -2421,14 +2594,18 @@ mod tests {
             match response.kind {
                 Some(server_frame::Kind::Validated(_)) => validated.push(response.request_id),
                 Some(server_frame::Kind::Rejected(rejected)) => {
-                    assert_eq!(response.request_id, 5);
-                    assert_eq!(rejected.code, i32::from(tonic::Code::FailedPrecondition));
-                    rejected_rewind = true;
+                    rejections.push((response.request_id, tonic::Code::from_i32(rejected.code)));
                 }
                 other => panic!("unexpected response: {other:?}"),
             }
         }
-        assert!(rejected_rewind);
+        assert_eq!(
+            rejections,
+            [
+                (5, tonic::Code::FailedPrecondition),
+                (6, tonic::Code::InvalidArgument)
+            ]
+        );
         assert_eq!(validated, [3, 4]);
     }
 

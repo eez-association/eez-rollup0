@@ -1,27 +1,22 @@
 //! [`EezPayloadBuilder`] — drop-in replacement for
-//! [`reth_node_ethereum::EthereumPayloadBuilder`] that pins the payload
-//! builder's `gas_limit` and `extra_data` to the shared
-//! [`eez_driver::BUILDER_GAS_LIMIT`] / [`eez_driver::BUILDER_EXTRA_DATA`]
-//! constants instead of reading reth's `--builder.gaslimit` /
-//! `--builder.extradata` CLI flags. The Deriver's `execute_block`
-//! reads the same constants, so the two block-construction paths can't
-//! drift via operator misconfiguration.
+//! [`reth_node_ethereum::EthereumPayloadBuilder`] whose blocks take their
+//! attributes, beyond the timestamp and the fee recipient the payload
+//! attributes give, from [`eez_driver::next_block_attributes`], as every other
+//! builder and the Deriver do, never from reth's `--builder.gaslimit` /
+//! `--builder.extradata` CLI flags.
 //!
 //! Adapted from reth's `EthereumPayloadBuilder` at the pinned revision:
-//! <https://github.com/paradigmxyz/reth/blob/v2.7.0/crates/ethereum/node/src/payload.rs>.
+//! <https://github.com/paradigmxyz/reth/blob/v2.11.0/crates/ethereum/node/src/payload.rs>.
 
-use alloy_primitives::Bytes;
-use eez_driver::{BUILDER_EXTRA_DATA, BUILDER_GAS_LIMIT};
 use eez_engine::EezBuiltPayload;
 use eez_primitives::EezPrimitives;
 use reth_ethereum_engine_primitives::EthPayloadAttributes;
-use reth_ethereum_payload_builder::EthereumBuilderConfig;
 use reth_evm::{ConfigureEvm, NextBlockEnvAttributes};
 use reth_node_api::{FullNodeTypes, NodeTypes, PrimitivesTy, TxTy};
 use reth_node_builder::{BuilderContext, PayloadTypes, components::PayloadBuilderBuilder};
 use reth_transaction_pool::{PoolTransaction, TransactionPool};
 
-/// Marker type — mirrors `EthereumPayloadBuilder` but uses our constants.
+/// Marker type — mirrors `EthereumPayloadBuilder` with the header rule.
 #[derive(Clone, Default, Debug)]
 #[non_exhaustive]
 pub struct EezPayloadBuilder;
@@ -50,9 +45,6 @@ where
             ctx.provider().clone(),
             pool,
             evm_config,
-            EthereumBuilderConfig::new()
-                .with_gas_limit(BUILDER_GAS_LIMIT)
-                .with_extra_data(Bytes::from_static(BUILDER_EXTRA_DATA)),
         )))
     }
 }

@@ -7,6 +7,7 @@ rust-version.workspace = true
 description            = "Slot timing for an EEZ rollup: timing config, deadlines and the L1-anchored scheduler core. No reth dependency."
 
 [dependencies]
+alloy-primitives.workspace = true
 thiserror.workspace = true
 tokio = { version = "1", default-features = false, features = ["time"] }
 

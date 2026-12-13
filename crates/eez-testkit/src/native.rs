@@ -98,7 +98,8 @@ pub async fn spawn_composer(world: &CrossChainWorld, builder_url: &str) -> Resul
         },
         &env,
         port_leases.into(),
-    )?;
+    )
+    .await?;
     let error = Arc::new(Mutex::new(None));
     let feed_error = error.clone();
     let source = world.l1_rpc();
@@ -121,6 +122,10 @@ pub async fn spawn_composer(world: &CrossChainWorld, builder_url: &str) -> Resul
     mirror
         .node
         .wait_for_rpc(&mirror.node.l2_rpc_url(), SETUP_TIMEOUT, "mirror L2 RPC")
+        .await?;
+    mirror
+        .node
+        .wait_for_pair_ready(crate::PAIR_READY_TIMEOUT)
         .await?;
     Ok(mirror)
 }
