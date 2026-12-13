@@ -32,7 +32,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 use tracing::{Level, event};
 
-use eez_timing::{RollupTiming, SharedClock, SlotEvent, SlotScheduler};
+use eez_timing::{L1BlockRef, RollupTiming, SharedClock, SlotEvent, SlotScheduler};
 
 /// Pre-built Sync block produced by a [`SyncSlotBatcher`] — ready to
 /// commit via [`BlockCommitterHandle::commit_derived`].
@@ -115,24 +115,23 @@ pub enum SyncSlotMode {
 ///
 /// The production impl is `eez_composer::Batcher`. It decides what the slot
 /// emits, asks its composer for a rich Sync block or builds an empty one
-/// itself, and proves and stages the postBatch. `mode` gates the drain (see
-/// [`SyncSlotMode`]). The trait lives here, not in `eez-composer`, to avoid a
-/// dependency cycle.
+/// itself, and proves and stages the postBatch. The trait lives here, not in
+/// `eez-composer`, to avoid a dependency cycle.
 #[async_trait]
 pub trait SyncSlotBatcher: Send + Sync + 'static {
-    /// Prepare a Sync slot. `target_l1_block`: `Some(n)` supplies the exact L1
-    /// target for cap-triggered historical chunks; steady mode also uses it
-    /// for the regular postBatch and pins its timestamp. `None` leaves that
-    /// historical emission aimed at the next available block. `mode` gates the
-    /// drain: `Catchup` blocks are empty (cross-chain waits for the next
-    /// `Steady` slot), and their regular minimal postBatch remains
-    /// next-available.
+    /// Prepare the block to commit for this Sync slot. `l1_parent`: the L1
+    /// head the slot is anchored to.
+    /// `mode` decides what aims at its child: `Steady` composes against
+    /// `l1_parent` and pins the postBatch to its child at `timestamp`;
+    /// `Catchup` drains nothing, its minimal postBatch takes the next
+    /// available block and only a cap-triggered historical chunk aims at the
+    /// child; `Empty` aims nothing at it.
     async fn prepare_sync_slot(
         &self,
         rollup_id: u64,
         parent: ParentContext,
         timestamp: u64,
-        target_l1_block: Option<u64>,
+        l1_parent: L1BlockRef,
         mode: SyncSlotMode,
     ) -> Option<SyncSlotBlock>;
 
@@ -165,9 +164,7 @@ pub type SyncSlotBatcherHandle = Arc<dyn SyncSlotBatcher>;
 /// [`SlotEvent::LiveTick`] carrying the latest anchor-computed sync
 /// height, so the Sequencer advances one Live block per cadence rather
 /// than in per-anchor bursts. Ticks are suppressed until the first L1
-/// head (so they can't outrun the anchor) and within half an L2 block of
-/// the armed trigger (whose burst builds that block, so the trigger never
-/// queues behind a tick's commit), and sent with `try_send` — a
+/// head (so they can't outrun the anchor) and sent with `try_send` — a
 /// full channel just means the Sequencer is busy and the next tick
 /// re-nudges, which beats blocking the armed trigger behind queued ticks.
 ///
@@ -210,7 +207,11 @@ pub fn spawn_l1_anchored(
                         return;
                     };
 
-                    let stale = scheduler.on_l1_head(head.block_number, head.timestamp);
+                    let stale = scheduler.on_l1_head(L1BlockRef {
+                        number: head.block_number,
+                        hash: B256::from(head.block_hash),
+                        timestamp: head.timestamp,
+                    });
                     if let (Some(stale), Some(armed)) = (stale, scheduler.pending()) {
                         // Only reachable when heads arrive faster than
                         // proof_window_open apart — a watcher catch-up
@@ -233,8 +234,9 @@ pub fn spawn_l1_anchored(
                     event!(
                         name: "eez.slot.l1_anchored.trigger",
                         Level::DEBUG,
-                        l1_head = fired.l1_head,
-                        l1_timestamp = fired.l1_timestamp,
+                        l1_head = fired.l1_head.number,
+                        l1_head_hash = %fired.l1_head.hash,
+                        l1_timestamp = fired.l1_head.timestamp,
                         sync_slot_timestamp = fired.timestamp,
                         block_height = fired.block_height,
                         "sync-slot trigger firing",
@@ -245,11 +247,9 @@ pub fn spawn_l1_anchored(
                 }
                 _ = ticker.tick() => {
                     let Some(tick @ SlotEvent::LiveTick { sync_slot_block_height }) =
-                        scheduler.live_tick(clock.now_unix_ms())
+                        scheduler.live_tick()
                     else {
-                        // No anchor yet (ticks must not outrun it), or the
-                        // trigger is about to fire and builds this block.
-                        continue;
+                        continue; // No anchor yet; ticks must not outrun it.
                     };
                     match tx.try_send(tick) {
                         Ok(()) => {}
@@ -299,10 +299,11 @@ mod tests {
             genesis_ts,
             clock.clone(),
         );
+        let head_hash = B256::repeat_byte(0x09);
         l1_tx
             .send(L1Event::NewHead {
                 block_number: 9,
-                block_hash: B256::ZERO,
+                block_hash: head_hash,
                 timestamp: head_ts,
             })
             .unwrap();
@@ -317,10 +318,15 @@ mod tests {
         let tick = SlotEvent::LiveTick {
             sync_slot_block_height: height,
         };
+        // The Sync trigger names the L1 head it was armed from by hash.
         let sync = SlotEvent::SyncSlot {
             block_height: height,
             timestamp: head_ts + 12,
-            l1_head: 9,
+            l1_head: L1BlockRef {
+                number: 9,
+                hash: head_hash,
+                timestamp: head_ts,
+            },
         };
         assert_eq!(
             seen,
@@ -332,47 +338,5 @@ mod tests {
                 (start_ms + 8_000, tick),
             ]
         );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn spawn_l1_anchored_drops_a_tick_just_before_the_trigger() {
-        // The trigger opens 6 s after the head; ticks fall at +3.5 s, +5.5 s, +7.5 s.
-        let timing = RollupTiming::new(12_000, 2_000, 4_000, 1_500);
-        let genesis_ts = 1_700_000_000;
-        let head_ts = genesis_ts + 120;
-        let start_ms = head_ts * 1_000 + 1_500;
-        let clock = Arc::new(TokioClock::starting_at(start_ms));
-        let (l1_tx, l1_rx) = broadcast::channel(4);
-        let mut rx = spawn_l1_anchored(
-            L1HeadStream::from_receiver(l1_rx),
-            timing,
-            genesis_ts,
-            clock.clone(),
-        );
-        l1_tx
-            .send(L1Event::NewHead {
-                block_number: 9,
-                block_hash: B256::ZERO,
-                timestamp: head_ts,
-            })
-            .unwrap();
-
-        let mut seen = Vec::new();
-        for _ in 0..3 {
-            let event = rx.recv().await.unwrap();
-            seen.push((clock.now_unix_ms() - head_ts * 1_000, event));
-        }
-
-        let height = (head_ts + 12 - genesis_ts) / 2;
-        let tick = SlotEvent::LiveTick {
-            sync_slot_block_height: height,
-        };
-        let sync = SlotEvent::SyncSlot {
-            block_height: height,
-            timestamp: head_ts + 12,
-            l1_head: 9,
-        };
-        // The +5.5 s tick, half a second before the trigger, is not sent.
-        assert_eq!(seen, vec![(3_500, tick), (6_000, sync), (7_500, tick)]);
     }
 }

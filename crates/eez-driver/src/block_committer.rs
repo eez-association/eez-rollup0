@@ -12,6 +12,7 @@
 //!
 //! Commands:
 //! - `Build` — build on a caller-named head; imports and adopts nothing.
+//! - `Import` — `newPayload` only; no FCU, no cursor moves.
 //! - `RefreshForkchoice` — bare FCU to keep reth's view alive during quiet periods.
 //! - `AdvanceSafeFinalized` — Deriver pushes safe/finalized cursors forward.
 //! - `AdvanceHead` — the stateful prover selects a validated block reth already holds.
@@ -19,13 +20,17 @@
 //!
 //! `Build` can only build on the head: reth starts payload jobs on the FCU
 //! head. A block on any other parent comes from the EVM, as
-//! `eez_composer::local::build_sync_block` does.
+//! `eez_composer::local::build_sync_block` does, and needs parent state that
+//! reth can read: a canonical or persisted block, not one that was only
+//! imported.
 //!
 //! Until the Deriver speaks, `safe` and `finalized` stay at the boot anchors
 //! (reth's persisted safe/finalized, or genesis on a fresh chain).
 
 use core::fmt;
-use eez_conductor::{Conductor, state::Session};
+#[cfg(test)]
+use eez_conductor::Conductor;
+pub use eez_coordination::{Authority, Session};
 use std::sync::{Arc, OnceLock};
 
 use alloy_primitives::B256;
@@ -53,7 +58,7 @@ const COMMAND_BUFFER: usize = 16;
 /// all handle clones and the actor share the same adapter.
 #[async_trait::async_trait]
 pub trait PayloadJournal<T: PayloadTypes>: Send + Sync {
-    fn conductor(&self) -> &Conductor;
+    fn authority(&self) -> Arc<dyn Authority>;
     async fn commit(
         &self,
         session: Session,
@@ -107,6 +112,10 @@ enum CommitCommand<T: PayloadTypes> {
         parent_hash: B256,
         attrs: EthPayloadAttributes,
         response: oneshot::Sender<DriverResult<BuiltBlock<T>>>,
+    },
+    Import {
+        payload: <T as PayloadTypes>::ExecutionData,
+        response: oneshot::Sender<DriverResult<()>>,
     },
     RefreshForkchoice {
         response: oneshot::Sender<DriverResult<()>>,
@@ -382,6 +391,28 @@ where
             .map_err(|_| DriverError::CommitterClosed)?
     }
 
+    /// Hands `payload` to reth with `newPayload` and no forkchoice update.
+    /// No cursor moves and the witness feed stays quiet.
+    ///
+    /// # Errors
+    ///
+    /// - [`DriverError::EngineNotReady`] when reth answers SYNCING or ACCEPTED.
+    /// - [`DriverError::InvalidPayload`] when reth rejects the block.
+    /// - Engine-API transport failures or `committer_closed`.
+    pub async fn import(&self, payload: <T as PayloadTypes>::ExecutionData) -> DriverResult<()> {
+        let (response_tx, response_rx) = oneshot::channel();
+        self.sender
+            .send(CommitCommand::Import {
+                payload,
+                response: response_tx,
+            })
+            .await
+            .map_err(|_| DriverError::CommitterClosed)?;
+        response_rx
+            .await
+            .map_err(|_| DriverError::CommitterClosed)?
+    }
+
     /// Re-publishes the current forkchoice state without attaching
     /// payload attributes. Used by the Sequencer's slow refresh timer
     /// to keep reth's engine view alive during quiet periods.
@@ -543,7 +574,7 @@ where
         match self.journal.get() {
             // The journal write before adoption fences this session.
             Some(journal) => journal
-                .conductor()
+                .authority()
                 .local_session()
                 .map(Some)
                 .map_err(|e| DriverError::Coordination(e.to_string())),
@@ -597,7 +628,8 @@ where
     /// Like [`Self::commit_produced`], but leaves journaling to the next
     /// journaled descendant: its Raft write carries this block in its branch.
     /// Saves one quorum write per block in a burst. The block is adopted
-    /// locally but stays unsigned and unreplicated until that write commits.
+    /// locally. It can be a provisional parent on compose.v1, but no public
+    /// signature can be issued for it before that write commits.
     pub async fn commit_produced_deferred(
         &self,
         payload: <T as PayloadTypes>::ExecutionData,
@@ -692,6 +724,10 @@ where
                     response,
                 } => {
                     let result = self.process_build(parent_hash, attrs).await;
+                    let _ = response.send(result);
+                }
+                CommitCommand::Import { payload, response } => {
+                    let result = self.import(payload).await;
                     let _ = response.send(result);
                 }
                 CommitCommand::RefreshForkchoice { response } => {
@@ -904,7 +940,7 @@ where
                 .journal
                 .get()
                 .expect("journal required for session")
-                .conductor()
+                .authority()
                 .is_current(session)
         {
             return Err(DriverError::Coordination(
@@ -928,7 +964,7 @@ where
             self.journal
                 .get()
                 .expect("journal required for session")
-                .conductor()
+                .authority()
                 .progress()
                 .await;
         }
@@ -1109,7 +1145,7 @@ mod tests {
         assert_eq!(handle.last_header().hash(), genesis.hash());
         // Model composition holding mutable pool/ledger state. A Deriver
         // replacement must neither wait for this lock nor snapshot that state.
-        let _operation = conductor.operations.lock().await;
+        let _operation = conductor.operations().lock().await;
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
             handle.commit_derived(payload, header.clone(), true),
@@ -1215,8 +1251,8 @@ mod tests {
 
     #[async_trait::async_trait]
     impl PayloadJournal<EthEngineTypes> for TestJournal {
-        fn conductor(&self) -> &Conductor {
-            &self.conductor
+        fn authority(&self) -> Arc<dyn Authority> {
+            Arc::new(self.conductor.clone())
         }
         async fn commit(
             &self,
@@ -1429,6 +1465,34 @@ mod tests {
             2,
             "only the derive reaches the engine"
         );
+    }
+
+    #[tokio::test]
+    async fn import_validates_without_forkchoice() {
+        let genesis = test_engine::genesis();
+        let (engine, committer, mut witness) = fed_committer(&genesis);
+        let (block, payload) = child(&genesis);
+
+        committer.import(payload.clone()).await.unwrap();
+        engine.queue_new_payload(MockStatus::Syncing);
+        let syncing = committer.import(payload.clone()).await;
+        assert!(
+            matches!(syncing, Err(DriverError::EngineNotReady(_))),
+            "{syncing:?}"
+        );
+        engine.queue_new_payload(MockStatus::Invalid);
+        let invalid = committer.import(payload).await;
+        assert!(
+            matches!(invalid, Err(DriverError::InvalidPayload(_))),
+            "{invalid:?}"
+        );
+
+        assert_eq!(
+            engine.calls(),
+            vec![EngineCall::NewPayload { hash: block.hash() }; 3]
+        );
+        assert_eq!(committer.last_header().hash(), genesis.hash());
+        assert!(fed(&mut witness).is_empty());
     }
 
     #[tokio::test]

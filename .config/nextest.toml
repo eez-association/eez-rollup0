@@ -1,3 +1,10 @@
+# A test of one topology only is named `pair_*` or `single_*` and fails in the
+# other (`eez_testkit::require_topology`). Runs leave out the pair tests; a run
+# with EEZ_TEST_TOPOLOGY=pair passes --ignore-default-filter and leaves out the
+# single ones itself: -E 'not (package(eez-node-e2e) & test(/(^|::)single_/))'.
+[profile.default]
+default-filter = "not (package(eez-node-e2e) & test(/(^|::)pair_/))"
+
 # The eez-node-e2e integration tests spawn Anvil, a builder stub, and multiple
 # reth processes. Keep those tests serial without constraining other packages.
 # The package name is matched exactly, so it must track the crate's real name.
@@ -25,7 +32,7 @@ flaky-result = "fail"
 [profile.local]
 
 [[profile.local.overrides]]
-filter = "package(eez-node-e2e) & kind(test) & (binary(native_system) | test(/^(based_mode_|happy_case_two_composers_|multi_composer_|two_composers_|streaming::)/))"
+filter = "package(eez-node-e2e) & kind(test) & (binary(native_system) | test(/^(single_)?(based_mode_|happy_case_two_composers_|multi_composer_|two_composers_|streaming::)/))"
 threads-required = 2
 test-group = "e2e-local"
 

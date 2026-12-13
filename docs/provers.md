@@ -40,6 +40,28 @@ flowchart LR
   SL --> PS
 ```
 
+## First-window timing
+
+The Composer defaults to `EEZ_PROVER_EARLY_WINDOW=true`. When it knows the
+predecessor, it can send all available blocks and `Finalize` while the signer
+confirms the anchor or checkpoint. Background prevalidation requires an exact
+tip match. A proof that interrupts capture can resume at the latest matching captured
+block, including a block whose acknowledgement was lost. After an interrupted
+proof or a rejected checkpoint,
+ordinary `Resume` discovers the retained prefix.
+
+Set `EEZ_PROVER_EARLY_WINDOW=false` to wait for `Ready` on each new attachment.
+This also waits for the signer's new epoch after an attached `Rewind`.
+For a rolling upgrade, keep this flag disabled until every configured signer
+supports early work after `Rewind`, then enable it on the Composer. Build
+the signer from the `provers` revision pinned by the Composer checkout, or
+verify the equivalent revision with each external operator. The stream has
+no capability negotiation for this feature.
+
+In both modes the Composer sends subsequent blocks as transport capacity allows.
+It checks each reply in order and returns the first rejection, including when
+later blocks or `Finalize` are already in flight.
+
 ## Building and testing here
 
 ```bash

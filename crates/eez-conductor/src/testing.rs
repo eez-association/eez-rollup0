@@ -7,6 +7,14 @@ use crate::{Conductor, state::Session};
 
 const TOKEN: &str = "trusted-test-cluster-secret-token";
 
+impl Conductor {
+    /// Application ReadIndex requests, excluding Raft's own heartbeats.
+    pub fn read_index_requests(&self) -> u64 {
+        self.read_index_requests
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// A three-member in-process cluster whose elected leader has activated.
 #[derive(Debug)]
 pub struct LeaderCluster {

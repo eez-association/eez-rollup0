@@ -126,6 +126,7 @@ async fn a_contract_post_derives_identically_and_an_untraced_node_stops() {
     assert_eq!(traced.log_count_matching(&[alarm]).unwrap(), 0);
     let traced_post = "tracing a block whose contract post lists our rollup";
     assert!(traced.log_count_matching(&[traced_post]).unwrap() > 0);
+    w.node.assert_pair_converged().await;
     w.node.assert_no_divergence_failure_logs();
     traced.assert_no_divergence_failure_logs();
 }

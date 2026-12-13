@@ -19,10 +19,11 @@
 //! dedupe, and in-flight nonce reservations atomic. Held-pool operations
 //! are infrequent (per sync slot, per L1 event) and never hot-path.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 
 use alloy_primitives::{Address, Bytes, TxHash};
+use eez_driver::RefusedTxs;
 use tracing::{Level, event};
 
 use crate::disposition::BatchTx;
@@ -30,20 +31,18 @@ use crate::ingress::Direction;
 
 /// A cross-chain transaction held between submission and Sync-slot
 /// composition.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone)]
 pub struct HeldTx {
     /// RLP-encoded source transaction (signed envelope). Handed to
     /// the composer's chained simulation verbatim.
     pub raw_tx: Bytes,
     /// Cached hash of the signed envelope, used for queued/in-flight dedupe.
     pub hash: TxHash,
-    /// Failed inclusion attempts so far. A funding deferral, proof rejection,
-    /// or bundle drop may otherwise retain a transaction indefinitely. Retry
-    /// handling increments this once per failed episode and EVICTS the tx (loud
-    /// ERROR, user resubmits) at
-    /// [`MAX_BUNDLE_ATTEMPTS`](crate::composer::MAX_BUNDLE_ATTEMPTS),
-    /// so one candidate set cannot fail every postBatch forever.
+    /// Charged settlement failures, prover failures and funding deferrals.
     pub attempts: u32,
+    /// Accepted bundles that missed their target, counted apart from
+    /// `attempts`.
+    pub exclusions: u32,
     /// Recovered L1 sender. Together with `nonce`, lets the pool and
     /// the eviction path keep each sender's nonce chain CONTIGUOUS:
     /// ingress rejects out-of-sequence submissions, and evicting a tx
@@ -103,18 +102,14 @@ fn min_replacement_fee(replaced: u128) -> u128 {
     replaced.saturating_add(required_increase)
 }
 
-/// Minimum L2 blocks a [refused](HeldPool::refuse) tx stays held. reth re-adds
-/// a reorg's dropped txs right after it, so this is only a margin.
-const REFUSED_BLOCKS: u64 = 64;
-
 /// All pool state under one lock, so queue membership, hash dedupe and
 /// nonce reservations can never disagree with each other.
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default)]
 struct PoolState {
     /// Queued txs awaiting the next Sync-slot drain, in FIFO order.
     txs: VecDeque<HeldTx>,
-    /// Ordered indexes keep checkpoints byte-stable across restores.
-    by_hash: BTreeSet<TxHash>,
+    /// Hashes of the queued txs — O(1) duplicate-submission check.
+    by_hash: HashSet<TxHash>,
     /// Txs drained into a bundle whose outcome is not yet known
     /// (`hash → (sender, direction, nonce)`). The nonce stays reserved —
     /// still counted by admission, not replaceable — until the bundle
@@ -122,9 +117,7 @@ struct PoolState {
     /// Invariant: every drained tx must eventually be released, re-queued,
     /// or evicted by its caller; a forgotten reservation bricks its nonce
     /// slot (admission forever expects past it).
-    in_flight: BTreeMap<TxHash, (Address, Direction, u64)>,
-    /// Txs a reorg drops, held until this L2 height.
-    refused: BTreeMap<TxHash, u64>,
+    in_flight: HashMap<TxHash, (Address, Direction, u64)>,
 }
 
 impl PoolState {
@@ -187,27 +180,10 @@ impl PoolState {
 #[derive(Debug, Default)]
 pub struct HeldPool {
     state: Mutex<PoolState>,
+    refused: RefusedTxs,
 }
 
 impl HeldPool {
-    pub(crate) fn checkpoint(&self) -> Result<Vec<u8>, String> {
-        serde_json::to_vec(&*self.state.lock().unwrap()).map_err(|e| e.to_string())
-    }
-    pub(crate) fn restore(&self, bytes: &[u8]) -> Result<(), String> {
-        let mut restored: PoolState = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-        let mut state = self.state.lock().unwrap();
-        // L1-driven reorgs also run on standbys, outside Raft authority. Their
-        // local refusal obligations must survive restoring an older leader's
-        // checkpoint; otherwise reth can reinsert those cross-chain txs into
-        // ordinary L2 blocks. This merge changes no queued/in-flight ownership.
-        for (hash, until) in &state.refused {
-            let restored_until = restored.refused.entry(*hash).or_default();
-            *restored_until = (*restored_until).max(*until);
-        }
-        *state = restored;
-        Ok(())
-    }
-
     /// Empty pool — no held txs.
     #[must_use]
     pub fn new() -> Self {
@@ -349,6 +325,14 @@ impl HeldPool {
         }
     }
 
+    /// Splits `txs` into those whose nonce is still reserved in flight and
+    /// those released already.
+    pub(crate) fn partition_reserved(&self, txs: Vec<HeldTx>) -> (Vec<HeldTx>, Vec<HeldTx>) {
+        let state = self.state.lock().expect("held_pool mutex poisoned");
+        txs.into_iter()
+            .partition(|tx| state.in_flight.contains_key(&tx.hash))
+    }
+
     /// Release the nonce reservations of `hashes`; a reservation is keyed by
     /// hash, so no body is needed.
     pub(crate) fn release_by_hash(&self, hashes: impl IntoIterator<Item = TxHash>) {
@@ -407,27 +391,25 @@ impl HeldPool {
         drained
     }
 
-    /// Whether `hash` is queued, in flight or refused. The L2 pool refuses
-    /// these: only the composer includes a cross-chain tx.
-    pub fn holds(&self, hash: &TxHash) -> bool {
+    /// Whether `hash` is queued or in flight. The L2 pool refuses these, and
+    /// the [`Self::refused`] ones: only the composer includes a cross-chain tx.
+    pub fn contains(&self, hash: &TxHash) -> bool {
         let state = self.state.lock().expect("held_pool mutex poisoned");
-        state.by_hash.contains(hash)
-            || state.in_flight.contains_key(hash)
-            || state.refused.contains_key(hash)
+        state.by_hash.contains(hash) || state.in_flight.contains_key(hash)
     }
 
-    /// Hold `hashes` for at least [`REFUSED_BLOCKS`] L2 blocks past `height`.
-    ///
-    /// They are cross-chain txs in blocks a reorg drops, which this pool may
-    /// release before reth re-adds them, or never have held. Expired ones go on
-    /// the next call.
-    pub fn refuse(&self, hashes: impl IntoIterator<Item = TxHash>, height: u64) {
-        let mut state = self.state.lock().expect("held_pool mutex poisoned");
-        state.refused.retain(|_, until| *until > height);
-        let until = height + REFUSED_BLOCKS;
-        state
-            .refused
-            .extend(hashes.into_iter().map(|hash| (hash, until)));
+    /// The refused part of this pool, which the L2 pool's filter expires as
+    /// the head moves.
+    #[must_use]
+    pub fn refused(&self) -> RefusedTxs {
+        self.refused.clone()
+    }
+
+    /// Refuse `hashes` ([`RefusedTxs::refuse`]): cross-chain txs in blocks a
+    /// reorg drops up to `last_dropped`, which this pool may release before
+    /// reth re-adds them, or never have held.
+    pub fn refuse(&self, hashes: impl IntoIterator<Item = TxHash>, last_dropped: u64) {
+        self.refused.refuse(hashes, last_dropped);
     }
 
     /// Number of currently-held txs.
@@ -447,8 +429,6 @@ impl HeldPool {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use super::*;
     use alloy_primitives::B256;
     use proptest::prelude::*;
@@ -466,43 +446,13 @@ mod tests {
             raw_tx: Bytes::from(vec![byte; 32]),
             hash: TxHash::from(B256::repeat_byte(byte)),
             attempts: 0,
+            exclusions: 0,
             max_fee_per_gas: u128::from(byte),
             priority_fee_per_gas: u128::from(byte),
             sender: Address::repeat_byte(byte),
             nonce: u64::from(byte),
             direction,
         }
-    }
-
-    #[test]
-    fn checkpoint_bytes_survive_restore_with_all_indexes_populated() {
-        let pool = HeldPool::new();
-        for byte in 1..=32 {
-            insert(&pool, tx(byte), u64::from(byte));
-        }
-        pool.pop_n(16);
-        pool.refuse((33..=64).map(B256::repeat_byte), 100);
-        let checkpoint = pool.checkpoint().unwrap();
-        for _ in 0..10 {
-            let restored = HeldPool::new();
-            restored.restore(&checkpoint).unwrap();
-            assert_eq!(checkpoint, restored.checkpoint().unwrap());
-        }
-    }
-
-    #[test]
-    fn restore_preserves_locally_derived_refusals_until_their_expiry() {
-        let pool = HeldPool::new();
-        let old_checkpoint = pool.checkpoint().unwrap();
-        let hash = B256::repeat_byte(42);
-        pool.refuse([hash], 100);
-        pool.restore(&old_checkpoint).unwrap();
-        assert!(pool.holds(&hash));
-        let successor = HeldPool::new();
-        successor.restore(&pool.checkpoint().unwrap()).unwrap();
-        assert!(successor.holds(&hash));
-        successor.refuse([], 100 + REFUSED_BLOCKS);
-        assert!(!successor.holds(&hash));
     }
 
     proptest! {
@@ -537,6 +487,7 @@ mod tests {
                             raw_tx: Bytes::from(hash.as_slice().to_vec()),
                             hash,
                             attempts: 0,
+                            exclusions: 0,
                             max_fee_per_gas: 1_000,
                             priority_fee_per_gas: 100,
                             sender,
@@ -601,19 +552,6 @@ mod tests {
         assert_eq!(drained[0].hash, TxHash::from(B256::repeat_byte(1)));
         assert_eq!(drained[2].hash, TxHash::from(B256::repeat_byte(3)));
         assert!(pool.is_empty());
-    }
-
-    #[test]
-    fn holds_a_refused_tx_for_its_blocks_only() {
-        let pool = HeldPool::new();
-        let held = tx(1);
-        insert(&pool, held.clone(), 1);
-        let drained = pool.pop_all();
-        pool.refuse([held.hash], 10);
-        pool.release_in_flight_batch(&drained);
-        assert!(pool.holds(&held.hash));
-        pool.refuse([], 10 + REFUSED_BLOCKS);
-        assert!(!pool.holds(&held.hash));
     }
 
     #[test]
@@ -682,6 +620,7 @@ mod tests {
             raw_tx: Bytes::from(vec![h; 4]),
             hash: TxHash::from(B256::repeat_byte(h)),
             attempts: 0,
+            exclusions: 0,
             max_fee_per_gas: u128::from(h),
             priority_fee_per_gas: u128::from(h),
             sender,
@@ -723,6 +662,7 @@ mod tests {
             raw_tx: Bytes::from(vec![h; 4]),
             hash: TxHash::from(B256::repeat_byte(h)),
             attempts: 0,
+            exclusions: 0,
             max_fee_per_gas: u128::from(h),
             priority_fee_per_gas: u128::from(h),
             sender,
@@ -771,6 +711,7 @@ mod tests {
             raw_tx: Bytes::from(vec![h; 4]),
             hash: TxHash::from(B256::repeat_byte(h)),
             attempts: 0,
+            exclusions: 0,
             max_fee_per_gas: u128::from(h),
             priority_fee_per_gas: u128::from(h),
             sender,
@@ -807,6 +748,7 @@ mod tests {
             raw_tx: Bytes::from(vec![h; 4]),
             hash: TxHash::from(B256::repeat_byte(h)),
             attempts: 0,
+            exclusions: 0,
             max_fee_per_gas: u128::from(h),
             priority_fee_per_gas: u128::from(h),
             sender,
@@ -846,6 +788,7 @@ mod tests {
             raw_tx: Bytes::from(vec![h; 4]),
             hash: TxHash::from(B256::repeat_byte(h)),
             attempts: 0,
+            exclusions: 0,
             max_fee_per_gas: u128::from(h),
             priority_fee_per_gas: u128::from(h),
             sender,
@@ -874,6 +817,7 @@ mod tests {
             raw_tx: Bytes::from(vec![h; 4]),
             hash: TxHash::from(B256::repeat_byte(h)),
             attempts: 0,
+            exclusions: 0,
             max_fee_per_gas: u128::from(h),
             priority_fee_per_gas: u128::from(h),
             sender,
@@ -916,6 +860,7 @@ mod tests {
             raw_tx: Bytes::from(vec![h; 4]),
             hash: TxHash::from(B256::repeat_byte(h)),
             attempts: 0,
+            exclusions: 0,
             max_fee_per_gas: u128::from(h),
             priority_fee_per_gas: u128::from(h),
             sender,
@@ -965,6 +910,7 @@ mod tests {
             raw_tx: Bytes::from(vec![h; 4]),
             hash: TxHash::from(B256::repeat_byte(h)),
             attempts: 0,
+            exclusions: 0,
             max_fee_per_gas: u128::from(h),
             priority_fee_per_gas: u128::from(h),
             sender,

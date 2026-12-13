@@ -10,7 +10,6 @@ default-run            = "eez-composer"
 [dependencies]
 async-trait.workspace = true
 alloy-rpc-types-engine.workspace = true
-eez-conductor.workspace = true
 eez-primitives.workspace = true
 eez-engine.workspace = true
 eez-evm.workspace = true
@@ -24,6 +23,8 @@ eez-prover.workspace        = true
 eez-prover-client.workspace = true
 eez-seq-sig.workspace       = true
 eez-p2p.workspace           = true
+eez-compose-rpc.workspace   = true
+eez-follower.workspace      = true
 
 # reth
 reth-chainspec.workspace                  = true

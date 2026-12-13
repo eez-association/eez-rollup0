@@ -28,7 +28,8 @@ use tokio::sync::{Mutex, watch};
 openraft::declare_raft_types!(pub TypeConfig: D = Command, R = Result<(), String>);
 type Raft = openraft::Raft<TypeConfig, storage::Store>;
 
-tokio::task_local! { static WORK_SESSION: Session; }
+pub use eez_coordination::Authority;
+use eez_coordination::Operations;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -114,8 +115,7 @@ impl Config {
     }
 }
 
-/// Shared by sequencing, composition, signing and ingress. `operations` lets
-/// the application take a consistent checkpoint across its in-memory stores.
+/// A sequencer replica. A consistent application snapshot is taken under the operations lock.
 #[derive(Clone)]
 pub struct Conductor {
     raft: Raft,
@@ -123,10 +123,11 @@ pub struct Conductor {
     config: Arc<Config>,
     ready: Arc<RwLock<Option<Session>>>,
     generation: Arc<AtomicU64>,
+    #[cfg(feature = "test-utils")]
+    read_index_requests: Arc<AtomicU64>,
     quarantined: Arc<RwLock<Option<tokio::time::Instant>>>,
-    pub operations: Arc<Mutex<()>>,
+    operations: Arc<Operations>,
     progress: Arc<Mutex<tokio::time::Instant>>,
-    work_budget: Arc<RwLock<Option<Duration>>>,
     shutdown: watch::Sender<bool>,
     checkpoint: Arc<OnceLock<Arc<dyn Fn() -> Result<Vec<u8>, String> + Send + Sync>>>,
 }
@@ -159,7 +160,7 @@ impl Conductor {
         let listener = tokio::net::TcpListener::bind(config.listen).await?;
         let store = storage::Store::open(
             config.storage.clone(),
-            format!("v2:{}:{}", config.cluster, config.id),
+            format!("v3:{}:{}", config.cluster, config.id),
         )
         .await?;
         let raft_config = Arc::new(
@@ -194,10 +195,11 @@ impl Conductor {
             config: Arc::new(config),
             ready: Arc::new(RwLock::new(None)),
             generation: Arc::new(AtomicU64::new(0)),
+            #[cfg(feature = "test-utils")]
+            read_index_requests: Arc::default(),
             quarantined: Arc::new(RwLock::new(None)),
-            operations: Arc::new(Mutex::new(())),
+            operations: Arc::default(),
             progress: Arc::new(Mutex::new(tokio::time::Instant::now())),
-            work_budget: Arc::new(RwLock::new(None)),
             shutdown: watch::channel(false).0,
             checkpoint: Arc::new(OnceLock::new()),
         };
@@ -228,16 +230,6 @@ impl Conductor {
             .ok_or_else(|| eyre!("checkpoint not installed"))?()
         .map_err(eyre::Report::msg)
     }
-    pub async fn save_checkpoint(&self, session: Session) -> Result<()> {
-        self.write(
-            session,
-            Change::Checkpoint {
-                data: self.checkpoint_data()?,
-            },
-        )
-        .await
-    }
-
     pub fn state(&self) -> State {
         self.store.state.borrow().clone()
     }
@@ -256,18 +248,6 @@ impl Conductor {
                 node: self.config.id,
             })
     }
-    pub fn pause(&self) {
-        *self.ready.write().unwrap() = None;
-        // A same-term restoration must not revive pre-pause background work.
-        self.generation.fetch_add(1, Ordering::AcqRel);
-    }
-
-    /// Local application generation, captured while holding `operations`.
-    /// Unlike the Raft term, this changes on a same-leader pause/restoration.
-    pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
-    }
-
     /// Keep voting and replicating, but relinquish production until recovery.
     /// Suppressing heartbeats lets the remaining voters elect a successor;
     /// disabling campaigns prevents this unhealthy process winning again.
@@ -302,58 +282,6 @@ impl Conductor {
         self.raft.runtime_config().elect(true);
         true
     }
-    pub fn is_ready(&self) -> bool {
-        self.candidate()
-            .is_some_and(|s| *self.ready.read().unwrap() == Some(s))
-    }
-    /// Local fence for a session already checked against quorum. Durable
-    /// mutations must still commit through Raft before being acknowledged.
-    pub fn is_current(&self, session: Session) -> bool {
-        self.candidate() == Some(session) && *self.ready.read().unwrap() == Some(session)
-    }
-    pub fn timeout(&self) -> Duration {
-        Duration::from_millis(self.config.rpc_timeout_ms)
-    }
-
-    pub async fn confirm(&self, session: Session) -> Result<()> {
-        if self.candidate() != Some(session) {
-            bail!("not the current Raft leader");
-        }
-        tokio::time::timeout(
-            self.timeout(),
-            self.raft
-                .ensure_linearizable(openraft::ReadPolicy::ReadIndex),
-        )
-        .await??;
-        if self.candidate() != Some(session) {
-            bail!("leadership changed during quorum check");
-        }
-        Ok(())
-    }
-
-    /// The ready session, checked locally. Enough before work that ends in a
-    /// Raft write: the write itself is the fence, since the state machine
-    /// applies it only if no newer leader has activated.
-    pub fn local_session(&self) -> Result<Session> {
-        let session = WORK_SESSION
-            .try_with(|s| *s)
-            .ok()
-            .or(*self.ready.read().unwrap())
-            .ok_or_else(|| eyre!("sequencer is on standby"))?;
-        if *self.ready.read().unwrap() != Some(session) {
-            bail!("sequencer is not ready in this term");
-        }
-        Ok(session)
-    }
-
-    /// The ready session, confirmed by a quorum read. Needed before an external
-    /// effect that no Raft write precedes, such as sending or signing.
-    pub async fn session(&self) -> Result<Session> {
-        let session = self.local_session()?;
-        self.confirm(session).await?;
-        Ok(session)
-    }
-
     pub async fn activate(
         &self,
         session: Session,
@@ -401,34 +329,9 @@ impl Conductor {
         response.data.map_err(|message| eyre!(message))
     }
 
-    /// Budget a productive operation that can legitimately take longer than
-    /// the idle health timeout. Only real progress renews the allowance.
-    /// The caller holds `operations`, so scopes cannot overlap.
-    pub async fn scope<F: Future>(&self, session: Session, budget: Duration, work: F) -> F::Output {
-        struct ResetBudget<'a>(&'a RwLock<Option<Duration>>);
-        impl Drop for ResetBudget<'_> {
-            fn drop(&mut self) {
-                *self.0.write().unwrap() = None;
-            }
-        }
-        *self.work_budget.write().unwrap() = Some(budget);
-        let _reset = ResetBudget(&self.work_budget);
-        WORK_SESSION.scope(session, work).await
-    }
-    pub async fn progress(&self) {
-        *self.progress.lock().await = tokio::time::Instant::now();
-    }
-    pub fn health_timeout(&self) -> Duration {
-        Duration::from_millis(self.config.health_timeout_ms)
-    }
     pub async fn stalled(&self) -> bool {
         let elapsed = self.progress.lock().await.elapsed();
-        let budget = self
-            .work_budget
-            .read()
-            .unwrap()
-            .unwrap_or_default()
-            .max(self.health_timeout());
+        let budget = self.operations.budget().max(self.health_timeout());
         elapsed > budget
     }
 
@@ -455,6 +358,125 @@ impl Conductor {
         self.shutdown.send_replace(true);
         self.raft.shutdown().await?;
         Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl Authority for Conductor {
+    fn operations(&self) -> &Operations {
+        &self.operations
+    }
+
+    fn published_head(&self) -> (u64, Option<alloy_primitives::B256>) {
+        let state = self.store.state.borrow();
+        (
+            state.epoch_ms,
+            state.head.as_ref().and_then(|head| head.hash.parse().ok()),
+        )
+    }
+
+    fn checkpoint_changed(&self) -> bool {
+        let current = self.checkpoint_data();
+        current.as_ref().ok() != Some(&self.store.state.borrow().checkpoint)
+    }
+
+    fn deliveries(&self) -> BTreeMap<String, Vec<u8>> {
+        self.store.state.borrow().deliveries.clone()
+    }
+
+    fn has_delivery(&self, id: &str) -> bool {
+        self.store.state.borrow().deliveries.contains_key(id)
+    }
+
+    async fn retire(&self, session: Session, id: String) -> Result<()> {
+        self.write(
+            session,
+            Change::RetireDelivery {
+                id,
+                checkpoint: self.checkpoint_data()?,
+            },
+        )
+        .await
+    }
+    async fn save_checkpoint(&self, session: Session) -> Result<()> {
+        self.write(
+            session,
+            Change::Checkpoint {
+                data: self.checkpoint_data()?,
+            },
+        )
+        .await
+    }
+
+    fn pause(&self) {
+        *self.ready.write().unwrap() = None;
+        // A same-term restoration must not revive pre-pause background work.
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Local application generation, captured while holding `operations`.
+    /// Unlike the Raft term, this changes on a same-leader pause/restoration.
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn is_ready(&self) -> bool {
+        self.candidate()
+            .is_some_and(|s| *self.ready.read().unwrap() == Some(s))
+    }
+    /// Local fence for a session already checked against quorum. Durable
+    /// mutations must still commit through Raft before being acknowledged.
+    fn is_current(&self, session: Session) -> bool {
+        self.candidate() == Some(session) && *self.ready.read().unwrap() == Some(session)
+    }
+    fn timeout(&self) -> Duration {
+        Duration::from_millis(self.config.rpc_timeout_ms)
+    }
+
+    async fn confirm(&self, session: Session) -> Result<()> {
+        if self.candidate() != Some(session) {
+            bail!("not the current Raft leader");
+        }
+        #[cfg(feature = "test-utils")]
+        self.read_index_requests.fetch_add(1, Ordering::Relaxed);
+        tokio::time::timeout(
+            self.timeout(),
+            self.raft
+                .ensure_linearizable(openraft::ReadPolicy::ReadIndex),
+        )
+        .await??;
+        if self.candidate() != Some(session) {
+            bail!("leadership changed during quorum check");
+        }
+        Ok(())
+    }
+
+    /// The ready session, checked locally. Enough before work that ends in a
+    /// Raft write: the write itself is the fence, since the state machine
+    /// applies it only if no newer leader has activated.
+    fn local_session(&self) -> Result<Session> {
+        let session = Operations::session()
+            .or(*self.ready.read().unwrap())
+            .ok_or_else(|| eyre!("sequencer is on standby"))?;
+        if *self.ready.read().unwrap() != Some(session) {
+            bail!("sequencer is not ready in this term");
+        }
+        Ok(session)
+    }
+
+    /// Confirm the ready session against quorum for readiness checks and
+    /// external effects without a preceding Raft write.
+    async fn session(&self) -> Result<Session> {
+        let session = self.local_session()?;
+        self.confirm(session).await?;
+        Ok(session)
+    }
+
+    async fn progress(&self) {
+        *self.progress.lock().await = tokio::time::Instant::now();
+    }
+    fn health_timeout(&self) -> Duration {
+        Duration::from_millis(self.config.health_timeout_ms)
     }
 }
 

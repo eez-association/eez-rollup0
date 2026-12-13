@@ -4,16 +4,19 @@ version.workspace      = true
 edition.workspace      = true
 license.workspace      = true
 rust-version.workspace = true
-description            = "Wire contract for the composer → prover `Prove` RPC (tonic/protobuf). Pure wire — no Prover-trait coupling."
+description            = "Wire contracts: composer → prover `Prove` and composer → sequencer compose.v1 (tonic/protobuf). No reth."
 
 [dependencies]
 # tonic 0.14 split: "server" (the signer hosts Prove) + "channel" (the composer dials).
 tonic       = { workspace = true, features = ["server", "channel"] }
 tonic-prost = { workspace = true }
 prost       = { workspace = true }
+# compose.v1 presence checks: hashes and addresses.
+alloy-primitives = { workspace = true, features = ["std"] }
+thiserror        = { workspace = true }
 
 [build-dependencies]
-# Compile `proto/prove.proto` with a pinned Cargo-resolved `protoc`; CI and
+# Compile `proto/*.proto` with a pinned Cargo-resolved `protoc`; CI and
 # downstream builds must not depend on a system protobuf installation.
 protoc-bin-vendored = { workspace = true }
 tonic-prost-build   = { workspace = true }

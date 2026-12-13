@@ -330,6 +330,8 @@ async fn two_composers_two_keyless_followers() -> Result<()> {
         incoming_count > 0 && load_count > 0,
         "did not exercise both native directions: incoming={incoming_count}, load={load_count}"
     );
+    world.node.assert_pair_converged().await;
+    composer.node.assert_pair_converged().await;
     world.node.assert_no_divergence_failure_logs();
     composer.node.assert_no_divergence_failure_logs();
     follower.assert_no_divergence_failure_logs();

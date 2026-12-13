@@ -1,4 +1,4 @@
-use crate::{Conductor, Config, TypeConfig};
+use crate::{Authority, Conductor, Config, TypeConfig};
 use axum::{
     Json, Router,
     body::Bytes,

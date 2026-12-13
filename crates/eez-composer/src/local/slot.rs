@@ -18,9 +18,11 @@
 use std::sync::Arc;
 
 use alloy_consensus::Header;
+use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, Bytes, U256};
 use alloy_sol_types::SolCall;
 use eez_evm::{EezEvmConfig, EezEvmTypes};
+use eez_timing::L1BlockRef;
 use evm2::{
     EvmFeatures, Inspector, InspectorConfig, TxResultWithState,
     evm::Cache,
@@ -128,35 +130,53 @@ fn fork_err(e: BuildError) -> ExecutorError {
 /// depend on wall-clock arrival order (design §5, "L1 base drift").
 #[derive(Debug)]
 pub struct L1SlotState {
-    /// L1 head at drain start; every fork opens its state here.
+    /// The L1 parent the slot's bundle is built on; every fork opens its state here.
     pub anchor: SealedHeader<Header>,
     /// Effects committed by surviving transactions, seeded into each fork.
     pub cache: Cache,
 }
 
+/// Why [`L1SlotState::open`] does not pin an L1 parent.
+#[derive(Debug, thiserror::Error)]
+pub enum L1ParentError {
+    /// This L1 node's chain could not be read.
+    #[error("reading this L1 node failed: {0}")]
+    Read(ExecutorError),
+    /// The parent is not this L1 node's best block.
+    #[error("this L1 node's best block is #{} {}", .best.number, .best.hash)]
+    NotBest { best: BlockNumHash },
+}
+
 impl L1SlotState {
-    /// Pin the client's best block and start with an empty effect cache.
+    /// Pin `parent` with an empty effect cache, if it is the client's best
+    /// block.
     ///
     /// # Errors
     ///
-    /// Returns [`ExecutorError::Provider`] when the head number or header
-    /// cannot be read, [`ExecutorError::Missing`] when the header is absent.
-    pub fn open(client: &LocalChainClient) -> ExecutorResult<Self> {
-        let provider = client.chain_provider();
-        let num = provider.headers.best_block_number().map_err(provider_err)?;
-        let header = provider
-            .headers
-            .header_by_number(num)
-            .map_err(provider_err)?
-            .ok_or(ExecutorError::Missing("L1 anchor header"))?;
-        let anchor = SealedHeader::seal_slow(header);
+    /// [`L1ParentError::NotBest`] names this L1 node's best block when it is
+    /// another.
+    pub fn open(client: &LocalChainClient, parent: L1BlockRef) -> Result<Self, L1ParentError> {
+        let headers = &client.chain_provider().headers;
+        let read =
+            |e: Box<dyn std::error::Error + Send + Sync>| L1ParentError::Read(provider_err(e));
+        let best_number = headers.best_block_number().map_err(read)?;
+        let best = headers
+            .header_by_number(best_number)
+            .map_err(read)?
+            .map(SealedHeader::seal_slow)
+            .ok_or_else(|| read(format!("no header at its best block #{best_number}").into()))?;
+        if best.num_hash() != BlockNumHash::new(parent.number, parent.hash) {
+            return Err(L1ParentError::NotBest {
+                best: best.num_hash(),
+            });
+        }
         tracing::debug!(
-            block = num,
-            hash = %anchor.hash(),
+            block = parent.number,
+            hash = %parent.hash,
             "L1 state anchored for this slot"
         );
         Ok(Self {
-            anchor,
+            anchor: best,
             cache: Cache::default(),
         })
     }

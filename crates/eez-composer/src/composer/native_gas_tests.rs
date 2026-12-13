@@ -1,11 +1,11 @@
 use super::*;
+use crate::composer::tests::{BLOCK_GAS_LIMIT, chain_spec};
 use alloy_consensus::{SignableTransaction, TxLegacy};
 use alloy_eips::Decodable2718;
 use alloy_network::TxSignerSync;
 use alloy_primitives::{Sealable, TxKind, bytes};
 use alloy_signer_local::PrivateKeySigner;
 use eez_protocol::system_tx::{PlannedTransaction, SystemTxContext};
-use reth_chainspec::ChainSpecBuilder;
 use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
 
 fn fixture(
@@ -33,14 +33,11 @@ fn fixture(
         eez_primitives::EEZL2_ADDRESS,
         ExtendedAccount::new(0, U256::ZERO).with_bytecode(code),
     );
-    let config = eez_evm::EezEvmConfig::new(Arc::new(
-        ChainSpecBuilder::mainnet().cancun_activated().build(),
-    ))
-    .unwrap();
+    let config = eez_evm::EezEvmConfig::new(Arc::new(chain_spec())).unwrap();
     let parent = SealedHeader::seal_slow(alloy_consensus::Header {
         number: 1,
         timestamp: 1000,
-        gas_limit: BUILDER_GAS_LIMIT,
+        gas_limit: BLOCK_GAS_LIMIT,
         base_fee_per_gas: Some(0),
         excess_blob_gas: Some(0),
         blob_gas_used: Some(0),
@@ -136,13 +133,13 @@ fn native_execution_follows_full_cap_without_commit() {
         };
         let plan = delivery();
         let full = open(&[])
-            .execute_tx(&plan.at_position(BUILDER_GAS_LIMIT, 0).unwrap())
+            .execute_tx(&plan.at_position(BLOCK_GAS_LIMIT, 0).unwrap())
             .unwrap();
         assert_eq!(full.success, full_success, "{name}");
         let mut busy = open(&[signed(&signer, 0, burner, 14_500_000)]);
         let gas_before = busy.gas_used();
-        assert!(BUILDER_GAS_LIMIT - gas_before < 16_000_000);
-        let reduced = busy.execute_tx(&plan.at_position(BUILDER_GAS_LIMIT, gas_before).unwrap());
+        assert!(BLOCK_GAS_LIMIT - gas_before < 16_000_000);
+        let reduced = busy.execute_tx(&plan.at_position(BLOCK_GAS_LIMIT, gas_before).unwrap());
         assert!(
             matches!(
                 &reduced,
@@ -297,7 +294,7 @@ fn inbound_drain_rejects_full_cap_failures_but_defers_capacity_under_load() {
         // inbound drain. No source simulation or target execution is mocked.
         let prefix = vec![signed(&bad_signer, 0, burner, 16_500_000)];
         let mut draft = reopen(&prefix).unwrap();
-        let remaining = BUILDER_GAS_LIMIT - draft.gas_used();
+        let remaining = BLOCK_GAS_LIMIT - draft.gas_used();
         assert!(remaining < 14_500_000);
         // Bypass the comparison only for this fixture check: prove the actual
         // EEZL2 delivery reaches the stated outcomes at both budgets.
@@ -306,7 +303,7 @@ fn inbound_drain_rejects_full_cap_failures_but_defers_capacity_under_load() {
             (remaining, reduced_success),
         ] {
             let raw = delivery()
-                .at_position(BUILDER_GAS_LIMIT, BUILDER_GAS_LIMIT - gas_limit)
+                .at_position(BLOCK_GAS_LIMIT, BLOCK_GAS_LIMIT - gas_limit)
                 .unwrap();
             let tx = reth_primitives_traits::Recovered::new_unchecked(
                 eez_evm::EezEvmTx::from(
@@ -363,6 +360,7 @@ fn inbound_drain_rejects_full_cap_failures_but_defers_capacity_under_load() {
                     nonce: 0,
                     direction: Direction::Inbound,
                     attempts: 0,
+                    exclusions: 0,
                     max_fee_per_gas: 1,
                     priority_fee_per_gas: 1,
                 }
@@ -478,13 +476,13 @@ fn native_packing_dependent_success_is_refused_without_commit() {
         let plan = delivery();
         let mut empty = open(&[]);
         let full = empty
-            .execute_tx(&plan.at_position(BUILDER_GAS_LIMIT, 0).unwrap())
+            .execute_tx(&plan.at_position(BLOCK_GAS_LIMIT, 0).unwrap())
             .unwrap();
         let mut busy = open(&[signed(&signer, 0, burner, 14_500_000)]);
         let gas = busy.gas_used();
         assert!(gas > 13_222_784);
         let reduced = busy
-            .execute_tx(&plan.at_position(BUILDER_GAS_LIMIT, gas).unwrap())
+            .execute_tx(&plan.at_position(BLOCK_GAS_LIMIT, gas).unwrap())
             .unwrap_err();
         assert!(full.success);
         assert!(matches!(reduced, BuildError::Capacity));
@@ -518,9 +516,9 @@ fn user_fits_before_load_but_not_after() {
         &[signed(&signer, 0, burner, 14_500_000)],
     )
     .unwrap();
-    let remaining = BUILDER_GAS_LIMIT - prefix.gas_used();
+    let remaining = BLOCK_GAS_LIMIT - prefix.gas_used();
     assert_eq!(
-        block_gas_fit(prefix.gas_used(), remaining, BUILDER_GAS_LIMIT),
+        block_gas_fit(prefix.gas_used(), remaining, BLOCK_GAS_LIMIT),
         BlockGasFit::Accept
     );
     let cfg = SystemTxContext {
@@ -608,7 +606,7 @@ fn inbound_probe_under_clamp_commits_only_the_canonical_delivery() {
         &[signed(&signer, 0, burner, 14_500_000)],
     )
     .unwrap();
-    assert!(BUILDER_GAS_LIMIT - draft.gas_used() < eez_primitives::SYSTEM_TX_GAS_CAP);
+    assert!(BLOCK_GAS_LIMIT - draft.gas_used() < eez_primitives::SYSTEM_TX_GAS_CAP);
     let mut session = crate::local::InboundL2TargetSession::new(
         draft.fork().unwrap(),
         SystemTxContext {
@@ -649,13 +647,11 @@ fn native_intrinsic_gas_exceeding_clamped_budget_is_capacity_without_commit() {
         &parent,
         1012,
         Address::ZERO,
-        &[signed(&signer, 0, burner, BUILDER_GAS_LIMIT)],
+        &[signed(&signer, 0, burner, BLOCK_GAS_LIMIT)],
     )
     .unwrap();
     let gas_before = draft.gas_used();
-    let raw = delivery()
-        .at_position(BUILDER_GAS_LIMIT, gas_before)
-        .unwrap();
+    let raw = delivery().at_position(BLOCK_GAS_LIMIT, gas_before).unwrap();
     let eez_primitives::EezTxEnvelope::System(native) =
         eez_primitives::EezTxEnvelope::decode_2718(&mut raw.as_ref()).unwrap()
     else {

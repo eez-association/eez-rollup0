@@ -1,5 +1,6 @@
 //! Rollup adapter for the operational Raft log. Settlement still belongs to L1.
 use std::{
+    collections::BTreeMap,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -7,9 +8,9 @@ use std::{
 use alloy_consensus::{BlockHeader as _, Header};
 use alloy_primitives::B256;
 use alloy_rpc_types_engine::ExecutionData;
-use eez_composer::{Batcher, recovery::RecoveryState};
+use eez_composer::{Batcher, OptimisticallyIncluded};
 use eez_conductor::{
-    Conductor,
+    Authority, Conductor,
     state::{Branch, Change, Head, Session},
 };
 use eez_driver::{
@@ -17,11 +18,108 @@ use eez_driver::{
 };
 use eez_engine::EezEngineTypes;
 use eez_l1::{L1CanonicalHead, L1Reader};
-use eyre::{Result, bail, eyre};
+use eez_node::{Replication, SequencerContext, Shutdown};
+use eyre::{Result, WrapErr as _, bail, eyre};
 use reth_primitives_traits::SealedHeader;
 use reth_storage_api::{BlockReader, StateProviderFactory};
 
-pub(crate) struct Journal<P>(pub Conductor, pub Arc<L1CanonicalHead>, pub P);
+/// Launch the standalone sequencer, optionally with a replicated journal.
+pub fn run() -> Result<()> {
+    eez_node::run_sequencer(|path| {
+        let config: eez_conductor::Config = serde_json::from_slice(
+            &std::fs::read(path)
+                .wrap_err_with(|| format!("reading EEZ_CONDUCTOR_CONFIG {path}"))?,
+        )?;
+        config.validate()?;
+        Ok(Box::new(Replicated(config)))
+    })
+}
+
+struct Replicated(eez_conductor::Config);
+
+#[async_trait::async_trait]
+impl Replication for Replicated {
+    async fn start(self: Box<Self>, ctx: SequencerContext) -> Result<Shutdown> {
+        let mut config = self.0;
+        config.cluster = format!(
+            "{}:{}:{}:{}:{}",
+            config.cluster, ctx.chain_id, ctx.registry, ctx.rollup_id, ctx.genesis_hash
+        );
+        ctx.composers.stand_by();
+        let conductor = Arc::new(Conductor::start(config).await?);
+        let recovery = RecoveryState {
+            rollup_id: ctx.rollup_id,
+            ledger: ctx.ledger,
+            refused: ctx.refused,
+        };
+        let source = recovery.clone();
+        conductor.install_checkpoint(Arc::new(move || source.checkpoint()))?;
+        ctx.committer.install_journal(Arc::new(Journal(
+            conductor.clone(),
+            ctx.l1_head.clone(),
+            ctx.provider.clone(),
+        )))?;
+        ctx.executor.spawn_critical_task(
+            "sequencer replication",
+            control(
+                conductor.clone(),
+                ctx.committer,
+                ctx.provider,
+                ctx.batcher,
+                recovery,
+                ctx.l1_head,
+                ctx.reader,
+                ctx.composers,
+            ),
+        );
+        Ok(Box::pin(async move { conductor.shutdown().await }))
+    }
+}
+
+// The sequencer owns the batch ledger and exclusion windows. Candidate
+// queues and transaction bodies belong to the remote composers.
+#[derive(Clone)]
+struct RecoveryState {
+    rollup_id: u64,
+    ledger: Arc<OptimisticallyIncluded>,
+    refused: eez_driver::RefusedTxs,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Checkpoint<L> {
+    // Keep the v3 checkpoint keyed by rollup, even with one ledger per node.
+    ledgers: BTreeMap<u64, L>,
+    refused: Vec<(B256, u64)>,
+}
+
+impl RecoveryState {
+    fn checkpoint(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(&Checkpoint {
+            ledgers: BTreeMap::from([(self.rollup_id, self.ledger.as_ref())]),
+            refused: self.refused.checkpoint(),
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    fn restore(&self, bytes: &[u8]) -> Result<(), String> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut saved: Checkpoint<OptimisticallyIncluded> =
+            serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let Some(ledger) = saved.ledgers.remove(&self.rollup_id) else {
+            return Err("checkpoint missing the sequencer rollup".into());
+        };
+        if !saved.ledgers.is_empty() {
+            return Err("checkpoint contains an unexpected rollup".into());
+        }
+        self.refused.merge(saved.refused);
+        self.ledger.replace(ledger);
+        Ok(())
+    }
+}
+
+struct Journal<P>(Arc<Conductor>, Arc<L1CanonicalHead>, P);
 
 impl<P> Journal<P>
 where
@@ -116,8 +214,8 @@ impl<P> PayloadJournal<EezEngineTypes> for Journal<P>
 where
     P: BlockReader<Block = eez_primitives::Block, Header = Header> + Send + Sync + 'static,
 {
-    fn conductor(&self) -> &Conductor {
-        &self.0
+    fn authority(&self) -> Arc<dyn Authority> {
+        self.0.clone()
     }
 
     async fn commit(
@@ -182,15 +280,17 @@ where
 }
 
 /// Keep replicas warm and promote only after importing the committed branch and
-/// restoring its pool/ledger. Never replace an L1-settled block with a Raft block.
-pub(crate) async fn run<P>(
-    conductor: Conductor,
+/// restoring its ledger. Never replace an L1-settled block with a Raft block.
+#[allow(clippy::too_many_arguments)]
+async fn control<P>(
+    conductor: Arc<Conductor>,
     committer: BlockCommitterHandle<EezEngineTypes>,
     provider: P,
-    composer: Batcher<P>,
+    batcher: Batcher<P>,
     recovery: RecoveryState,
     l1_head: Arc<L1CanonicalHead>,
     reader: L1Reader,
+    remote: eez_compose_rpc::RemoteComposers,
 ) where
     P: BlockReader<Block = eez_primitives::Block, Header = Header>
         + StateProviderFactory
@@ -201,6 +301,7 @@ pub(crate) async fn run<P>(
 {
     let mut ticks = tokio::time::interval(Duration::from_millis(100));
     let mut last_candidate = None;
+    let mut serving = None;
     loop {
         ticks.tick().await;
         let candidate = conductor.candidate();
@@ -217,9 +318,13 @@ pub(crate) async fn run<P>(
             );
         }
         let candidate = conductor.candidate();
+        if serving.is_some_and(|s| !conductor.is_current(s)) {
+            remote.stand_by();
+            serving = None;
+        }
         // The controller must keep checking health while a stuck operation owns
         // this lock. A stale operation cannot publish in the successor's term.
-        let Ok(_operation) = conductor.operations.try_lock() else {
+        let Ok(_operation) = conductor.operations().try_lock() else {
             continue;
         };
         // Rewinds may be initiated by L1 or existing optimistic recovery:
@@ -239,13 +344,12 @@ pub(crate) async fn run<P>(
                 if l1_head.finalized_l2() > conductor.state().finalized {
                     conductor.write(session, Change::Prune { finalized: l1_head.finalized_l2() }).await?;
                 }
-                composer.resume_deliveries(&conductor).map_err(eyre::Report::msg)?;
+                batcher.resume_deliveries().map_err(eyre::Report::msg)?;
                 return Ok::<_, eyre::Report>(());
             }
             if let Some(session) = candidate { conductor.confirm(session).await?; }
             let expected_revision = conductor.state().revision;
-            composer.discard_candidates();
-            let superseded = restore(&conductor, &committer, &composer, &provider, &recovery, &l1_head, &reader).await?;
+            let superseded = restore(&conductor, &committer, &batcher, &provider, &recovery, &l1_head, &reader).await?;
             if conductor.is_quarantined() && conductor.resume_campaigning(expected_revision).await {
                 tracing::info!("application reconciled; sequencer eligible for leadership again");
             }
@@ -253,7 +357,7 @@ pub(crate) async fn run<P>(
                 // The checkpoint can predate an L1 reorg this node already consumed.
                 // Re-queued settlements leave a restored block L1 no longer backs:
                 // retreat to the cursor as the Deriver did, then journal that head.
-                let rolled_out = composer
+                let rolled_out = batcher
                     .reconcile_restored_settlements(conductor.timeout())
                     .await
                     .map_err(eyre::Report::msg)?;
@@ -261,7 +365,7 @@ pub(crate) async fn run<P>(
                     let safe = provider
                         .sealed_header(l1_head.cursor())?
                         .ok_or_else(|| eyre!("L1-confirmed local header unavailable"))?;
-                    composer.retreat_to(safe).await.map_err(eyre::Report::msg)?;
+                    batcher.retreat_to(safe).await.map_err(eyre::Report::msg)?;
                 }
                 let superseded = superseded || rolled_out;
                 conductor.activate(session, u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?, expected_revision).await?;
@@ -280,7 +384,7 @@ pub(crate) async fn run<P>(
                 {
                     tracing::warn!(%error, "could not commit the restored checkpoint after activation");
                 }
-                composer.resume_deliveries(&conductor).map_err(eyre::Report::msg)?;
+                batcher.resume_deliveries().map_err(eyre::Report::msg)?;
                 tracing::info!(?session, hash = %committer.last_header().hash(), "conductor sequencer ready");
             }
             Ok(())
@@ -288,14 +392,22 @@ pub(crate) async fn run<P>(
         drop(reconcile);
         if let Err(error) = result {
             conductor.pause();
+            if serving.take().is_some() {
+                remote.stand_by();
+            }
             tracing::warn!(%error, "conductor waiting for application reconciliation");
             tokio::time::sleep(Duration::from_millis(500)).await;
+        } else if serving.is_none()
+            && let Ok(session) = conductor.local_session()
+        {
+            remote.resume();
+            serving = Some(session);
         }
     }
 }
 
 async fn commit_local_head<P>(
-    conductor: &Conductor,
+    conductor: &Arc<Conductor>,
     session: Session,
     committer: &BlockCommitterHandle<EezEngineTypes>,
     provider: &P,
@@ -325,7 +437,7 @@ where
 async fn restore<P>(
     conductor: &Conductor,
     committer: &BlockCommitterHandle<EezEngineTypes>,
-    composer: &Batcher<P>,
+    batcher: &Batcher<P>,
     provider: &P,
     recovery: &RecoveryState,
     l1_head: &L1CanonicalHead,
@@ -366,7 +478,7 @@ where
                 .await??
                 .ok_or_else(|| eyre!("committed settlement origin unavailable from L1"))?;
         if canonical.to_string() != *hash {
-            composer
+            batcher
                 .retreat_to(safe.clone())
                 .await
                 .map_err(eyre::Report::msg)?;
@@ -379,7 +491,7 @@ where
         path.push(head.clone());
         if head.number == safe.number + 1 {
             if parent_hash != safe.hash() {
-                composer
+                batcher
                     .retreat_to(safe.clone())
                     .await
                     .map_err(eyre::Report::msg)?;
@@ -395,14 +507,14 @@ where
     }
     if path.is_empty() {
         if head.number < safe.number || head.hash != safe.hash().to_string() {
-            composer
+            batcher
                 .retreat_to(safe.clone())
                 .await
                 .map_err(eyre::Report::msg)?;
             return Ok(true);
         }
         if committer.last_header().hash() != safe.hash() {
-            composer
+            batcher
                 .retreat_to(safe.clone())
                 .await
                 .map_err(eyre::Report::msg)?;
@@ -434,6 +546,52 @@ mod tests {
     use super::*;
     use reth_provider::test_utils::MockEthProvider;
 
+    #[test]
+    fn takeover_restores_recovery_charge_and_merges_local_refusals() {
+        use eez_composer::{BatchTx, Direction, optimistic::AttemptCharge};
+        let fresh = || RecoveryState {
+            rollup_id: 19,
+            ledger: Arc::default(),
+            refused: Default::default(),
+        };
+        let leader = fresh();
+        let post = B256::repeat_byte(1);
+        let parent = SealedHeader::seal_slow(Header::default());
+        let tx = BatchTx {
+            hash: B256::repeat_byte(2),
+            sender: Default::default(),
+            direction: Direction::Outbound,
+            nonce: 9,
+        };
+        assert!(
+            leader
+                .ledger
+                .begin(1, post, parent.clone(), B256::repeat_byte(3), vec![tx])
+                .is_none()
+        );
+        leader.ledger.mark_failed(1, post, AttemptCharge::Excluded);
+        leader.refused.refuse([tx.hash], 1);
+        let wrong = RecoveryState {
+            rollup_id: 20,
+            ..fresh()
+        };
+        assert!(wrong.restore(&leader.checkpoint().unwrap()).is_err());
+        assert!(!wrong.refused.refuses(&tx.hash));
+        let successor = fresh();
+        let local = B256::repeat_byte(4);
+        successor.refused.refuse([local], 1);
+        successor.restore(&leader.checkpoint().unwrap()).unwrap();
+        let recovered = successor.ledger.failed_for_recovery(0).unwrap();
+        assert_eq!(recovered.charge, AttemptCharge::Excluded);
+        assert_eq!(recovered.txs, [tx]);
+        assert_eq!(recovered.parent, parent);
+        assert!(successor.refused.refuses(&tx.hash));
+        assert!(successor.refused.refuses(&local));
+        let merged = successor.checkpoint().unwrap();
+        assert!(successor.restore(&merged[..merged.len() / 2]).is_err());
+        assert_eq!(successor.checkpoint().unwrap(), merged);
+    }
+
     #[tokio::test]
     async fn first_child_journals_unpublished_deriver_ancestors() {
         let dir = tempfile::tempdir().unwrap();
@@ -464,7 +622,7 @@ mod tests {
         // Deliberately skip the controller's local-head publication: the next
         // production/delivery write must supply R even when Raft has never seen it.
         let journal = Journal(
-            conductor.clone(),
+            Arc::new(conductor.clone()),
             Arc::new(L1CanonicalHead::default()),
             provider,
         );
