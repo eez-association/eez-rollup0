@@ -41,7 +41,7 @@ Example for member 1
 The heartbeat and election timeouts are sized for members on different continents.
 `heartbeat_ms` must exceed the RTT from any leader to its nearest quorum (with five
 members, its second-nearest peer): OpenRaft bounds each heartbeat ack by it, and the
-quorum reads that gate signing and readiness need those acks. Keep the election
+quorum reads that gate readiness need those acks. Keep the election
 timeout at 5-10x the heartbeat.
 `rpc_timeout_ms` also bounds each replicated entry and snapshot transfer; at the 2 s
 default a near-cap entry (~15 MiB) fails outright below roughly 60 Mbps, so leave headroom.
@@ -108,7 +108,8 @@ the composers. Ordinary Reth RPC reads remain available on replicas.
    Failure anywhere after staging but before delivery authorization pauses
    production until the committed checkpoint is restored, including failure to
    resolve an exact target. A fallback block cannot preserve an orphaned batch.
-4. The leader signs public heads only after commitment and a quorum check.
+4. The signer checks leadership locally and publishes only the hash already
+   committed through Raft. It does not issue a quorum read per head or tick.
    During a local rewind, a remote composer may need the parent before the
    journal catches up. That signature uses the separate `EEZ Composer Head`
    EIP-712 domain. Public followers reject it. The two signatures share a counter

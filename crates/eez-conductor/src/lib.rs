@@ -123,6 +123,8 @@ pub struct Conductor {
     config: Arc<Config>,
     ready: Arc<RwLock<Option<Session>>>,
     generation: Arc<AtomicU64>,
+    #[cfg(feature = "test-utils")]
+    read_index_requests: Arc<AtomicU64>,
     quarantined: Arc<RwLock<Option<tokio::time::Instant>>>,
     operations: Arc<Operations>,
     progress: Arc<Mutex<tokio::time::Instant>>,
@@ -193,6 +195,8 @@ impl Conductor {
             config: Arc::new(config),
             ready: Arc::new(RwLock::new(None)),
             generation: Arc::new(AtomicU64::new(0)),
+            #[cfg(feature = "test-utils")]
+            read_index_requests: Arc::default(),
             quarantined: Arc::new(RwLock::new(None)),
             operations: Arc::default(),
             progress: Arc::new(Mutex::new(tokio::time::Instant::now())),
@@ -433,6 +437,8 @@ impl Authority for Conductor {
         if self.candidate() != Some(session) {
             bail!("not the current Raft leader");
         }
+        #[cfg(feature = "test-utils")]
+        self.read_index_requests.fetch_add(1, Ordering::Relaxed);
         tokio::time::timeout(
             self.timeout(),
             self.raft
@@ -458,8 +464,8 @@ impl Authority for Conductor {
         Ok(session)
     }
 
-    /// The ready session, confirmed by a quorum read. Needed before an external
-    /// effect that no Raft write precedes, such as sending or signing.
+    /// Confirm the ready session against quorum for readiness checks and
+    /// external effects without a preceding Raft write.
     async fn session(&self) -> Result<Session> {
         let session = self.local_session()?;
         self.confirm(session).await?;

@@ -82,7 +82,13 @@ pub(crate) async fn run_replicated_signer<P>(
             changed = heads.changed() => if changed.is_err() {return;},
         }
         let generation = authority.generation();
-        let Ok(session) = authority.session().await else {
+        // The journal write already fenced a public head. A provisional
+        // parent is valid only on compose.v1 and cannot authorize a write.
+        let Some(session) = authority
+            .local_session()
+            .ok()
+            .filter(|&s| authority.is_current(s))
+        else {
             if last.take().is_some() {
                 public.send_replace(None);
                 private.send_replace(None);
@@ -345,6 +351,8 @@ mod tests {
         let mut composer = Validator::new(domain, key.address());
         let (public, mut gossip) = watch::channel(None);
         let (private, mut link) = watch::channel(None);
+        let reads = cluster.leader.read_index_requests();
+        assert!(reads > 0, "activation must confirm quorum");
         let task = tokio::spawn(run_replicated_signer(
             rx,
             provider,
@@ -369,6 +377,13 @@ mod tests {
             Verdict::Accept(_)
         ));
         assert!(gossip.borrow().is_none());
+        // Allow several idle ticks before advancing the journal alone.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(350), link.changed())
+                .await
+                .is_err()
+        );
+        assert_eq!(cluster.leader.read_index_requests(), reads);
         cluster
             .leader
             .write(
@@ -410,6 +425,9 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let env = gossip.borrow().clone().unwrap();
+            if !resumed {
+                assert_eq!(cluster.leader.read_index_requests(), reads);
+            }
             assert_eq!(env.head.epoch_ms, 1);
             let bytes = encode(&env).unwrap();
             assert!(matches!(overlay.check(&bytes, 1000), Verdict::Accept(_)));
