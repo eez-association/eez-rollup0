@@ -85,7 +85,7 @@ the composers. Ordinary Reth RPC reads remain available on replicas.
 
 1. A member joins Raft only after its initial engine/L1 catch-up, so a booting
    replica cannot displace a working leader. The candidate confirms quorum,
-   restores the optimistic batch ledger, imports
+   restores the optimistic batch ledger and pool refusal windows, imports
    committed payloads and checks L1 ancestry. Activation checks the revision and
    commits a monotonically increasing signed-head epoch.
 2. Each production operation captures `(term, member ID)` before starting.
@@ -179,11 +179,12 @@ are not migrated. All replicas must retain enough L2 state to replay the unsafe
 tail and regenerate witnesses. This is an operational HA layer for trusted
 replicas, not decentralized sequencing.
 
+Standbys merge their own L1-driven refusal windows with the committed windows.
 Composer sessions, candidate queues and held bodies are outside this log.
 Changing leader can reset a composer session. A body already released by its
 composer cannot be reconstructed from a ledger entry on the successor.
 An admission response gives no quorum durability guarantee.
 
-The database records its storage format (currently `v3-ledger`) with the cluster identity,
+The database records its storage format (currently `v3`) with the cluster identity,
 and a member refuses a database written in another format. All voters must run the
 same build; rolling upgrades from earlier draft formats are unsupported.

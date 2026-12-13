@@ -50,6 +50,7 @@ impl Replication for Replicated {
         let recovery = RecoveryState {
             rollup_id: ctx.rollup_id,
             ledger: ctx.ledger,
+            refused: ctx.refused,
         };
         let source = recovery.clone();
         conductor.install_checkpoint(Arc::new(move || source.checkpoint()))?;
@@ -75,24 +76,27 @@ impl Replication for Replicated {
     }
 }
 
-// The sequencer owns the batch ledger. Candidate
+// The sequencer owns the batch ledger and exclusion windows. Candidate
 // queues and transaction bodies belong to the remote composers.
 #[derive(Clone)]
 struct RecoveryState {
     rollup_id: u64,
     ledger: Arc<OptimisticallyIncluded>,
+    refused: eez_driver::RefusedTxs,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Checkpoint<L> {
-    // Keep the checkpoint keyed by rollup, even with one ledger per node.
+    // Keep the v3 checkpoint keyed by rollup, even with one ledger per node.
     ledgers: BTreeMap<u64, L>,
+    refused: Vec<(B256, u64)>,
 }
 
 impl RecoveryState {
     fn checkpoint(&self) -> Result<Vec<u8>, String> {
         serde_json::to_vec(&Checkpoint {
             ledgers: BTreeMap::from([(self.rollup_id, self.ledger.as_ref())]),
+            refused: self.refused.checkpoint(),
         })
         .map_err(|e| e.to_string())
     }
@@ -109,6 +113,7 @@ impl RecoveryState {
         if !saved.ledgers.is_empty() {
             return Err("checkpoint contains an unexpected rollup".into());
         }
+        self.refused.merge(saved.refused);
         self.ledger.replace(ledger);
         Ok(())
     }
@@ -368,7 +373,7 @@ async fn control<P>(
                     commit_local_head(&conductor, session, &committer, &provider, &l1_head).await?;
                 }
                 conductor.write(session, Change::Prune { finalized: l1_head.finalized_l2() }).await?;
-                // Commit what restore produced (reconciled
+                // Commit what restore produced (merged local refusals, reconciled
                 // settlements), so the first failed slot compares against it
                 // instead of pausing for a mismatch it did not cause. After Prune,
                 // which frees state, since a checkpoint must fit the state cap.
@@ -540,6 +545,52 @@ where
 mod tests {
     use super::*;
     use reth_provider::test_utils::MockEthProvider;
+
+    #[test]
+    fn takeover_restores_recovery_charge_and_merges_local_refusals() {
+        use eez_composer::{BatchTx, Direction, optimistic::AttemptCharge};
+        let fresh = || RecoveryState {
+            rollup_id: 19,
+            ledger: Arc::default(),
+            refused: Default::default(),
+        };
+        let leader = fresh();
+        let post = B256::repeat_byte(1);
+        let parent = SealedHeader::seal_slow(Header::default());
+        let tx = BatchTx {
+            hash: B256::repeat_byte(2),
+            sender: Default::default(),
+            direction: Direction::Outbound,
+            nonce: 9,
+        };
+        assert!(
+            leader
+                .ledger
+                .begin(1, post, parent.clone(), B256::repeat_byte(3), vec![tx])
+                .is_none()
+        );
+        leader.ledger.mark_failed(1, post, AttemptCharge::Excluded);
+        leader.refused.refuse([tx.hash], 1);
+        let wrong = RecoveryState {
+            rollup_id: 20,
+            ..fresh()
+        };
+        assert!(wrong.restore(&leader.checkpoint().unwrap()).is_err());
+        assert!(!wrong.refused.refuses(&tx.hash));
+        let successor = fresh();
+        let local = B256::repeat_byte(4);
+        successor.refused.refuse([local], 1);
+        successor.restore(&leader.checkpoint().unwrap()).unwrap();
+        let recovered = successor.ledger.failed_for_recovery(0).unwrap();
+        assert_eq!(recovered.charge, AttemptCharge::Excluded);
+        assert_eq!(recovered.txs, [tx]);
+        assert_eq!(recovered.parent, parent);
+        assert!(successor.refused.refuses(&tx.hash));
+        assert!(successor.refused.refuses(&local));
+        let merged = successor.checkpoint().unwrap();
+        assert!(successor.restore(&merged[..merged.len() / 2]).is_err());
+        assert_eq!(successor.checkpoint().unwrap(), merged);
+    }
 
     #[tokio::test]
     async fn first_child_journals_unpublished_deriver_ancestors() {

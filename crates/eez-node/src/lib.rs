@@ -103,6 +103,7 @@ pub struct SequencerContext {
     pub l1_head: Arc<eez_l1::L1CanonicalHead>,
     pub reader: eez_l1::L1Reader,
     pub composers: eez_compose_rpc::RemoteComposers,
+    pub refused: eez_driver::RefusedTxs,
 }
 
 /// Stop replication after the node exits.
@@ -360,29 +361,31 @@ async fn launch_stack(builder: L2NodeBuilder, role: Role) -> eyre::Result<()> {
     )
     .await?;
 
-    let shutdown =
-        if let (Role::Sequencer(Some(replication)), Side::Remote((_, remote))) = (role, &side) {
-            Some(
-                replication
-                    .start(SequencerContext {
-                        chain_id: shared.chain_spec.chain().id(),
-                        registry: shared.eez_registry,
-                        rollup_id: shared.rollup_config.rollup_id,
-                        genesis_hash: shared.chain_spec.genesis_hash(),
-                        provider: shared.provider.clone(),
-                        executor: shared.task_executor.clone(),
-                        committer: block_committer.clone(),
-                        batcher: sequencer_side.batcher.clone(),
-                        ledger: sequencer_side.ledger.clone(),
-                        l1_head: sequencer_side.l1_head.clone(),
-                        reader: l1_reader.clone(),
-                        composers: remote.clone(),
-                    })
-                    .await?,
-            )
-        } else {
-            None
-        };
+    let shutdown = if let (Role::Sequencer(Some(replication)), Side::Remote((listener, remote))) =
+        (role, &side)
+    {
+        Some(
+            replication
+                .start(SequencerContext {
+                    chain_id: shared.chain_spec.chain().id(),
+                    registry: shared.eez_registry,
+                    rollup_id: shared.rollup_config.rollup_id,
+                    genesis_hash: shared.chain_spec.genesis_hash(),
+                    provider: shared.provider.clone(),
+                    executor: shared.task_executor.clone(),
+                    committer: block_committer.clone(),
+                    batcher: sequencer_side.batcher.clone(),
+                    ledger: sequencer_side.ledger.clone(),
+                    l1_head: sequencer_side.l1_head.clone(),
+                    reader: l1_reader.clone(),
+                    composers: remote.clone(),
+                    refused: listener.refused.clone(),
+                })
+                .await?,
+        )
+    } else {
+        None
+    };
     let signed_heads = sequencer_side.spawn(&shared, &block_committer, network, l1_seed)?;
     match side {
         Side::Local(local) => local.open_fronts(),

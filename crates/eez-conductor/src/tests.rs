@@ -26,7 +26,7 @@ async fn legacy_checkpoint_storage_is_rejected_before_joining() {
     assert!(
         error
             .to_string()
-            .contains("format v2; this build requires v3-ledger"),
+            .contains("format v2; this build requires v3"),
         "{error}"
     );
 }
