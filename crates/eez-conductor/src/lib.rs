@@ -2,7 +2,6 @@
 //!
 //! A node must restore the committed application state before marking a Raft
 //! term ready. Every proposal carries the term captured before work began.
-pub mod coordination;
 mod network;
 pub mod state;
 mod storage;
@@ -29,8 +28,8 @@ use tokio::sync::{Mutex, watch};
 openraft::declare_raft_types!(pub TypeConfig: D = Command, R = Result<(), String>);
 type Raft = openraft::Raft<TypeConfig, storage::Store>;
 
-pub use crate::coordination::Authority;
-use crate::coordination::Operations;
+pub use eez_coordination::Authority;
+use eez_coordination::Operations;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

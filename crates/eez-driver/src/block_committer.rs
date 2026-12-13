@@ -30,7 +30,7 @@
 use core::fmt;
 #[cfg(test)]
 use eez_conductor::Conductor;
-pub use eez_conductor::coordination::{Authority, Session};
+pub use eez_coordination::{Authority, Session};
 use std::sync::{Arc, OnceLock};
 
 use alloy_primitives::B256;

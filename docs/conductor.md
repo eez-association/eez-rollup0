@@ -1,10 +1,10 @@
 # Trusted sequencer high availability
 
 Set `EEZ_CONDUCTOR_CONFIG=/absolute/path/member.json` on each
-`eez-sequencer` replica. Only this role starts OpenRaft. Without that
+`eez-sequencer` replica. This binary alone links OpenRaft. Without that
 variable it runs with local production. Both the combined and remote
 `eez-composer` roles reject it, including an empty value. Build the node
-binaries with `cargo build --locked -p eez-node --bins`.
+binaries with `cargo build --locked -p eez-node -p eez-sequencer --bins`.
 
 Run at least three trusted sequencers with separate L2 and conductor databases,
 ports and prover access. Use a shared L1, genesis, registry, rollup ID, sequencer

@@ -69,7 +69,7 @@ pub struct Branch {
     pub blocks: Vec<Head>,
 }
 
-pub use crate::coordination::Session;
+pub use eez_coordination::Session;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Command {

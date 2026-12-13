@@ -21,7 +21,7 @@ witness = [
 ]
 
 [dependencies]
-eez-conductor.workspace = true
+eez-coordination.workspace = true
 # eez — enabled only for the Composer's per-block proving witness path.
 eez-prover = { workspace = true, optional = true }
 

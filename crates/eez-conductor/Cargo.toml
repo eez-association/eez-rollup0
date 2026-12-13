@@ -7,6 +7,7 @@ rust-version.workspace = true
 description = "Trusted sequencer coordination and durable handover with OpenRaft"
 
 [dependencies]
+eez-coordination.workspace = true
 alloy-primitives.workspace = true
 async-trait.workspace = true
 openraft.workspace = true

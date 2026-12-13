@@ -178,6 +178,7 @@ jobs:
           cargo build --locked \
             --profile ci-e2e \
             -p eez-node \
+            -p eez-sequencer \
             -p eez-follower \
             --bins \
             --examples

@@ -1,0 +1,17 @@
+[package]
+name = "eez-coordination"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Sequencer production and delivery fences"
+
+[dependencies]
+alloy-primitives.workspace = true
+async-trait.workspace = true
+eyre.workspace = true
+serde.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

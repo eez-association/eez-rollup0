@@ -24,7 +24,6 @@ mod compose_server;
 mod composer;
 mod composer_role;
 mod composer_rpc;
-mod conductor;
 mod head_signer;
 mod ingress;
 mod l1_embedded;
@@ -68,7 +67,9 @@ pub fn run_composer() -> eyre::Result<()> {
 /// `EEZ_COMPOSE_LISTEN` to the composers that follow it, which build its Live,
 /// Future and plain Sync blocks. It refuses to start with a timing whose Sync
 /// trigger leaves a rich Sync ticket under 100 ms ([`check_sync_compose_time`]).
-pub fn run_sequencer() -> eyre::Result<()> {
+pub fn run_sequencer(
+    configure: fn(&str) -> eyre::Result<Box<dyn Replication>>,
+) -> eyre::Result<()> {
     node_cli::<NoRoleArgs>()?.run(move |builder, _| async move {
         let replication = if let Some(path) = optional_env("EEZ_CONDUCTOR_CONFIG")? {
             if matches!(
@@ -77,7 +78,7 @@ pub fn run_sequencer() -> eyre::Result<()> {
             ) {
                 eyre::bail!("high availability needs a shared L1");
             }
-            Some(conductor::configure(&path)?)
+            Some(configure(&path)?)
         } else {
             None
         };
@@ -107,13 +108,19 @@ pub struct SequencerContext {
 /// Stop replication after the node exits.
 pub type Shutdown = std::pin::Pin<Box<dyn Future<Output = eyre::Result<()>> + Send>>;
 
+/// The sequencer binary supplies the replication backend.
+#[async_trait::async_trait]
+pub trait Replication: Send {
+    async fn start(self: Box<Self>, ctx: SequencerContext) -> eyre::Result<Shutdown>;
+}
+
 enum Role {
     /// Composer and sequencer in one process.
     Single,
     /// The sequencer side alone, serving `compose.v1` to the composers that
     /// follow its chain and asking them for every block but its empty Sync
     /// blocks.
-    Sequencer(Option<conductor::Replicated>),
+    Sequencer(Option<Box<dyn Replication>>),
 }
 
 impl Role {

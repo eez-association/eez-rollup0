@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/eez-conductor",
+    "crates/eez-coordination",
+    "crates/eez-sequencer",
     "crates/eez-blob",
     "crates/eez-compose-rpc",
     "crates/eez-composer",
@@ -35,6 +37,8 @@ rust-version = "1.96"
 
 [workspace.dependencies]
 eez-conductor = { path = "crates/eez-conductor" }
+eez-coordination = { path = "crates/eez-coordination" }
+eez-sequencer = { path = "crates/eez-sequencer" }
 openraft = { version = "=0.10.1", default-features = false, features = ["tokio-rt", "serde"] }
 redb = "3"
 axum = "0.8"

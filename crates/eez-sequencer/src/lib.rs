@@ -5,7 +5,6 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use crate::{SequencerContext, Shutdown};
 use alloy_consensus::{BlockHeader as _, Header};
 use alloy_primitives::B256;
 use alloy_rpc_types_engine::ExecutionData;
@@ -19,21 +18,28 @@ use eez_driver::{
 };
 use eez_engine::EezEngineTypes;
 use eez_l1::{L1CanonicalHead, L1Reader};
+use eez_node::{Replication, SequencerContext, Shutdown};
 use eyre::{Result, WrapErr as _, bail, eyre};
 use reth_primitives_traits::SealedHeader;
 use reth_storage_api::{BlockReader, StateProviderFactory};
 
-pub(crate) fn configure(path: &str) -> Result<Replicated> {
-    let config: eez_conductor::Config = serde_json::from_slice(
-        &std::fs::read(path).wrap_err_with(|| format!("reading EEZ_CONDUCTOR_CONFIG {path}"))?,
-    )?;
-    config.validate()?;
-    Ok(Replicated(config))
+/// Launch the standalone sequencer, optionally with a replicated journal.
+pub fn run() -> Result<()> {
+    eez_node::run_sequencer(|path| {
+        let config: eez_conductor::Config = serde_json::from_slice(
+            &std::fs::read(path)
+                .wrap_err_with(|| format!("reading EEZ_CONDUCTOR_CONFIG {path}"))?,
+        )?;
+        config.validate()?;
+        Ok(Box::new(Replicated(config)))
+    })
 }
-pub(crate) struct Replicated(eez_conductor::Config);
 
-impl Replicated {
-    pub(crate) async fn start(self, ctx: SequencerContext) -> Result<Shutdown> {
+struct Replicated(eez_conductor::Config);
+
+#[async_trait::async_trait]
+impl Replication for Replicated {
+    async fn start(self: Box<Self>, ctx: SequencerContext) -> Result<Shutdown> {
         let mut config = self.0;
         config.cluster = format!(
             "{}:{}:{}:{}:{}",
