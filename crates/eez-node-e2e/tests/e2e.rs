@@ -1335,6 +1335,11 @@ async fn happy_case_follower_l1_derived() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn follower_follows_over_p2p() {
     let harness = Harness::fresh().await.unwrap();
+    // Keep L1 backfill from winning the race with the peer path under test.
+    harness
+        .set_builder_mode(BuilderStubMode::Drop)
+        .await
+        .unwrap();
     let (mut seq_cfg, mut seq_env) = (NodeConfig::default(), harness.env().await.unwrap());
     overlay_seed(&mut seq_cfg, &mut seq_env);
     let seq = NodeHandle::start("seq", &seq_cfg, &seq_env).await.unwrap();
@@ -1366,6 +1371,15 @@ async fn follower_follows_over_p2p() {
     })
     .await
     .expect("follower B never adopted a gossiped head with peer-fetched ancestors");
+    harness
+        .set_builder_mode(BuilderStubMode::Forward)
+        .await
+        .unwrap();
+    harness
+        .chain()
+        .wait_for_batches(1, DEFAULT_TIMEOUT)
+        .await
+        .expect("settlement did not resume");
 
     seq.assert_pair_converged().await;
     for node in [&seq, &a, &b] {

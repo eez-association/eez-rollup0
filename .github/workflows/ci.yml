@@ -190,6 +190,17 @@ jobs:
             --profile ci-e2e \
             --target-dir target \
             -p eez-prover-stateful --bins
+      - name: Check sequencer-only replication
+        run: |
+          shared=$(cargo tree --locked -e normal,build --prefix none -p eez-node -p eez-driver -p eez-composer -p eez-follower)
+          if grep -E '^(eez-conductor|openraft) ' <<<"$shared"; then exit 1; fi
+          export EEZ_CONDUCTOR_CONFIG="$RUNNER_TEMP/absent.json"
+          for role in single pair; do
+            unset EEZ_SEQUENCER_URL
+            if [ "$role" = pair ]; then export EEZ_SEQUENCER_URL=http://127.0.0.1:3000; fi
+            if target/ci-e2e/eez-composer node --chain=dev --disable-discovery --ipcdisable --log.file.max-files=0 --datadir="$RUNNER_TEMP/$role" >"$RUNNER_TEMP/$role.log" 2>&1; then exit 1; fi
+            grep -F 'high availability runs only in eez-sequencer' "$RUNNER_TEMP/$role.log"
+          done
       - name: Stage E2E runtime binaries
         run: |
           cp target/ci-e2e/eez-composer artifacts/e2e-build/
