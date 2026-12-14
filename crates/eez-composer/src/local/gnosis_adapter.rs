@@ -319,15 +319,15 @@ where
 }
 
 // `HeaderReader` (local trait) is auto-impl'd for any
-// `HeaderProvider<Header = alloy_consensus::Header> + Send + Sync` via
-// the blanket impl in `super::provider`. The adapter's
+// `HeaderProvider<Header = alloy_consensus::Header> + BlockIdReader + Send + Sync`
+// via the blanket impl in `super::provider`. The adapter's
 // `HeaderProvider` impl above already returns
 // `alloy_consensus::Header`, so the blanket applies — no explicit impl
 // needed. The bound is re-stated here for documentation.
 #[allow(dead_code)]
 fn _assert_local_header_reader<P>()
 where
-    P: HeaderProvider<Header = GnosisHeader> + Send + Sync + 'static,
+    P: HeaderProvider<Header = GnosisHeader> + BlockIdReader + Send + Sync + 'static,
     GnosisL1Adapter<P>: LocalHeaderReader,
 {
 }

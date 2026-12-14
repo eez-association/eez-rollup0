@@ -39,7 +39,7 @@ use reth_node_core::{
 use reth_node_ethereum::EthereumNode;
 use reth_primitives_traits::SealedHeader;
 use reth_rpc_server_types::{RethRpcModule, RpcModuleSelection};
-use reth_storage_api::{BlockNumReader, HeaderProvider, StateProviderFactory};
+use reth_storage_api::{BlockIdReader, BlockNumReader, HeaderProvider, StateProviderFactory};
 use reth_tasks::{Runtime, TaskExecutor};
 use tracing::{Level, event};
 
@@ -435,7 +435,7 @@ impl EmbeddedL1 {
     where
         P: StateProviderFactory
             + HeaderProvider<Header = Header>
-            + BlockNumReader
+            + BlockIdReader
             + Clone
             + Send
             + Sync

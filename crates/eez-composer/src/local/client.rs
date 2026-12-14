@@ -13,7 +13,7 @@ use eez_primitives::EezTxEnvelope as TransactionSigned;
 use evm2::{TxResultWithState, registry::HandlerError};
 use reth_evm::{ConfigureEvm, EvmEnvFor};
 use reth_primitives_traits::{Recovered, SignerRecoverable};
-use reth_storage_api::{BlockNumReader, HeaderProvider, StateProviderFactory};
+use reth_storage_api::{BlockIdReader, HeaderProvider, StateProviderFactory};
 
 use crate::{OverlayChannelHandle, SessionInspectorFactory, new_overlay_channel};
 use eez_protocol::{
@@ -134,7 +134,7 @@ impl LocalChainClient {
     where
         P: StateProviderFactory
             + HeaderProvider<Header = alloy_consensus::Header>
-            + BlockNumReader
+            + BlockIdReader
             + Clone
             + Send
             + Sync
@@ -160,7 +160,7 @@ impl LocalChainClient {
     where
         P: StateProviderFactory
             + HeaderProvider<Header = alloy_consensus::Header>
-            + BlockNumReader
+            + BlockIdReader
             + Clone
             + Send
             + Sync
@@ -187,7 +187,7 @@ impl LocalChainClient {
     where
         P: StateProviderFactory
             + HeaderProvider<Header = alloy_consensus::Header>
-            + BlockNumReader
+            + BlockIdReader
             + Clone
             + Send
             + Sync

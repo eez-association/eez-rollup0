@@ -22,7 +22,7 @@ use eez_engine::EezEngineTypes;
 use eez_node_common::PoolRefusals;
 use eez_protocol::rollup_id::RollupId;
 use reth_storage_api::{
-    BlockNumReader, BlockReader, HeaderProvider, StateProviderFactory, TransactionsProvider,
+    BlockIdReader, BlockReader, HeaderProvider, StateProviderFactory, TransactionsProvider,
 };
 use tracing::{Level, event};
 
@@ -150,7 +150,7 @@ impl ComposerSide {
     where
         P: StateProviderFactory
             + HeaderProvider<Header = Header>
-            + BlockNumReader
+            + BlockIdReader
             + Clone
             + Send
             + Sync
@@ -237,7 +237,7 @@ impl ComposerSide {
         P: BlockReader<Header = Header>
             + StateProviderFactory
             + HeaderProvider<Header = Header>
-            + BlockNumReader
+            + BlockIdReader
             + Clone
             + Send
             + Sync
