@@ -1,12 +1,12 @@
 //! Charges against held txs: the attempts and exclusions a failed batch or
 //! proof counts, and the eviction of a tx with its nonce suffix at the bound.
 //!
-//! A charge names the height of the block it is about, which the sequencer
-//! has found does not stay on the chain as built. It applies to a held tx
-//! built into no block or into a block at that height, also while that block
-//! still stands on this composer's chain, and skips a tx built into a block
-//! at another height.
+//! A charge names the block it is about, which the sequencer has found does
+//! not stay on the chain as built. It applies to a held tx built into no block
+//! or into that block, also while that block still stands on this composer's
+//! chain, and skips a tx built into another block.
 
+use alloy_eips::BlockNumHash;
 use alloy_primitives::TxHash;
 use tracing::{Level, event};
 
@@ -45,15 +45,15 @@ pub(crate) struct ChargeOutcome {
     pub(crate) evicted: usize,
 }
 
-/// Counts one `charge` against each held tx of `hashes`, about the block at
-/// `height`. A tx built into a block at another height since is not charged.
-/// A tx that reaches the bound is evicted with its nonce suffix, apart from a
-/// later nonce built into a block at another height that stands.
+/// Counts one `charge` against each held tx of `hashes`, about `block`. A tx
+/// built into another block since is not charged. A tx that reaches the bound
+/// is evicted with its nonce suffix, apart from a later nonce built into
+/// another block that stands.
 pub(crate) fn charge(
     pool: &HeldPool,
     rollup_id: u64,
     hashes: &[TxHash],
-    height: Option<u64>,
+    block: BlockNumHash,
     source: SettlementFailureSource,
     charge: AttemptCharge,
 ) -> ChargeOutcome {
@@ -62,7 +62,7 @@ pub(crate) fn charge(
     let mut evicted: Vec<TxHash> = Vec::new();
     let mut not_held = 0usize;
     for hash in hashes {
-        let tx = match pool.charge(*hash, charge, height) {
+        let tx = match pool.charge(*hash, charge, block) {
             Charged::Counted(tx) => tx,
             // An earlier eviction of this round took it with its sender's suffix.
             Charged::NotHeld if evicted.contains(hash) => continue,
@@ -70,16 +70,17 @@ pub(crate) fn charge(
                 not_held += 1;
                 continue;
             }
-            Charged::InAnotherBlock(block) => {
+            Charged::InAnotherBlock(built) => {
                 event!(
                     name: "eez.composer.recovery.charge_skipped",
                     Level::INFO,
                     event_name = "eez.composer.recovery.charge_skipped",
                     rollup_id,
                     tx_hash = %hash,
-                    charged_height = ?height,
-                    block.number = block.number,
-                    block.hash = %block.hash,
+                    charged.number = block.number,
+                    charged.hash = %block.hash,
+                    block.number = built.number,
+                    block.hash = %built.hash,
                     "not charging held tx {{tx_hash}}: it is built into block {{block.number}} since",
                 );
                 continue;
@@ -125,7 +126,7 @@ pub(crate) fn charge(
         }
         // Without the missing nonce, later transactions cannot execute and would
         // keep invalidating batches that include them.
-        for gone in pool.evict_chain_at_or_above(tx.sender, tx.direction, tx.nonce, height) {
+        for gone in pool.evict_chain_at_or_above(tx.sender, tx.direction, tx.nonce, Some(block)) {
             if gone.hash != tx.hash {
                 event!(
                     name: "eez.composer.recovery.nonce_chain_evicted",
@@ -151,7 +152,8 @@ pub(crate) fn charge(
             Level::WARN,
             event_name = "eez.composer.recovery.unknown_txs",
             rollup_id,
-            charged_height = ?height,
+            charged.number = block.number,
+            charged.hash = %block.hash,
             unknown = not_held,
             "a charge names {{unknown}} txs this composer does not hold; leaving them alone",
         );
@@ -160,9 +162,8 @@ pub(crate) fn charge(
 }
 
 /// Carries out recovery's charges on `pool`: each `Charge` tx is counted an
-/// attempt and each `Exclude` tx an exclusion, about the Sync block at the
-/// disposition's `refuse_at`. The other fates need nothing here: a drain
-/// reads each tx's state from the chains.
+/// attempt and each `Exclude` tx an exclusion, about the disposition's Sync
+/// block. Which txs a drain takes, the composer reads from the chains.
 pub(crate) fn dispose(rollup_id: u64, pool: &HeldPool, dispositions: Vec<BatchDisposition>) {
     for disposition in dispositions {
         let named = |fate| -> Vec<TxHash> {
@@ -177,12 +178,12 @@ pub(crate) fn dispose(rollup_id: u64, pool: &HeldPool, dispositions: Vec<BatchDi
         if attempts.is_empty() && exclusions.is_empty() {
             continue;
         }
-        let height = disposition.refuse_at;
+        let block = disposition.block;
         let charged = charge(
             pool,
             rollup_id,
             &attempts,
-            height,
+            block,
             SettlementFailureSource::Relay,
             AttemptCharge::Settlement,
         );
@@ -190,7 +191,7 @@ pub(crate) fn dispose(rollup_id: u64, pool: &HeldPool, dispositions: Vec<BatchDi
             pool,
             rollup_id,
             &exclusions,
-            height,
+            block,
             SettlementFailureSource::Relay,
             AttemptCharge::Excluded,
         );
@@ -200,7 +201,8 @@ pub(crate) fn dispose(rollup_id: u64, pool: &HeldPool, dispositions: Vec<BatchDi
             event_name = "eez.composer.recovery.charged",
             rollup_id,
             batch_id = %disposition.batch_id,
-            sync_height = ?height,
+            block.number = block.number,
+            block.hash = %block.hash,
             charged = charged.charged,
             excluded = excluded.charged,
             evicted = charged.evicted + excluded.evicted,
@@ -214,7 +216,6 @@ mod tests {
     use super::*;
     use crate::composer::tests::held;
     use crate::ingress::Direction;
-    use alloy_eips::BlockNumHash;
     use alloy_primitives::{Address, B256};
 
     const A: Address = Address::repeat_byte(0x0a);
@@ -262,7 +263,7 @@ mod tests {
                 &pool,
                 1,
                 &hashes,
-                None,
+                BlockNumHash::new(5, B256::repeat_byte(0x55)),
                 SettlementFailureSource::Relay,
                 charged,
             );
@@ -287,10 +288,10 @@ mod tests {
         }
     }
 
-    /// A charge names the height of a block the sequencer found does not stay
-    /// on the chain as built, so at the bound it evicts the tx, and a later
-    /// nonce built into the same block, while that block is still canonical
-    /// here. A tx built into a block at another height is skipped.
+    /// A charge names a block the sequencer found does not stay on the chain
+    /// as built, so at the bound it evicts the tx, and a later nonce built into
+    /// the same block, while that block is still canonical here. A tx built
+    /// into another block, at the same height too, is skipped.
     #[test]
     fn a_charge_evicts_at_the_bound_while_its_block_stands_and_skips_another_blocks_tx() {
         let charged_block = BlockNumHash::new(5, B256::repeat_byte(0x55));
@@ -306,13 +307,13 @@ mod tests {
             pool.push_contiguous(tx.clone(), 0).unwrap();
         }
         pool.record_block(&[bounded.hash, suffix.hash], charged_block);
-        pool.record_block(&[moved.hash], BlockNumHash::new(9, B256::repeat_byte(0x99)));
+        pool.record_block(&[moved.hash], BlockNumHash::new(5, B256::repeat_byte(0x99)));
 
         let outcome = charge(
             &pool,
             1,
             &[bounded.hash, moved.hash],
-            Some(charged_block.number),
+            charged_block,
             SettlementFailureSource::Relay,
             AttemptCharge::Settlement,
         );

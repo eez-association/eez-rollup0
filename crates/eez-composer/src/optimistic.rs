@@ -1,28 +1,30 @@
-//! Per-rollup ledger of cross-chain txs whose Sync block committed to L2
+//! Per-rollup ledger of the batches whose Sync block committed to L2
 //! *before* their L1 bundle settled.
 //!
 //! Optimistic composition commits the rich Sync block immediately and
-//! observes the L1 bundle in the background; between commit and
-//! settlement the drained user txs' records live here, keyed by Sync-block
-//! L2 height. Their bodies stay in the composer's
-//! [`HeldPool`](crate::HeldPool), which carries out the charges recovery
-//! decides. Three resolution paths:
+//! observes the L1 bundle in the background; until the batch resolves, its
+//! drained user txs' records live here, keyed by Sync-block L2 height. Their
+//! bodies stay in the composer's [`HeldPool`](crate::HeldPool), which reads
+//! each tx's state from the chains. An entry leaves the ledger when it
+//! resolves:
 //!
-//! - **Settled**: retained until L1 finality so a reorg can still
-//!   recover the txs ([`OptimisticallyIncluded::take_rolled_out`]); at
-//!   finality the composer audits the postBatch receipt before dropping
-//!   ([`OptimisticallyIncluded::take_finalized`]) — a missed-reorg
-//!   backstop (invariant 7).
+//! - **Settled**: the observer's verdict leaves the entry in place; the
+//!   Deriver's cursor passing its height removes it
+//!   ([`OptimisticallyIncluded::resolve_below_cursor`]).
 //! - **Failed**: the observer only marks it
 //!   ([`OptimisticallyIncluded::mark_failed`]); recovery (commit an empty
-//!   sibling over the block, re-push unburned txs) runs at the next slot
-//!   event, serialized against the Sequencer and Deriver to close the TOCTOU
+//!   sibling over the block, charge the txs) takes it at the next slot event,
+//!   serialized against the Sequencer and Deriver to close the TOCTOU
 //!   ([`OptimisticallyIncluded::take_failed_for_recovery`]).
-//! - **Cursor-confirmed**: the Deriver's cursor passing the Sync height
-//!   proves settlement independently of the observer
-//!   ([`OptimisticallyIncluded::resolve_below_cursor`]); the
-//!   one-in-flight gate ([`OptimisticallyIncluded::blocking_height`])
-//!   holds emission until then.
+//! - **Settled partially**, or covered by the cursor without a full verdict:
+//!   recovery claims it once it has charged the tx where L1 stopped
+//!   ([`OptimisticallyIncluded::claim_partial`]).
+//! - **Rolled out**: an L1 reorg dropped the post of a settled entry above
+//!   the retreated cursor, and the Deriver drops its block
+//!   ([`OptimisticallyIncluded::drop_rolled_out`]).
+//!
+//! The one-in-flight gate ([`OptimisticallyIncluded::blocking_height`])
+//! holds emission while an entry is above the cursor.
 //!
 //! Keyed by L2 heights; the L1⇄L2 map is the Deriver-owned
 //! `L1CanonicalHead` batch index.
@@ -30,6 +32,7 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
+use alloy_eips::BlockNumHash;
 use alloy_primitives::TxHash;
 use reth_primitives_traits::SealedHeader;
 
@@ -38,7 +41,7 @@ use crate::disposition::BatchTx;
 /// Which retry budget a failed bundle consumes during rollback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AttemptCharge {
-    /// Re-queue without charging either counter.
+    /// Charge neither counter.
     #[default]
     None,
     /// Count against the exclusion limit: the relay accepted the bundle, but it
@@ -56,9 +59,8 @@ pub enum AttemptCharge {
 pub struct FailedBatch {
     /// L2 height of the optimistically-committed Sync block.
     pub sync_height: u64,
-    /// Hash of the batch's postBatch L1 tx (keccak of the raw
-    /// EIP-2718 envelope) — preserved across reinsert so the finality
-    /// audit can still locate the receipt.
+    /// Hash of the batch's postBatch L1 tx (keccak of the raw EIP-2718
+    /// envelope), which the verdict and the charges name.
     pub post_batch_hash: TxHash,
     /// The Sync block's parent, which its empty sibling builds on.
     pub parent: SealedHeader<alloy_consensus::Header>,
@@ -70,45 +72,61 @@ pub struct FailedBatch {
     pub charge: AttemptCharge,
 }
 
+/// A batch removed from the ledger with nothing for recovery to charge: its
+/// postBatch hash, its Sync block and how many txs it carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemovedBatch {
+    /// Hash of the batch's postBatch L1 tx.
+    pub batch_id: TxHash,
+    /// The batch's Sync block.
+    pub block: BlockNumHash,
+    /// How many user txs the block carries.
+    pub txs: usize,
+}
+
 /// Resolution state of one optimistically-committed Sync block's batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Resolution {
     /// Bundle submitted; outcome not yet known.
     Pending,
-    /// L1 settled (observer verdict or Deriver cursor confirmation).
-    /// Retained until L1 finality for reorg recovery.
+    /// Observer verdict: L1 settled the batch. The entry stays until the
+    /// Deriver's cursor covers it.
     Settled,
     /// Observer verdict: L1 kept nothing of the batch. Awaiting slot-context
-    /// recovery (reorg + re-push) via
+    /// recovery (reorg + charges) via
     /// [`OptimisticallyIncluded::take_failed_for_recovery`]. The
-    /// Deriver's cursor reaching this height overrides to Settled — the
-    /// cursor is the stronger oracle.
+    /// Deriver's cursor reaching this height overrides it — the cursor is
+    /// the stronger oracle.
     Failed,
-    /// Observer verdict: L1 kept part of the batch. The height stays canonical and
-    /// nothing rolls back; txs with a spent nonce are released, the rest
-    /// re-queue.
+    /// L1 kept part of the batch, or the cursor covers it without a full
+    /// verdict. The height stays canonical and nothing rolls back; recovery
+    /// charges the tx where L1 stopped.
     SettledPartial,
 }
 
 #[derive(Debug)]
 struct InFlight {
     txs: Vec<BatchTx>,
-    /// Hash of the bundle's postBatch L1 tx — the finality audit
-    /// checks its receipt before the entry is dropped.
+    /// Hash of the bundle's postBatch L1 tx, which every verdict names.
     post_batch_hash: TxHash,
     parent: SealedHeader<alloy_consensus::Header>,
     block: alloy_primitives::B256,
     resolution: Resolution,
-    /// Whether the Deriver cursor has confirmed this entry. This is
-    /// independent from `resolution`: the observer can mark an entry
-    /// Settled first, while cursor confirmation owns the held pool's
-    /// one-time in-flight cleanup.
-    cursor_confirmed: bool,
     charge: AttemptCharge,
 }
 
-/// Ledger of in-flight and settled-but-unfinalized optimistic batches.
-/// One per cross-chain rollup, alongside its `HeldPool`.
+impl InFlight {
+    fn removed(self, sync_height: u64) -> RemovedBatch {
+        RemovedBatch {
+            batch_id: self.post_batch_hash,
+            block: BlockNumHash::new(sync_height, self.block),
+            txs: self.txs.len(),
+        }
+    }
+}
+
+/// Ledger of the optimistic batches not yet resolved. One per cross-chain
+/// rollup, alongside its `HeldPool`.
 #[derive(Debug, Default)]
 pub struct OptimisticallyIncluded {
     by_sync_height: Mutex<BTreeMap<u64, InFlight>>,
@@ -124,9 +142,9 @@ impl OptimisticallyIncluded {
     /// Record a freshly-submitted batch: the Sync block at
     /// `sync_height` carries `txs`' cross-chain effects and its bundle
     /// — whose postBatch L1 tx hashes to `post_batch_hash` — is now in
-    /// flight. Replaces any entry at the same height and returns it as
-    /// `(post_batch_hash, txs)`. The one-in-flight gate keeps a different
-    /// batch from being there; the caller reports one that is.
+    /// flight. Replaces any entry at the same height and returns it. The
+    /// one-in-flight gate keeps a different batch from being there; the
+    /// caller reports one that is.
     #[must_use]
     pub fn begin(
         &self,
@@ -135,7 +153,7 @@ impl OptimisticallyIncluded {
         parent: SealedHeader<alloy_consensus::Header>,
         block: alloy_primitives::B256,
         txs: Vec<BatchTx>,
-    ) -> Option<(TxHash, Vec<BatchTx>)> {
+    ) -> Option<RemovedBatch> {
         let mut map = self.by_sync_height.lock().unwrap();
         map.insert(
             sync_height,
@@ -145,11 +163,10 @@ impl OptimisticallyIncluded {
                 parent,
                 block,
                 resolution: Resolution::Pending,
-                cursor_confirmed: false,
                 charge: AttemptCharge::None,
             },
         )
-        .map(|replaced| (replaced.post_batch_hash, replaced.txs))
+        .map(|replaced| replaced.removed(sync_height))
     }
 
     /// The lowest entry height above `cursor`, if any — the previous
@@ -168,29 +185,32 @@ impl OptimisticallyIncluded {
     }
 
     /// Resolve entries the Deriver's cursor covers; the cursor outranks any
-    /// observer verdict, including Failed. It confirms the height, not which txs
-    /// ran, so it releases txs only for a full-settle verdict and sends every
-    /// other entry to nonce disposition, which is what finds an unconsumed tail.
+    /// observer verdict, including Failed. A settled entry leaves the ledger.
+    /// The cursor confirms the height, not which txs ran, so every other
+    /// entry goes to partial disposition, which finds the tx where L1
+    /// stopped.
     ///
-    /// Returns each newly released batch as `(post_batch_hash, txs)`. The
-    /// entries stay until L1 finality, so a reorg can still recover the txs.
-    pub fn resolve_below_cursor(&self, cursor: u64) -> Vec<(TxHash, Vec<BatchTx>)> {
+    /// Returns each batch that left.
+    pub fn resolve_below_cursor(&self, cursor: u64) -> Vec<RemovedBatch> {
         let mut map = self.by_sync_height.lock().unwrap();
-        let mut newly_cursor_confirmed = Vec::new();
-        for (_, entry) in map.range_mut(..=cursor) {
-            if matches!(entry.resolution, Resolution::Pending | Resolution::Failed) {
-                entry.resolution = Resolution::SettledPartial;
-            }
-            if entry.resolution == Resolution::Settled && !entry.cursor_confirmed {
-                newly_cursor_confirmed.push((entry.post_batch_hash, entry.txs.clone()));
-                entry.cursor_confirmed = true;
+        let mut settled = Vec::new();
+        for (&height, entry) in map.range_mut(..=cursor) {
+            match entry.resolution {
+                Resolution::Settled => settled.push(height),
+                Resolution::Pending | Resolution::Failed => {
+                    entry.resolution = Resolution::SettledPartial;
+                }
+                Resolution::SettledPartial => {}
             }
         }
-        newly_cursor_confirmed
+        settled
+            .into_iter()
+            .filter_map(|height| map.remove(&height).map(|entry| entry.removed(height)))
+            .collect()
     }
 
     /// L1 kept part of the batch. Unlike [`Self::mark_failed`] the height is not rolled
-    /// back; recovery only disposes of the transactions.
+    /// back; recovery only charges the tx where L1 stopped.
     pub fn mark_settled_partial(&self, sync_height: u64, post_batch_hash: TxHash) {
         let mut map = self.by_sync_height.lock().unwrap();
         if let Some(entry) = map.get_mut(&sync_height)
@@ -201,9 +221,9 @@ impl OptimisticallyIncluded {
         }
     }
 
-    /// The next entry at or below `cursor` awaiting tx disposition: the Deriver
-    /// has then rebuilt the block, so L2 nonces show which outbound txs it kept. The caller must NOT reorg: the height is
-    /// canonical.
+    /// The next entry at or below `cursor` awaiting partial disposition: the
+    /// Deriver has then rebuilt the block, so L2 nonces show which outbound
+    /// txs it kept. The caller must NOT reorg: the height is canonical.
     ///
     /// The entry stays until [`Self::claim_partial`], so a disposition that
     /// cannot read nonces yet simply retries on the next tick.
@@ -219,41 +239,32 @@ impl OptimisticallyIncluded {
             parent: entry.parent.clone(),
             block: entry.block,
             // Copied, not drained: disposition awaits nonce reads, and a reorg
-            // in that window must still find every tx here to recover. The full
-            // set is right then, since the reorg also undoes their spent nonces.
+            // in that window takes the entry, which the claim then misses.
             txs: entry.txs.clone(),
             // Charge only the culprit identified during partial disposition.
             charge: AttemptCharge::None,
         })
     }
 
-    /// Claim a partial settlement for disposal, keeping only its spent txs: only
-    /// those can be stranded by a reorg, and the rest go back to the pool.
+    /// Claim a partial settlement for disposal: the entry leaves the ledger.
     ///
-    /// `false` when a reorg or a rebuild took the batch first. Its txs are then
-    /// already handled, so the caller must leave them alone.
+    /// `false` when a reorg or a rebuild took the batch first. The caller must
+    /// then charge nothing.
     #[must_use]
-    pub fn claim_partial(
-        &self,
-        sync_height: u64,
-        post_batch_hash: TxHash,
-        spent: Vec<BatchTx>,
-    ) -> bool {
+    pub fn claim_partial(&self, sync_height: u64, post_batch_hash: TxHash) -> bool {
         let mut map = self.by_sync_height.lock().unwrap();
-        let Some(entry) = map
-            .get_mut(&sync_height)
-            .filter(|entry| entry.post_batch_hash == post_batch_hash)
-        else {
+        if map
+            .get(&sync_height)
+            .is_none_or(|entry| entry.post_batch_hash != post_batch_hash)
+        {
             return false;
-        };
-        entry.txs = spent;
-        entry.resolution = Resolution::Settled;
-        entry.cursor_confirmed = true;
+        }
+        map.remove(&sync_height);
         true
     }
 
-    /// Observer verdict: the bundle settled on L1. Entry is retained
-    /// (Settled) until [`Self::take_finalized`].
+    /// Observer verdict: the bundle settled on L1. The entry stays until the
+    /// cursor covers it ([`Self::resolve_below_cursor`]).
     ///
     /// Every verdict names its bundle: a slot can rebuild at the same height
     /// while an old observer still runs, and its verdict must not land on the
@@ -269,10 +280,10 @@ impl OptimisticallyIncluded {
 
     /// Observer verdict: L1 kept nothing of the batch, or it was never sent.
     /// Marks the entry Failed;
-    /// the actual recovery (L2 reorg + re-push) happens in slot
+    /// the actual recovery (L2 reorg + charges) happens in slot
     /// context via [`Self::take_failed_for_recovery`] — the observer
-    /// task never mutates chain state. No-op if the entry is already
-    /// Settled (cursor confirmation wins) or gone. See
+    /// task never mutates chain state. No-op unless the entry is Pending
+    /// (a verdict or the cursor resolved it first) or gone. See
     /// [`FailedBatch::charge`] for the rollback charge.
     pub fn mark_failed(&self, sync_height: u64, post_batch_hash: TxHash, charge: AttemptCharge) {
         let mut map = self.by_sync_height.lock().unwrap();
@@ -297,7 +308,7 @@ impl OptimisticallyIncluded {
     /// Extract the Failed entry above `cursor`, if any, for slot-
     /// context recovery (at most one can exist — the gate blocks new
     /// emission while any entry is unresolved). The caller performs
-    /// the reorg + re-push; on a recovery error it re-inserts via
+    /// the reorg + charges; on a recovery error it re-inserts via
     /// [`Self::reinsert_failed`] so the gate stays closed and the next
     /// slot retries.
     #[must_use]
@@ -329,22 +340,20 @@ impl OptimisticallyIncluded {
                 parent: batch.parent,
                 block: batch.block,
                 resolution: Resolution::Failed,
-                cursor_confirmed: false,
                 charge: batch.charge,
             },
         );
     }
 
-    /// L1 reorg rolled out every SETTLED batch above `new_l2_cursor`
-    /// (the retreated Deriver cursor). Removes them and returns each as
-    /// `(post_batch_hash, txs)`, in height order, for re-queueing. Pending
-    /// entries stay — an L1 reorg does not invalidate an in-flight bundle
-    /// targeting a future L1 block (its observer will resolve it); Failed
-    /// entries stay for the slot recovery path. A partial settlement not yet
-    /// swept rolls out too:
-    /// left behind, it would sit above the cursor and hold the gate shut.
-    #[must_use]
-    pub fn take_rolled_out(&self, new_l2_cursor: u64) -> Vec<(TxHash, Vec<BatchTx>)> {
+    /// An L1 reorg dropped the posts of every settled entry above
+    /// `new_l2_cursor`, the retreated Deriver cursor, and the Deriver drops
+    /// their blocks: removes them and returns each, in height order. A
+    /// partial settlement not yet swept goes too: left behind, it would sit
+    /// above the cursor and hold the gate shut. Pending entries stay — an L1
+    /// reorg does not invalidate an in-flight bundle targeting a future L1
+    /// block (its observer will resolve it); Failed entries stay for the slot
+    /// recovery path.
+    pub fn drop_rolled_out(&self, new_l2_cursor: u64) -> Vec<RemovedBatch> {
         let mut map = self.by_sync_height.lock().unwrap();
         let heights: Vec<u64> = map
             .range(new_l2_cursor + 1..)
@@ -358,30 +367,7 @@ impl OptimisticallyIncluded {
             .collect();
         heights
             .into_iter()
-            .filter_map(|h| map.remove(&h))
-            .map(|e| (e.post_batch_hash, e.txs))
-            .collect()
-    }
-
-    /// L1 finality reached `finalized_l2`: extract the Settled entries
-    /// at or below it as `(sync_height, post_batch_hash, txs)` for the
-    /// caller's finality audit. The entries are removed — but NOT
-    /// dropped blind: the caller verifies each postBatch receipt still
-    /// exists on L1 before discarding, catching the
-    /// L1Watcher-missed-a-reorg case where a rolled-out batch would
-    /// otherwise leave phantom effects on L2. Pending and Failed
-    /// entries stay (their own resolution paths own them).
-    #[must_use]
-    pub fn take_finalized(&self, finalized_l2: u64) -> Vec<(u64, TxHash, Vec<BatchTx>)> {
-        let mut map = self.by_sync_height.lock().unwrap();
-        let heights: Vec<u64> = map
-            .range(..=finalized_l2)
-            .filter(|(_, e)| e.resolution == Resolution::Settled)
-            .map(|(h, _)| *h)
-            .collect();
-        heights
-            .into_iter()
-            .filter_map(|h| map.remove(&h).map(|e| (h, e.post_batch_hash, e.txs)))
+            .filter_map(|h| map.remove(&h).map(|entry| entry.removed(h)))
             .collect()
     }
 }
@@ -401,12 +387,12 @@ mod tests {
         }
     }
 
-    /// Every tx of the batches a reorg rolled out.
-    fn rolled_out_txs(ledger: &OptimisticallyIncluded, new_l2_cursor: u64) -> Vec<BatchTx> {
+    /// The postBatch hash of every batch a reorg rolled out.
+    fn rolled_out(ledger: &OptimisticallyIncluded, new_l2_cursor: u64) -> Vec<TxHash> {
         ledger
-            .take_rolled_out(new_l2_cursor)
+            .drop_rolled_out(new_l2_cursor)
             .into_iter()
-            .flat_map(|(_, txs)| txs)
+            .map(|removed| removed.batch_id)
             .collect()
     }
 
@@ -420,8 +406,8 @@ mod tests {
     }
 
     /// The cursor confirms the height, not which txs ran. When it arrives before
-    /// any verdict, the batch still goes to disposition, or an unconsumed tail
-    /// never returns to the pool.
+    /// any verdict, the batch still goes to disposition, or the tx where L1
+    /// stopped is never charged.
     #[test]
     fn a_cursor_that_confirms_first_hands_the_batch_to_disposition() {
         let ledger = OptimisticallyIncluded::new();
@@ -430,7 +416,7 @@ mod tests {
         // Deriver wins the race; the observer's verdict comes too late to matter.
         assert!(
             ledger.resolve_below_cursor(10).is_empty(),
-            "nothing is released blind"
+            "nothing leaves without a settled verdict"
         );
         ledger.mark_settled_partial(10, pb_hash(0xA1));
 
@@ -438,38 +424,11 @@ mod tests {
             .partial_to_dispose(10)
             .expect("the confirmed batch must reach disposition");
         assert_eq!(partial.sync_height, 10);
-        assert_eq!(
-            partial.txs.len(),
-            2,
-            "the tail must be available for disposal"
-        );
+        assert_eq!(partial.txs.len(), 2, "disposition sees the whole bundle");
     }
 
-    /// A reorg undoes the spent nonces disposition trusted, so those txs stay
-    /// recoverable here. The re-queued ones do not: the pool owns them now.
-    #[test]
-    fn a_reorg_recovers_the_burned_txs_and_leaves_the_requeued_ones_alone() {
-        let ledger = OptimisticallyIncluded::new();
-        let (burned, requeued) = (tx(3), tx(4));
-        let _ = ledger.begin(20, pb_hash(0xB2), hdr(), B256::ZERO, vec![burned, requeued]);
-        ledger.mark_settled_partial(20, pb_hash(0xB2));
-        let disposed = ledger.partial_to_dispose(20).expect("partial settlement");
-        assert_eq!(disposed.txs.len(), 2, "disposition sees the whole bundle");
-
-        // Disposition found tx(3)'s nonce spent and re-queued tx(4).
-        assert!(ledger.claim_partial(20, pb_hash(0xB2), vec![burned]));
-
-        let rolled = rolled_out_txs(&ledger, 19);
-        assert_eq!(
-            rolled.len(),
-            1,
-            "only the burned tx is the ledger's to recover"
-        );
-        assert_eq!(rolled[0].hash, burned.hash);
-    }
-
-    /// A reorg during the nonce reads re-queues the whole batch, so the
-    /// disposition that started before it must find nothing to claim.
+    /// A reorg during the nonce reads takes the batch, so the disposition
+    /// that started before it must find nothing to claim and charge nobody.
     #[test]
     fn a_batch_rolled_out_during_disposition_cannot_be_claimed() {
         let ledger = OptimisticallyIncluded::new();
@@ -477,16 +436,12 @@ mod tests {
         ledger.mark_settled_partial(20, pb_hash(0xB3));
         let disposed = ledger.partial_to_dispose(20).expect("partial settlement");
 
-        assert_eq!(
-            rolled_out_txs(&ledger, 19).len(),
-            2,
-            "the reorg takes every tx"
-        );
-        assert!(!ledger.claim_partial(20, disposed.post_batch_hash, vec![tx(7)]));
+        assert_eq!(rolled_out(&ledger, 19), vec![pb_hash(0xB3)]);
+        assert!(!ledger.claim_partial(20, disposed.post_batch_hash));
     }
 
     /// A slot can rebuild at the same height; a disposition still running for
-    /// the old bundle must not overwrite the new bundle's txs.
+    /// the old bundle must not take the new bundle's entry.
     #[test]
     fn claim_partial_ignores_a_rebuilt_height() {
         let ledger = OptimisticallyIncluded::new();
@@ -497,17 +452,12 @@ mod tests {
         // The slot rebuilds at the same height with a different bundle.
         let _ = ledger.begin(30, pb_hash(0xC2), hdr(), B256::ZERO, vec![tx(6)]);
         assert!(
-            !ledger.claim_partial(30, old.post_batch_hash, vec![tx(5)]),
+            !ledger.claim_partial(30, old.post_batch_hash),
             "the new bundle is not the one disposed"
         );
-
-        ledger.mark_settled(30, pb_hash(0xC2));
-        let rolled = rolled_out_txs(&ledger, 29);
-        assert_eq!(rolled.len(), 1);
-        assert_eq!(
-            rolled[0].hash,
-            tx(6).hash,
-            "the rebuilt bundle's tx survives"
+        assert!(
+            ledger.is_pending(30, pb_hash(0xC2)),
+            "the rebuilt bundle's entry survives"
         );
     }
 
@@ -515,18 +465,15 @@ mod tests {
         #![proptest_config(ProptestConfig::with_cases(192))]
 
         /// Model arbitrary optimistic begin/observe/confirm/recover sequences.
-        /// The public gate permits at most one unresolved batch, cursor
-        /// confirmation releases each tx once, and rollback is always
-        /// represented by an explicit failed-batch extraction.
+        /// The public gate permits at most one unresolved batch, and every
+        /// entry the cursor covers leaves once resolved.
         #[test]
         fn optimistic_ledger_state_machine_preserves_invariants(
-            commands in proptest::collection::vec((0u8..7, any::<bool>()), 1..128),
+            commands in proptest::collection::vec((0u8..6, any::<bool>()), 1..128),
         ) {
             let ledger = OptimisticallyIncluded::new();
             let mut cursor = 0u64;
             let mut next_tag = 1u8;
-            let mut released = std::collections::HashSet::<TxHash>::new();
-            let mut explicit_rollbacks = 0usize;
 
             for (command, flag) in commands {
                 let blocking = ledger.blocking_height(cursor);
@@ -556,33 +503,25 @@ mod tests {
                     3 => {
                         if let Some(height) = blocking {
                             cursor = height;
-                            for tx in ledger.resolve_below_cursor(cursor).into_iter().flat_map(|(_, txs)| txs) {
-                                prop_assert!(released.insert(tx.hash), "tx released twice");
-                            }
-                            // Disposition finds every nonce spent in this model.
+                            let _ = ledger.resolve_below_cursor(cursor);
                             while let Some(batch) = ledger.partial_to_dispose(cursor) {
-                                for tx in &batch.txs {
-                                    prop_assert!(released.insert(tx.hash), "tx released twice");
-                                }
-                                prop_assert!(ledger.claim_partial(batch.sync_height, batch.post_batch_hash, batch.txs));
+                                prop_assert!(ledger.claim_partial(batch.sync_height, batch.post_batch_hash));
                             }
+                            prop_assert!(
+                                ledger.by_sync_height.lock().unwrap().range(..=cursor).next().is_none(),
+                                "a resolved entry stayed in the ledger"
+                            );
                         }
                     }
                     4 => {
-                        if let Some(failed) = ledger.take_failed_for_recovery(cursor) {
-                            if flag {
-                                ledger.reinsert_failed(failed);
-                            } else {
-                                explicit_rollbacks += 1;
-                            }
+                        if let Some(failed) = ledger.take_failed_for_recovery(cursor)
+                            && flag
+                        {
+                            ledger.reinsert_failed(failed);
                         }
                     }
-                    5 => {
-                        let _ = ledger.take_finalized(cursor);
-                    }
                     _ => {
-                        let rolled_back = rolled_out_txs(&ledger, cursor);
-                        explicit_rollbacks += usize::from(!rolled_back.is_empty());
+                        let _ = ledger.drop_rolled_out(cursor);
                     }
                 }
 
@@ -596,10 +535,6 @@ mod tests {
                 drop(map);
                 prop_assert_eq!(ledger.blocking_height(cursor), expected_blocking);
             }
-
-            // Keep this assertion non-vacuous in shrunk cases without requiring
-            // a rollback on every generated trace.
-            prop_assert!(explicit_rollbacks <= 128);
         }
     }
 
@@ -615,17 +550,18 @@ mod tests {
         assert_eq!(pool.blocking_height(10), None);
     }
 
-    /// The cursor confirms the HEIGHT only; promoting a partial settlement to Settled here
-    /// would release the tail's reservations and lose those transactions.
+    /// The cursor confirms the HEIGHT only; a partial settlement stays for its
+    /// disposition, which a failed read leaves for the next tick, and leaves
+    /// once claimed.
     #[test]
-    fn a_partial_settlement_is_not_released_by_the_cursor() {
+    fn a_partial_settlement_stays_until_its_disposition_claims_it() {
         let pool = OptimisticallyIncluded::new();
         let _ = pool.begin(10, pb_hash(0xa), hdr(), B256::ZERO, vec![tx(1), tx(2)]);
         pool.mark_settled_partial(10, pb_hash(0xa));
 
         assert!(
             pool.resolve_below_cursor(10).is_empty(),
-            "a partial settlement owes its tail a disposition; the cursor must not release it",
+            "a partial settlement owes a disposition; the cursor must not remove it",
         );
         let swept = pool
             .partial_to_dispose(10)
@@ -640,7 +576,7 @@ mod tests {
             pool.partial_to_dispose(10).is_some(),
             "a read that fails leaves it for the next tick"
         );
-        assert!(pool.claim_partial(10, pb_hash(0xa), Vec::new()));
+        assert!(pool.claim_partial(10, pb_hash(0xa)));
         assert!(pool.partial_to_dispose(10).is_none(), "swept exactly once");
     }
 
@@ -676,12 +612,7 @@ mod tests {
         let _ = pool.begin(10, pb_hash(0xa), hdr(), B256::ZERO, vec![tx(1), tx(2)]);
         pool.mark_settled_partial(10, pb_hash(0xa));
 
-        let rolled = rolled_out_txs(&pool, 9);
-        assert_eq!(
-            rolled.len(),
-            2,
-            "the whole block rolled back, so every tx returns"
-        );
+        assert_eq!(rolled_out(&pool, 9), vec![pb_hash(0xa)]);
         assert_eq!(
             pool.blocking_height(9),
             None,
@@ -771,7 +702,7 @@ mod tests {
         let _ = pool.begin(10, pb_hash(0xa), hdr(), B256::ZERO, vec![tx(1)]);
         assert!(pool.is_pending(10, pb_hash(0xa)));
         assert!(!pool.is_pending(10, pb_hash(0xb)));
-        pool.resolve_below_cursor(10);
+        let _ = pool.resolve_below_cursor(10);
         assert!(!pool.is_pending(10, pb_hash(0xa)));
     }
 
@@ -780,7 +711,7 @@ mod tests {
         let pool = OptimisticallyIncluded::new();
         let _ = pool.begin(10, pb_hash(0xa), hdr(), B256::ZERO, vec![tx(1), tx(2)]);
         // A skipped-slot drop isn't the tx's fault; the verdict must reach
-        // recovery so the caller requeues without poison-eviction.
+        // recovery so the caller charges nothing.
         pool.mark_failed(10, pb_hash(0xa), AttemptCharge::None);
         let batch = pool.take_failed_for_recovery(0).expect("failed entry");
         assert_eq!(batch.charge, AttemptCharge::None);
@@ -793,7 +724,7 @@ mod tests {
         let _ = pool.begin(10, pb_hash(0xa), hdr(), B256::ZERO, vec![tx(1)]);
         pool.mark_failed(10, pb_hash(0xa), AttemptCharge::Excluded);
         // Deriver confirmed the batch — the false-negative verdict is overridden,
-        // and nonces, not the verdict, decide what happens to its txs.
+        // and nonces, not the verdict, decide what is charged.
         assert!(pool.resolve_below_cursor(10).is_empty());
         assert!(pool.take_failed_for_recovery(0).is_none());
         assert_eq!(
@@ -803,46 +734,43 @@ mod tests {
         assert_eq!(pool.blocking_height(10), None);
     }
 
+    /// A settled entry leaves the ledger when the cursor covers it, never at
+    /// the observer's verdict, and is returned once, with its Sync block.
     #[test]
-    fn cursor_resolution_releases_observer_settled_once() {
+    fn a_settled_entry_leaves_when_the_cursor_covers_it() {
         let pool = OptimisticallyIncluded::new();
-        let _ = pool.begin(10, pb_hash(0xa), hdr(), B256::ZERO, vec![tx(1), tx(2)]);
+        let _ = pool.begin(
+            10,
+            pb_hash(0xa),
+            hdr(),
+            B256::repeat_byte(0xbb),
+            vec![tx(1), tx(2)],
+        );
         pool.mark_settled(10, pb_hash(0xa));
+        assert!(pool.resolve_below_cursor(9).is_empty());
 
-        let released = pool.resolve_below_cursor(10);
-        assert_eq!(released, vec![(pb_hash(0xa), vec![tx(1), tx(2)])]);
+        let removed = pool.resolve_below_cursor(10);
+        assert_eq!(
+            removed,
+            vec![RemovedBatch {
+                batch_id: pb_hash(0xa),
+                block: BlockNumHash::new(10, B256::repeat_byte(0xbb)),
+                txs: 2,
+            }]
+        );
         assert!(pool.resolve_below_cursor(10).is_empty());
+        assert!(rolled_out(&pool, 0).is_empty(), "nothing left to roll out");
     }
 
     #[test]
-    fn rolled_out_recovers_only_settled() {
+    fn rolled_out_drops_only_settled() {
         let pool = OptimisticallyIncluded::new();
         let _ = pool.begin(10, pb_hash(0xa), hdr(), B256::ZERO, vec![tx(1)]);
         pool.mark_settled(10, pb_hash(0xa));
         let _ = pool.begin(15, pb_hash(0xb), hdr(), B256::ZERO, vec![tx(2)]); // Pending — in-flight bundle
-        let recovered = rolled_out_txs(&pool, 8);
-        // Only the settled batch's txs come back; the pending bundle's
-        // observer will resolve it.
-        assert_eq!(recovered.len(), 1);
+        // Only the settled batch goes; the pending bundle's observer will
+        // resolve it.
+        assert_eq!(rolled_out(&pool, 8), vec![pb_hash(0xa)]);
         assert_eq!(pool.blocking_height(8), Some(15));
-    }
-
-    #[test]
-    fn finalize_extracts_settled_for_audit() {
-        let pool = OptimisticallyIncluded::new();
-        let _ = pool.begin(10, pb_hash(0xa), hdr(), B256::ZERO, vec![tx(1)]);
-        pool.mark_settled(10, pb_hash(0xa));
-        let _ = pool.begin(15, pb_hash(0xb), hdr(), B256::ZERO, vec![tx(2)]); // Pending — stays
-        let finalized = pool.take_finalized(12);
-        // The settled entry is returned with its postBatch hash so the
-        // caller can audit the receipt; the pending entry stays.
-        assert_eq!(finalized.len(), 1);
-        let (height, post_batch_hash, txs) = &finalized[0];
-        assert_eq!(*height, 10);
-        assert_eq!(*post_batch_hash, pb_hash(0xa));
-        assert_eq!(txs.len(), 1);
-        assert!(pool.take_finalized(12).is_empty());
-        assert!(rolled_out_txs(&pool, 0).is_empty());
-        assert_eq!(pool.blocking_height(12), Some(15));
     }
 }

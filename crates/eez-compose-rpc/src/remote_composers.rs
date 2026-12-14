@@ -159,7 +159,7 @@ pub(crate) struct State {
     /// The rich Sync answers of the slot the batcher is deciding.
     pub(crate) sync_answers: Option<SyncAnswers>,
     /// The composer process that built each staged batch, until the batch's
-    /// last disposition.
+    /// disposition.
     pub(crate) batch_builder: HashMap<TxHash, BatchBuilder>,
 }
 
@@ -171,8 +171,6 @@ pub(crate) struct BatchBuilder {
     pub(crate) numbering: u64,
     /// Its rich Sync block.
     pub(crate) block: BlockNumHash,
-    /// A disposition of the batch struck it.
-    pub(crate) struck: bool,
 }
 
 impl std::fmt::Debug for RemoteComposers {

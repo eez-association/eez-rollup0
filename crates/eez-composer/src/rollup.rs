@@ -164,9 +164,9 @@ pub struct RollupState<L2> {
     pub config: RollupConfig,
     pub l2_provider: Arc<L2>,
     pub l1_head: Arc<L1CanonicalHead>,
-    /// Ledger of optimistically-committed Sync blocks whose L1 bundle
-    /// is in flight or settled-but-unfinalized. Always present (empty
-    /// map costs nothing); only the cross-chain compose path writes it.
+    /// Ledger of optimistically committed Sync blocks whose batch the L1
+    /// cursor has not resolved yet. Always present (empty map costs
+    /// nothing); only the cross-chain compose path writes it.
     pub optimistic: Arc<OptimisticallyIncluded>,
     /// The committed range the batcher read last, so a slot's blob budget and
     /// its post read it once.

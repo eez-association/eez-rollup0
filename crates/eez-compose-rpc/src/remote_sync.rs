@@ -434,7 +434,6 @@ impl Composer for RemoteComposers {
                     composer: builder,
                     numbering,
                     block,
-                    struck: false,
                 };
                 self.lock().batch_builder.insert(*batch_id, built);
                 true
@@ -490,11 +489,11 @@ impl Composer for RemoteComposers {
         )))
     }
 
-    /// Each disposition that names a tx goes to the composer that built its
-    /// batch, in the session it answered in, and the builder is forgotten
-    /// with the batch's last disposition. A disposition that charges or
-    /// excludes a tx says the batch failed on L1 or was not included: it
-    /// strikes the batch's builder, once per batch, unless the session the
+    /// Each disposition that charges a tx goes to the composer that built
+    /// its batch, in the session it answered in, and the builder is forgotten
+    /// with the batch's disposition, which comes once. A disposition that
+    /// charges or excludes a tx says the batch failed on L1 or was not
+    /// included: it strikes the batch's builder, unless the session the
     /// builder answered in is gone.
     fn dispose(&self, rollup_id: u64, dispositions: Vec<BatchDisposition>) {
         if self.serves(rollup_id).is_err() {
@@ -505,29 +504,21 @@ impl Composer for RemoteComposers {
         let mut struck = Vec::new();
         {
             let mut state = self.lock();
-            for disposition in &dispositions {
-                struck.extend(strike_builder(&mut state, disposition));
-            }
-            let builders: Vec<Option<(B128, u64)>> = dispositions
-                .iter()
-                .map(|disposition| {
-                    let builder = state.batch_builder.get(&disposition.batch_id);
-                    builder.map(|builder| (builder.composer, builder.numbering))
-                })
-                .collect();
-            for disposition in dispositions.iter().filter(|d| !d.keep_released) {
-                state.batch_builder.remove(&disposition.batch_id);
-            }
-            for (disposition, builder) in dispositions.into_iter().zip(builders) {
+            for disposition in dispositions {
+                let Some(builder) = state.batch_builder.remove(&disposition.batch_id) else {
+                    if !disposition.txs.is_empty() {
+                        unknown.push(disposition.batch_id);
+                    }
+                    continue;
+                };
+                struck.extend(strike_builder(&mut state, builder, &disposition));
                 if disposition.txs.is_empty() {
                     continue;
                 }
-                match builder {
-                    None => unknown.push(disposition.batch_id),
-                    Some(builder) => match frames.iter_mut().find(|(to, _)| *to == builder) {
-                        Some((_, frame)) => frame.push(disposition),
-                        None => frames.push((builder, vec![disposition])),
-                    },
+                let to = (builder.composer, builder.numbering);
+                match frames.iter_mut().find(|(builder, _)| *builder == to) {
+                    Some((_, frame)) => frame.push(disposition),
+                    None => frames.push((to, vec![disposition])),
                 }
             }
         }
@@ -573,21 +564,17 @@ impl RemoteComposers {
     }
 }
 
-/// Strikes the builder of `disposition`'s batch at the last ticket issued
-/// when the disposition charges or excludes a tx, unless a disposition of the
-/// batch struck it already or the session it answered in is gone. Returns the
-/// builder, its name, the ticket and what to log.
+/// Strikes `builder`, the builder of `disposition`'s batch, at the last
+/// ticket issued when the disposition charges or excludes a tx, unless the
+/// session it answered in is gone. Returns the builder, its name, the ticket
+/// and what to log.
 fn strike_builder(
     state: &mut State,
+    builder: BatchBuilder,
     disposition: &BatchDisposition,
 ) -> Option<(BatchBuilder, String, u64, (&'static str, String))> {
     let failure = failure_on_l1(disposition)?;
     let ticket = state.last_ticket;
-    let builder = state.batch_builder.get_mut(&disposition.batch_id)?;
-    if std::mem::replace(&mut builder.struck, true) {
-        return None;
-    }
-    let builder = *builder;
     let name = state
         .sessions
         .get(builder.composer)

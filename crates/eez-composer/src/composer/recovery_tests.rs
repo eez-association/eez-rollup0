@@ -302,16 +302,6 @@ impl Fixture {
     }
 }
 
-/// Whether an L1 reorg finds no tx left in the ledger to re-queue.
-fn no_txs_rolled_out(fixture: &Fixture) -> bool {
-    fixture
-        .rollup()
-        .optimistic
-        .take_rolled_out(9)
-        .iter()
-        .all(|(_, txs)| txs.is_empty())
-}
-
 #[tokio::test]
 async fn deriver_first_retreat_preserves_inbound_at_retry_limit() {
     deriver_first_retreat(Direction::Inbound).await;
@@ -342,7 +332,6 @@ async fn deriver_first_retreat(direction: Direction) {
         recovery.await;
     }
     fixture.notify_composer();
-    assert!(no_txs_rolled_out(&fixture));
     fixture.assert_held(&txs);
     assert!(
         !completed_during_retreat,
@@ -475,8 +464,6 @@ async fn lost_race(direction: Direction) {
         .recover_partial_batch(1, fixture.rollup(), partial)
         .await;
     fixture.assert_held(&txs);
-    // Requeued transactions must not also remain in the recovery ledger.
-    assert!(no_txs_rolled_out(&fixture));
 }
 
 #[tokio::test]
@@ -498,7 +485,6 @@ async fn own_partial_batch_still_charges_the_culprit() {
             fixture.pool.is_empty(),
             "an attributable third failure still evicts the nonce suffix"
         );
-        assert!(no_txs_rolled_out(&fixture));
         let mut replacement = txs[0].clone();
         replacement.hash = B256::repeat_byte(0xee);
         fixture.pool.push_contiguous(replacement, 0).unwrap();
@@ -531,16 +517,9 @@ async fn excluded_failure_before_rival_is_indexed_does_not_evict() {
         rollup.optimistic.mark_failed(10, BATCH, charge);
         let failed = rollup.optimistic.take_failed_for_recovery(9).unwrap();
 
-        // Exercise disposition directly: rollback receipt checks use a separate
+        // Exercise the charges directly: rollback receipt checks use a separate
         // HTTP client that is outside the fixture's mocked provider.
-        let disposition = recovered_disposition(
-            failed.post_batch_hash,
-            failed.sync_height,
-            &failed.txs,
-            &[],
-            failed.charge,
-            false,
-        );
+        let disposition = failed_batch_charges(&failed, &[]);
         fixture.batcher.inner.composer.dispose(1, vec![disposition]);
 
         // The rival's batch is indexed only after our failure was recovered. It

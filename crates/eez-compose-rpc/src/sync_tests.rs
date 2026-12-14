@@ -73,14 +73,12 @@ fn outcome_of(ticket: &Ticket, block: BlockNumHash, outcome: CandidateOutcome) -
     }
 }
 
-/// The batch `byte`'s disposition naming one tx; the batch's last unless
-/// `keep_released`.
-fn disposition(byte: u8, keep_released: bool) -> BatchDisposition {
+/// The batch `byte`'s disposition charging one tx an attempt.
+fn disposition(byte: u8) -> BatchDisposition {
     BatchDisposition {
         batch_id: B256::repeat_byte(byte),
-        refuse_at: None,
-        txs: vec![(TxHash::repeat_byte(byte), TxDisposition::Requeue)],
-        keep_released,
+        block: BlockNumHash::new(u64::from(byte), B256::repeat_byte(byte)),
+        txs: vec![(TxHash::repeat_byte(byte), TxDisposition::Charge)],
     }
 }
 
@@ -739,7 +737,7 @@ async fn frames(subscriber: &mut Subscriber) -> Vec<frame::Kind> {
 /// rich block from A and B, the earlier answer's composer, A. B hears its
 /// block was not taken only once the slot is decided. While A's link is down
 /// they wait in its session. A's record as the builder ends with the batch's
-/// last disposition; a later one, and a minimal batch's, reach nobody.
+/// disposition; a later one, and a minimal batch's, reach nobody.
 #[tokio::test]
 async fn outcomes_and_dispositions_reach_only_the_batchs_builder() {
     let (sequencer, mut subscribers, blocks) = several(WAIT, &[0xa, 0xb]).await;
@@ -776,14 +774,12 @@ async fn outcomes_and_dispositions_reach_only_the_batchs_builder() {
     );
     let minimal = BatchDisposition {
         txs: Vec::new(),
-        ..disposition(0xb0, false)
+        ..disposition(0xb0)
     };
     sequencer
         .composer
-        .dispose(1, vec![minimal, disposition(0xb1, true)]);
-    sequencer
-        .composer
-        .dispose(1, vec![disposition(0xb1, false)]);
+        .dispose(1, vec![minimal, disposition(0xb1)]);
+    sequencer.composer.dispose(1, vec![disposition(0xb1)]);
 
     let mut a = sequencer.subscribe_as(secret(0xa)).await;
     let got = frames(&mut a).await;
@@ -805,22 +801,14 @@ async fn outcomes_and_dispositions_reach_only_the_batchs_builder() {
             if TicketOutcome::from_wire(outcome).unwrap() == outcome_of(&ticket, block, staged)),
         "{got:?}"
     );
-    assert_eq!(
-        batches,
-        [vec![B256::repeat_byte(0xb1)], vec![B256::repeat_byte(0xb1)]]
-    );
-    b.no_frame().await;
-
-    sequencer
-        .composer
-        .dispose(1, vec![disposition(0xb1, false)]);
-    a.no_frame().await;
+    assert_eq!(batches, [vec![B256::repeat_byte(0xb1)]]);
     b.no_frame().await;
 }
 
-/// A batch's dispositions strike its builder once they say the batch failed
-/// on L1 or was not included, and only once: a re-queue or a release strikes
-/// no one, a charge does, and the exclusion after it strikes no more.
+/// A batch's disposition strikes its builder when it says the batch failed on
+/// L1 or was not included, and the record of the builder ends with it: one
+/// that charges nothing strikes no one, a charge does, and a disposition after
+/// it reaches no builder to strike.
 #[tokio::test]
 async fn a_batch_that_fails_on_l1_strikes_its_builder_once() {
     let (sequencer, mut subscribers, blocks) = several(WAIT, &[0xa]).await;
@@ -834,19 +822,28 @@ async fn a_batch_that_fails_on_l1_strikes_its_builder_once() {
     };
     let next = sequencer.composer.candidate_outcome(1, staged).await;
     assert!(next.unwrap().is_none());
-    let of_the_batch = |fate, keep_released| BatchDisposition {
-        txs: vec![(TxHash::repeat_byte(0xb1), fate)],
-        ..disposition(0xb1, keep_released)
-    };
-    for fate in [TxDisposition::Requeue, TxDisposition::Release] {
-        sequencer
-            .composer
-            .dispose(1, vec![of_the_batch(fate, true)]);
-        assert!(!sequencer.struck(0xa, &ticket), "{fate:?}");
-    }
+    // A second batch of the same builder.
+    let builder = sequencer.composer.lock().batch_builder[&B256::repeat_byte(0xb1)];
     sequencer
         .composer
-        .dispose(1, vec![of_the_batch(TxDisposition::Charge, true)]);
+        .lock()
+        .batch_builder
+        .insert(B256::repeat_byte(0xb2), builder);
+    let charging = |fate| BatchDisposition {
+        txs: vec![(TxHash::repeat_byte(0xb2), fate)],
+        ..disposition(0xb2)
+    };
+    sequencer.composer.dispose(
+        1,
+        vec![BatchDisposition {
+            txs: Vec::new(),
+            ..disposition(0xb1)
+        }],
+    );
+    assert!(!sequencer.struck(0xa, &ticket));
+    sequencer
+        .composer
+        .dispose(1, vec![charging(TxDisposition::Charge)]);
     assert!(sequencer.struck(0xa, &ticket));
     // A second strike, at a ticket this much later, would outlast the first.
     let later = Ticket {
@@ -856,6 +853,6 @@ async fn a_batch_that_fails_on_l1_strikes_its_builder_once() {
     sequencer.composer.lock().last_ticket = later.id;
     sequencer
         .composer
-        .dispose(1, vec![of_the_batch(TxDisposition::Exclude, false)]);
+        .dispose(1, vec![charging(TxDisposition::Exclude)]);
     assert!(!sequencer.struck(0xa, &later));
 }

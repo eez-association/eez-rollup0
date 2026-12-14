@@ -441,10 +441,7 @@ impl Wire for TicketOutcome {
         };
         wire::Outcome {
             ticket_id: Some(self.ticket_id),
-            block: Some(wire::BlockRef {
-                number: Some(self.block.number),
-                hash: self.block.hash.to_vec(),
-            }),
+            block: Some(self.block.to_wire()),
             kind: Some(kind),
         }
     }
@@ -466,11 +463,7 @@ impl Wire for TicketOutcome {
                 budget: NO_BUDGET,
             },
         };
-        let block = present(message.block.as_ref(), "block")?;
-        let block = BlockNumHash::new(
-            required(block.number, "block.number")?,
-            hash(&block.hash, "block.hash")?,
-        );
+        let block = BlockNumHash::from_wire(present(message.block.as_ref(), "block")?)?;
         Ok(Self {
             ticket_id: required(message.ticket_id, "ticket_id")?,
             block,
@@ -484,25 +477,37 @@ impl Wire for TxDisposition {
 
     fn to_wire(&self) -> i32 {
         match self {
-            Self::Release => wire::TxDisposition::Release,
-            Self::Requeue => wire::TxDisposition::Requeue,
             Self::Charge => wire::TxDisposition::Charge,
             Self::Exclude => wire::TxDisposition::Exclude,
-            Self::Forget => wire::TxDisposition::Forget,
         }
         .into()
     }
 
     fn from_wire(message: &i32) -> Result<Self, WireError> {
         match wire::TxDisposition::try_from(*message) {
-            Ok(wire::TxDisposition::Release) => Ok(Self::Release),
-            Ok(wire::TxDisposition::Requeue) => Ok(Self::Requeue),
             Ok(wire::TxDisposition::Charge) => Ok(Self::Charge),
             Ok(wire::TxDisposition::Exclude) => Ok(Self::Exclude),
-            Ok(wire::TxDisposition::Forget) => Ok(Self::Forget),
             Ok(wire::TxDisposition::Unspecified) => Err(WireError::Missing("disposition")),
             Err(e) => Err(invalid("disposition", e)),
         }
+    }
+}
+
+impl Wire for BlockNumHash {
+    type Message = wire::BlockRef;
+
+    fn to_wire(&self) -> wire::BlockRef {
+        wire::BlockRef {
+            number: Some(self.number),
+            hash: self.hash.to_vec(),
+        }
+    }
+
+    fn from_wire(message: &wire::BlockRef) -> Result<Self, WireError> {
+        Ok(Self::new(
+            required(message.number, "block.number")?,
+            hash(&message.hash, "block.hash")?,
+        ))
     }
 }
 
@@ -512,7 +517,7 @@ impl Wire for BatchDisposition {
     fn to_wire(&self) -> wire::BatchDisposition {
         wire::BatchDisposition {
             batch_id: self.batch_id.to_vec(),
-            refuse_at: self.refuse_at,
+            block: Some(self.block.to_wire()),
             txs: self
                 .txs
                 .iter()
@@ -521,14 +526,13 @@ impl Wire for BatchDisposition {
                     disposition: disposition.to_wire(),
                 })
                 .collect(),
-            keep_released: Some(self.keep_released),
         }
     }
 
     fn from_wire(message: &wire::BatchDisposition) -> Result<Self, WireError> {
         Ok(Self {
             batch_id: hash(&message.batch_id, "batch_id")?,
-            refuse_at: message.refuse_at,
+            block: BlockNumHash::from_wire(present(message.block.as_ref(), "block")?)?,
             txs: message
                 .txs
                 .iter()
@@ -539,12 +543,11 @@ impl Wire for BatchDisposition {
                     ))
                 })
                 .collect::<Result<_, WireError>>()?,
-            keep_released: required(message.keep_released, "keep_released")?,
         })
     }
 }
 
-/// Recovery's decisions on one rollup's held txs, in one frame.
+/// Recovery's charges on one rollup's held txs, in one frame.
 impl Wire for Vec<BatchDisposition> {
     type Message = wire::Dispose;
 

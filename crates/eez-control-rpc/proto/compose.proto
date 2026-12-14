@@ -310,7 +310,8 @@ message Rejected {
   bytes culprit = 1;
 }
 
-// Recovery's decisions on the held txs of settled or failed batches.
+// Recovery's charges on the held txs of batches that failed on L1 or were
+// not included.
 message Dispose {
   repeated BatchDisposition dispositions = 1;
 }
@@ -318,14 +319,11 @@ message Dispose {
 message BatchDisposition {
   // The batch's postBatch hash.
   bytes batch_id = 1;
-  // Optional: the Sync block height the txs come back from; the composer
-  // refuses them there.
-  optional uint64 refuse_at = 2;
-  // Each tx's disposition, in batch order.
+  // The batch's Sync block, which the charges are about. The composer
+  // charges a held tx unless it is built into another block since.
+  BlockRef block = 5;
+  // Each charged tx, in batch order.
   repeated DisposedTx txs = 3;
-  // The ledger still holds the released txs, so the composer keeps their
-  // bodies.
-  optional bool keep_released = 4;
 }
 
 message DisposedTx {
@@ -335,16 +333,9 @@ message DisposedTx {
 
 enum TxDisposition {
   TX_DISPOSITION_UNSPECIFIED = 0;
-  // Its nonce is spent: free its reservation.
-  TX_DISPOSITION_RELEASE = 1;
-  // Back to the pool, no attempt counted.
-  TX_DISPOSITION_REQUEUE = 2;
-  // Back to the pool, one failed attempt counted.
+  // One failed attempt counted.
   TX_DISPOSITION_CHARGE = 3;
-  // The ledger no longer holds it: drop its body, leave the pool.
-  TX_DISPOSITION_FORGET = 4;
-  // Back to the pool, one exclusion counted: its bundle was accepted and
-  // missed its target.
+  // One exclusion counted: its bundle was accepted and missed its target.
   TX_DISPOSITION_EXCLUDE = 5;
 }
 

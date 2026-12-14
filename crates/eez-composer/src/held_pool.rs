@@ -181,8 +181,8 @@ pub(crate) enum Charged {
     Counted(HeldTx),
     /// The held pool does not hold it.
     NotHeld,
-    /// It is built into this block, at another height than the one the
-    /// charge is about.
+    /// It is built into this block, another than the one the charge is
+    /// about.
     InAnotherBlock(BlockNumHash),
 }
 
@@ -443,24 +443,23 @@ impl HeldPool {
     }
 
     /// Counts one `charge` against the held tx `hash`, built into no block or
-    /// into a block at `height`, that of the block the charge is about. A tx
-    /// built into a block at another height is not counted. Whether its block
-    /// stands does not matter: a charge is issued only for a block that does
-    /// not stay on the chain as built.
+    /// into `block`, the one the charge is about. A tx built into another
+    /// block is not counted. Whether `block` stands does not matter: a charge
+    /// is issued only for a block that does not stay on the chain as built.
     pub(crate) fn charge(
         &self,
         hash: TxHash,
         charge: AttemptCharge,
-        height: Option<u64>,
+        block: BlockNumHash,
     ) -> Charged {
         let mut entries = self.entries();
         let Some(entry) = entries.iter_mut().find(|entry| entry.tx.hash == hash) else {
             return Charged::NotHeld;
         };
-        if let (Some(block), Some(height)) = (entry.block, height)
-            && block.number != height
+        if let Some(built) = entry.block
+            && built != block
         {
-            return Charged::InAnotherBlock(block);
+            return Charged::InAnotherBlock(built);
         }
         match charge {
             AttemptCharge::Settlement => entry.tx.attempts = entry.tx.attempts.saturating_add(1),
@@ -473,18 +472,17 @@ impl HeldPool {
     }
 
     /// Evicts the held txs of one sender and direction at or above `nonce`,
-    /// except those built into a block at another height than `charged`, the
-    /// height of the block whose charge or rejection evicts them, that stands
-    /// on the canonical chain: they stay until their nonce is final. `charged`
-    /// is `None` for an eviction no block's fate decided. Returns the evicted
-    /// txs.
+    /// except those built into a block other than `charged`, the block whose
+    /// charge or rejection evicts them, that stands on the canonical chain:
+    /// they stay until their nonce is final. `charged` is `None` for an
+    /// eviction no block's fate decided. Returns the evicted txs.
     #[must_use]
     pub fn evict_chain_at_or_above(
         &self,
         sender: Address,
         direction: Direction,
         nonce: u64,
-        charged: Option<u64>,
+        charged: Option<BlockNumHash>,
     ) -> Vec<HeldTx> {
         let mut standing_blocks: HashMap<BlockNumHash, bool> = HashMap::new();
         let mut entries = self.entries();
@@ -494,7 +492,7 @@ impl HeldPool {
                 return true;
             }
             if let Some(block) = entry.block
-                && Some(block.number) != charged
+                && Some(block) != charged
                 && *standing_blocks
                     .entry(block)
                     .or_insert_with(|| self.stands(block))

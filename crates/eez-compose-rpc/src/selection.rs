@@ -24,11 +24,11 @@
 //! prover. A rejection strikes its composer, and the next answer held is
 //! imported and proven, only before the deadline; a postBatch that cannot be
 //! built strikes its composer and ends the slot. A staged batch that fails
-//! on L1 or is not included strikes its composer once recovery disposes of
-//! its txs. With no block taken, a block ticket's build fails with
-//! [`DriverError::ComposerUnavailable`] and `eez_composer::FallbackBuilder`
-//! builds the block; a rich Sync slot ends with no composer's block
-//! ([`crate::remote_sync`]).
+//! on L1 or is not included strikes its composer once recovery charges or
+//! excludes one of its txs. With no block taken, a block ticket's build fails
+//! with [`DriverError::ComposerUnavailable`] and
+//! `eez_composer::FallbackBuilder` builds the block; a rich Sync slot ends
+//! with no composer's block ([`crate::remote_sync`]).
 
 use std::{
     cmp::Reverse,

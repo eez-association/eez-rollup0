@@ -135,22 +135,16 @@ fn every_sync_path_value_round_trips() {
     let dispositions = vec![
         BatchDisposition {
             batch_id: B256::repeat_byte(0xb1),
-            refuse_at: Some(81),
+            block: BlockNumHash::new(81, B256::repeat_byte(0x81)),
             txs: vec![
-                (TxHash::repeat_byte(1), TxDisposition::Release),
-                (TxHash::repeat_byte(2), TxDisposition::Requeue),
                 (TxHash::repeat_byte(3), TxDisposition::Charge),
-                (TxHash::repeat_byte(4), TxDisposition::Forget),
                 (TxHash::repeat_byte(5), TxDisposition::Exclude),
             ],
-            keep_released: true,
         },
-        BatchDisposition {
-            batch_id: B256::repeat_byte(0xb2),
-            refuse_at: None,
-            txs: Vec::new(),
-            keep_released: false,
-        },
+        BatchDisposition::uncharged(
+            B256::repeat_byte(0xb2),
+            BlockNumHash::new(82, B256::repeat_byte(0x82)),
+        ),
     ];
     assert_eq!(
         Vec::<BatchDisposition>::from_wire(&dispositions.to_wire()).unwrap(),

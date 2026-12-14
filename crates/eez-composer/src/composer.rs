@@ -111,7 +111,9 @@ pub trait Composer: Send + Sync + 'static {
         outcome: CandidateOutcome,
     ) -> Result<Option<RichSyncBlock>, String>;
 
-    /// Carry out recovery's charges on `rollup_id`'s held pool.
+    /// Carry out recovery's charges on `rollup_id`'s held pool. Each batch
+    /// with txs comes once, when it leaves the ledger, also when recovery
+    /// charges none of its txs.
     fn dispose(&self, rollup_id: u64, dispositions: Vec<BatchDisposition>);
 
     /// Keep `hashes` out of `rollup_id`'s L2 pool past `height`: the user txs

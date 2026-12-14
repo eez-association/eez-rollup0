@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use alloy_eips::Encodable2718;
+use alloy_eips::{BlockNumHash, Encodable2718};
 use alloy_primitives::{Address, B256, Bytes, TxHash};
 use eez_l1::{
     BundleTarget, DropReason, L1Error, L1Event, RelayReply, SendOutcome, SentBundle, Submitter,
@@ -18,7 +18,7 @@ use super::{Batcher, Inner};
 use crate::disposition::{BatchDisposition, BatchTx, TxDisposition};
 use crate::ingress::Direction;
 use crate::local::build_sync_block;
-use crate::optimistic::{AttemptCharge, OptimisticallyIncluded};
+use crate::optimistic::{AttemptCharge, FailedBatch, OptimisticallyIncluded, RemovedBatch};
 use crate::rollup::RollupState;
 
 /// Whether [`Batcher::recover_failed_batch`] moved the head, so the caller knows
@@ -32,52 +32,28 @@ pub(super) enum RecoveryOutcome {
     HeadUnchanged,
 }
 
-/// A recovered batch's disposition: a spent nonce (`landed`) releases the tx,
-/// anything else returns it to the pool with `charge` applied. The txs are
-/// refused at the Sync block they came from.
-fn recovered_disposition(
-    batch_id: B256,
-    sync_height: u64,
-    txs: &[BatchTx],
-    landed: &[TxHash],
-    charge: AttemptCharge,
-    keep_released: bool,
-) -> BatchDisposition {
-    let unspent = match charge {
-        AttemptCharge::None => TxDisposition::Requeue,
-        AttemptCharge::Excluded => TxDisposition::Exclude,
-        AttemptCharge::Settlement => TxDisposition::Charge,
+/// What recovery charges a rolled-back batch: the verdict's charge on each tx
+/// that did not land on L1 (`landed`), and nothing when the verdict charges
+/// none.
+fn failed_batch_charges(failed: &FailedBatch, landed: &[TxHash]) -> BatchDisposition {
+    let fate = match failed.charge {
+        AttemptCharge::None => None,
+        AttemptCharge::Excluded => Some(TxDisposition::Exclude),
+        AttemptCharge::Settlement => Some(TxDisposition::Charge),
     };
     BatchDisposition {
-        batch_id,
-        refuse_at: Some(sync_height),
-        txs: txs
-            .iter()
-            .map(|tx| {
-                let fate = if landed.contains(&tx.hash) {
-                    TxDisposition::Release
-                } else {
-                    unspent
-                };
-                (tx.hash, fate)
+        batch_id: failed.post_batch_hash,
+        block: BlockNumHash::new(failed.sync_height, failed.block),
+        txs: fate
+            .map(|fate| {
+                failed
+                    .txs
+                    .iter()
+                    .filter(|tx| !landed.contains(&tx.hash))
+                    .map(|tx| (tx.hash, fate))
+                    .collect()
             })
-            .collect(),
-        keep_released,
-    }
-}
-
-/// One fate for every tx of a batch, with nothing refused.
-pub(super) fn whole_batch(
-    batch_id: B256,
-    txs: &[BatchTx],
-    fate: TxDisposition,
-    keep_released: bool,
-) -> BatchDisposition {
-    BatchDisposition {
-        batch_id,
-        refuse_at: None,
-        txs: txs.iter().map(|tx| (tx.hash, fate)).collect(),
-        keep_released,
+            .unwrap_or_default(),
     }
 }
 
@@ -107,11 +83,11 @@ where
     L2: BlockReader<Header = alloy_consensus::Header> + Send + Sync + 'static,
     <L2 as TransactionsProvider>::Transaction: Encodable2718,
 {
-    /// Diagnostic-only handler for L1 events. State (cursor + reorg
-    /// retreats) lives in the shared `L1CanonicalHead` written by the
-    /// Deriver; here we just log own-vs-external batch attribution +
-    /// flag the `expect_external_batches=false` violation when in
-    /// sequenced mode.
+    /// Handler for L1 events. State (cursor + reorg retreats) lives in the
+    /// shared `L1CanonicalHead` written by the Deriver; here we log
+    /// own-vs-external batch attribution, flag the
+    /// `expect_external_batches=false` violation when in sequenced mode, and
+    /// remove from the ledger the settled batches an L1 reorg rolled out.
     pub(super) fn on_l1_event(
         &self,
         event: &Result<L1Event, broadcast::error::RecvError>,
@@ -164,43 +140,34 @@ where
                 common_ancestor_number,
                 ..
             }) => {
-                // L1 rolled out blocks. Any optimistic batch above the
-                // retreated cursor lost its L1 backing — recover its
-                // txs into the held pool for re-composition. The
-                // Deriver independently retreats the cursor and the L2
-                // head; `highest_l2_at_or_below_l1` reads the same
-                // batch index it prunes, so this is order-independent.
+                // L1 rolled out blocks. A settled batch above the retreated
+                // cursor lost its post, and the Deriver drops its block: it
+                // leaves the ledger, so it holds the gate shut no longer. The
+                // Deriver independently retreats the cursor and the L2 head;
+                // `highest_l2_at_or_below_l1` reads the same batch index it
+                // prunes, so this is order-independent.
                 for (rollup_id, rollup) in &self.rollups {
                     let new_cursor = rollup
                         .l1_head
                         .highest_l2_at_or_below_l1(*common_ancestor_number)
                         .unwrap_or(0);
-                    let rolled_out = rollup.optimistic.take_rolled_out(new_cursor);
-                    let tx_count: usize = rolled_out.iter().map(|(_, txs)| txs.len()).sum();
-                    if tx_count == 0 {
+                    let rolled_out = rollup.optimistic.drop_rolled_out(new_cursor);
+                    if rolled_out.is_empty() {
                         continue;
                     }
                     event!(
-                        name: "eez.composer.optimistic.l1_reorg_recovery",
+                        name: "eez.composer.optimistic.rolled_out",
                         Level::WARN,
+                        event_name = "eez.composer.optimistic.rolled_out",
                         rollup_id,
                         common_ancestor = common_ancestor_number,
                         new_cursor,
-                        tx_count,
-                        "L1 reorg rolled out optimistic batches; re-queueing their user_txs",
+                        batches = rolled_out.len(),
+                        tx_count = rolled_out.iter().map(|batch| batch.txs).sum::<usize>(),
+                        "L1 reorg rolled out {{batches}} settled batches; they leave the ledger, uncharged",
                     );
-                    // One pass, so the batches re-queue in height order.
-                    let requeue = rolled_out
-                        .iter()
-                        .map(|(batch_id, txs)| {
-                            whole_batch(*batch_id, txs, TxDisposition::Requeue, false)
-                        })
-                        .collect();
-                    self.composer.dispose(*rollup_id, requeue);
+                    self.removed(*rollup_id, rolled_out);
                 }
-            }
-            Ok(L1Event::Finalized { block_number, .. }) => {
-                self.audit_finalized_batches(*block_number);
             }
             Ok(_) => {}
             Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -221,79 +188,16 @@ where
         }
     }
 
-    /// Finality audit: check each rollup's settled batches at or below the
-    /// finalized L1 block before they are discarded.
-    fn audit_finalized_batches(&self, block_number: u64) {
-        // Settled batches at or below L1 finality can never be
-        // rolled out — but "Settled" is the observer's/cursor's
-        // belief. Finality audit backstop: before discarding
-        // each ledger entry, verify its postBatch receipt still
-        // exists on L1. A missing receipt means a reorg rolled
-        // the batch out and the L1Watcher missed it. The receipt checks
-        // are async while `on_l1_event` is synchronous, so the audit
-        // runs in a spawned task per rollup.
-        for (rollup_id, rollup) in &self.rollups {
-            let Some(fin_l2) = rollup.l1_head.highest_l2_at_or_below_l1(block_number) else {
-                continue;
-            };
-            let finalized = rollup.optimistic.take_finalized(fin_l2);
-            if finalized.is_empty() {
-                continue;
-            }
-            let rollup_id = *rollup_id;
-            let submitter = self.submitter.clone();
-            let composer = Arc::clone(&self.composer);
-            tokio::spawn(async move {
-                for (sync_height, post_batch_hash, txs) in finalized {
-                    // The ledger drops the batch here, so its bodies go too.
-                    let all = |fate| vec![whole_batch(post_batch_hash, &txs, fate, false)];
-                    match submitter.receipt_exists(post_batch_hash).await {
-                        Ok(true) => {
-                            composer.dispose(rollup_id, all(TxDisposition::Release));
-                            event!(
-                                name: "eez.composer.finality_audit.ok",
-                                Level::DEBUG,
-                                rollup_id,
-                                sync_height,
-                                post_batch_hash = %post_batch_hash,
-                                "finalized batch audited: postBatch receipt present; ledger entry dropped",
-                            );
-                        }
-                        Ok(false) => {
-                            // Detection + tx recovery only —
-                            // repairing the L2 history is the
-                            // Deriver's job.
-                            event!(
-                                name: "eez.composer.finality_audit.rolled_out",
-                                Level::ERROR,
-                                rollup_id,
-                                sync_height,
-                                post_batch_hash = %post_batch_hash,
-                                tx_count = txs.len(),
-                                "finalized batch has NO postBatch receipt on L1 — reorg rolled it out unobserved; re-queueing its user_txs (front)",
-                            );
-                            composer.dispose(rollup_id, all(TxDisposition::Requeue));
-                        }
-                        Err(err) => {
-                            // Inconclusive: re-queueing txs that
-                            // actually landed would burn nonces
-                            // and poison the next bundle's simulation,
-                            // so an inconclusive audit does not recover
-                            // transactions speculatively.
-                            event!(
-                                name: "eez.composer.finality_audit.check_failed",
-                                Level::ERROR,
-                                rollup_id,
-                                sync_height,
-                                post_batch_hash = %post_batch_hash,
-                                error = %err,
-                                "finality-audit receipt lookup failed; ledger entry dropped UNAUDITED",
-                            );
-                            composer.dispose(rollup_id, all(TxDisposition::Release));
-                        }
-                    }
-                }
-            });
+    /// Tells the composer of the batches with txs that left the ledger
+    /// uncharged, each once.
+    pub(super) fn removed(&self, rollup_id: u64, removed: Vec<RemovedBatch>) {
+        let uncharged: Vec<BatchDisposition> = removed
+            .into_iter()
+            .filter(|batch| batch.txs > 0)
+            .map(|batch| BatchDisposition::uncharged(batch.batch_id, batch.block))
+            .collect();
+        if !uncharged.is_empty() {
+            self.composer.dispose(rollup_id, uncharged);
         }
     }
 }
@@ -307,7 +211,7 @@ where
         + 'static,
     <L2 as TransactionsProvider>::Transaction: Encodable2718,
 {
-    /// Release the in-flight transactions of batches the cursor has confirmed,
+    /// Remove the settled batches the cursor has confirmed from the ledger,
     /// then run [`Self::recover_batches`].
     pub(super) async fn reconcile_slot_batches(
         &self,
@@ -315,18 +219,8 @@ where
         rollup: &RollupState<L2>,
         cursor: u64,
     ) -> Option<RecoveryOutcome> {
-        let newly_cursor_confirmed = rollup.optimistic.resolve_below_cursor(cursor);
-        if newly_cursor_confirmed
-            .iter()
-            .any(|(_, txs)| !txs.is_empty())
-        {
-            // The ledger keeps settled batches until L1 finality, so their bodies stay.
-            let release = newly_cursor_confirmed
-                .iter()
-                .map(|(batch_id, txs)| whole_batch(*batch_id, txs, TxDisposition::Release, true))
-                .collect();
-            self.inner.composer.dispose(rollup_id, release);
-        }
+        let settled = rollup.optimistic.resolve_below_cursor(cursor);
+        self.inner.removed(rollup_id, settled);
         self.recover_batches(rollup_id, rollup, cursor).await
     }
 
@@ -393,25 +287,25 @@ where
     }
 
     /// Sweep a partially settled batch once the Deriver has rebuilt it: the
-    /// height stays canonical, so only the tx disposition is owed.
+    /// height stays canonical, so only the charge of the tx where L1 stopped
+    /// is owed.
     ///
-    /// A tx is spent once its sender's nonce has moved past it. Spent txs are
-    /// released and the rest re-queue; the tx where L1 stopped, if known, alone
-    /// is charged an attempt, since the ones behind it did nothing wrong. If any
-    /// nonce cannot be read the batch waits for the next tick.
+    /// A tx is spent once its sender's nonce has moved past it. The tx where L1
+    /// stopped, if known, alone is charged an attempt, since the ones behind
+    /// it did nothing wrong, and only for our own post. If any nonce cannot be
+    /// read the batch waits for the next tick.
     async fn recover_partial_batch(
         &self,
         rollup_id: u64,
         rollup: &RollupState<L2>,
-        partial: crate::optimistic::FailedBatch,
+        partial: FailedBatch,
     ) {
         let sync_height = partial.sync_height;
         let Some(l1_tip) = rollup.l1_head.last_indexed() else {
             return;
         };
         let l2_head = self.inner.committer.last_header().hash();
-        // A guess would drop a tx that must return, or re-queue one whose nonce
-        // is gone and lose it on a later reorg.
+        // A guess would charge a tx that did nothing wrong.
         let Some(nonces) = self
             .source_nonces(
                 rollup_id,
@@ -426,7 +320,7 @@ where
         };
         // Keep slow nonce RPCs outside the reconcile guard. Deriver changes
         // the index and head under it, so validate the exact snapshots before
-        // claiming the ledger entry or mutating the pool. A height check alone
+        // claiming the ledger entry or charging. A height check alone
         // misses a retreat followed by a same-height replacement.
         let _guard = self.inner.committer.begin_reconcile().await;
         if rollup.l1_head.cursor() < sync_height
@@ -437,34 +331,26 @@ where
                 Level::INFO,
                 rollup_id,
                 sync_height,
-                "partial settlement snapshot recheck failed; retaining txs for retry",
+                "partial settlement snapshot recheck failed; the entry stays for the next tick",
             );
-            return; // Retain every tx for reorg recovery or a fresh disposition.
+            return;
         }
         let (spent, culprit) = partial_disposition(&partial.txs, &nonces);
         // The cursor may cover a rival's batch. Nonces still decide what was
         // consumed, but only our own canonical post can justify a retry charge.
         let own_post = rollup.l1_head.contains_l1_tx(partial.post_batch_hash);
         let culprit = culprit.filter(|_| own_post);
-        // Only spent txs can be stranded by a reorg; the re-queued ones are the
-        // pool's again.
-        let stranded: Vec<BatchTx> = partial
-            .txs
-            .iter()
-            .filter(|tx| spent.contains(&tx.hash))
-            .copied()
-            .collect();
-        // A reorg during the reads may have taken the batch and re-queued its
-        // txs. Claim it before touching the pool.
+        // A reorg during the reads may have taken the batch. Claim it before
+        // charging.
         if !rollup
             .optimistic
-            .claim_partial(sync_height, partial.post_batch_hash, stranded)
+            .claim_partial(sync_height, partial.post_batch_hash)
         {
             event!(
                 Level::INFO,
                 rollup_id,
                 sync_height,
-                "partial settlement left the ledger during disposition; leaving its txs alone",
+                "partial settlement left the ledger during disposition; charging nothing",
             );
             return;
         }
@@ -478,33 +364,16 @@ where
             txs = partial.txs.len(),
             spent = spent.len(),
             culprit = ?culprit,
-            "partial settlement: spent txs are released, the rest re-queue",
+            "partial settlement: only the tx where L1 stopped is charged",
         );
-        let (charged, rest): (Vec<_>, Vec<_>) = partial
-            .txs
-            .into_iter()
-            .partition(|tx| culprit == Some(tx.hash));
-        // The ledger keeps the spent txs until L1 finality, so their bodies stay.
-        let batch_id = partial.post_batch_hash;
-        let composer = &self.inner.composer;
-        let rest = recovered_disposition(
-            batch_id,
-            sync_height,
-            &rest,
-            &spent,
-            AttemptCharge::None,
-            true,
-        );
-        composer.dispose(rollup_id, vec![rest]);
-        let charged = recovered_disposition(
-            batch_id,
-            sync_height,
-            &charged,
-            &[],
-            AttemptCharge::Settlement,
-            true,
-        );
-        composer.dispose(rollup_id, vec![charged]);
+        let disposition = BatchDisposition {
+            batch_id: partial.post_batch_hash,
+            block: BlockNumHash::new(sync_height, partial.block),
+            txs: culprit
+                .map(|hash| vec![(hash, TxDisposition::Charge)])
+                .unwrap_or_default(),
+        };
+        self.inner.composer.dispose(rollup_id, vec![disposition]);
     }
 
     /// Read each sender's source nonce at the supplied L1 and L2 block hashes.
@@ -549,12 +418,12 @@ where
     }
 
     /// Reorg a landed failed batch out, substitute an empty sibling (the shape
-    /// a deriver rebuilds from L1), re-push its txs minus burned nonces.
+    /// a deriver rebuilds from L1), and charge its txs that did not land.
     async fn recover_failed_batch(
         &self,
         rollup_id: u64,
         rollup: &RollupState<L2>,
-        failed: crate::optimistic::FailedBatch,
+        failed: FailedBatch,
     ) -> RecoveryOutcome {
         let sync_height = failed.sync_height;
         // Set when the sibling commit moves the head.
@@ -659,16 +528,11 @@ where
         }
         let exclusion_charged = failed.charge == AttemptCharge::Excluded
             && failed.txs.iter().any(|tx| !landed.contains(&tx.hash));
-        let disposition = recovered_disposition(
-            failed.post_batch_hash,
-            sync_height,
-            &failed.txs,
-            &landed,
-            failed.charge,
-            // The ledger has dropped the batch.
-            false,
-        );
-        self.inner.composer.dispose(rollup_id, vec![disposition]);
+        // A minimal batch carries no txs to charge.
+        if !failed.txs.is_empty() {
+            let disposition = failed_batch_charges(&failed, &landed);
+            self.inner.composer.dispose(rollup_id, vec![disposition]);
+        }
         if exclusion_charged {
             event!(
                 name: "eez.composer.recovery.exclusion_charged",
@@ -688,7 +552,7 @@ where
         &self,
         rollup_id: u64,
         rollup: &RollupState<L2>,
-        failed: &crate::optimistic::FailedBatch,
+        failed: &FailedBatch,
         _reconcile: &tokio::sync::OwnedMutexGuard<()>,
     ) -> RecoveryOutcome {
         let sync_height = failed.sync_height;
@@ -894,7 +758,7 @@ pub(super) async fn observe_bundle_outcome(
                 rollup_id,
                 sync_height,
                 error = %err,
-                "bundle was not sent; re-queueing transactions without charging an attempt",
+                "bundle was not sent; failing the batch without charging an attempt",
             );
             optimistic.mark_failed(sync_height, post_batch_hash, AttemptCharge::None);
             return;
@@ -1028,7 +892,7 @@ fn log_bundle_verdict(rollup_id: u64, sync_height: u64, sent: &SentBundle, verdi
             settled,
             outcome = ?outcome,
             relay_reply = ?reply,
-            "bundle was dropped before settlement; re-queueing transactions for recovery",
+            "bundle was dropped before settlement; the batch goes to recovery",
         ),
         _ => event!(
             name: "eez.composer.bundle.observed",
@@ -1227,7 +1091,7 @@ mod tests {
     }
 
     /// When every tx is spent, as on a builder that includes reverting txs,
-    /// nothing re-queues and nobody is charged.
+    /// nobody is charged.
     #[test]
     fn partial_disposition_charges_nobody_when_every_nonce_is_spent() {
         let a = Address::repeat_byte(0x0A);

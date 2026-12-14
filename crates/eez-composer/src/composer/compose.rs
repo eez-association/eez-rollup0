@@ -153,12 +153,8 @@ fn unknown_rollup(rollup_id: u64, call: &'static str) {
 /// Evicts `poison`, a culprit the prover named in the rejected `block`, with
 /// its nonce-chain suffix.
 fn evict_culprit(rollup_id: u64, pool: &HeldPool, block: BlockNumHash, poison: &HeldTx) {
-    let evicted = pool.evict_chain_at_or_above(
-        poison.sender,
-        poison.direction,
-        poison.nonce,
-        Some(block.number),
-    );
+    let evicted =
+        pool.evict_chain_at_or_above(poison.sender, poison.direction, poison.nonce, Some(block));
     for evicted in evicted {
         event!(
             name: "eez.composer.prover.poison_evicted",
@@ -189,7 +185,7 @@ fn charge_block(
         pool,
         rollup_id,
         &hashes,
-        Some(block.number),
+        block,
         source,
         AttemptCharge::Settlement,
     )

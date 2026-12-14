@@ -25,13 +25,13 @@ use super::post_batch::{
     apply_attestations, attestation_error, batch_range, build_da_payload, build_settlement_batch,
     encode_da, postbatch_gas_with_floor,
 };
-use super::recovery::{observe_bundle_outcome, whole_batch};
+use super::recovery::observe_bundle_outcome;
 use super::{
     Batcher, CandidateOutcome, ComposerConfigError, L1Posting, RichSyncBlock, SlotTarget,
     SyncDrain, SyncTicket,
 };
 use crate::attestation_quorum::assign_proof_systems;
-use crate::disposition::{BatchTx, TxDisposition};
+use crate::disposition::BatchTx;
 use crate::local::{SyncCandidates, build_sync_block};
 use crate::optimistic::{AttemptCharge, OptimisticallyIncluded};
 use crate::prover_retry::{
@@ -344,7 +344,7 @@ where
             }
             Ok((_, None)) => None,
             Err(err) => {
-                // No rich Sync block, its txs re-queued or charged by the
+                // No rich Sync block, its txs held, or charged, by the
                 // composer that drained them; a minimal postBatch does not fail.
                 event!(
                     name: "eez.composer.cc_compose.failed",
@@ -481,7 +481,7 @@ where
                         Level::WARN,
                         rollup_id,
                         error,
-                        "postBatch construction failed; re-queueing survivors without charging a settlement attempt and degrading to minimal postBatch",
+                        "postBatch construction failed; its txs stay held, uncharged, and the slot degrades to a minimal postBatch",
                     );
                     CandidateOutcome::NotPosted
                 }
@@ -493,7 +493,7 @@ where
                         Level::WARN,
                         rollup_id,
                         error = %missed,
-                        "the rich Sync block reached the prover after the proof-start cutoff; re-queueing survivors without charging a settlement attempt and degrading to minimal postBatch",
+                        "the rich Sync block reached the prover after the proof-start cutoff; its txs stay held, uncharged, and the slot degrades to a minimal postBatch",
                     );
                     CandidateOutcome::NotPosted
                 }
@@ -510,7 +510,7 @@ where
                 // composer's answer is one of at most a few, taken only before
                 // its ticket's deadline. Either way the loop is bounded.
                 Ok(Some(recomposed)) => rich = recomposed,
-                // The composer re-queued the rest of the candidate.
+                // The rest of the candidate stays held with the composer.
                 Err(_) if recompose => {
                     let fallback = self
                         .dispatch_minimal_postbatch(ctx, rollup_id, rollup, slot)
@@ -978,8 +978,7 @@ where
     }
 
     /// Record a staged batch in the ledger. A different batch it replaces at
-    /// the same height leaves the ledger, so the composer drops that batch's
-    /// bodies.
+    /// the same height leaves the ledger uncharged.
     pub(super) fn begin_batch(
         &self,
         rollup_id: u64,
@@ -993,9 +992,9 @@ where
         let replaced = rollup
             .optimistic
             .begin(sync_height, batch_id, parent, block, txs);
-        // The same batch begun again keeps its bodies under the same id.
-        let Some((replaced, replaced_txs)) =
-            replaced.filter(|(replaced, txs)| *replaced != batch_id && !txs.is_empty())
+        // The same batch begun again is the same entry.
+        let Some(replaced) =
+            replaced.filter(|replaced| replaced.batch_id != batch_id && replaced.txs > 0)
         else {
             return;
         };
@@ -1005,13 +1004,12 @@ where
             event_name = "eez.composer.optimistic.batch_replaced",
             rollup_id,
             sync_height,
-            replaced_batch_id = %replaced,
+            replaced_batch_id = %replaced.batch_id,
             batch_id = %batch_id,
-            txs = replaced_txs.len(),
-            "a batch with txs was replaced at its height, which the one-in-flight gate should prevent; its tx bodies are dropped, and a tx of it that still holds a nonce reservation keeps it until restart, which blocks its sender",
+            txs = replaced.txs,
+            "a batch with txs was replaced at its height, which the one-in-flight gate should prevent; recovery charges none of its txs",
         );
-        let forget = whole_batch(replaced, &replaced_txs, TxDisposition::Forget, false);
-        self.inner.composer.dispose(rollup_id, vec![forget]);
+        self.inner.removed(rollup_id, vec![replaced]);
     }
 
     /// Spawn the background bundle-observer task. It owns the submission inputs
@@ -2049,7 +2047,7 @@ mod tests {
     }
 
     /// A bundle whose Sync block never commits is never sent, and recovery
-    /// re-queues it without a charge unless reth rejected the block.
+    /// charges nothing unless reth rejected the block.
     #[tokio::test]
     async fn withheld_bundle_is_never_sent() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2115,7 +2113,7 @@ mod tests {
     }
 
     /// A bundle whose Sync block commits after its target L1 slot started is
-    /// never sent, and recovery re-queues it without a charge.
+    /// never sent, and recovery charges nothing.
     #[tokio::test]
     async fn bundle_after_its_slot_started_is_never_sent() {
         // Nothing listens here: an L1 read or a send would leave the observer waiting.
