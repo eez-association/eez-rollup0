@@ -130,7 +130,10 @@ pub async fn spawn_composer(world: &CrossChainWorld, builder_url: &str) -> Resul
     Ok(mirror)
 }
 
-async fn mirror_l1(source: &str, destination: &str, jwt: JwtSecret) -> Result<()> {
+/// Copies `source`'s blocks, from block 1, into the reth whose engine API is
+/// `destination`, and follows `source`'s safe and finalized blocks. Every
+/// copied block must be VALID.
+pub(crate) async fn mirror_l1(source: &str, destination: &str, jwt: JwtSecret) -> Result<()> {
     let source = ProviderBuilder::new().connect_http(source.parse()?);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))

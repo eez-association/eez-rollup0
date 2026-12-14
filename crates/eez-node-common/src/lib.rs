@@ -69,13 +69,15 @@ where
     // Engine API FCUs may intentionally unwind the L2 head during recovery. An
     // unwind sends reth no reorg notification, so its RPC tx-hash cache would
     // keep serving the dropped blocks' txs: run without that cache.
-    // Transactions enter only through the sequencer's ingress, never devp2p gossip.
     // Sync state reads Syncing only while reth backfills, so boot can wait it out.
+    // Txs are gossiped between L2 nodes unless the operator passes
+    // `--disable-tx-gossip`. The pool turns away the cross-chain txs its node
+    // holds or refused, from its RPC and its peers alike (`pool.rs`); one it
+    // neither holds nor refused is admitted like a pure L2 tx.
     for flag in [
         "--engine.always-process-payload-attributes-on-canonical-head",
         "--engine.allow-unwind-canonical-header",
         "--rpc-cache.max-cached-tx-hashes=0",
-        "--disable-tx-gossip",
         "--debug.startup-sync-state-idle",
     ] {
         // An operator's own copy stands: clap rejects a second one.
@@ -331,7 +333,9 @@ mod tests {
             let Commands::Node(node) = parse(argv).unwrap().command else {
                 panic!("not the node command");
             };
-            assert!(node.network.disable_tx_gossip, "{argv:?}");
+            // Tx gossip is the operator's choice.
+            let gossip_off = argv.contains(&"--disable-tx-gossip");
+            assert_eq!(node.network.disable_tx_gossip, gossip_off, "{argv:?}");
             assert!(node.debug.startup_sync_state_idle, "{argv:?}");
             assert_eq!(node.rpc.rpc_state_cache.max_cached_tx_hashes, 0, "{argv:?}");
         }

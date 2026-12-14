@@ -43,12 +43,16 @@ Startup rules:
   is a startup error.
 
 `node_cli` (`eez-node-common/src/lib.rs`) adds flags to every L2 node:
-- `--disable-tx-gossip`: a transaction enters only through the receiving
-  node's RPC, and cross-chain transactions only through the composer's fronts.
 - `--debug.startup-sync-state-idle`: makes reth's sync state exact, so boot can
   wait for an idle engine.
 - It refuses to start with discovery on and no `--bootnodes`. Otherwise reth
   would dial Ethereum mainnet's bootnodes for a custom chain.
+
+L2 nodes gossip pure L2 transactions to their devp2p peers unless the operator
+passes `--disable-tx-gossip`. A transaction is cross-chain when it is sent to a
+composer's fronts, the only way into its held pool; a call to a cross-chain
+proxy sent to a plain L2 RPC enters as a plain transaction. An L2 pool turns
+away a transaction its node's held pool holds or its node has refused.
 
 ## Composer
 

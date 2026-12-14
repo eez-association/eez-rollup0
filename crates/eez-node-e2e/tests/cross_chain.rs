@@ -1,5 +1,8 @@
 //! Cross-chain integration and nonce-gap regression tests.
 
+#[path = "cross_chain/restarts.rs"]
+mod restarts;
+
 use std::time::Duration;
 
 use alloy_primitives::{Address, Bytes, TxHash, U256, keccak256};

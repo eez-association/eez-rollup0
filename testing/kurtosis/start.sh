@@ -167,13 +167,18 @@ else
     kurtosis run --enclave "$ENCLAVE" "$HERE" --args-file "$ARGS_FILE"
 fi
 
+NODE_LOGS="Node log : kurtosis service logs -f $ENCLAVE eez-node"
+if [[ "$(yv composers || true)" =~ ^[1-9] ]]; then
+    NODE_LOGS="Node log : kurtosis service logs -f $ENCLAVE eez-sequencer
+Composer log: kurtosis service logs -f $ENCLAVE eez-composer-1 (and each eez-composer-<n>)"
+fi
 cat <<EOF
 
 ════════════════════════════════════════
   EEZ Kurtosis devnet is up.
 ════════════════════════════════════════
 Inspect  : kurtosis enclave inspect $ENCLAVE
-Node log : kurtosis service logs -f $ENCLAVE eez-node
+$NODE_LOGS
 Signer log: kurtosis service logs -f $ENCLAVE eez-proof-signer
 Tear down: bash testing/kurtosis/stop.sh
 EOF
