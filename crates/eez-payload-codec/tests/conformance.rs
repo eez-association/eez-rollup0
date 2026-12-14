@@ -88,6 +88,7 @@ fn error_class(error: &CodecError) -> &'static str {
         CodecError::InvalidTargetRollup { .. } => "INVALID_TARGET_ROLLUP",
         CodecError::StaticCallWithValue => "STATIC_CALL_WITH_VALUE",
         CodecError::ActionAfterFailure => "ACTION_AFTER_FAILURE",
+        CodecError::InvalidBracket => "INVALID_BRACKET",
         CodecError::InvalidBlobLength { .. } => "INVALID_BLOB_LENGTH",
         CodecError::NonCanonicalFieldElement { .. } => "NON_CANONICAL_FIELD_ELEMENT",
         CodecError::CloseBlobStreamMissing => "CLOSE_BLOB_STREAM_MISSING",
@@ -163,7 +164,11 @@ fn action_manifest_vectors_decode_and_reencode_exactly() {
         let encoded = bytes(&fixture.container);
         let decoded = decode_container(&encoded)
             .unwrap_or_else(|error| panic!("{} should decode: {error}", fixture.name));
-        let actions = fixture.actions.iter().map(action).collect::<Vec<_>>();
+        let actions = fixture
+            .actions
+            .iter()
+            .map(|fixture| vec![action(fixture)])
+            .collect::<Vec<_>>();
 
         assert_eq!(
             decoded.rollup_id, fixture.rollup_id,

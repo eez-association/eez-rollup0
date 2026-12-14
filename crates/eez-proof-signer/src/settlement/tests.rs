@@ -36,7 +36,7 @@ use super::{
     OutboundEffectError, PostBatchDecodeError, PublicInputError, RollupUpdateChainError,
     SettlingBlockObservations, authorize_inbound_effects as authorize_inbound_effects_for_rollup,
     authorize_outbound_effects as authorize_outbound_effects_for_rollup, bind_effects_to_execution,
-    decode_canonical_post_batch, encode_da_payload, inspect_inbound_candidate,
+    decode_canonical_post_batch, encode_da_brackets, encode_da_payload, inspect_inbound_candidate,
     inspect_settling_block, inspect_validated_settling_block, recompute_public_input_hash,
     verify_da_payload_for_test as verify_da_payload, verify_no_intermediate_system_transactions,
     verify_state_update_chain, verify_validated_intermediate_blocks,

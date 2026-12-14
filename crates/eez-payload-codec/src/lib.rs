@@ -158,6 +158,9 @@ pub enum CodecError {
     /// A `StaticCall` action carried value, which its message cannot encode.
     #[error("static call action carries value")]
     StaticCallWithValue,
+    /// An encoded bracket held no call, or calls from different sources.
+    #[error("action bracket must hold at least one call, all from its initiating rollup")]
+    InvalidBracket,
     /// A bracket followed a failed return, which terminates the manifest.
     #[error("an action bracket follows a failed return")]
     ActionAfterFailure,

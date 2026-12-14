@@ -407,7 +407,7 @@ fn a_fully_bound_inbound_passes_settlement_and_da_validation() {
         .unwrap()
         .len();
     let mut wrong_destination =
-        eez_payload_codec::encode_container(1, &span, std::slice::from_ref(&action)).unwrap();
+        eez_payload_codec::encode_container(1, &span, &[vec![action.clone()]]).unwrap();
     let to_chain_offset = action_offset + 11;
     wrong_destination[to_chain_offset..to_chain_offset + 8].copy_from_slice(&2_u64.to_le_bytes());
     for (name, replacement, expected_code) in [
@@ -418,7 +418,7 @@ fn a_fully_bound_inbound_passes_settlement_and_da_validation() {
         ),
         (
             "different source rollup",
-            eez_payload_codec::encode_container(1, &span, &[wrong_source]).unwrap(),
+            eez_payload_codec::encode_container(1, &span, &[vec![wrong_source]]).unwrap(),
             Code::FailedPrecondition,
         ),
         (

@@ -56,8 +56,6 @@ pub(crate) enum OutboundEffectError {
         receipt_log_index: usize,
         actual: u64,
     },
-    #[error("outbound entry {entry_index} has {actual} L2-to-L1 calls; expected exactly one")]
-    L2ToL1CallCount { entry_index: usize, actual: usize },
     #[error("outbound entry {entry_index} targets rollup {actual}; expected rollup {expected}")]
     DestinationRollupMismatch {
         entry_index: usize,
@@ -116,7 +114,6 @@ impl OutboundEffectError {
             Self::MissingPrecedingSystemTransaction { .. }
             | Self::NonCanonicalEffectOrder { .. }
             | Self::UnexpectedObservation { .. }
-            | Self::L2ToL1CallCount { .. }
             | Self::DestinationRollupMismatch { .. }
             | Self::SourceRollupMismatch { .. }
             | Self::CallHashMismatch { .. }
@@ -147,6 +144,7 @@ pub(super) struct AuthorizedOutboundEffect {
     transaction_index: usize,
     base_da_entry: ExecutionEntrySol,
     pending_rolling_hash: EntryRollingHash,
+    call_hashes: Vec<B256>,
     claimed_rolling_hash: B256,
 }
 
@@ -169,17 +167,40 @@ impl AuthorizedOutboundEffect {
         self.transaction_index
     }
 
-    pub(super) fn derived_da_entry(&self, return_data: &Bytes) -> ExecutionEntrySol {
-        let mut entry = self.base_da_entry.clone();
-        entry.returnData = return_data.clone();
-        entry
+    pub(super) fn call_count(&self) -> usize {
+        self.call_hashes.len()
     }
 
-    pub(super) fn bind_return_data(&self, return_data: &Bytes) -> Result<(), B256> {
+    /// The single-call DA entry of sibling call `call_index`, or `None` past
+    /// the last call.
+    pub(super) fn derived_da_entry(
+        &self,
+        call_index: usize,
+        return_data: &Bytes,
+    ) -> Option<ExecutionEntrySol> {
+        let base = &self.base_da_entry;
+        Some(ExecutionEntrySol {
+            rollupUpdates: base.rollupUpdates.clone(),
+            proxyEntryHash: base.proxyEntryHash,
+            l2ToL1Calls: vec![base.l2ToL1Calls.get(call_index)?.clone()],
+            expectedL1ToL2Calls: base.expectedL1ToL2Calls.clone(),
+            rollingHash: base.rollingHash,
+            destinationRollupId: base.destinationRollupId,
+            success: base.success,
+            returnData: return_data.clone(),
+        })
+    }
+
+    /// Fold one result per sibling call, in call order, into the claimed L1
+    /// rolling hash.
+    pub(super) fn bind_return_data(&self, return_data: &[Bytes]) -> Result<(), B256> {
         let mut rolling_hash = self.pending_rolling_hash.clone();
-        rolling_hash.call_end(self.base_da_entry.success, return_data);
+        for (call_hash, return_data) in self.call_hashes.iter().zip(return_data) {
+            rolling_hash.call_begin(*call_hash);
+            rolling_hash.call_end(self.base_da_entry.success, return_data);
+        }
         let recomputed = rolling_hash.current();
-        if recomputed != self.claimed_rolling_hash {
+        if return_data.len() != self.call_hashes.len() || recomputed != self.claimed_rolling_hash {
             return Err(recomputed);
         }
         Ok(())
@@ -191,11 +212,12 @@ impl AuthorizedOutboundEffect {
 ///
 /// Each outbound effect must occupy a user transaction immediately after a
 /// system load. The function enforces outbound-before-inbound ordering, one
-/// matching event and call, matching rollup IDs and call hash, a successful
-/// single call with empty return data, a non-system source, and an ether delta of
-/// `-value`. A static read emits no event, so it matches none and must carry no
-/// value; L1 binds its result when it replays the read. Stored entries omit
-/// state updates and their unfinished L1 rolling hash for DA reconstruction.
+/// matching event per mutable call in call order, matching rollup IDs and call
+/// hashes, successful calls with empty return data, non-system sources, and an
+/// ether delta of `-value` summed over the calls. A static read emits no event,
+/// so it matches none and must carry no value; L1 binds its result when it
+/// replays the read. Stored entries omit state updates and their unfinished L1
+/// rolling hash for DA reconstruction.
 pub(crate) fn authorize_outbound_effects(
     bound_effects: &BoundEffectSequence<'_, '_>,
     expected_rollup_id: NonZeroU64,
@@ -252,33 +274,33 @@ pub(crate) fn authorize_outbound_effects(
                         transaction_index: effect.transaction_index(),
                     });
                 }
-                let static_read = effect
+                // The user transaction emits one event per mutable sibling
+                // call, in call order; each binds the call at its own
+                // position. A static read emits none.
+                let call_count = effect
                     .claimed_entry()
                     .l2ToL1Calls
-                    .first()
-                    .is_some_and(|call| call.isStatic);
-                let observation = if static_read {
-                    None
-                } else {
-                    Some(
-                        observations
-                            .next_if(|observation| {
-                                observation.transaction_index() == effect.transaction_index()
-                            })
-                            .ok_or(OutboundEffectError::MissingObservation {
-                                entry_index: effect.entry_index(),
-                                transaction_index: effect.transaction_index(),
-                            })?,
-                    )
-                };
-                if let Some(next) = observations.peek()
-                    && next.transaction_index() == effect.transaction_index()
-                {
-                    return Err(unexpected_outbound_observation(next));
+                    .iter()
+                    .filter(|call| !call.isStatic)
+                    .count();
+                let mut effect_observations = Vec::with_capacity(call_count);
+                while let Some(observation) = observations.next_if(|observation| {
+                    observation.transaction_index() == effect.transaction_index()
+                }) {
+                    effect_observations.push(observation);
                 }
-                let pending_rolling_hash = authorize_outbound_effect(
+                if let Some(extra) = effect_observations.get(call_count) {
+                    return Err(unexpected_outbound_observation(extra));
+                }
+                if effect_observations.len() != call_count {
+                    return Err(OutboundEffectError::MissingObservation {
+                        entry_index: effect.entry_index(),
+                        transaction_index: effect.transaction_index(),
+                    });
+                }
+                let (pending_rolling_hash, call_hashes) = authorize_outbound_effect(
                     effect,
-                    observation,
+                    &effect_observations,
                     expected_rollup_id,
                     expected_l2_system_address,
                 )?;
@@ -291,6 +313,7 @@ pub(crate) fn authorize_outbound_effects(
                     claimed_rolling_hash: effect.claimed_entry().rollingHash,
                     base_da_entry,
                     pending_rolling_hash,
+                    call_hashes,
                 });
             }
         }
@@ -312,20 +335,15 @@ fn unexpected_outbound_observation(observation: &OutboundEventObservation) -> Ou
 }
 
 /// `observation` is `None` exactly for a static read.
+/// `observations` holds one event per mutable call; static reads have none.
 fn authorize_outbound_effect(
     effect: &BoundEffect<'_>,
-    observation: Option<&OutboundEventObservation>,
+    observations: &[&OutboundEventObservation],
     expected_rollup_id: NonZeroU64,
     expected_l2_system_address: Address,
-) -> Result<EntryRollingHash, OutboundEffectError> {
+) -> Result<(EntryRollingHash, Vec<B256>), OutboundEffectError> {
     let entry_index = effect.entry_index();
     let entry = effect.claimed_entry();
-    let [call] = entry.l2ToL1Calls.as_slice() else {
-        return Err(OutboundEffectError::L2ToL1CallCount {
-            entry_index,
-            actual: entry.l2ToL1Calls.len(),
-        });
-    };
     if entry.destinationRollupId != expected_rollup_id.get() {
         return Err(OutboundEffectError::DestinationRollupMismatch {
             entry_index,
@@ -333,26 +351,42 @@ fn authorize_outbound_effect(
             actual: entry.destinationRollupId,
         });
     }
-    if call.sourceRollupId != expected_rollup_id.get() {
-        return Err(OutboundEffectError::SourceRollupMismatch {
-            entry_index,
-            expected: expected_rollup_id.get(),
-            actual: call.sourceRollupId,
-        });
-    }
-    let recomputed_call_hash = l2_outbound_call_hash(
-        CallHashInput {
-            call_mode: CallMode::from_is_static(call.isStatic),
-            source_address: call.sourceAddress,
-            source_rollup_id: RollupId(expected_rollup_id.get()),
-            target_address: call.targetAddress,
-            target_rollup_id: RollupId::MAINNET,
-            value: call.value,
-            data: &call.data,
-        },
-        0,
-    );
-    if let Some(observation) = observation {
+    let mut call_hashes = Vec::with_capacity(entry.l2ToL1Calls.len());
+    let mut observations = observations.iter();
+    for call in &entry.l2ToL1Calls {
+        if call.sourceRollupId != expected_rollup_id.get() {
+            return Err(OutboundEffectError::SourceRollupMismatch {
+                entry_index,
+                expected: expected_rollup_id.get(),
+                actual: call.sourceRollupId,
+            });
+        }
+        let recomputed_call_hash = l2_outbound_call_hash(
+            CallHashInput {
+                call_mode: CallMode::from_is_static(call.isStatic),
+                source_address: call.sourceAddress,
+                source_rollup_id: RollupId(expected_rollup_id.get()),
+                target_address: call.targetAddress,
+                target_rollup_id: RollupId::MAINNET,
+                value: call.value,
+                data: &call.data,
+            },
+            0,
+        );
+        if call.isStatic {
+            if !call.value.is_zero() {
+                return Err(OutboundEffectError::StaticCallWithValue { entry_index });
+            }
+            call_hashes.push(recomputed_call_hash);
+            continue;
+        }
+        // The caller matched one observation to each mutable call.
+        let Some(observation) = observations.next() else {
+            return Err(OutboundEffectError::MissingObservation {
+                entry_index,
+                transaction_index: effect.transaction_index(),
+            });
+        };
         let decoded_event =
             observation
                 .decoded_event()
@@ -376,8 +410,9 @@ fn authorize_outbound_effect(
                 observed: observed_call_hash,
             });
         }
-    } else if !call.value.is_zero() {
-        return Err(OutboundEffectError::StaticCallWithValue { entry_index });
+        // With the supported zero-callGas profile, the recomputed hash is also
+        // the call identity committed by the L1 entry rolling hash.
+        call_hashes.push(recomputed_call_hash);
     }
 
     // The contract rejects L2Tx entries carrying return data.
@@ -385,26 +420,29 @@ fn authorize_outbound_effect(
         return Err(OutboundEffectError::NonCanonicalReturnData { entry_index });
     }
 
-    // With the supported zero-callGas profile, the recomputed hash is also the
-    // call identity committed by the L1 entry rolling hash.
+    // Each call's begin and end fold after the seed once the DA supplies its
+    // result.
     let update = effect.claimed_state_update();
-    let mut rolling_hash = EntryRollingHash::seed_for_l1(
+    let rolling_hash = EntryRollingHash::seed_for_l1(
         [(update.rollupId, update.currentRoot)],
         entry.proxyEntryHash,
     );
-    rolling_hash.call_begin(recomputed_call_hash);
 
-    if call.sourceAddress == expected_l2_system_address {
+    if entry
+        .l2ToL1Calls
+        .iter()
+        .any(|call| call.sourceAddress == expected_l2_system_address)
+    {
         return Err(OutboundEffectError::ReservedSourceAddress { entry_index });
     }
     // Available L1 funding is outside this claim; bind the ledger delta to
-    // `-value`.
-    let expected_delta = -eez_protocol::abi::u256_to_i192(call.value).ok_or(
-        OutboundEffectError::ValueOutOfRange {
-            entry_index,
-            value: call.value,
-        },
-    )?;
+    // `-value`, summed over the calls. A saturated sum is out of range anyway.
+    let value = entry
+        .l2ToL1Calls
+        .iter()
+        .fold(U256::ZERO, |total, call| total.saturating_add(call.value));
+    let expected_delta = -eez_protocol::abi::u256_to_i192(value)
+        .ok_or(OutboundEffectError::ValueOutOfRange { entry_index, value })?;
     if update.etherDelta != expected_delta {
         return Err(OutboundEffectError::EtherDeltaMismatch {
             entry_index,
@@ -412,5 +450,5 @@ fn authorize_outbound_effect(
             actual: update.etherDelta,
         });
     }
-    Ok(rolling_hash)
+    Ok((rolling_hash, call_hashes))
 }

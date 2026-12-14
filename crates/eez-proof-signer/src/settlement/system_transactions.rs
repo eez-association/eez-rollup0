@@ -35,7 +35,7 @@ impl SystemTransactionReconstructor {
     /// Rebuild the canonical unsigned Sync pairs from authorized effect projections.
     pub(super) fn reconstruct_sync_pairs(
         &self,
-        outbound: &[(ExecutionEntrySol, Bytes)],
+        outbound: &[(Vec<ExecutionEntrySol>, Bytes)],
         inbound: &[ExecutionEntrySol],
         source: eez_protocol::native_source::SourceEntry,
     ) -> Result<Vec<eez_protocol::system_tx::SyncPair>, String> {

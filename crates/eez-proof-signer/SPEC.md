@@ -37,16 +37,16 @@ where:
 
 - the anchor commits the validated L2 state transition before settlement
   effects;
-- each outbound effect represents one successful L2-to-L1 call, mutable or a
-  top-level static read; and
+- each outbound effect represents one L2 transaction's successful L2-to-L1
+  calls, each mutable or a top-level static read, settled as one entry; and
 - each inbound effect represents one successful mutable L1-to-L2 delivery.
 
 The profile supports exactly one nonzero rollup ID, one nonzero proof-system
 address, and one nonzero proof-system verification key. It does not support L1
 static entries, L1-to-L2 static calls, failed static reads, nested calls,
-multiple calls per effect, explicit call gas, force-revert spans, historical L1
-block selectors, sender binding, or multiple proof systems. Live batches can
-bind the intended L1 parent and inclusion time.
+explicit call gas, force-revert spans, historical L1 block selectors, sender
+binding, or multiple proof systems. Live batches can bind the intended L1
+parent and inclusion time.
 
 The profile carries DA in `callData` or, through streaming `Finalize` only, in
 physical blobs, using the stock protocol `Rollup.sol`. Calldata settlement is
@@ -491,8 +491,8 @@ The leading entry is a canonical anchor only if:
 
 Every later entry MUST be one of:
 
-- **outbound:** `proxyEntryHash == 0`, exactly one `l2ToL1Call`,
-  `revertNextNCalls == 0`, and `gas == 0`; or
+- **outbound:** `proxyEntryHash == 0`, at least one `l2ToL1Call`, each with
+  `revertNextNCalls == 0` and `gas == 0`; or
 - **inbound:** `proxyEntryHash != 0` and `l2ToL1Calls` is empty.
 
 A second anchor or any other shape MUST be rejected.
@@ -562,44 +562,47 @@ effect and no unclaimed inbound candidate.
 All outbound effects MUST precede all inbound effects.
 
 An outbound candidate transaction MUST be immediately preceded by a
-`SYSTEM_ADDRESS` transaction. The load MUST stage exactly one entry: one
-mutable entry, or for a static read one static entry and no mutable entry. A
-mutable candidate MUST have exactly one matching current six-field
-`EEZL2.CrossChainCallExecuted` event. A static read is served by the view
-`staticCrossChainCall`, emits no event, and MUST have none. Every matching
-EEZL2 event in the terminal receipts MUST be claimed exactly once; malformed,
-duplicate, missing, or extra observations MUST fail.
+`SYSTEM_ADDRESS` transaction. The load MUST stage at least one entry: one
+mutable entry per mutable call and one static entry per static read. The
+candidate MUST have exactly one matching current six-field
+`EEZL2.CrossChainCallExecuted` event per mutable `l2ToL1Call`, in call order. A
+static read is served by the view `staticCrossChainCall`, emits no event, and
+MUST have none. Every matching EEZL2 event in the terminal receipts MUST be
+claimed exactly once; malformed, duplicate, missing, or extra observations MUST
+fail.
 
-The event's `callGas` MUST be zero. The batch entry MUST:
+Each event's `callGas` MUST be zero. The batch entry MUST:
 
 - target the expected rollup;
-- contain exactly one `l2ToL1Call`;
+- contain at least one `l2ToL1Call`;
 - use `proxyEntryHash == 0`;
 - contain no `expectedL1ToL2Calls`;
 - have `success == true`; and
-- carry a call with the expected source rollup,
+- carry calls with the expected source rollup,
   `revertNextNCalls == 0`, and `gas == 0`.
 
-The call source address MUST NOT be `SYSTEM_ADDRESS`. A static call MUST carry
-zero value.
+No call source address may be `SYSTEM_ADDRESS`. A static call MUST carry zero
+value.
 
 The batch entry's `returnData` MUST be empty.
 
-The signer MUST recompute the cross-chain call hash with the call's `isStatic`,
-target rollup `0`, and zero `callGas`; for a mutable call it MUST equal the
-event hash. L1 replays a static read as a `STATICCALL`, so its result is bound
-only by the rolling hash. The same zero-`callGas` identity is committed by the
-entry's L1 rolling hash. The DA action supplies the return data used to
-complete that hash:
+For each call, the signer MUST recompute the cross-chain call hash with the
+call's `isStatic`, target rollup `0`, and zero `callGas`; for a mutable call it
+MUST equal the hash of the event at the call's position. L1 replays a static
+read as a `STATICCALL`, so its result is bound only by the rolling hash. The
+same zero-`callGas` identities are committed by the entry's L1 rolling hash.
+The DA actions supply the return data used to complete that hash, one per call
+in call order:
 
 ```text
 L1 seed(sole update, proxyEntryHash = 0)
-  -> CALL_BEGIN(common zero-callGas call hash)
-  -> CALL_END(true, DA action returnData)
+  -> for each call i:
+       CALL_BEGIN(common zero-callGas call hash of call i)
+       CALL_END(true, returnData of DA action i)
 ```
 
-The update MUST have `etherDelta == -value`, with `value` representable as a
-nonnegative `int192`.
+The update MUST have `etherDelta == -value`, with `value` the sum of the calls'
+values, representable as a nonnegative `int192`.
 
 ## 11. Data-availability and Sync-block verification
 
@@ -607,7 +610,7 @@ The DA stream MUST have this exact shape:
 
 ```text
 0x00 || ChainOperation(rollup_id, operations)
-     || (Initiate || (Call | StaticCall) || Return || Finish)*
+     || (Initiate || ((Call | StaticCall) || Return)+ || Finish)*
 ```
 
 `operations` contains the version-0 columnar block span defined by
@@ -634,15 +637,16 @@ For the terminal block, the DA projection omits:
 Outbound user transactions remain. Counts and retained transaction bytes MUST
 match this projection exactly.
 
-There MUST be one decoded action sidecar per effect, in effect order:
+There MUST be one decoded action bracket per effect, in effect order:
 
-- an outbound sidecar is the authorized batch entry with `rollupUpdates`
-  cleared, `rollingHash` set to zero, and `returnData` supplied by the DA
-  action;
-- an inbound sidecar is derived from the executed inbound calldata with empty
-  `rollupUpdates`, the recomputed proxy hash, one L1-shaped call copied from the
-  L2 `incomingCall`, empty `expectedL1ToL2Calls`, the validated L2 rolling hash,
-  the expected destination rollup, success flag, and return data.
+- an outbound bracket holds one sidecar per `l2ToL1Call`, in call order; sidecar
+  `i` is the authorized batch entry with `rollupUpdates` cleared, `rollingHash`
+  set to zero, only call `i`, and `returnData` supplied by its DA action;
+- an inbound bracket holds exactly one sidecar, derived from the executed
+  inbound calldata with empty `rollupUpdates`, the recomputed proxy hash, one
+  L1-shaped call copied from the L2 `incomingCall`, empty
+  `expectedL1ToL2Calls`, the validated L2 rolling hash, the expected
+  destination rollup, success flag, and return data.
 
 No missing, extra, reordered, or byte-different sidecar is accepted.
 
@@ -676,10 +680,10 @@ The canonical order is:
 ```
 
 Group ordinals increase through that order, once per outbound pair or inbound
-delivery. Outbound loads carry zero native
-value. Inbound deliveries carry their authorized inbound value. The reconstructed
-sequence length and every raw transaction byte MUST equal the validated
-terminal block.
+delivery. Each outbound load carries one table row per `l2ToL1Call` of its
+entry, in call order, and zero native value. Inbound deliveries carry their
+authorized inbound value. The reconstructed sequence length and every raw
+transaction byte MUST equal the validated terminal block.
 
 With no authorized effects, no transactions are omitted and no Sync sequence
 is reconstructed.

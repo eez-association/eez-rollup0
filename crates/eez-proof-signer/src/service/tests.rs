@@ -227,7 +227,7 @@ fn outbound_case(value: U256) -> (eez_protocol::EvmBatch, Vec<u8>, Vec<u8>, B256
     sidecar.rollupUpdates.clear();
     sidecar.rollingHash = B256::ZERO;
     let pairs = eez_protocol::system_tx::build_cross_chain_sync_pairs(
-        &[(sidecar.clone(), Bytes::from(user.clone()))],
+        &[(vec![sidecar.clone()], Bytes::from(user.clone()))],
         &[],
         &system_transaction_context(),
         crate::testkit::native_source(0),
@@ -304,7 +304,7 @@ fn mixed_outbound_inbound_case() -> (eez_protocol::EvmBatch, Vec<u8>, B256) {
     outbound_sidecar.rollupUpdates.clear();
     outbound_sidecar.rollingHash = B256::ZERO;
     let pairs = eez_protocol::system_tx::build_cross_chain_sync_pairs(
-        &[(outbound_sidecar.clone(), Bytes::from(user.clone()))],
+        &[(vec![outbound_sidecar.clone()], Bytes::from(user.clone()))],
         std::slice::from_ref(&inbound_sidecar),
         &system_transaction_context(),
         crate::testkit::native_source(0),
