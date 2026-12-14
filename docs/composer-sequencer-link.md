@@ -555,8 +555,8 @@ certificate that does not name the URL's host, are all refused at the handshake:
   than 300 ms before the cutoff, and asks for an `EEZ_COMPOSE_TIME_MS` of at least 300 ms, which
   clears it, or, when none fits the timing, a lower proof time or slack. With 5 s L1 and 1 s L2
   blocks, a 2500 ms proof time, 1300 ms of slack and no compose time fire the trigger 200 ms
-  before the cutoff and are refused, with no room for a compose time; 900 ms of slack fires it
-  600 ms before. The sequencer logs the trigger's time and what it leaves to the compose
+  before the cutoff and are refused, with no room for a compose time; a 1800 ms proof time with
+  the same slack, the timing of the Chiado files, fires it 900 ms before. The sequencer logs the trigger's time and what it leaves to the compose
   deadline at startup (`eez.node.timing`), and WARNs when that is under `EEZ_TICKET_TIMEOUT_MS` +
   100 ms (`eez.node.timing.ticket_timeout_over_compose_window`; next entry). The blocks the
   trigger makes before the Sync block share the time to the compose deadline, the Sync block
