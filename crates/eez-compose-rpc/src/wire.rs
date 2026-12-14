@@ -55,9 +55,53 @@ pub struct TicketOutcome {
     pub ticket_id: u64,
     /// The block the answer carried.
     pub block: BlockNumHash,
-    /// A rejection arrives with [`NO_BUDGET`]: a composer process never
-    /// recomposes.
-    pub outcome: CandidateOutcome,
+    pub charge: OutcomeCharge,
+}
+
+/// The [`CandidateOutcome`]s an outcome frame carries: those of a rich Sync
+/// block the sequencer took and did not stage, each a charge on the txs built
+/// into it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutcomeCharge {
+    /// [`CandidateOutcome::BlockRefused`].
+    BlockRefused,
+    /// [`CandidateOutcome::ProverFailed`].
+    ProverFailed { charge_attempt: bool },
+    /// [`CandidateOutcome::Rejected`], without the budget, which stays with
+    /// the sequencer.
+    Rejected { culprit: Option<TxHash> },
+}
+
+impl OutcomeCharge {
+    /// The charge `outcome` makes; `None` for `Staged` and `NotPosted`, which
+    /// no frame carries.
+    pub(crate) fn of(outcome: &CandidateOutcome) -> Option<Self> {
+        match outcome {
+            CandidateOutcome::Staged { .. } | CandidateOutcome::NotPosted => None,
+            CandidateOutcome::BlockRefused => Some(Self::BlockRefused),
+            CandidateOutcome::ProverFailed { charge_attempt } => Some(Self::ProverFailed {
+                charge_attempt: *charge_attempt,
+            }),
+            CandidateOutcome::Rejected { culprit, .. } => {
+                Some(Self::Rejected { culprit: *culprit })
+            }
+        }
+    }
+
+    /// The outcome the composition carries out; a rejection with
+    /// [`NO_BUDGET`], since a composer process never recomposes.
+    pub(crate) const fn into_outcome(self) -> CandidateOutcome {
+        match self {
+            Self::BlockRefused => CandidateOutcome::BlockRefused,
+            Self::ProverFailed { charge_attempt } => {
+                CandidateOutcome::ProverFailed { charge_attempt }
+            }
+            Self::Rejected { culprit } => CandidateOutcome::Rejected {
+                culprit,
+                budget: NO_BUDGET,
+            },
+        }
+    }
 }
 
 /// The budget of a rejection read from an outcome frame, which carries none.
@@ -426,16 +470,14 @@ impl Wire for TicketOutcome {
     type Message = wire::Outcome;
 
     fn to_wire(&self) -> wire::Outcome {
-        let kind = match &self.outcome {
-            CandidateOutcome::Staged { batch_id } => OutcomeKind::Staged(batch_id.to_vec()),
-            CandidateOutcome::NotPosted => OutcomeKind::NotPosted(wire::Unit {}),
-            CandidateOutcome::BlockRefused => OutcomeKind::BlockRefused(wire::Unit {}),
-            CandidateOutcome::ProverFailed { charge_attempt } => {
+        let kind = match &self.charge {
+            OutcomeCharge::BlockRefused => OutcomeKind::BlockRefused(wire::Unit {}),
+            OutcomeCharge::ProverFailed { charge_attempt } => {
                 OutcomeKind::ProverFailed(wire::ProverFailed {
                     charge_attempt: Some(*charge_attempt),
                 })
             }
-            CandidateOutcome::Rejected { culprit, .. } => OutcomeKind::Rejected(wire::Rejected {
+            OutcomeCharge::Rejected { culprit } => OutcomeKind::Rejected(wire::Rejected {
                 culprit: culprit.map(|hash| hash.to_vec()).unwrap_or_default(),
             }),
         };
@@ -447,27 +489,22 @@ impl Wire for TicketOutcome {
     }
 
     fn from_wire(message: &wire::Outcome) -> Result<Self, WireError> {
-        let outcome = match message.kind.as_ref().ok_or(WireError::Missing("kind"))? {
-            OutcomeKind::Staged(batch_id) => CandidateOutcome::Staged {
-                batch_id: hash(batch_id, "staged")?,
-            },
-            OutcomeKind::NotPosted(_) => CandidateOutcome::NotPosted,
-            OutcomeKind::BlockRefused(_) => CandidateOutcome::BlockRefused,
-            OutcomeKind::ProverFailed(failed) => CandidateOutcome::ProverFailed {
+        let charge = match message.kind.as_ref().ok_or(WireError::Missing("kind"))? {
+            OutcomeKind::BlockRefused(_) => OutcomeCharge::BlockRefused,
+            OutcomeKind::ProverFailed(failed) => OutcomeCharge::ProverFailed {
                 charge_attempt: required(failed.charge_attempt, "charge_attempt")?,
             },
-            OutcomeKind::Rejected(rejected) => CandidateOutcome::Rejected {
+            OutcomeKind::Rejected(rejected) => OutcomeCharge::Rejected {
                 culprit: (!rejected.culprit.is_empty())
                     .then(|| hash(&rejected.culprit, "culprit"))
                     .transpose()?,
-                budget: NO_BUDGET,
             },
         };
         let block = BlockNumHash::from_wire(present(message.block.as_ref(), "block")?)?;
         Ok(Self {
             ticket_id: required(message.ticket_id, "ticket_id")?,
             block,
-            outcome,
+            charge,
         })
     }
 }

@@ -180,17 +180,18 @@ async fn signal_after(node: &NodeHandle, cursor: SignalCursor, name: &str) -> No
     .unwrap_or_else(|err| panic!("no {name} after the cursor: {err:#}"))
 }
 
-/// Waits until the composer applied a staged outcome after `cursor`: that rich
-/// Sync block's bundle is staged. Returns the composer's record of it.
-async fn wait_for_staged(node: &NodeHandle, cursor: SignalCursor) -> NodeSignal {
+/// Waits until the sequencer sent a rich Sync block's bundle after `cursor`:
+/// that block, of the txs submitted, was staged and committed. Returns the
+/// sequencer's record of it.
+async fn wait_for_dispatched(node: &NodeHandle, cursor: SignalCursor) -> NodeSignal {
     wait_for(SETTLE_TIMEOUT, || async {
-        Ok(node.signals_since(cursor)?.into_iter().find(|signal| {
-            signal.name == signals::COMPOSER_OUTCOME_APPLIED
-                && signal.fields.get("outcome").and_then(|v| v.as_str()) == Some("staged")
-        }))
+        Ok(node
+            .signals_since(cursor)?
+            .into_iter()
+            .find(|signal| signal.name == signals::COMPOSER_BUNDLE_DISPATCHED))
     })
     .await
-    .expect("no rich Sync block of the submitted txs was staged")
+    .expect("no rich Sync block of the submitted txs was sent")
 }
 
 /// The first `held.returned` signal of `node` after `cursor` for a tx built
@@ -206,13 +207,12 @@ async fn returned_from(node: &NodeHandle, cursor: SignalCursor, height: u64) -> 
     .unwrap_or_else(|err| panic!("no tx of block {height} returned: {err:#}"))
 }
 
-/// Kills the sequencer once the composer's rich Sync block of the txs sent is
-/// staged and starts it again two L1 blocks later; returns those txs once a
-/// ticket of the new process was answered. With `drop_bundle` the builder
-/// drops that block's bundle, so none of its txs lands before the restart,
-/// and the composer finds them usable again once the block is off the new
-/// process's chain; without it, the kill waits until the sequencer sent that
-/// bundle.
+/// Kills the sequencer once it sent the bundle of the composer's rich Sync
+/// block of the txs sent and starts it again two L1 blocks later; returns
+/// those txs once a ticket of the new process was answered. With
+/// `drop_bundle` the builder drops that bundle, so none of its txs lands
+/// before the restart, and the composer finds them usable again once the
+/// block is off the new process's chain.
 async fn restart_with_a_staged_block(
     w: &CrossChainWorld,
     drop_bundle: bool,
@@ -228,18 +228,8 @@ async fn restart_with_a_staged_block(
     let cursor = node.signal_cursor().unwrap();
     let inbound = send_inbound(w, 2, first_value).await;
     let outbound = send_outbound(w, 2, first_value + 500).await;
-    let staged = wait_for_staged(node, cursor).await;
-    let sync_height = staged.u64("block.number").unwrap();
-    if !drop_bundle {
-        wait_for(SETTLE_TIMEOUT, || async {
-            Ok(node.signals_since(cursor)?.into_iter().find(|signal| {
-                signal.name == signals::COMPOSER_BUNDLE_DISPATCHED
-                    && signal.u64("sync_height").ok() == Some(sync_height)
-            }))
-        })
-        .await
-        .expect("the sequencer never sent the staged rich Sync block's bundle");
-    }
+    let dispatched = wait_for_dispatched(node, cursor).await;
+    let sync_height = dispatched.u64("sync_height").unwrap();
     node.stop(Stop::Kill).await.unwrap();
     w.set_builder_mode(BuilderStubMode::Forward).await.unwrap();
     // L1 runs on in the composer process, which waits for its sequencer.
@@ -252,7 +242,6 @@ async fn restart_with_a_staged_block(
     .expect("L1 stopped while the sequencer was down");
     let restarted = node.signal_cursor().unwrap();
     node.start_again().unwrap();
-    signal_after(node, restarted, signals::COMPOSER_SEQUENCER_RESTARTED).await;
     if drop_bundle {
         returned_from(node, restarted, sync_height).await;
     }
@@ -265,8 +254,8 @@ async fn restart_with_a_staged_block(
 /// fronts: once the link is back, the composer follows the sequencer past the
 /// block that replaced the failed one and finds each of its txs usable again,
 /// once. Then the sequencer restarts alone, twice, while a rich Sync block of
-/// the composer's is staged, once after its bundle went to L1 and once with
-/// the builder set to drop it. Every tx takes effect exactly once, a later tx
+/// the composer's is staged and its bundle went out, once to L1 and once to
+/// a builder set to drop it. Every tx takes effect exactly once, a later tx
 /// from each sender lands, L1 settles the chain and the pair converges.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pair_a_cut_link_or_a_restarted_sequencer_strands_no_cross_chain_tx() {
@@ -290,8 +279,8 @@ async fn pair_a_cut_link_or_a_restarted_sequencer_strands_no_cross_chain_tx() {
     .expect("L1 made no block");
     let first_in = send_from(&w, Direction::Inbound, in_nonce, 1, 5_000).await;
     let first_out = send_from(&w, Direction::Outbound, out_nonce, 1, 6_000).await;
-    let staged = wait_for_staged(node, start).await;
-    let sync_height = staged.u64("block.number").unwrap();
+    let dispatched = wait_for_dispatched(node, start).await;
+    let sync_height = dispatched.u64("sync_height").unwrap();
     let cut = node.signal_cursor().unwrap();
     node.composer(0).unwrap().set_link_open(false).unwrap();
     // Held at the composer's fronts behind the txs of that rich Sync block.
@@ -338,13 +327,11 @@ async fn pair_a_cut_link_or_a_restarted_sequencer_strands_no_cross_chain_tx() {
     assert_each_applied_once(&w, &values(&inbound), &values(&outbound)).await;
     let since_start = node.signals_since(start).unwrap();
     let count = |name: &str| since_start.iter().filter(|s| s.name == name).count();
-    assert_eq!(count("eez.composer.sequencer.frames_missing"), 0);
     assert_eq!(
         count(signals::SEQUENCER_COMPOSER_JOINED),
         0,
         "the same process got a new session"
     );
-    assert_eq!(count(signals::COMPOSER_SEQUENCER_RESTARTED), 0);
     let returns = since_start
         .iter()
         .filter(|s| {

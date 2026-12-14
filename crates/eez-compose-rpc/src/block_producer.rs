@@ -30,7 +30,7 @@ use tokio::{
 };
 use tracing::{Level, event};
 
-use crate::client::{FrameNumber, Request};
+use crate::client::Request;
 use crate::newest_ticket::{NewestTicket, superseded};
 use crate::ticket::TicketKind;
 use crate::wire::{RichSyncTerms, TicketOutcome, Wire, outcome_name};
@@ -109,12 +109,10 @@ where
 /// txs the sequencer refuses has those it carries refused here too, on the
 /// answer's task, so that a block built after is not built from them.
 ///
-/// It applies each outcome and dispose frame to `composer` and acknowledges
-/// it; it skips none. An outcome names its block, and the composer applies it
-/// to the held txs built into that block. A refused rich Sync answer needs
-/// nothing: its block is never on the chain, so its txs are usable at the
-/// next drain. [`Request::Restarted`] is logged; the held txs need nothing,
-/// as each drain reads their state from the chains.
+/// It applies each outcome and dispose frame to `composer`; it skips none. An
+/// outcome names its block, and the composer applies it to the held txs built
+/// into that block. A refused rich Sync answer needs nothing: its block is
+/// never on the chain, so its txs are usable at the next drain.
 pub struct BlockProducer {
     inbox: Inbox,
     head: watch::Receiver<SealedHeader<Header>>,
@@ -125,8 +123,6 @@ pub struct BlockProducer {
     /// Refuses the txs the sequencer refused a block of this composer for,
     /// with this composer's head, and drops them from its L2 pool.
     refuse_txs: RefuseTxs,
-    /// The newest frame applied, for the acknowledging task.
-    applied: watch::Sender<Option<FrameNumber>>,
 }
 
 /// What the producer serves next.
@@ -253,64 +249,20 @@ impl BlockProducer {
             sequencer,
             rollup_id,
             refuse_txs,
-            applied: watch::Sender::new(None),
         }
     }
 
     /// Serves every request until the request feed closes.
     pub async fn run(mut self) {
-        let (sequencer, mut applied) = (self.sequencer.clone(), self.applied.subscribe());
-        tokio::spawn(async move {
-            while applied.changed().await.is_ok() {
-                let frame = *applied.borrow_and_update();
-                if let Some(frame) = frame {
-                    sequencer.acknowledge(frame).await;
-                }
-            }
-        });
         while let Some(step) = self.inbox.next().await {
-            let request = match step {
-                Step::Request(request) => request,
-                Step::Ticket { ticket, deadline } => {
-                    self.produce(ticket, deadline).await;
-                    continue;
-                }
-            };
-            match request {
-                Request::Outcome { frame, outcome } => {
-                    self.apply_outcome(frame.sequencer_instance, outcome);
-                    self.acknowledge(frame);
-                }
-                Request::Dispose {
-                    frame,
-                    dispositions,
-                } => {
+            match step {
+                Step::Request(Request::Outcome(outcome)) => self.apply_outcome(outcome),
+                Step::Request(Request::Dispose(dispositions)) => {
                     self.composer.dispose(self.rollup_id, dispositions);
-                    self.acknowledge(frame);
                 }
-                Request::Resent { frame } => self.acknowledge(frame),
-                Request::Restarted { reason } => self.restarted(&reason),
+                Step::Ticket { ticket, deadline } => self.produce(ticket, deadline).await,
             }
         }
-    }
-
-    /// Logs that another sequencer process sends from now on. The held txs
-    /// need nothing: each drain reads their state from the chains.
-    fn restarted(&self, reason: &str) {
-        event!(
-            name: "eez.composer.sequencer.restarted",
-            Level::WARN,
-            event_name = "eez.composer.sequencer.restarted",
-            %reason,
-            "{{reason}}; the held txs need nothing, as each drain reads their state from the chains",
-        );
-    }
-
-    /// Acknowledges every frame through `frame`, without holding up the
-    /// next request. An acknowledgement covers every frame before it, so of
-    /// the frames applied while one is in flight only the newest is sent.
-    fn acknowledge(&self, frame: FrameNumber) {
-        self.applied.send_replace(Some(frame));
     }
 
     /// Builds or composes `ticket`'s block, due by `deadline`, unless a later
@@ -497,21 +449,20 @@ impl BlockProducer {
     }
 
     /// Carries out what became of a rich Sync block this composer answered
-    /// sequencer process `sequencer` with, on the held txs built into the
-    /// block the outcome names. Nothing is composed for the ticket again:
-    /// after a rejection naming a culprit, the rest of the block's txs stay
-    /// held for the next Sync slot.
-    fn apply_outcome(&self, sequencer: B128, outcome: TicketOutcome) {
+    /// with, on the held txs built into the block the outcome names. Nothing
+    /// is composed for the ticket again: after a rejection naming a culprit,
+    /// the rest of the block's txs stay held for the next Sync slot.
+    fn apply_outcome(&self, outcome: TicketOutcome) {
         let TicketOutcome {
             ticket_id,
             block,
-            outcome,
+            charge,
         } = outcome;
+        let outcome = charge.into_outcome();
         event!(
             name: "eez.composer.outcome.applied",
             Level::INFO,
             event_name = "eez.composer.outcome.applied",
-            %sequencer,
             ticket = ticket_id,
             block.number = block.number,
             block.hash = %block.hash,

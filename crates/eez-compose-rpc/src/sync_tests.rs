@@ -29,7 +29,7 @@ use crate::support::{
     block_with, chain, chain_spec, ended, eventually, fuller, is_accepted, key, l1_parent,
     next_ticket, refusal, rich_of, secret, several, signed, sync_ticket, sync_ticket_due_soon,
 };
-use crate::wire::{NO_BUDGET, RichSyncTerms, TicketOutcome, Wire};
+use crate::wire::{NO_BUDGET, OutcomeCharge, RichSyncTerms, TicketOutcome, Wire};
 use crate::{Ticket, TicketKind};
 
 /// `rich` with `change` made to its block's header.
@@ -58,18 +58,25 @@ async fn outcome_frame(subscriber: &mut Subscriber) -> TicketOutcome {
     }
 }
 
-/// What `ticket`'s composer hears of `block`; a rejection's budget stays home.
-fn outcome_of(ticket: &Ticket, block: BlockNumHash, outcome: CandidateOutcome) -> TicketOutcome {
-    TicketOutcome {
+/// What `ticket`'s composer hears of `block` for `outcome`, when it hears
+/// anything.
+fn outcome_of(
+    ticket: &Ticket,
+    block: BlockNumHash,
+    outcome: &CandidateOutcome,
+) -> Option<TicketOutcome> {
+    Some(TicketOutcome {
         ticket_id: ticket.id,
         block,
-        outcome: match outcome {
-            CandidateOutcome::Rejected { culprit, .. } => CandidateOutcome::Rejected {
-                culprit,
-                budget: NO_BUDGET,
-            },
-            outcome => outcome,
-        },
+        charge: OutcomeCharge::of(outcome)?,
+    })
+}
+
+/// `subscriber` hears `heard` next, or nothing when `heard` is `None`.
+async fn hears(subscriber: &mut Subscriber, heard: Option<TicketOutcome>) {
+    match heard {
+        Some(heard) => assert_eq!(outcome_frame(subscriber).await, heard),
+        None => subscriber.no_frame().await,
     }
 }
 
@@ -88,7 +95,8 @@ fn disposition(byte: u8) -> BatchDisposition {
 /// import it does not. A refused answer gets no outcome. The head stays on
 /// the parent throughout. No answer to a Sync ticket, nor silence past its
 /// deadline, puts the composer behind on block tickets. A block still held at
-/// the next Sync ticket is released before it.
+/// the next Sync ticket is released before it, with no outcome: the composer
+/// reads from the chain that it was not taken.
 #[tokio::test]
 async fn each_answer_to_a_sync_ticket_takes_the_batchers_path() {
     let (sequencer, mut subscribers, blocks) = several(WAIT, &[0x1c]).await;
@@ -135,13 +143,13 @@ async fn each_answer_to_a_sync_ticket_takes_the_batchers_path() {
             rich,
             Some(NewPayloadAnswer::Syncing),
             Err("was not imported"),
-            Some(CandidateOutcome::NotPosted),
+            None,
         ),
         (
             rich,
             Some(NewPayloadAnswer::Unavailable),
             Err("was not imported"),
-            Some(CandidateOutcome::NotPosted),
+            None,
         ),
         (rich, None, Ok(true), None),
     ];
@@ -166,20 +174,13 @@ async fn each_answer_to_a_sync_ticket_takes_the_batchers_path() {
             (Err(error), Err(expected)) => assert!(error.contains(expected), "{error}"),
             (result, expected) => panic!("{expected:?}: got {result:?}"),
         }
-        match heard {
-            Some(outcome) => assert_eq!(
-                outcome_frame(composer).await,
-                outcome_of(&ticket, block, outcome)
-            ),
-            None => composer.no_frame().await,
-        }
+        let heard = heard.and_then(|outcome| outcome_of(&ticket, block, &outcome));
+        hears(composer, heard).await;
         assert_eq!(sequencer.committer.last_header().hash(), blocks[1].hash());
         assert!(!sequencer.behind(0x1c), "{expected:?}");
     }
     // The last row's block is still held: the next ticket releases it first.
     let task = sequencer.compose(sync_ticket_due_soon(&blocks[1], &SystemClock));
-    let released = outcome_frame(composer).await.outcome;
-    assert_eq!(released, CandidateOutcome::NotPosted);
     composer.ticket().await;
     assert!(ended(task).await.unwrap().block.is_none());
     assert!(!sequencer.behind(0x1c), "silent past the deadline");
@@ -297,7 +298,6 @@ async fn a_composer_behind_on_sync_tickets_is_not_waited_for_on_them_alone() {
     let late = composers[0].submit(second.id, nothing()).await;
     assert_eq!(refusal(&late), SubmitRefusal::Late, "{late:?}");
     let mut task = sequencer.compose(sync_ticket(&blocks[1]));
-    outcome_frame(&mut composers[1]).await;
     let third = next_ticket(&mut composers).await;
     assert!(is_accepted(
         &composers[1].submit(third.id, rich(&third, 0xb)).await
@@ -308,7 +308,6 @@ async fn a_composer_behind_on_sync_tickets_is_not_waited_for_on_them_alone() {
     ended(task).await.unwrap();
 
     let mut task = sequencer.compose(sync_ticket(&blocks[1]));
-    outcome_frame(&mut composers[1]).await;
     let fourth = next_ticket(&mut composers).await;
     assert!(is_accepted(
         &composers[1].submit(fourth.id, nothing()).await
@@ -494,7 +493,8 @@ async fn two_rich_answers(
 
 /// The prover rejects the held block: its composer hears so and is struck,
 /// and the next answer is imported and returned to be proven, without asking
-/// any composer again; staged, its composer is the batch's builder.
+/// any composer again; staged, its composer is the batch's builder and hears
+/// nothing.
 #[tokio::test]
 async fn a_rejected_block_strikes_its_composer_and_the_next_answer_is_proven() {
     let (sequencer, mut subscribers, blocks) = several(WAIT, &[0xa, 0xb]).await;
@@ -523,24 +523,20 @@ async fn a_rejected_block_strikes_its_composer_and_the_next_answer_is_proven() {
             EngineCall::NewPayload(plain.hash)
         ]
     );
-    assert_eq!(
-        outcome_frame(&mut subscribers[0]).await,
-        outcome_of(&ticket, full, rejected)
-    );
+    hears(&mut subscribers[0], outcome_of(&ticket, full, &rejected)).await;
     assert!(sequencer.struck(0xa, &ticket) && !sequencer.struck(0xb, &ticket));
 
     let staged = CandidateOutcome::Staged {
         batch_id: B256::repeat_byte(0xb1),
     };
-    let next = sequencer
-        .composer
-        .candidate_outcome(1, staged.clone())
-        .await;
+    let next = sequencer.composer.candidate_outcome(1, staged).await;
     assert!(next.unwrap().is_none());
+    let builder = sequencer.composer.lock().batch_builder[&B256::repeat_byte(0xb1)];
     assert_eq!(
-        outcome_frame(&mut subscribers[1]).await,
-        outcome_of(&ticket, plain, staged)
+        (builder.composer, builder.block),
+        (secret(0xb).instance(), plain)
     );
+    subscribers[1].no_frame().await;
     subscribers[0].no_frame().await;
 }
 
@@ -548,8 +544,8 @@ async fn a_rejected_block_strikes_its_composer_and_the_next_answer_is_proven() {
 /// fare no better, a prover that could not finish or a postBatch that cannot
 /// be built, or when the ticket's deadline has passed; nor does the first
 /// choice import a second block past that deadline, though it always imports
-/// its first. The answer left is released as not taken. A postBatch that
-/// cannot be built, a rejection and a block reth refuses strike its
+/// its first. The answer left is released and hears nothing. A postBatch
+/// that cannot be built, a rejection and a block reth refuses strike its
 /// composer; a prover failure does not, and reaches it as the batcher gave
 /// it.
 #[tokio::test]
@@ -588,7 +584,7 @@ async fn the_slot_ends_without_a_next_answer_when_none_could_be_proven() {
                 .engine
                 .answer_next(NewPayloadAnswer::InvalidAt(at));
         }
-        let (ticket, full, plain, held) =
+        let (ticket, full, _, held) =
             Box::pin(two_rich_answers(&sequencer, &mut subscribers, slot)).await;
         let heard = match ends {
             Some(ends) => {
@@ -602,16 +598,8 @@ async fn the_slot_ends_without_a_next_answer_when_none_could_be_proven() {
                 CandidateOutcome::BlockRefused
             }
         };
-        assert_eq!(
-            outcome_frame(&mut subscribers[0]).await,
-            outcome_of(&ticket, full, heard),
-            "{row}"
-        );
-        assert_eq!(
-            outcome_frame(&mut subscribers[1]).await,
-            outcome_of(&ticket, plain, CandidateOutcome::NotPosted),
-            "{row}"
-        );
+        hears(&mut subscribers[0], outcome_of(&ticket, full, &heard)).await;
+        subscribers[1].no_frame().await;
         assert_eq!(
             sequencer.engine.calls(),
             [EngineCall::NewPayload(full.hash)],
@@ -623,8 +611,9 @@ async fn the_slot_ends_without_a_next_answer_when_none_could_be_proven() {
 }
 
 /// A and B send the same block X, C another, ranked A, C, B. Reth refuses X:
-/// A hears so and is struck, C's block is held and staged, and B, whose X was
-/// never imported again, hears X's verdict and is struck too.
+/// A hears so and is struck, C's block is held and staged, C hearing
+/// nothing, and B, whose X was never imported again, hears X's verdict and is
+/// struck too.
 #[tokio::test]
 async fn a_copy_of_a_judged_block_gets_that_blocks_verdict() {
     let (sequencer, mut subscribers, blocks) = several(WAIT, &[0xa, 0xc, 0xb]).await;
@@ -641,22 +630,16 @@ async fn a_copy_of_a_judged_block_gets_that_blocks_verdict() {
     }
     let held = ended(task).await.unwrap().block.unwrap();
     assert_eq!(held.header.num_hash(), y);
-    let refused = outcome_of(&ticket, x, CandidateOutcome::BlockRefused);
-    assert_eq!(outcome_frame(&mut subscribers[0]).await, refused);
+    let refused = outcome_of(&ticket, x, &CandidateOutcome::BlockRefused);
+    hears(&mut subscribers[0], refused.clone()).await;
 
     let staged = CandidateOutcome::Staged {
         batch_id: B256::repeat_byte(0xb1),
     };
-    let next = sequencer
-        .composer
-        .candidate_outcome(1, staged.clone())
-        .await;
+    let next = sequencer.composer.candidate_outcome(1, staged).await;
     assert!(next.unwrap().is_none());
-    assert_eq!(
-        outcome_frame(&mut subscribers[1]).await,
-        outcome_of(&ticket, y, staged)
-    );
-    assert_eq!(outcome_frame(&mut subscribers[2]).await, refused);
+    hears(&mut subscribers[2], refused).await;
+    subscribers[1].no_frame().await;
     assert!(sequencer.struck(0xa, &ticket) && sequencer.struck(0xb, &ticket));
     assert!(!sequencer.struck(0xc, &ticket));
     assert_eq!(
@@ -670,8 +653,8 @@ async fn a_copy_of_a_judged_block_gets_that_blocks_verdict() {
 
 /// A and B send the same block, B with another anchor claim, A first. The
 /// prover's rejection of A's answer does not judge B's, which the batch is
-/// built from differently: B's is imported, proven in its place, and hears
-/// its own outcome.
+/// built from differently: B's is imported, proven in its place and staged,
+/// and B hears nothing.
 #[tokio::test]
 async fn a_rejection_does_not_reach_another_answer_with_the_same_block() {
     let (sequencer, mut subscribers, blocks) = several(WAIT, &[0xa, 0xb]).await;
@@ -702,24 +685,15 @@ async fn a_rejection_does_not_reach_another_answer_with_the_same_block() {
         sequencer.engine.calls(),
         [EngineCall::NewPayload(block.hash); 2]
     );
-    assert_eq!(
-        outcome_frame(&mut subscribers[0]).await,
-        outcome_of(&ticket, block, rejected)
-    );
+    hears(&mut subscribers[0], outcome_of(&ticket, block, &rejected)).await;
     assert!(sequencer.struck(0xa, &ticket) && !sequencer.struck(0xb, &ticket));
 
     let staged = CandidateOutcome::Staged {
         batch_id: B256::repeat_byte(0xb1),
     };
-    let next = sequencer
-        .composer
-        .candidate_outcome(1, staged.clone())
-        .await;
+    let next = sequencer.composer.candidate_outcome(1, staged).await;
     assert!(next.unwrap().is_none());
-    assert_eq!(
-        outcome_frame(&mut subscribers[1]).await,
-        outcome_of(&ticket, block, staged)
-    );
+    subscribers[1].no_frame().await;
 }
 
 /// The frames `subscriber` gets until none comes for a while, heads left out.
@@ -733,13 +707,30 @@ async fn frames(subscriber: &mut Subscriber) -> Vec<frame::Kind> {
     frames
 }
 
-/// A batch's outcome and dispositions reach only its builder: of the same
-/// rich block from A and B, the earlier answer's composer, A. B hears its
-/// block was not taken only once the slot is decided. While A's link is down
-/// they wait in its session. A's record as the builder ends with the batch's
-/// disposition; a later one, and a minimal batch's, reach nobody.
+/// The batch of each dispose frame `subscriber` gets until none comes for a
+/// while.
+async fn disposed(subscriber: &mut Subscriber) -> Vec<Vec<B256>> {
+    frames(subscriber)
+        .await
+        .iter()
+        .map(|kind| match kind {
+            frame::Kind::Dispose(dispose) => Vec::<BatchDisposition>::from_wire(dispose)
+                .unwrap()
+                .iter()
+                .map(|disposition| disposition.batch_id)
+                .collect(),
+            other => panic!("expected a dispose frame, got {other:?}"),
+        })
+        .collect()
+}
+
+/// A batch's dispositions reach only its builder: of the same rich block
+/// from A and B, the earlier answer's composer, A. B, whose block was not
+/// taken, hears nothing. A's record as the builder ends with the batch's
+/// disposition: a later one, and a minimal batch's, reach nobody. A
+/// disposition sent while A is disconnected is lost.
 #[tokio::test]
-async fn outcomes_and_dispositions_reach_only_the_batchs_builder() {
+async fn dispositions_reach_only_the_batchs_builder() {
     let (sequencer, mut subscribers, blocks) = several(WAIT, &[0xa, 0xb]).await;
     let task = sequencer.compose(sync_ticket(&blocks[1]));
     let ticket = next_ticket(&mut subscribers).await;
@@ -752,26 +743,19 @@ async fn outcomes_and_dispositions_reach_only_the_batchs_builder() {
         ended(task).await.unwrap().block.unwrap().header.num_hash(),
         block
     );
-    subscribers[1].no_frame().await;
-
-    drop(subscribers.remove(0));
-    let b = &mut subscribers[0];
-    eventually("A disconnects", || {
-        sequencer.composer.connected() == [secret(0xb).instance()]
-    })
-    .await;
     let staged = CandidateOutcome::Staged {
         batch_id: B256::repeat_byte(0xb1),
     };
-    let next = sequencer
-        .composer
-        .candidate_outcome(1, staged.clone())
-        .await;
+    let next = sequencer.composer.candidate_outcome(1, staged).await;
     assert!(next.unwrap().is_none());
-    assert_eq!(
-        outcome_frame(b).await,
-        outcome_of(&ticket, block, CandidateOutcome::NotPosted)
-    );
+    // A second batch of the same builder.
+    let builder = sequencer.composer.lock().batch_builder[&B256::repeat_byte(0xb1)];
+    assert_eq!(builder.composer, secret(0xa).instance());
+    sequencer
+        .composer
+        .lock()
+        .batch_builder
+        .insert(B256::repeat_byte(0xb2), builder);
     let minimal = BatchDisposition {
         txs: Vec::new(),
         ..disposition(0xb0)
@@ -780,29 +764,21 @@ async fn outcomes_and_dispositions_reach_only_the_batchs_builder() {
         .composer
         .dispose(1, vec![minimal, disposition(0xb1)]);
     sequencer.composer.dispose(1, vec![disposition(0xb1)]);
-
-    let mut a = sequencer.subscribe_as(secret(0xa)).await;
-    let got = frames(&mut a).await;
-    let batches: Vec<Vec<B256>> = got
-        .iter()
-        .filter_map(|kind| match kind {
-            frame::Kind::Dispose(dispose) => Some(
-                Vec::<BatchDisposition>::from_wire(dispose)
-                    .unwrap()
-                    .iter()
-                    .map(|disposition| disposition.batch_id)
-                    .collect(),
-            ),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        matches!(&got[0], frame::Kind::Outcome(outcome)
-            if TicketOutcome::from_wire(outcome).unwrap() == outcome_of(&ticket, block, staged)),
-        "{got:?}"
+    assert_eq!(
+        disposed(&mut subscribers[0]).await,
+        [vec![B256::repeat_byte(0xb1)]]
     );
-    assert_eq!(batches, [vec![B256::repeat_byte(0xb1)]]);
-    b.no_frame().await;
+    subscribers[1].no_frame().await;
+
+    drop(subscribers.remove(0));
+    eventually("A disconnects", || {
+        sequencer.composer.connected() == [secret(0xb).instance()]
+    })
+    .await;
+    sequencer.composer.dispose(1, vec![disposition(0xb2)]);
+    let mut a = sequencer.subscribe_as(secret(0xa)).await;
+    assert!(disposed(&mut a).await.is_empty(), "nothing is sent again");
+    subscribers[0].no_frame().await;
 }
 
 /// A batch's disposition strikes its builder when it says the batch failed on

@@ -11,8 +11,8 @@ use alloy_primitives::{Address, B128, B256, TxHash};
 use async_trait::async_trait;
 use eez_composer::{CandidateOutcome, Composer as _, RichSyncBlock, SyncDrain, SyncTicket};
 use eez_control_rpc::compose::v1::{
-    Acknowledgement, Answer, BlocksReply, BlocksRequest, Frame, SubmitRefusal, SubmitReply,
-    SubscribeRequest, Unit, answer,
+    Answer, BlocksReply, BlocksRequest, Frame, SubmitRefusal, SubmitReply, SubscribeRequest,
+    answer,
     compose_server::{self, Compose},
 };
 use eez_driver::{BlockBuilder, BuiltBlock, DriverResult, SlotKind, SystemClock};
@@ -32,10 +32,8 @@ use crate::support::{
     config, ended, eventually, l1_parent, plaintext, rich_block, sync_ticket, sync_ticket_due_soon,
     unavailable,
 };
-use crate::wire::{RichSyncTerms, TicketOutcome};
-use crate::{
-    BlockProducer, FrameNumber, NewestTicket, Request, SequencerClient, Ticket, TicketKind,
-};
+use crate::wire::{OutcomeCharge, RichSyncTerms, TicketOutcome};
+use crate::{BlockProducer, NewestTicket, Request, SequencerClient, Ticket, TicketKind};
 
 /// A sequencer whose head is `chain[1]`, and a composer process holding it.
 async fn pair() -> (Sequencer, Composer, SealedBlock<Block>) {
@@ -103,8 +101,8 @@ async fn a_sync_ticket_is_composed_only_once_the_l1_node_holds_its_l1_parent() {
 }
 
 /// Every outcome reaches the composition with the block it names, also one
-/// naming another block or from another sequencer process: the composition
-/// applies it to the held txs built into that block, if any.
+/// naming another block: the composition applies it to the held txs built
+/// into that block, if any.
 #[tokio::test]
 async fn an_outcome_reaches_the_composition_with_the_block_it_names() {
     let (sequencer, composer, parent) = pair().await;
@@ -114,34 +112,29 @@ async fn an_outcome_reaches_the_composition_with_the_block_it_names() {
     let held = drain.block.unwrap().header.num_hash();
     let ticket_id = sequencer.composer.held_ticket().unwrap();
     let other = BlockNumHash::new(held.number, B256::repeat_byte(0xee));
-    let frame = FrameNumber {
-        sequencer_instance: B128::repeat_byte(0x77),
-        numbering: 1,
-        seq: 1,
-    };
     let outcome = TicketOutcome {
         ticket_id,
         block: other,
-        outcome: CandidateOutcome::BlockRefused,
+        charge: OutcomeCharge::BlockRefused,
     };
-    let request = Request::Outcome { frame, outcome };
-    composer.requests.send(request).await.unwrap();
-    sequencer
-        .composer
-        .candidate_outcome(1, CandidateOutcome::NotPosted)
+    composer
+        .requests
+        .send(Request::Outcome(outcome))
         .await
         .unwrap();
-    eventually("every frame is acknowledged", || {
-        sequencer.composer.unacknowledged() == 0
-    })
-    .await;
+    let next = sequencer
+        .composer
+        .candidate_outcome(1, CandidateOutcome::BlockRefused)
+        .await
+        .unwrap();
+    assert!(next.is_none(), "no other answer to prove");
     let outcomes = || composer.composition.outcomes.lock().unwrap().clone();
     eventually("both outcomes are applied", || outcomes().len() == 2).await;
     assert_eq!(
         outcomes(),
         [
             (other, CandidateOutcome::BlockRefused),
-            (held, CandidateOutcome::NotPosted)
+            (held, CandidateOutcome::BlockRefused)
         ]
     );
 }
@@ -150,11 +143,9 @@ async fn an_outcome_reaches_the_composition_with_the_block_it_names() {
 const SEQUENCER: B128 = B128::repeat_byte(0x5e);
 
 /// A sequencer as one block producer sees it: each answer reaches the test
-/// with the means to reply when it chooses, and each acknowledgement is
-/// recorded.
+/// with the means to reply when it chooses.
 struct HeldReplies {
     answers: mpsc::UnboundedSender<(Answer, oneshot::Sender<SubmitReply>)>,
-    acknowledged: Arc<Mutex<Vec<u64>>>,
 }
 
 #[tonic::async_trait]
@@ -178,15 +169,6 @@ impl Compose for HeldReplies {
             .await
             .map_err(|_| Status::cancelled("the test gave no reply"))?;
         Ok(tonic::Response::new(reply))
-    }
-
-    async fn acknowledge(
-        &self,
-        request: tonic::Request<Acknowledgement>,
-    ) -> Result<tonic::Response<Unit>, Status> {
-        let through = request.into_inner().through.expect("a frame is named");
-        self.acknowledged.lock().unwrap().push(through);
-        Ok(tonic::Response::new(Unit {}))
     }
 
     async fn blocks(
@@ -228,8 +210,6 @@ struct HeldReplyProducer {
     newest: Arc<NewestTicket>,
     composition: Arc<ScriptedComposition>,
     answers: mpsc::UnboundedReceiver<(Answer, oneshot::Sender<SubmitReply>)>,
-    /// The frame each acknowledgement names, in order.
-    acknowledged: Arc<Mutex<Vec<u64>>>,
     head: watch::Sender<SealedHeader<Header>>,
     /// While true, each build waits until it is false again.
     hold_builds: watch::Sender<bool>,
@@ -241,10 +221,8 @@ impl HeldReplyProducer {
     async fn start() -> Self {
         let blocks = chain(4);
         let (answers_to_test, answers) = mpsc::unbounded_channel();
-        let acknowledged = Arc::default();
         let service = compose_server::ComposeServer::new(HeldReplies {
             answers: answers_to_test,
-            acknowledged: Arc::clone(&acknowledged),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -285,7 +263,6 @@ impl HeldReplyProducer {
             newest,
             composition,
             answers,
-            acknowledged,
             head,
             hold_builds,
             refused,
@@ -387,31 +364,18 @@ fn rich(slot: &SyncTicket) -> TicketKind {
     }))
 }
 
-fn frame_number(seq: u64) -> FrameNumber {
-    FrameNumber {
-        sequencer_instance: SEQUENCER,
-        numbering: 1,
-        seq,
-    }
-}
-
-/// Outcome frame `seq`: `outcome` for `block`, the answer to ticket `id`.
-fn outcome_frame(seq: u64, id: u64, block: BlockNumHash, outcome: CandidateOutcome) -> Request {
-    let outcome = TicketOutcome {
+/// An outcome frame: `charge` for `block`, the answer to ticket `id`.
+fn outcome_frame(id: u64, block: BlockNumHash, charge: OutcomeCharge) -> Request {
+    Request::Outcome(TicketOutcome {
         ticket_id: id,
         block,
-        outcome,
-    };
-    let frame = frame_number(seq);
-    Request::Outcome { frame, outcome }
+        charge,
+    })
 }
 
-/// Dispose frame `seq`, with no dispositions.
-fn dispose_frame(seq: u64) -> Request {
-    Request::Dispose {
-        frame: frame_number(seq),
-        dispositions: Vec::new(),
-    }
+/// A dispose frame with no dispositions.
+fn dispose_frame() -> Request {
+    Request::Dispose(Vec::new())
 }
 
 /// A rich Sync ticket that arrives while the answer to the ticket before is
@@ -452,11 +416,11 @@ async fn the_newest_ticket_is_served_after_a_full_queue_of_frames() {
     producer.hold_builds.send_replace(true);
     producer.put(ticket(2, LIVE, &head, WAIT));
     producer.taken().await;
-    let frames = producer.requests.max_capacity() as u64;
-    let outcome = outcome_frame(1, 1, block, CandidateOutcome::BlockRefused);
+    let frames = producer.requests.max_capacity();
+    let outcome = outcome_frame(1, block, OutcomeCharge::BlockRefused);
     producer.requests.try_send(outcome).unwrap();
-    for seq in 2..=frames {
-        producer.requests.try_send(dispose_frame(seq)).unwrap();
+    for _ in 1..frames {
+        producer.requests.try_send(dispose_frame()).unwrap();
     }
     assert_eq!(producer.requests.capacity(), 0, "the request queue is full");
     for id in [3, 4] {
@@ -476,10 +440,6 @@ async fn the_newest_ticket_is_served_after_a_full_queue_of_frames() {
     // Ticket 4 is taken, and waits for its parent, once every frame is applied.
     producer.taken().await;
     assert_eq!(producer.outcomes(), [CandidateOutcome::BlockRefused]);
-    eventually("every frame is acknowledged", || {
-        producer.acknowledged.lock().unwrap().last() == Some(&frames)
-    })
-    .await;
     producer.adopt(&parent);
     let (id, said, _) = producer.next_answer().await;
     assert_eq!((id, said.as_str()), (4, "block"));
@@ -504,8 +464,8 @@ async fn frames_that_arrive_behind_a_ticket_are_applied_before_it_is_served() {
     // All of them arrive before the producer looks again.
     producer.put(ticket(2, LIVE, &parent, WAIT));
     for request in [
-        outcome_frame(1, 1, block, CandidateOutcome::BlockRefused),
-        dispose_frame(2),
+        outcome_frame(1, block, OutcomeCharge::BlockRefused),
+        dispose_frame(),
     ] {
         producer.requests.try_send(request).unwrap();
     }
@@ -515,10 +475,6 @@ async fn frames_that_arrive_behind_a_ticket_are_applied_before_it_is_served() {
         [CandidateOutcome::BlockRefused],
         "the ticket was taken ahead of a frame"
     );
-    eventually("the frames are acknowledged in order", || {
-        producer.acknowledged.lock().unwrap().last() == Some(&2)
-    })
-    .await;
     producer.adopt(&parent);
     let (id, said, _) = producer.next_answer().await;
     assert_eq!((id, said.as_str()), (2, "block"));
@@ -563,7 +519,7 @@ async fn a_later_ticket_ends_the_wait_for_an_earlier_tickets_parent() {
 /// Outcome and dispose frames that arrive while the producer waits for a
 /// ticket's parent are kept, and the wait goes on: once the parent is
 /// adopted the ticket is built and answered, and then the frames are applied
-/// and acknowledged in order.
+/// in order.
 #[tokio::test]
 async fn frames_that_arrive_during_a_wait_are_kept_and_the_wait_goes_on() {
     let mut producer = HeldReplyProducer::start().await;
@@ -578,16 +534,15 @@ async fn frames_that_arrive_during_a_wait_are_kept_and_the_wait_goes_on() {
     producer.put(ticket(2, LIVE, &parent, WAIT));
     producer.taken().await;
     producer
-        .send(outcome_frame(1, 1, block, CandidateOutcome::BlockRefused))
+        .send(outcome_frame(1, block, OutcomeCharge::BlockRefused))
         .await;
-    producer.send(dispose_frame(2)).await;
+    producer.send(dispose_frame()).await;
     producer.taken().await;
     producer.adopt(&parent);
     let (id, said, _) = producer.next_answer().await;
     assert_eq!((id, said.as_str()), (2, "block"));
-    eventually("the frames are applied and acknowledged in order", || {
+    eventually("the frames are applied", || {
         producer.outcomes() == [CandidateOutcome::BlockRefused]
-            && producer.acknowledged.lock().unwrap().last() == Some(&2)
     })
     .await;
 }

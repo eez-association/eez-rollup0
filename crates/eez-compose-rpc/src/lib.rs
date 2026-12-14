@@ -13,11 +13,8 @@ mod block_producer;
 mod client;
 mod config;
 #[cfg(test)]
-mod frame_tests;
-#[cfg(test)]
 mod link_tests;
 mod newest_ticket;
-mod outbox;
 #[cfg(test)]
 mod producer_tests;
 mod remote_composers;
@@ -45,9 +42,7 @@ mod wire_tests;
 use std::time::Duration;
 
 pub use block_producer::{BlockProducer, HeldPoolComposer};
-pub use client::{
-    EndpointError, FrameNumber, Refused, Request, SequencerClient, SequencerEndpoint,
-};
+pub use client::{EndpointError, Refused, Request, SequencerClient, SequencerEndpoint};
 pub use config::{ComposeConfig, Mismatch, chain_spec_digest};
 pub use newest_ticket::NewestTicket;
 pub use remote_composers::RemoteComposers;

@@ -33,7 +33,7 @@ use tracing::{Level, event};
 use crate::remote_composers::{BatchBuilder, RemoteComposers, State, unavailable};
 use crate::selection::{Collected, Received, Verdict, describe, log_strike, verdict_on};
 use crate::ticket::{Ticket, TicketKind};
-use crate::wire::{RichSyncTerms, TicketOutcome, Wire};
+use crate::wire::{OutcomeCharge, RichSyncTerms, TicketOutcome, Wire};
 
 /// The time from the Sync trigger to the Sync block's compose deadline under
 /// `timing`: [`RollupTiming::compose_window`], the time from the trigger to
@@ -84,8 +84,8 @@ pub(crate) struct SyncAnswers {
     /// [`verdict_on`].
     judged: HashMap<B256, Verdict>,
     builder: B128,
-    /// The numbering of the builder's session when it answered.
-    numbering: u64,
+    /// The id of the session the builder answered in.
+    session: u64,
     builder_name: String,
     block: BlockNumHash,
     /// The digest of the held answer.
@@ -102,54 +102,33 @@ impl RemoteComposers {
         Duration::from_millis(deadline_ms.saturating_sub(self.inner.clock.now_unix_ms()))
     }
 
-    /// Sends `composer` in its session of `numbering` what became of `block`,
-    /// its answer to `ticket`.
+    /// Sends `composer`, in its session `session`, what became of `block`, its
+    /// answer to `ticket`, when that charges the block's txs: a `Staged` or
+    /// `NotPosted` block hears nothing.
     pub(crate) fn send_outcome(
         &self,
         composer: B128,
-        numbering: u64,
+        session: u64,
         ticket: u64,
         block: BlockNumHash,
         outcome: &CandidateOutcome,
     ) {
+        let Some(charge) = OutcomeCharge::of(outcome) else {
+            return;
+        };
         let outcome = TicketOutcome {
             ticket_id: ticket,
             block,
-            outcome: outcome.clone(),
+            charge,
         };
-        let frame = frame::Kind::Outcome(outcome.to_wire());
-        self.push_frame(composer, numbering, frame);
+        self.send_frame(composer, session, frame::Kind::Outcome(outcome.to_wire()));
     }
 
-    /// Tells `composer`, in its session of `numbering`, the sequencer did not
-    /// take `block`, its answer to `ticket`, so it re-queues the block's txs.
-    pub(crate) fn give_up(
-        &self,
-        composer: B128,
-        numbering: u64,
-        ticket: u64,
-        block: BlockNumHash,
-        reason: &str,
-    ) {
-        event!(
-            name: "eez.sequencer.ticket.given_up",
-            Level::WARN,
-            event_name = "eez.sequencer.ticket.given_up",
-            %composer,
-            ticket,
-            block.number = block.number,
-            block.hash = %block.hash,
-            %reason,
-            "did not take the rich Sync block {{block.number}} of composer {{composer}}; it re-queues its txs: {{reason}}",
-        );
-        let outcome = CandidateOutcome::NotPosted;
-        self.send_outcome(composer, numbering, ticket, block, &outcome);
-    }
-
-    /// Releases `answers` to the rich Sync `ticket`, which the sequencer did
-    /// not take: one with a [`verdict_on`] it in `judged` gets that verdict
-    /// and a strike, every other `NotPosted`. Answers to any other ticket hold
-    /// nothing to release.
+    /// Ends the sequencer's hold of `answers` to the rich Sync `ticket`,
+    /// which it did not take: one with a [`verdict_on`] it in `judged` gets
+    /// that verdict and a strike; every other composer reads from the chain
+    /// that its block was not taken. Answers to any other ticket hold
+    /// nothing.
     pub(crate) fn release(
         &self,
         ticket: &Ticket,
@@ -168,7 +147,7 @@ impl RemoteComposers {
                 self.judge(
                     ticket,
                     answer.composer,
-                    answer.numbering,
+                    answer.session,
                     &answer.name,
                     block,
                     verdict,
@@ -184,22 +163,15 @@ impl RemoteComposers {
                 ticket = ticket.id,
                 block.number = block.number,
                 block.hash = %block.hash,
-                "the rich Sync block {{block.number}} of composer {{name}} was not chosen; it re-queues its txs",
-            );
-            self.send_outcome(
-                answer.composer,
-                answer.numbering,
-                ticket.id,
-                block,
-                &CandidateOutcome::NotPosted,
+                "the rich Sync block {{block.number}} of composer {{name}} was not chosen",
             );
         }
     }
 
-    /// Releases the rich Sync answers the batcher left undecided, logged: the
-    /// held block's composer hears `NotPosted`, every other answer as
-    /// [`Self::release`] says. Done before the next Sync ticket goes out, so
-    /// each composer hears it while it still holds the block.
+    /// Releases the rich Sync answers the batcher left undecided, logged, as
+    /// [`Self::release`] says; the held block's composer hears nothing. Done
+    /// before the next Sync ticket goes out, so each verdict goes out before
+    /// that ticket.
     fn release_unanswered(&self) {
         let Some(answers) = self.lock().sync_answers.take() else {
             return;
@@ -213,13 +185,6 @@ impl RemoteComposers {
             block.hash = %answers.block.hash,
             composer = answers.builder_name,
             "the rich Sync block {{block.number}} of composer {{composer}} got no outcome before the next Sync ticket; released it and the other answers to ticket {{ticket}}",
-        );
-        self.send_outcome(
-            answers.builder,
-            answers.numbering,
-            answers.ticket.id,
-            answers.block,
-            &CandidateOutcome::NotPosted,
         );
         self.release(&answers.ticket, answers.rest, &answers.judged);
     }
@@ -244,7 +209,7 @@ impl RemoteComposers {
             ran_to_deadline,
             judged,
             builder: taken.composer,
-            numbering: taken.numbering,
+            session: taken.session,
             builder_name: taken.name,
             block: rich.header.num_hash(),
             digest,
@@ -392,11 +357,11 @@ impl Composer for RemoteComposers {
     /// whom the batch's dispositions strike if it fails on L1 or is not
     /// included ([`Composer::dispose`]). A prover that could not finish, or a
     /// postBatch that could not be built, would fail any block: the slot ends,
-    /// the latter striking the held block's composer; the outcome reaches it
-    /// as the batcher gave it. A rejection or a refused block strikes its
-    /// composer, and the next answer takes its place before the ticket's
-    /// deadline. A rejection turns down an identical answer too, and a
-    /// refused block every answer carrying it.
+    /// the latter striking the held block's composer; a prover failure
+    /// reaches it as the batcher gave it. A rejection or a refused block
+    /// strikes its composer, and the next answer takes its place before the
+    /// ticket's deadline. A rejection turns down an identical answer too, and
+    /// a refused block every answer carrying it.
     async fn candidate_outcome(
         &self,
         rollup_id: u64,
@@ -422,7 +387,7 @@ impl Composer for RemoteComposers {
             ran_to_deadline,
             mut judged,
             builder,
-            numbering,
+            session,
             builder_name,
             block,
             digest,
@@ -432,7 +397,7 @@ impl Composer for RemoteComposers {
             CandidateOutcome::Staged { batch_id } => {
                 let built = BatchBuilder {
                     composer: builder,
-                    numbering,
+                    session,
                     block,
                 };
                 self.lock().batch_builder.insert(*batch_id, built);
@@ -450,9 +415,9 @@ impl Composer for RemoteComposers {
                     outcome,
                     reason: "the batcher could not build its postBatch".to_owned(),
                 };
-                self.judge(&ticket, builder, numbering, &builder_name, block, &verdict);
+                self.judge(&ticket, builder, session, &builder_name, block, &verdict);
             } else {
-                self.send_outcome(builder, numbering, ticket.id, block, &outcome);
+                self.send_outcome(builder, session, ticket.id, block, &outcome);
             }
             self.release(&ticket, rest, &judged);
             return Ok(None);
@@ -461,7 +426,7 @@ impl Composer for RemoteComposers {
             outcome,
             reason: "the batcher could not stage it".to_owned(),
         };
-        self.judge(&ticket, builder, numbering, &builder_name, block, &verdict);
+        self.judge(&ticket, builder, session, &builder_name, block, &verdict);
         let judged_as = match verdict.outcome {
             CandidateOutcome::Rejected { .. } => digest,
             _ => block.hash,
@@ -515,7 +480,7 @@ impl Composer for RemoteComposers {
                 if disposition.txs.is_empty() {
                     continue;
                 }
-                let to = (builder.composer, builder.numbering);
+                let to = (builder.composer, builder.session);
                 match frames.iter_mut().find(|(builder, _)| *builder == to) {
                     Some((_, frame)) => frame.push(disposition),
                     None => frames.push((to, vec![disposition])),
@@ -541,9 +506,9 @@ impl Composer for RemoteComposers {
                 "dropped the dispositions of {{batches}}: no composer is recorded as their builder",
             );
         }
-        for ((builder, numbering), dispositions) in frames {
+        for ((builder, session), dispositions) in frames {
             let frame = frame::Kind::Dispose(dispositions.to_wire());
-            self.push_frame(builder, numbering, frame);
+            self.send_frame(builder, session, frame);
         }
     }
 
@@ -578,7 +543,7 @@ fn strike_builder(
     let name = state
         .sessions
         .get(builder.composer)
-        .filter(|session| session.outbox.numbering() == builder.numbering)?
+        .filter(|session| session.id == builder.session)?
         .name
         .clone();
     state.sessions.strike(builder.composer, ticket);

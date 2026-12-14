@@ -73,9 +73,9 @@ pub(crate) struct TicketOut {
 #[derive(Debug)]
 pub(crate) struct Received {
     pub(crate) composer: B128,
-    /// The numbering of its session's frames when it arrived, which its
-    /// outcome is sent in.
-    pub(crate) numbering: u64,
+    /// The id of the session it arrived in, the only one its outcome goes
+    /// to.
+    pub(crate) session: u64,
     pub(crate) name: String,
     /// Its place among the ticket's answers, from 0.
     pub(crate) arrival: u32,
@@ -185,7 +185,7 @@ enum Answering {
 pub(crate) struct Arrived {
     pub(crate) ticket: Ticket,
     composer: B128,
-    numbering: u64,
+    session: u64,
     name: String,
     arrival: u32,
     /// Why it is late: its ticket closed early, so it only says whether its
@@ -531,7 +531,7 @@ impl RemoteComposers {
             let detail = "no session of this sequencer process belongs to the secret";
             return refuse(SubmitRefusal::UnknownSession, detail.to_owned());
         };
-        let (name, numbering) = (session.name.clone(), session.outbox.numbering());
+        let (name, session) = (session.name.clone(), session.id);
         let now = Instant::now();
         let not_a_target = "the ticket did not go to this composer";
         let Some(open) = state.open.as_mut().filter(|open| open.ticket.id == id) else {
@@ -562,7 +562,7 @@ impl RemoteComposers {
             let arrived = Arrived {
                 ticket: closed.ticket.clone(),
                 composer,
-                numbering,
+                session,
                 name,
                 arrival: 0,
                 closed: Some("the ticket closed early, on another composer's block"),
@@ -585,7 +585,7 @@ impl RemoteComposers {
         let arrived = Arrived {
             ticket: open.ticket.clone(),
             composer,
-            numbering,
+            session,
             name,
             arrival,
             closed: None,
@@ -608,7 +608,7 @@ impl RemoteComposers {
         let Arrived {
             ticket,
             composer,
-            numbering,
+            session,
             name,
             arrival,
             closed,
@@ -627,7 +627,7 @@ impl RemoteComposers {
         let session_held = state
             .sessions
             .get(composer)
-            .is_some_and(|session| session.outbox.numbering() == numbering);
+            .is_some_and(|held| held.id == session);
         if !session_held {
             if let Some(open) = open {
                 if let Some(target) = open.targets.iter_mut().find(|t| t.composer == composer) {
@@ -654,7 +654,7 @@ impl RemoteComposers {
                 }
                 open.answers.push(Received {
                     composer,
-                    numbering,
+                    session,
                     name,
                     arrival,
                     gas_used,
@@ -814,14 +814,6 @@ impl RemoteComposers {
                     }
                     Err(error) => {
                         if rich {
-                            let reason = format!("the block was not imported: {error}");
-                            self.give_up(
-                                answer.composer,
-                                answer.numbering,
-                                ticket.id,
-                                block,
-                                &reason,
-                            );
                             self.release(ticket, answers, judged);
                         }
                         return Err(error);
@@ -831,7 +823,7 @@ impl RemoteComposers {
             self.judge(
                 ticket,
                 answer.composer,
-                answer.numbering,
+                answer.session,
                 &answer.name,
                 block,
                 &verdict,
@@ -842,19 +834,19 @@ impl RemoteComposers {
     }
 
     /// Strikes `composer`, named `name`, for `block`, its answer to `ticket`,
-    /// and sends it `verdict` in `numbering` when the block is a rich Sync
-    /// one.
+    /// and sends it `verdict` in its session `session` when the block is a
+    /// rich Sync one.
     pub(crate) fn judge(
         &self,
         ticket: &Ticket,
         composer: B128,
-        numbering: u64,
+        session: u64,
         name: &str,
         block: BlockNumHash,
         verdict: &Verdict,
     ) {
         if ticket.kind.is_rich() {
-            self.send_outcome(composer, numbering, ticket.id, block, &verdict.outcome);
+            self.send_outcome(composer, session, ticket.id, block, &verdict.outcome);
         }
         self.lock().sessions.strike(composer, ticket.id);
         let outcome = outcome_name(&verdict.outcome);
@@ -979,7 +971,7 @@ mod tests {
     fn received(composer: u8, arrival: u32, gas_used: u64) -> Received {
         Received {
             composer: B128::repeat_byte(composer),
-            numbering: 1,
+            session: 1,
             name: composer.to_string(),
             arrival,
             gas_used,

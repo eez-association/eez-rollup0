@@ -66,10 +66,6 @@ pub const SEQUENCER_BLOCK_BUILT_WITHOUT_TICKET: &str = "eez.sequencer.block.buil
 /// A composer process the sequencer had no session for subscribed and got
 /// one.
 pub const SEQUENCER_COMPOSER_JOINED: &str = "eez.sequencer.composer.joined";
-/// The composer carried out the sequencer's outcome for its rich Sync block.
-pub const COMPOSER_OUTCOME_APPLIED: &str = "eez.composer.outcome.applied";
-/// The composer follows another sequencer process.
-pub const COMPOSER_SEQUENCER_RESTARTED: &str = "eez.composer.sequencer.restarted";
 /// A drain found a held tx's nonce passed at the ticket's parent: the tx
 /// waits, held, until that nonce is final. If it reverted, its user
 /// resubmits.

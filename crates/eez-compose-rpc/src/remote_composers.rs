@@ -30,13 +30,11 @@ use prost::Message as _;
 use reth_chainspec::ChainSpec;
 use reth_payload_primitives::PayloadTypes;
 use reth_primitives_traits::{SealedBlock, SealedHeader};
-use tokio::{sync::watch, time::Instant};
+use tokio::time::Instant;
 use tonic::Status;
 use tracing::{Level, event};
 
-use crate::outbox::MAX_UNACKNOWLEDGED;
 use crate::remote_sync::{SyncAnswers, check_rich};
-use crate::secret::Secret;
 use crate::selection::{Closed, Open, describe};
 use crate::sessions::{Joined, MAX_REASON_CHARS, NEWLY_JOINED_TICKETS, Sessions, log_text};
 use crate::ticket::{Ticket, TicketKind};
@@ -119,15 +117,15 @@ impl CheckedAnswer {
 /// rich Sync block reth accepts and falls to the next when the prover turns
 /// it down; it sends each outcome to the composer that answered, and each
 /// disposition to the composer that built the batch. [`crate::ComposeServer`]
-/// hands it every subscription, `Submit` and `Acknowledge`.
+/// hands it every subscription and `Submit`.
 #[derive(Clone)]
 pub struct RemoteComposers {
     pub(crate) inner: Arc<Inner>,
 }
 
 pub(crate) struct Inner {
-    /// Chosen at random when this process starts; answers and
-    /// acknowledgements naming another are refused.
+    /// Chosen at random when this process starts; answers naming another are
+    /// refused.
     instance: B128,
     pub(crate) rollup_id: u64,
     pub(crate) chain_spec: Arc<ChainSpec>,
@@ -144,8 +142,6 @@ pub(crate) struct Inner {
     state: Mutex<State>,
     /// See [`RemoteComposers::composer_has_joined`].
     composer_has_joined: Arc<AtomicBool>,
-    /// See [`RemoteComposers::pushed`].
-    outbox_pushed: watch::Sender<()>,
 }
 
 #[derive(Default)]
@@ -167,8 +163,8 @@ pub(crate) struct State {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BatchBuilder {
     pub(crate) composer: B128,
-    /// The numbering of its session when it answered.
-    pub(crate) numbering: u64,
+    /// The id of the session it answered in.
+    pub(crate) session: u64,
     /// Its rich Sync block.
     pub(crate) block: BlockNumHash,
 }
@@ -214,7 +210,6 @@ impl RemoteComposers {
                 refused,
                 state: Mutex::default(),
                 composer_has_joined: Arc::default(),
-                outbox_pushed: watch::Sender::new(()),
             }),
         }
     }
@@ -242,8 +237,7 @@ impl RemoteComposers {
     ///
     /// # Errors
     ///
-    /// `instance` left too many frames unacknowledged, or the table of
-    /// sessions is full.
+    /// The table of sessions is full.
     pub(crate) fn subscribe(&self, instance: B128, name: &str) -> Result<Joined, Status> {
         let mut state = self.lock();
         let next_ticket = state.last_ticket + 1;
@@ -267,7 +261,6 @@ impl RemoteComposers {
             previous.end(format!(
                 "composer process {instance} subscribed again on another connection"
             ));
-            self.inner.outbox_pushed.send_replace(());
         }
         if let Some(evicted) = evicted {
             event!(
@@ -276,8 +269,7 @@ impl RemoteComposers {
                 event_name = "eez.sequencer.composer.left",
                 instance = %evicted.instance,
                 name = evicted.name,
-                frames = evicted.outbox.len(),
-                "dropped the session of the disconnected composer {{name}} to make room for another, with the {{frames}} outcome and dispose frames it did not acknowledge",
+                "dropped the session of the disconnected composer {{name}} to make room for another",
             );
         }
         if joined.new {
@@ -287,7 +279,7 @@ impl RemoteComposers {
                 event_name = "eez.sequencer.composer.joined",
                 %instance,
                 name,
-                numbering = joined.numbering,
+                session = joined.session,
                 first_ticket = joined.first_ticket,
                 established_from = joined.first_ticket + NEWLY_JOINED_TICKETS,
                 sessions,
@@ -297,73 +289,56 @@ impl RemoteComposers {
         Ok(joined)
     }
 
-    /// Changes when an outcome or dispose frame is pushed to any session, or
-    /// a subscription is ended: each writer looks at its own session then.
-    pub(crate) fn pushed(&self) -> watch::Receiver<()> {
-        self.inner.outbox_pushed.subscribe()
-    }
-
-    /// Queues a frame of `kind` for composer process `composer` in its
-    /// session of `numbering`; returns its sequence number. `None` when that
-    /// session is gone, also when the process came back in a new session,
-    /// whose numbering says nothing of the old one's blocks and batches; or
-    /// when the process left too many frames unacknowledged: then its session
-    /// goes and it is refused until it restarts.
-    pub(crate) fn push_frame(
-        &self,
-        composer: B128,
-        numbering: u64,
-        kind: frame::Kind,
-    ) -> Option<u64> {
-        let mut state = self.lock();
-        let session = state
-            .sessions
-            .get_mut(composer)
-            .filter(|session| session.outbox.numbering() == numbering);
-        let Some(session) = session else {
-            drop(state);
-            let frame = match &kind {
-                frame::Kind::Outcome(outcome) => {
-                    format!("the outcome of ticket {:?}", outcome.ticket_id)
-                }
-                _ => "the dispositions".to_owned(),
-            };
+    /// Queues an outcome or dispose frame of `kind` for composer process
+    /// `composer` in its session `session`, to go out once; whether it was
+    /// queued. One for a session that is gone, also when the process came
+    /// back in a new session, is dropped with a WARN; one for a session that
+    /// is disconnected, or whose frame queue is full, with a DEBUG: a frame
+    /// only charges held txs, so a lost one costs an uncharged attempt.
+    pub(crate) fn send_frame(&self, composer: B128, session: u64, kind: frame::Kind) -> bool {
+        let (named, ticket) = match &kind {
+            frame::Kind::Outcome(outcome) => ("outcome", outcome.ticket_id),
+            _ => ("dispose", None),
+        };
+        let frame = Frame {
+            rollup_id: Some(self.inner.rollup_id),
+            kind: Some(kind),
+        };
+        let queued = match self.lock().sessions.get(composer) {
+            Some(held) if held.id == session => {
+                held.queue_frame(frame).map_err(|reason| (false, reason))
+            }
+            _ => Err((true, "its session is gone")),
+        };
+        let Err((gone, reason)) = queued else {
+            return true;
+        };
+        if gone {
             event!(
                 name: "eez.sequencer.composer.frame_dropped",
                 Level::WARN,
                 event_name = "eez.sequencer.composer.frame_dropped",
                 %composer,
-                numbering,
-                frame,
-                "dropped {{frame}} for composer process {{composer}}: its session of numbering {{numbering}} is gone",
+                session,
+                frame = named,
+                ticket = ?ticket,
+                reason,
+                "dropped an {{frame}} frame for composer process {{composer}}: {{reason}}",
             );
-            return None;
-        };
-        let pushed = session.outbox.push(self.inner.rollup_id, kind);
-        let seq = match pushed {
-            Ok(seq) => Some(seq),
-            Err(overflow) => {
-                let refused = state.sessions.refuse(composer);
-                drop(state);
-                event!(
-                    name: "eez.sequencer.composer.frames_overflowed",
-                    Level::ERROR,
-                    event_name = "eez.sequencer.composer.frames_overflowed",
-                    instance = %composer,
-                    frames = overflow.frames,
-                    max = MAX_UNACKNOWLEDGED,
-                    "the composer process left {{max}} outcome and dispose frames unacknowledged; dropped the {{frames}} it has not applied, ended its subscription and refuse it until it restarts",
-                );
-                if let Some(mut session) = refused {
-                    session.end(format!(
-                        "this composer process left {MAX_UNACKNOWLEDGED} outcome and dispose frames unacknowledged and missed the ones after; restart it"
-                    ));
-                }
-                None
-            }
-        };
-        self.inner.outbox_pushed.send_replace(());
-        seq
+        } else {
+            event!(
+                name: "eez.sequencer.composer.frame_dropped",
+                Level::DEBUG,
+                event_name = "eez.sequencer.composer.frame_dropped",
+                %composer,
+                session,
+                frame = named,
+                ticket = ?ticket,
+                reason,
+                "dropped an {{frame}} frame for composer process {{composer}}: {{reason}}",
+            );
+        }
+        false
     }
 
     /// The composer processes connected now, oldest first.
@@ -376,74 +351,6 @@ impl RemoteComposers {
     /// Whether subscription `id` is its session's latest and open.
     pub(crate) fn is_current(&self, id: u64) -> bool {
         self.lock().sessions.current(id).is_some()
-    }
-
-    /// The outcome and dispose frames after `after` for subscription `id`;
-    /// `None` once it is no longer its session's latest.
-    pub(crate) fn frames_after(&self, id: u64, after: u64) -> Option<Vec<Frame>> {
-        self.lock()
-            .sessions
-            .current(id)
-            .map(|session| session.outbox.after(after))
-    }
-
-    /// Drops the frames through `through` that the composer process with
-    /// `secret` applied, of those sequencer process `sequencer` sent in
-    /// `numbering`. Any mismatch is logged and refused.
-    pub(crate) fn acknowledge(
-        &self,
-        secret: Secret,
-        sequencer: B128,
-        numbering: u64,
-        through: u64,
-    ) -> Result<(), String> {
-        let refused = |composer: Option<B128>, reason: String| {
-            event!(
-                name: "eez.sequencer.composer.acknowledgement_refused",
-                Level::WARN,
-                event_name = "eez.sequencer.composer.acknowledgement_refused",
-                composer = ?composer,
-                %sequencer,
-                numbering,
-                through,
-                %reason,
-                "refused an acknowledgement: {{reason}}",
-            );
-            Err(reason)
-        };
-        if sequencer != self.inner.instance {
-            return refused(
-                None,
-                format!(
-                    "it acknowledges frames of sequencer process {sequencer}; this is {}",
-                    self.inner.instance
-                ),
-            );
-        }
-        let mut state = self.lock();
-        let Some(session) = state.sessions.get_mut(secret.instance()) else {
-            drop(state);
-            return refused(
-                None,
-                "no session of this sequencer process belongs to the secret".to_owned(),
-            );
-        };
-        if !session.outbox.acknowledge(numbering, through) {
-            let (composer, current) = (session.instance, session.outbox.numbering());
-            drop(state);
-            return refused(
-                Some(composer),
-                format!("the frames are in numbering {current}, not {numbering}"),
-            );
-        }
-        Ok(())
-    }
-
-    /// How many frames await their acknowledgement, in every session.
-    #[cfg(test)]
-    pub(crate) fn unacknowledged(&self) -> usize {
-        let state = self.lock();
-        state.sessions.iter().map(|s| s.outbox.len()).sum()
     }
 
     /// Ends subscription `id`'s stream with `reason`, while it is its

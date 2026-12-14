@@ -4,14 +4,12 @@ use std::time::Duration;
 
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, B128, B256, TxHash};
-use eez_composer::{
-    BatchBudget, BatchDisposition, BlobBytes, CandidateOutcome, RichSyncBlock, TxDisposition,
-};
+use eez_composer::{BatchBudget, BatchDisposition, BlobBytes, RichSyncBlock, TxDisposition};
 use eez_control_rpc::compose::v1 as wire;
 use eez_l1::BundleTarget;
 
 use crate::support::{key, l1_parent, rich_block};
-use crate::wire::{NO_BUDGET, RichSyncTerms, TicketOutcome, Wire};
+use crate::wire::{OutcomeCharge, RichSyncTerms, TicketOutcome, Wire};
 use crate::{Ticket, TicketKind};
 
 /// The fields of two rich Sync blocks agree, compared through their
@@ -100,31 +98,23 @@ fn every_sync_path_value_round_trips() {
         "the user tx's sender is recovered from its signature"
     );
 
-    for outcome in [
-        CandidateOutcome::Staged {
-            batch_id: B256::repeat_byte(0xba),
-        },
-        CandidateOutcome::NotPosted,
-        CandidateOutcome::BlockRefused,
-        CandidateOutcome::ProverFailed {
+    for charge in [
+        OutcomeCharge::BlockRefused,
+        OutcomeCharge::ProverFailed {
             charge_attempt: true,
         },
-        CandidateOutcome::ProverFailed {
+        OutcomeCharge::ProverFailed {
             charge_attempt: false,
         },
-        CandidateOutcome::Rejected {
+        OutcomeCharge::Rejected {
             culprit: Some(TxHash::repeat_byte(0xcc)),
-            budget: NO_BUDGET,
         },
-        CandidateOutcome::Rejected {
-            culprit: None,
-            budget: NO_BUDGET,
-        },
+        OutcomeCharge::Rejected { culprit: None },
     ] {
         let outcome = TicketOutcome {
             ticket_id: 9,
             block: BlockNumHash::new(81, B256::repeat_byte(0x81)),
-            outcome,
+            charge,
         };
         assert_eq!(
             TicketOutcome::from_wire(&outcome.to_wire()).unwrap(),

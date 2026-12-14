@@ -616,9 +616,14 @@ impl Sequencer {
             rpc,
             stream,
             sequencer: B128::from_slice(&welcome.instance),
-            numbering: welcome.numbering.expect("the welcome names the numbering"),
             secret,
         }
+    }
+
+    /// The id of the session of the composer process with `secret`.
+    pub(crate) fn session_of(&self, secret: Secret) -> u64 {
+        let state = self.composer.lock();
+        state.sessions.get(secret.instance()).unwrap().id
     }
 
     /// Whether the composer process with `byte`'s secret is struck for the
@@ -674,8 +679,6 @@ pub(crate) struct Subscriber {
     pub(crate) stream: Streaming<Frame>,
     /// The sequencer process its welcome named.
     pub(crate) sequencer: B128,
-    /// The numbering of its frames, as its welcome named it.
-    pub(crate) numbering: u64,
     /// The secret it subscribed with.
     pub(crate) secret: Secret,
 }
