@@ -106,7 +106,7 @@ pub(super) fn source_nonces_in_state(
 
 /// Read `sender`'s next nonce in `direction` from `state`; `None`, logged,
 /// when the read fails.
-pub(super) fn source_nonce(
+pub(crate) fn source_nonce(
     state: &dyn StateProvider,
     rollup_id: u64,
     sender: Address,

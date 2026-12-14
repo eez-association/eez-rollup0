@@ -40,6 +40,7 @@ pub mod attestation_quorum;
 mod charges;
 pub mod composer;
 mod disposition;
+mod finality_sweep;
 pub mod held_pool;
 pub mod ingress;
 pub mod inspector;
@@ -61,6 +62,8 @@ pub use composer::{
 };
 #[doc(inline)]
 pub use disposition::{BatchDisposition, BatchTx, TxDisposition};
+#[doc(inline)]
+pub use finality_sweep::{FinalitySweep, FinalizedMoves, finalized_moves};
 #[doc(inline)]
 pub use held_pool::{AdmissionError, HeldPool, HeldTx};
 #[doc(inline)]

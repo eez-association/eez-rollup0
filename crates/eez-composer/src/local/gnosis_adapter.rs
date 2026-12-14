@@ -18,13 +18,15 @@
 //! no-silent-failures rule). State queries do not touch the header
 //! type, so all other reads are direct delegation.
 //!
-//! `StateProviderFactory`, `BlockNumReader`, `BlockHashReader`, and
-//! `BlockIdReader` are implemented as explicit pass-through delegation
+//! `StateProviderFactory`, `BlockNumReader`, `BlockHashReader`,
+//! `BlockIdReader` and `ForkChoiceSubscriptions` are implemented as explicit
+//! pass-through delegation
 //! to the inner chiado provider (a `BlockchainProvider` over
 //! `GnosisNode`): only header reads need the `GnosisHeader → alloy`
 //! conversion above, so the state-side traits forward unchanged.
 
 use gnosis_primitives::header::GnosisHeader;
+use reth_chain_state::{ForkChoiceNotifications, ForkChoiceSubscriptions};
 use reth_storage_api::{
     BlockHashReader, BlockIdReader, BlockNumReader, HeaderProvider, StateProviderFactory,
 };
@@ -236,6 +238,23 @@ where
         &self,
     ) -> reth_storage_api::errors::provider::ProviderResult<Option<alloy_eips::BlockNumHash>> {
         self.inner.finalized_block_num_hash()
+    }
+}
+
+// The notifications carry the inner provider's headers: the moves they report
+// need no header conversion.
+impl<P> ForkChoiceSubscriptions for GnosisL1Adapter<P>
+where
+    P: ForkChoiceSubscriptions,
+{
+    type Header = P::Header;
+
+    fn subscribe_safe_block(&self) -> ForkChoiceNotifications<Self::Header> {
+        self.inner.subscribe_safe_block()
+    }
+
+    fn subscribe_finalized_block(&self) -> ForkChoiceNotifications<Self::Header> {
+        self.inner.subscribe_finalized_block()
     }
 }
 

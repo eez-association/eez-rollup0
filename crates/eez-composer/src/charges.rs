@@ -163,7 +163,8 @@ pub(crate) fn charge(
 
 /// Carries out recovery's charges on `pool`: each `Charge` tx is counted an
 /// attempt and each `Exclude` tx an exclusion, about the disposition's Sync
-/// block. Which txs a drain takes, the composer reads from the chains.
+/// block. Which txs a drain takes and which the sweep drops, the composer
+/// reads from the chains.
 pub(crate) fn dispose(rollup_id: u64, pool: &HeldPool, dispositions: Vec<BatchDisposition>) {
     for disposition in dispositions {
         let named = |fate| -> Vec<TxHash> {

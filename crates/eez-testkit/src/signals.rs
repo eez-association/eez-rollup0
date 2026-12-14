@@ -73,6 +73,9 @@ pub const COMPOSER_HELD_WAITING: &str = "eez.composer.held.waiting";
 /// A drain found the block a held tx was built into off the ticket's chain,
 /// and the tx usable again.
 pub const COMPOSER_HELD_RETURNED: &str = "eez.composer.held.returned";
+/// The finality sweep ran, once at startup and then at each move of the
+/// embedded L1's or the L2's finalized block; it names both finalized blocks.
+pub const COMPOSER_HELD_SWEPT: &str = "eez.composer.held.swept";
 /// A composer missed a ticket's deadline or was not ready. Its pace is kept
 /// per kind of ticket: until it answers one of that kind in time, a ticket of
 /// that kind waits for it only while no block has arrived.

@@ -3730,6 +3730,7 @@ dependencies = [
  "jsonrpsee",
  "postcard",
  "reqwest 0.12.28",
+ "reth-chain-state",
  "reth-chainspec",
  "reth-cli",
  "reth-db",

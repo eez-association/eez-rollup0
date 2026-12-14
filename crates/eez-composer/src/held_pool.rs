@@ -1,17 +1,18 @@
 //! Each rollup's held cross-chain txs, in admission order.
 //!
-//! A tx keeps its place in the held pool from admission until an eviction
-//! removes it. A drain for a Sync ticket reads the chains and picks the usable
-//! txs in order ([`HeldPool::drain`]); the held pool records the block this
-//! composer built each into, so that a later drain can tell whether that block
-//! still stands. What a drain decides on is read from a chain; a message can
-//! only charge a tx or name it as the prover's culprit, which may evict it.
+//! A tx keeps its place in the held pool from admission until an eviction or
+//! the finality sweep removes it. A drain for a Sync ticket reads the chains
+//! and picks the usable txs in order ([`HeldPool::drain`]); the held pool
+//! records the block this composer built each into, so that a later drain can
+//! tell whether that block still stands. What a drain or the sweep decides on
+//! is read from a chain; a message can only charge a tx or name it as the
+//! prover's culprit, which may evict it.
 //!
 //! Concurrency: one `Mutex` over the entries, which the L2 pool's validator
-//! also takes for each tx it checks. A drain copies what it needs under it,
-//! reads the chains without it, and applies what it found under it again.
-//! Admission reads the canonical hash of one block under it, and an eviction
-//! that of each block the evicted sender's txs are built into.
+//! also takes for each tx it checks. A drain and the sweep copy what they
+//! need under it, read the chains without it, and apply what they found under
+//! it again. Admission reads the canonical hash of one block under it, and an
+//! eviction that of each block the evicted sender's txs are built into.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -26,7 +27,7 @@ use crate::ingress::Direction;
 use crate::optimistic::AttemptCharge;
 
 /// A cross-chain transaction held between submission and the finality of its
-/// nonce.
+/// nonce or of the block it is built into.
 #[derive(Debug, Clone)]
 pub struct HeldTx {
     /// RLP-encoded source transaction (signed envelope). Handed to
@@ -172,6 +173,16 @@ pub struct Drained {
     pub waiting: usize,
     /// Txs whose sender's nonce could not be read.
     pub skipped: usize,
+}
+
+/// What a sweep dropped.
+#[derive(Debug, Default)]
+pub struct Swept {
+    /// The dropped txs, in admission order.
+    pub dropped: Vec<HeldTx>,
+    /// How many of them were built into a block that stands at or below the
+    /// finalized L2 block.
+    pub in_final_block: usize,
 }
 
 /// What a charge did to a held tx.
@@ -474,8 +485,9 @@ impl HeldPool {
     /// Evicts the held txs of one sender and direction at or above `nonce`,
     /// except those built into a block other than `charged`, the block whose
     /// charge or rejection evicts them, that stands on the canonical chain:
-    /// they stay until their nonce is final. `charged` is `None` for an
-    /// eviction no block's fate decided. Returns the evicted txs.
+    /// they stay until that block or their nonce is final. `charged` is
+    /// `None` for an eviction no block's fate decided. Returns the evicted
+    /// txs.
     #[must_use]
     pub fn evict_chain_at_or_above(
         &self,
@@ -508,7 +520,7 @@ impl HeldPool {
                     gap_at = nonce,
                     block.number = block.number,
                     block.hash = %block.hash,
-                    "held tx {{tx_hash}} is not evicted: block {{block.number}}, which carries it, stands; it stays held until its nonce is final",
+                    "held tx {{tx_hash}} is not evicted: block {{block.number}}, which carries it, stands; it stays held until that block or its nonce is final",
                 );
                 return true;
             }
@@ -545,6 +557,99 @@ impl HeldPool {
             .map(|entry| entry.block)
             .collect();
         blocks.is_none_or(|blocks| blocks.into_iter().any(|block| !self.stands(block)))
+    }
+
+    /// Drops each held tx that has run for good: its sender's nonce at the
+    /// finalized state of its source chain, as `finalized_nonce` reads it,
+    /// has passed it, or the block it is built into stands on the canonical
+    /// L2 chain at or below `finalized_l2`, the finalized L2 block's number,
+    /// also when that nonce never passes it. `None` from `finalized_nonce`
+    /// drops nothing of that sender by its nonce; `finalized_l2` `None`
+    /// drops no tx by its block.
+    ///
+    /// The chains are read without the held pool's lock. A finalized nonce past
+    /// a tx's stays past it, so that drop applies as well to a tx of a sender
+    /// read that was admitted meanwhile; a final block drops only a tx still
+    /// held with the block it had when read.
+    pub fn drop_finalized(
+        &self,
+        rollup_id: u64,
+        finalized_l2: Option<u64>,
+        mut finalized_nonce: impl FnMut(Address, Direction) -> Option<u64>,
+    ) -> Swept {
+        let (senders, built): (HashSet<(Address, Direction)>, Vec<(TxHash, BlockNumHash)>) = {
+            let entries = self.entries();
+            let senders = entries
+                .iter()
+                .map(|entry| (entry.tx.sender, entry.tx.direction))
+                .collect();
+            let built = entries
+                .iter()
+                .filter_map(|entry| Some((entry.tx.hash, entry.block?)))
+                .filter(|(_, block)| {
+                    finalized_l2.is_some_and(|finalized| block.number <= finalized)
+                })
+                .collect();
+            (senders, built)
+        };
+        let finalized: HashMap<(Address, Direction), u64> = senders
+            .into_iter()
+            .filter_map(|(sender, direction)| {
+                finalized_nonce(sender, direction).map(|nonce| ((sender, direction), nonce))
+            })
+            .collect();
+        let mut standing_blocks: HashMap<BlockNumHash, bool> = HashMap::new();
+        let in_final_block: HashSet<(TxHash, BlockNumHash)> = built
+            .into_iter()
+            .filter(|(_, block)| {
+                *standing_blocks
+                    .entry(*block)
+                    .or_insert_with(|| self.stands(*block))
+            })
+            .collect();
+        let mut swept = Swept::default();
+        self.entries().retain(|entry| {
+            let (sender, direction) = (entry.tx.sender, entry.tx.direction);
+            let final_block = entry
+                .block
+                .filter(|block| in_final_block.contains(&(entry.tx.hash, *block)));
+            let nonce_passed = finalized
+                .get(&(sender, direction))
+                .is_some_and(|finalized| *finalized > entry.tx.nonce);
+            if let Some(block) = final_block {
+                event!(
+                    name: "eez.composer.held.dropped",
+                    Level::DEBUG,
+                    event_name = "eez.composer.held.dropped",
+                    rollup_id,
+                    tx_hash = %entry.tx.hash,
+                    sender = %sender,
+                    direction = ?direction,
+                    nonce = entry.tx.nonce,
+                    block.number = block.number,
+                    block.hash = %block.hash,
+                    "held tx {{tx_hash}} dropped: block {{block.number}}, which carries it, is final",
+                );
+                swept.in_final_block += 1;
+            } else if nonce_passed {
+                event!(
+                    name: "eez.composer.held.dropped",
+                    Level::DEBUG,
+                    event_name = "eez.composer.held.dropped",
+                    rollup_id,
+                    tx_hash = %entry.tx.hash,
+                    sender = %sender,
+                    direction = ?direction,
+                    nonce = entry.tx.nonce,
+                    "held tx {{tx_hash}} dropped: its nonce is final",
+                );
+            } else {
+                return true;
+            }
+            swept.dropped.push(entry.tx.clone());
+            false
+        });
+        swept
     }
 
     /// Whether `hash` is held, in any state. The L2 pool refuses these, and
@@ -873,6 +978,29 @@ mod tests {
             hashes(&drained.usable),
             vec![replacement.hash, rebuilt.hash]
         );
+    }
+
+    /// The sweep drops a tx whose block stands at or below the finalized L2
+    /// block though its nonce has not passed, and keeps one whose block
+    /// stands above it or whose height holds another block.
+    #[test]
+    fn the_sweep_drops_a_tx_whose_block_is_final() {
+        let pool = pool_on(&[(5, 0x55), (6, 0x66)]);
+        let in_final_block = held(A, Direction::Inbound, 0, 1);
+        let above_final = held(B, Direction::Outbound, 0, 2);
+        let off_chain = held(C, Direction::Inbound, 0, 3);
+        for tx in [&in_final_block, &above_final, &off_chain] {
+            pool.push_contiguous(tx.clone(), 0).unwrap();
+        }
+        pool.record_block(&[in_final_block.hash], block(5, 0x55));
+        pool.record_block(&[above_final.hash], block(6, 0x66));
+        pool.record_block(&[off_chain.hash], block(5, 0xee));
+
+        let swept = pool.drop_finalized(1, Some(5), |_, _| Some(0));
+
+        assert_eq!(hashes(&swept.dropped), vec![in_final_block.hash]);
+        assert_eq!(swept.in_final_block, 1);
+        assert_eq!(hashes(&pool.txs()), vec![above_final.hash, off_chain.hash]);
     }
 
     /// An outbound tx in no standing block makes the composition wait for
