@@ -16,7 +16,8 @@ use super::L1Posting;
 use super::batcher::{PreparePostBatchError, ensure_batch_registry_native};
 use super::blob::{PendingSidecar, PhysicalBlobs, finish_blob_carrier, target_blob_limit};
 use super::budget::{
-    MAX_PROOF_BYTES, attestation_gas, calldata_floor_gas, calldata_gas, projected_postbatch_gas,
+    MAX_PROOF_BYTES, attestation_gas, calldata_floor_gas, calldata_gas, extra_call_gas,
+    projected_postbatch_gas,
 };
 use crate::attestation_quorum::{Attestation, assign_proof_systems};
 use crate::local::SyncCandidates;
@@ -26,7 +27,7 @@ use crate::prover_retry::validate_actionable_prover_failure;
 pub(super) fn build_settlement_batch(
     rollup_id: u64,
     compositions: &[&eez_protocol::Composition],
-    outbound_entries: &[ExecutionEntrySol],
+    outbound_entries: &[Vec<ExecutionEntrySol>],
     pre_block_hash: B256,
     candidates: &SyncCandidates,
     sync_block_hash: B256,
@@ -39,11 +40,12 @@ pub(super) fn build_settlement_batch(
         pre_block_hash,
         candidates.anchor,
         live_l1_context,
-    );
+    )?;
     let inbound_ether = inbound_ether_map(compositions);
     stitch_settlement(
         &mut batch,
         rollup_id,
+        outbound_entries,
         &candidates.per_effect,
         &inbound_ether,
         sync_block_hash,
@@ -67,11 +69,11 @@ pub(super) fn build_settlement_batch(
 fn assemble_batch(
     rollup_id: u64,
     compositions: &[&eez_protocol::Composition],
-    outbound_entries: &[ExecutionEntrySol],
+    outbound_entries: &[Vec<ExecutionEntrySol>],
     anchor_current_root: B256,
     anchor_new_root: B256,
     live_l1_context: bool,
-) -> eez_protocol::EvmBatch {
+) -> Result<eez_protocol::EvmBatch, String> {
     // Merge inbound compositions' L1 source batches, or start empty so an
     // idle Sync slot can carry only the leading immediate entry that
     // advances L1's stored root.
@@ -121,12 +123,72 @@ fn assemble_batch(
     // `proxyEntryHash==0` run inline, so order must be
     // `[anchor | outbound | inbound]`. `dest=rid` is the settlement's source
     // rollup (not the call's MAINNET target); `_validateStructure` checks it.
-    for (k, oe) in outbound_entries.iter().enumerate() {
-        let mut entry = oe.clone();
-        entry.destinationRollupId = rollup_id;
+    for (k, group) in outbound_entries.iter().enumerate() {
+        let entry = merge_outbound_group(rollup_id, group).map_err(|error| {
+            event!(
+                name: "eez.composer.post_batch.outbound_group_invalid",
+                Level::ERROR,
+                rollup_id,
+                group = k,
+                error = %error,
+                "outbound group cannot settle as one entry; refusing to build the postBatch",
+            );
+            format!("outbound group {k}: {error}")
+        })?;
         batch.entries.insert(1 + k, entry);
     }
-    batch
+    Ok(batch)
+}
+
+/// The one entry an outbound group settles as: the members' calls in order,
+/// no result (the calls' results fold into the rolling hash at finalize),
+/// destined for the settlement's source rollup. Since compose.v1 a group may
+/// come from a remote composer, so every member is checked to be one plain
+/// outbound call before its other fields are dropped.
+pub(super) fn merge_outbound_group(
+    rollup_id: u64,
+    group: &[ExecutionEntrySol],
+) -> Result<ExecutionEntrySol, String> {
+    if group.is_empty() {
+        return Err("group has no entries".into());
+    }
+    for (i, member) in group.iter().enumerate() {
+        if member.proxyEntryHash != B256::ZERO {
+            return Err(format!("member {i} has a nonzero proxyEntryHash"));
+        }
+        if !member.success {
+            return Err(format!("member {i} is not successful"));
+        }
+        if !member.expectedL1ToL2Calls.is_empty() {
+            return Err(format!(
+                "member {i} carries {} expectedL1ToL2Calls",
+                member.expectedL1ToL2Calls.len(),
+            ));
+        }
+        if member.l2ToL1Calls.len() != 1 {
+            return Err(format!(
+                "member {i} carries {} calls, not one",
+                member.l2ToL1Calls.len(),
+            ));
+        }
+    }
+    Ok(merged_outbound_entry(rollup_id, group))
+}
+
+/// [`merge_outbound_group`] without its checks: the entry a non-empty group
+/// becomes, which the drain prices.
+pub(super) fn merged_outbound_entry(
+    rollup_id: u64,
+    group: &[ExecutionEntrySol],
+) -> ExecutionEntrySol {
+    let mut entry = group.first().cloned().unwrap_or_default();
+    entry.l2ToL1Calls = group
+        .iter()
+        .flat_map(|member| member.l2ToL1Calls.iter().cloned())
+        .collect();
+    entry.returnData = Bytes::new();
+    entry.destinationRollupId = rollup_id;
+    entry
 }
 
 /// Map `proxyEntryHash → +V` for the value-bearing inbound deferred entries
@@ -155,6 +217,7 @@ fn inbound_ether_map(compositions: &[&eez_protocol::Composition]) -> HashMap<B25
 fn stitch_settlement(
     batch: &mut eez_protocol::EvmBatch,
     rollup_id: u64,
+    outbound_entries: &[Vec<ExecutionEntrySol>],
     per_effect: &[B256],
     inbound_ether: &HashMap<B256, I192>,
     sync_block_hash: B256,
@@ -163,7 +226,7 @@ fn stitch_settlement(
     // settlement state update to each (the anchor already has its own) — else
     // `_applyRollupUpdates` no-ops and the L2 root never settles. Direction by
     // `proxyEntryHash`: outbound (== 0) → `-V` (via `outbound_ether_out`; None =
-    // multi-call-with-value, unsupported → reject); inbound (!= 0) → `+V` deposit.
+    // overflow → reject); inbound (!= 0) → `+V` deposit.
     // Value-free → 0.
     // `newRoot` = effect `k`'s per-effect root `candidates.per_effect[k]`; entries are
     // ordered `[outbound… | inbound…]`, matching the Sync block's pair-ends.
@@ -179,7 +242,7 @@ fn stitch_settlement(
         let ether_delta = if entry.proxyEntryHash == B256::ZERO {
             let v = eez_protocol::entries::outbound_ether_out(entry).ok_or_else(|| {
                 format!(
-                    "outbound entry: multi-call value not supported \
+                    "outbound entry: released value overflows \
                      (l2ToL1Calls={})",
                     entry.l2ToL1Calls.len(),
                 )
@@ -251,7 +314,11 @@ fn stitch_settlement(
     // The L1 rolling seed commits the finalized ordered state updates, so
     // it can only be computed after the stitch above has set every
     // `currentRoot`.
-    eez_protocol::entries::finalize_l1_rolling_hashes(batch)
+    let mut call_results = vec![Vec::new(); batch.entries.len()];
+    for (results, group) in call_results.iter_mut().skip(1).zip(outbound_entries) {
+        *results = group.iter().map(|oe| oe.returnData.clone()).collect();
+    }
+    eez_protocol::entries::finalize_l1_rolling_hashes_with_results(batch, &call_results)
         .map_err(|error| format!("finalize L1 rolling hashes: {error}"))
 }
 
@@ -290,11 +357,11 @@ pub(super) fn build_da_payload(
     terminal_header: &reth_primitives_traits::SealedHeader<alloy_consensus::Header>,
     outbound_user_txs: &[Bytes],
     compositions: &[&eez_protocol::Composition],
-    outbound_entries: &[ExecutionEntrySol],
+    outbound_entries: &[Vec<ExecutionEntrySol>],
 ) -> Result<
     (
         Vec<eez_payload_codec::SpanBlock>,
-        Vec<eez_payload_codec::Action>,
+        Vec<Vec<eez_payload_codec::Action>>,
     ),
     String,
 > {
@@ -311,28 +378,27 @@ pub(super) fn build_da_payload(
     // batches carry the delivery inputs. Published as actions in that order
     // — a lean inbound entry binds its call only via `proxyEntryHash`, so
     // this is its only published copy.
-    let actions: Vec<eez_payload_codec::Action> = outbound_entries
+    let action = |entry: &ExecutionEntrySol| {
+        eez_protocol::entries::manifest::action_from_entry(entry, eez_protocol::RollupId(rollup_id))
+            .map_err(|e| format!("DA action for entry: {e}"))
+    };
+    let actions: Vec<Vec<eez_payload_codec::Action>> = outbound_entries
         .iter()
+        .map(|group| group.iter().map(action).collect())
         .chain(
             compositions
                 .iter()
                 .flat_map(|c| c.targets.iter())
-                .flat_map(|t| t.batch.entries.iter()),
+                .flat_map(|t| t.batch.entries.iter())
+                .map(|entry| action(entry).map(|action| vec![action])),
         )
-        .map(|entry| {
-            eez_protocol::entries::manifest::action_from_entry(
-                entry,
-                eez_protocol::RollupId(rollup_id),
-            )
-            .map_err(|e| format!("DA action for entry: {e}"))
-        })
         .collect::<Result<_, String>>()?;
     // A failed action is never emitted: an unsuccessful call is rejected
     // as unsupported long before it becomes an entry.
-    if let Some(at) = actions.iter().position(|a| !a.success) {
+    if let Some(at) = actions.iter().flatten().position(|a| !a.success) {
         return Err(format!(
             "action {at} of {} failed; we do not emit failed actions",
-            actions.len(),
+            actions.iter().map(Vec::len).sum::<usize>(),
         ));
     }
     Ok((blocks, actions))
@@ -346,7 +412,7 @@ pub(super) async fn encode_da<'a>(
     bundle_target: eez_l1::BundleTarget,
     rollup_id: u64,
     blocks: &[eez_payload_codec::SpanBlock],
-    actions: &[eez_payload_codec::Action],
+    actions: &[Vec<eez_payload_codec::Action>],
     batch: &mut eez_protocol::EvmBatch,
 ) -> Result<Option<PhysicalBlobs<'a>>, String> {
     // Blob settlement carries the stream in blobs sized for the target's fork.
@@ -388,7 +454,7 @@ pub(super) fn postbatch_gas_with_floor(
     let projected_gas = projected_postbatch_gas(
         batch.entries.len() as u64,
         calldata_gas(&projected),
-        outbound_target_gas,
+        outbound_target_gas.saturating_add(extra_call_gas(&batch.entries)),
     )
     .saturating_add(attestation_gas(attesters))
     .max(calldata_floor_gas(&projected));
@@ -441,4 +507,190 @@ pub(super) fn apply_attestations(
         attestations.iter().map(|a| a.proof_system).collect(),
     );
     batch.proofs = attestations.into_iter().map(|a| a.proof).collect();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::Address;
+    use eez_protocol::RollupId;
+    use eez_protocol::abi::L2ToL1CallSol;
+
+    const ROLLUP: u64 = 7;
+
+    fn outbound(data: u8, value: u64, result: u8) -> ExecutionEntrySol {
+        ExecutionEntrySol {
+            l2ToL1Calls: vec![L2ToL1CallSol {
+                revertNextNCalls: 0,
+                isStatic: false,
+                targetAddress: Address::repeat_byte(0xaa),
+                value: U256::from(value),
+                data: Bytes::from(vec![data]),
+                sourceAddress: Address::repeat_byte(0xbb),
+                sourceRollupId: ROLLUP,
+                gas: 0,
+            }],
+            success: true,
+            returnData: Bytes::from(vec![result]),
+            ..Default::default()
+        }
+    }
+
+    /// Each outbound group settles as one entry folding its calls' own results
+    /// in order and releasing their summed value; the lean inbound entry after
+    /// the groups folds no results.
+    #[test]
+    fn outbound_groups_settle_as_one_entry_each_with_their_own_results() {
+        let groups = vec![
+            vec![outbound(0x01, 9, 0x11), outbound(0x02, 4, 0x22)],
+            vec![outbound(0x03, 0, 0x33)],
+        ];
+        let inbound = ExecutionEntrySol {
+            proxyEntryHash: B256::repeat_byte(0xee),
+            destinationRollupId: ROLLUP,
+            success: true,
+            ..Default::default()
+        };
+        let composition = eez_protocol::Composition {
+            source: eez_protocol::SourceComposition {
+                rollup_id: RollupId(ROLLUP),
+                batch: eez_protocol::EvmBatch {
+                    entries: vec![inbound],
+                    ..Default::default()
+                },
+            },
+            targets: Vec::new(),
+        };
+        let sync_block_hash = B256::repeat_byte(0xc3);
+        let candidates = SyncCandidates {
+            anchor: B256::repeat_byte(0xa0),
+            per_effect: vec![
+                B256::repeat_byte(0xc1),
+                B256::repeat_byte(0xc2),
+                sync_block_hash,
+            ],
+        };
+
+        let batch = build_settlement_batch(
+            ROLLUP,
+            &[&composition],
+            &groups,
+            B256::repeat_byte(0x90),
+            &candidates,
+            sync_block_hash,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(batch.entries.len(), 4, "anchor, two groups, one inbound");
+        assert_eq!(batch.immediateEntryCount, U256::from(3));
+        for (entry, group) in batch.entries[1..3].iter().zip(&groups) {
+            assert_eq!(entry.l2ToL1Calls.len(), group.len());
+            assert!(entry.returnData.is_empty());
+        }
+        assert_eq!(
+            batch.entries[1].rollupUpdates[0].etherDelta,
+            -I192::try_from(13).unwrap(),
+            "the group releases its calls' summed value",
+        );
+        assert_eq!(batch.entries[2].rollupUpdates[0].etherDelta, I192::ZERO);
+        // Each group folds its calls' own results; the anchor and the inbound
+        // entry fold none.
+        let mut expected = batch.clone();
+        let result = |byte: u8| Bytes::from(vec![byte]);
+        eez_protocol::entries::finalize_l1_rolling_hashes_with_results(
+            &mut expected,
+            &[
+                Vec::new(),
+                vec![result(0x11), result(0x22)],
+                vec![result(0x33)],
+                Vec::new(),
+            ],
+        )
+        .unwrap();
+        let hashes = |batch: &eez_protocol::EvmBatch| {
+            batch
+                .entries
+                .iter()
+                .map(|e| e.rollingHash)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(hashes(&batch), hashes(&expected));
+
+        assert!(
+            build_settlement_batch(
+                ROLLUP,
+                &[],
+                &[Vec::new()],
+                B256::repeat_byte(0x90),
+                &SyncCandidates {
+                    anchor: B256::repeat_byte(0xa0),
+                    per_effect: vec![sync_block_hash],
+                },
+                sync_block_hash,
+                false,
+            )
+            .is_err(),
+            "an empty group is a composer bug, not an entry",
+        );
+    }
+
+    /// A group may arrive from a remote composer, so each member must be one
+    /// plain outbound call before the merge drops its other fields.
+    #[test]
+    fn outbound_group_members_must_each_be_one_plain_call() {
+        let ok = outbound(0x01, 0, 0x11);
+        let merged = merge_outbound_group(ROLLUP, &[ok.clone(), ok.clone()]).unwrap();
+        assert_eq!(merged.l2ToL1Calls.len(), 2);
+        assert_eq!(merged.destinationRollupId, ROLLUP);
+        assert!(merged.returnData.is_empty());
+        let spoilers: [fn(&mut ExecutionEntrySol); 5] = [
+            |e| e.proxyEntryHash = B256::repeat_byte(0x01),
+            |e| e.success = false,
+            |e| {
+                e.expectedL1ToL2Calls = vec![eez_protocol::abi::ExpectedL1ToL2CallSol {
+                    expectedL1toL2Hash: B256::ZERO,
+                    l2ToL1Calls: Vec::new(),
+                    revertedOrStaticRollingHash: B256::ZERO,
+                    success: true,
+                    returnData: Bytes::new(),
+                }]
+            },
+            |e| e.l2ToL1Calls.clear(),
+            |e| e.l2ToL1Calls.push(e.l2ToL1Calls[0].clone()),
+        ];
+        for spoil in spoilers {
+            let mut member = ok.clone();
+            spoil(&mut member);
+            assert!(merge_outbound_group(ROLLUP, &[ok.clone(), member]).is_err());
+        }
+        assert!(merge_outbound_group(ROLLUP, &[]).is_err());
+    }
+
+    /// Each outbound group rides one DA bracket holding its calls in order; the
+    /// Sync block carries the group's user tx once.
+    #[test]
+    fn da_payload_carries_each_outbound_group_as_one_bracket() {
+        let groups = vec![
+            vec![outbound(0x01, 0, 0x11), outbound(0x02, 0, 0x22)],
+            vec![outbound(0x03, 0, 0x33)],
+        ];
+        let users = [Bytes::from_static(&[0xaa]), Bytes::from_static(&[0xbb])];
+        let header =
+            reth_primitives_traits::SealedHeader::seal_slow(alloy_consensus::Header::default());
+        let (blocks, brackets) =
+            build_da_payload(ROLLUP, Vec::new(), &header, &users, &[], &groups).unwrap();
+
+        assert_eq!(blocks.last().unwrap().transactions.len(), users.len());
+        let calls = brackets
+            .iter()
+            .map(|bracket| bracket.iter().map(|a| a.data.clone()).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        assert_eq!(calls, [vec![vec![0x01], vec![0x02]], vec![vec![0x03]]]);
+        assert_eq!(
+            brackets[0][1].return_data,
+            vec![0x22],
+            "each call keeps its own result"
+        );
+    }
 }

@@ -526,7 +526,7 @@ fn user_fits_before_load_but_not_after() {
         l2_chain_id: 1,
         this_rollup_id: 1,
     };
-    let load = eez_protocol::system_tx::build_outbound_load_table_txs(
+    let load = eez_protocol::system_tx::build_outbound_group_load(
         &[eez_protocol::abi::L2ExecutionEntrySol::default()],
         &cfg,
         eez_protocol::native_source::SourceEntry::new(1, B256::repeat_byte(1), 0).unwrap(),

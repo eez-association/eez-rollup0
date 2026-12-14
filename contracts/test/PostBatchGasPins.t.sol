@@ -60,6 +60,17 @@ contract PostBatchGasPinsTest is Test {
     /// Measured 333_730 (worst rung); pinned at measured x 1.10 rounded up.
     uint256 private constant POSTBATCH_ENTRY_GAS_PIN = 370_000;
 
+    /// Mirrors `POSTBATCH_CALL_GAS_PIN` in `crates/eez-composer/src/composer.rs`:
+    /// what each call past an entry's first adds (its hashing and the inline call
+    /// through an established proxy). Measured 15_216 (worst rung); pinned at
+    /// measured x 1.10 rounded up.
+    uint256 private constant POSTBATCH_CALL_GAS_PIN = 17_000;
+
+    /// Mirrors `POSTBATCH_PROXY_GAS_PIN` in `crates/eez-composer/src/composer.rs`:
+    /// the CREATE2 proxy deploy each first-ever source past an entry's first adds.
+    /// Measured 287_290 (worst rung); pinned at measured x 1.10 rounded up.
+    uint256 private constant POSTBATCH_PROXY_GAS_PIN = 317_000;
+
     /// Mirrors `POSTBATCH_ECDSA_PROOF_SYSTEM_GAS_PIN` in `crates/eez-composer/src/composer.rs`:
     /// what each `ECDSAProofSystem` beyond the first adds. Measured 12_264 (sixteen
     /// proof systems, four entries); pinned at measured x 1.10 rounded up.
@@ -92,7 +103,7 @@ contract PostBatchGasPinsTest is Test {
 
     function _checkGasPins(uint64 blockNumber) private {
         uint256[4] memory ladder = [uint256(1), 2, 10, 50];
-        uint256 base = _rung(0, true, 1, blockNumber);
+        uint256 base = _rung(0, 1, true, 1, blockNumber);
         console.log("base (leading immediate only):", base);
 
         uint256 worstMarginal;
@@ -108,7 +119,7 @@ contract PostBatchGasPinsTest is Test {
             bool preCreated = proxies == 0;
             console.log(preCreated ? "-- established source proxies" : "-- first-ever source proxies");
             for (uint256 i = 0; i < ladder.length; i++) {
-                uint256 gasUsed = _rung(ladder[i], preCreated, 1, blockNumber);
+                uint256 gasUsed = _rung(ladder[i], 1, preCreated, 1, blockNumber);
                 uint256 marginal = (gasUsed - base) / ladder[i];
                 console.log("outbound entries:", ladder[i]);
                 console.log("  gas:", gasUsed);
@@ -127,6 +138,45 @@ contract PostBatchGasPinsTest is Test {
         assertLe(worstMarginal, POSTBATCH_ENTRY_GAS_PIN, "observed marginal exceeds POSTBATCH_ENTRY_GAS_PIN");
     }
 
+    /// An outbound group settles as one entry carrying all its calls. Each call
+    /// past the first adds its hashing and inline call, and one from a
+    /// first-ever source also deploys that source's proxy.
+    function testPostBatchGasPinsCoverGroupCalls() external {
+        _checkGroupCallGasPins(0);
+    }
+
+    function testLivePostBatchGasPinsCoverGroupCalls() external {
+        _checkGroupCallGasPins(type(uint64).max);
+    }
+
+    function _checkGroupCallGasPins(uint64 blockNumber) private {
+        uint256[3] memory entryRungs = [uint256(1), 4, 10];
+        uint256[2] memory callRungs = [uint256(2), 8];
+        uint256 worstCall;
+        uint256 worstProxy;
+        for (uint256 e = 0; e < entryRungs.length; e++) {
+            uint256 oneEstablished = _rung(entryRungs[e], 1, true, 1, blockNumber);
+            uint256 oneFirstEver = _rung(entryRungs[e], 1, false, 1, blockNumber);
+            for (uint256 c = 0; c < callRungs.length; c++) {
+                uint256 extraCalls = entryRungs[e] * (callRungs[c] - 1);
+                uint256 established = _rung(entryRungs[e], callRungs[c], true, 1, blockNumber);
+                uint256 firstEver = _rung(entryRungs[e], callRungs[c], false, 1, blockNumber);
+                uint256 callMarginal = (established - oneEstablished) / extraCalls;
+                uint256 proxyMarginal = ((firstEver - established) - (oneFirstEver - oneEstablished)) / extraCalls;
+                console.log("entries:", entryRungs[e]);
+                console.log("  calls per entry:", callRungs[c]);
+                console.log("  marginal per extra call:", callMarginal);
+                console.log("  marginal per extra proxy deploy:", proxyMarginal);
+                if (callMarginal > worstCall) worstCall = callMarginal;
+                if (proxyMarginal > worstProxy) worstProxy = proxyMarginal;
+            }
+        }
+        console.log("worst marginal per extra call:", worstCall);
+        console.log("worst marginal per extra proxy deploy:", worstProxy);
+        assertLe(worstCall, POSTBATCH_CALL_GAS_PIN, "observed marginal exceeds POSTBATCH_CALL_GAS_PIN");
+        assertLe(worstProxy, POSTBATCH_PROXY_GAS_PIN, "observed marginal exceeds POSTBATCH_PROXY_GAS_PIN");
+    }
+
     /// A batch attested by M of N attesters carries one proof per proof system,
     /// and each adds a manager vkey read, a verify call and its calldata. Swept
     /// up to `MAX_ATTESTERS` (16), on an empty batch and on one carrying entries.
@@ -143,9 +193,9 @@ contract PostBatchGasPinsTest is Test {
         uint256[2] memory entries = [uint256(0), 4];
         uint256 worstMarginal;
         for (uint256 e = 0; e < entries.length; e++) {
-            uint256 single = _rung(entries[e], true, 1, blockNumber);
+            uint256 single = _rung(entries[e], 1, true, 1, blockNumber);
             for (uint256 i = 1; i < counts.length; i++) {
-                uint256 gasUsed = _rung(entries[e], true, counts[i], blockNumber);
+                uint256 gasUsed = _rung(entries[e], 1, true, counts[i], blockNumber);
                 uint256 marginal = (gasUsed - single) / (counts[i] - 1);
                 console.log("outbound entries:", entries[e]);
                 console.log("  proof systems:", counts[i]);
@@ -168,7 +218,13 @@ contract PostBatchGasPinsTest is Test {
     ///
     /// `preCreateProxies` off measures a sender's first settlement, with the
     /// proxy deployed inside the batch.
-    function _rung(uint256 outboundEntries, bool preCreateProxies, uint256 attesters, uint64 blockNumber)
+    function _rung(
+        uint256 outboundEntries,
+        uint256 callsPerEntry,
+        bool preCreateProxies,
+        uint256 attesters,
+        uint64 blockNumber
+    )
         private
         returns (uint256 gasUsed)
     {
@@ -177,8 +233,9 @@ contract PostBatchGasPinsTest is Test {
         EmptyTarget target = new EmptyTarget();
         touched.push(address(target));
 
-        bytes memory postCall =
-            _postCall(eez, proofSystems, address(target), outboundEntries, preCreateProxies, blockNumber);
+        bytes memory postCall = _postCall(
+            eez, proofSystems, address(target), outboundEntries, callsPerEntry, preCreateProxies, blockNumber
+        );
         for (uint256 i = 0; i < touched.length; i++) {
             vm.cool(touched[i]);
         }
@@ -222,6 +279,7 @@ contract PostBatchGasPinsTest is Test {
         ECDSAProofSystem[] memory attesters,
         address target,
         uint256 outboundEntries,
+        uint256 callsPerEntry,
         bool preCreateProxies,
         uint64 blockNumber
     ) private returns (bytes memory) {
@@ -233,26 +291,28 @@ contract PostBatchGasPinsTest is Test {
         root = next;
 
         for (uint256 i = 0; i < outboundEntries; i++) {
-            // A distinct sender per entry: shared senders would warm the proxy
-            // account and understate the marginal.
-            address source = address(uint160(0x5000 + i));
-            L2ToL1Call[] memory calls = new L2ToL1Call[](1);
-            calls[0] = L2ToL1Call({
-                revertNextNCalls: 0,
-                isStatic: false,
-                gas: 0,
-                sourceAddress: source,
-                sourceRollupId: ROLLUP_ID,
-                targetAddress: target,
-                value: 0,
-                data: abi.encodeCall(EmptyTarget.ping, ())
-            });
+            L2ToL1Call[] memory calls = new L2ToL1Call[](callsPerEntry);
+            for (uint256 j = 0; j < callsPerEntry; j++) {
+                // A distinct sender per call: shared senders would warm the
+                // proxy account and understate the marginal.
+                address source = address(uint160(0x5000 + i * callsPerEntry + j));
+                calls[j] = L2ToL1Call({
+                    revertNextNCalls: 0,
+                    isStatic: false,
+                    gas: 0,
+                    sourceAddress: source,
+                    sourceRollupId: ROLLUP_ID,
+                    targetAddress: target,
+                    value: 0,
+                    data: abi.encodeCall(EmptyTarget.ping, ())
+                });
+                if (preCreateProxies) {
+                    touched.push(eez.createCrossChainProxy(source, ROLLUP_ID));
+                }
+            }
             next = keccak256(abi.encodePacked(root));
             entries[1 + i] = _entry(eez, root, next, calls);
             root = next;
-            if (preCreateProxies) {
-                touched.push(eez.createCrossChainProxy(source, ROLLUP_ID));
-            }
         }
 
         address[] memory proofSystems = new address[](attesters.length);

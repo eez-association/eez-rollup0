@@ -38,7 +38,7 @@ L2 configurations scheduling Amsterdam or later execution forks are rejected unt
 
 Native `GASPRICE` is zero, including nested calls. Native calls retain chain-ID validation and execution metering, but neither validate nor increment the system account nonce. The nonce stays unchanged during execution as well as afterward. Ordinary users, including the user transaction in an outbound pair, retain normal nonces and fee rules. RPC exposes zero nonce/signature/fee placeholders; they are not wire fields or authorization.
 
-An inbound call credits exactly its authorized value before execution. An outer revert/halt removes that mint while retaining gas usage; invalid execution commits nothing. Rollup0 still rejects unsupported nested/multicall settlement shapes, so outbound table loads carry zero value. There is no independent unrestricted mint field.
+An inbound call credits exactly its authorized value before execution. An outer revert/halt removes that mint while retaining gas usage; invalid execution commits nothing. Rollup0 still rejects unsupported nested settlement shapes, so outbound table loads carry zero value. There is no independent unrestricted mint field.
 
 Residual ETH at SYSTEM and EEZL2 is preserved across groups and block finalization. Outgoing value accumulates at SYSTEM; the native envelope does not introduce automatic balance clearing. The ordinary fee-collector configuration is unchanged.
 
@@ -46,6 +46,6 @@ Residual ETH at SYSTEM and EEZL2 is preserved across groups and block finalizati
 
 Regenerate genesis with `scripts/update-eezl2-genesis.sh` using the pinned Foundry version, redeploy the L1 commitment and start fresh L2 datadirs. EEZL2's immutable sender must match the reserved address; genesis omits that codeless account. The signer key and L1 posting key retain separate roles; no system-transaction private key exists.
 
-The node runs EVM2 on Reth v2.11.0 while the stateless signer retains its independent revm 43 execution in `provers/`. Both enforce the native rules and replay the same golden fixtures. Rollup0 retains its core-protocol pin, EEZL2 address, DA action format, supported single-call profile and fee model. This port does not introduce RollupX's offline-history `0x46` envelope or its broader deployment/treasury profile.
+The node runs EVM2 on Reth v2.11.0 while the stateless signer retains its independent revm 43 execution in `provers/`. Both enforce the native rules and replay the same golden fixtures. Rollup0 retains its core-protocol pin, EEZL2 address, DA action format (one bracket per outbound transaction or inbound call), flat-call profile and fee model. This port does not introduce RollupX's offline-history `0x46` envelope or its broader deployment/treasury profile.
 
 `native_system` runs two Composers, a stateless signer and two keyless followers, including late join, real deposit/withdrawal, identical transaction/receipt roots and public-RPC native rejection. The local relay selects one posting Composer per phase; this is cross-process execution and proof validation, not a production consensus or atomic-builder test. `partial_consumption`, `resumption` and `resumption_append` cover settlement-prefix recovery. Set `EEZ_TEST_LOG_DIR` to retain evidence and leave `EEZ_TEST_DATADIR_DIR` unset for automatic chain-data cleanup.

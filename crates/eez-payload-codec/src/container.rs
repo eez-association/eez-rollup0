@@ -8,7 +8,7 @@
 //! ```text
 //!   stream := 00                                       # protocol version, never a message
 //!           ‖ ChainOperation(rollup_id, operations)      # type 2
-//!           ‖ ( Initiate ‖ Call ‖ Return ‖ Finish ) *   # one bracket per action
+//!           ‖ ( Initiate ‖ ( Call ‖ Return ) + ‖ Finish ) *   # one bracket per outbound tx or inbound call
 //! ```
 //!
 //! `CloseBlobStream` (type 1) ends the blob portion (§2.1, §5 cond. 2) and is
@@ -50,10 +50,10 @@ pub const LOGICAL_BYTES_PER_BLOB: usize = FIELD_ELEMENTS_PER_BLOB * LOGICAL_FIEL
 
 /// One cross-chain action, in its semantic form.
 ///
-/// On the wire this is `InitiateCrossChainTransaction` ‖ `Call` ‖
-/// `ReturnSuccess`/`ReturnFail` ‖ `FinishCrossChainTransaction`. A `Call`'s
-/// `from_chain` is never encoded — it is the executing chain (§1.2) — so it is
-/// recovered from the enclosing `Initiate`.
+/// On the wire this is a `Call` ‖ `ReturnSuccess`/`ReturnFail` inside an
+/// `InitiateCrossChainTransaction` … `FinishCrossChainTransaction` bracket.
+/// A `Call`'s `from_chain` is never encoded — it is the executing chain
+/// (§1.2) — so it is recovered from the enclosing `Initiate`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Action {
     /// EEZ network the call originates on; the `Initiate`'s `chain_id`.
@@ -85,8 +85,9 @@ pub struct DecodedContainer {
     pub rollup_id: u64,
     /// The Rollup0 block span.
     pub span: DecodedSpan,
-    /// The action manifest, in bracket order, aligned with `entries[]`.
-    pub actions: Vec<Action>,
+    /// The action manifest, one list of sibling calls per bracket, in bracket
+    /// order, aligned with `entries[]`.
+    pub actions: Vec<Vec<Action>>,
 }
 
 /// Encode the span and its actions as an EEZ message stream.
@@ -95,13 +96,15 @@ pub struct DecodedContainer {
 ///
 /// - [`CodecError::EmptySpan`] if `blocks` is empty.
 /// - [`CodecError::ValueTooLarge`] if a `bytes` field exceeds `u32`.
+/// - [`CodecError::InvalidBracket`] if a bracket is empty or mixes sources.
 pub fn encode_container(
     rollup_id: u64,
     blocks: &[SpanBlock],
-    actions: &[Action],
+    brackets: &[Vec<Action>],
 ) -> CodecResult<Vec<u8>> {
     let operations = crate::encode(blocks)?;
 
+    let actions = brackets.iter().flatten().collect::<Vec<_>>();
     for (index, action) in actions.iter().enumerate() {
         validate_target_rollup(rollup_id, action.target_rollup_id)?;
         if !action.success && index + 1 != actions.len() {
@@ -119,39 +122,56 @@ pub fn encode_container(
     out.extend_from_slice(&rollup_id.to_le_bytes());
     put_bytes(&mut out, &operations)?;
 
-    for action in actions {
+    for bracket in brackets {
+        // Every sibling is made from the initiating rollup, which the `Call`
+        // never encodes; a bracket must therefore name one source.
+        let [first, ..] = bracket.as_slice() else {
+            return Err(CodecError::InvalidBracket);
+        };
+        if bracket
+            .iter()
+            .any(|action| action.source_rollup_id != first.source_rollup_id)
+        {
+            return Err(CodecError::InvalidBracket);
+        }
         // tx_data is empty: Rollup0 identifies an action by (settlement
         // context, manifest index, call hash), never by a replaceable carrier
         // transaction.
         out.push(MSG_INITIATE);
-        out.extend_from_slice(&action.source_rollup_id.to_le_bytes());
+        out.extend_from_slice(&first.source_rollup_id.to_le_bytes());
         put_bytes(&mut out, &[])?;
 
-        out.push(MSG_CALL);
-        out.extend_from_slice(&action.target_rollup_id.to_le_bytes());
-        out.extend_from_slice(&action.source_address);
-        out.extend_from_slice(&action.target_address);
-        out.extend_from_slice(&reversed(&action.value));
-        out.extend_from_slice(&action.gas.to_le_bytes());
-        put_bytes(&mut out, &action.data)?;
-
-        out.push(if action.success {
-            MSG_RETURN_SUCCESS
-        } else {
-            MSG_RETURN_FAIL
-        });
-        put_bytes(&mut out, &action.return_data)?;
-
+        for action in bracket {
+            encode_call(&mut out, action)?;
+        }
         out.push(MSG_FINISH);
     }
     Ok(out)
+}
+
+/// One sibling `Call` and its return.
+fn encode_call(out: &mut Vec<u8>, action: &Action) -> CodecResult<()> {
+    out.push(MSG_CALL);
+    out.extend_from_slice(&action.target_rollup_id.to_le_bytes());
+    out.extend_from_slice(&action.source_address);
+    out.extend_from_slice(&action.target_address);
+    out.extend_from_slice(&reversed(&action.value));
+    out.extend_from_slice(&action.gas.to_le_bytes());
+    put_bytes(out, &action.data)?;
+
+    out.push(if action.success {
+        MSG_RETURN_SUCCESS
+    } else {
+        MSG_RETURN_FAIL
+    });
+    put_bytes(out, &action.return_data)
 }
 
 /// Encode blob profile into complete, canonical physical blobs.
 pub fn encode_blob_container(
     rollup_id: u64,
     blocks: &[SpanBlock],
-    actions: &[Action],
+    actions: &[Vec<Action>],
 ) -> CodecResult<Vec<Vec<u8>>> {
     let mut stream = encode_container(rollup_id, blocks, actions)?;
     stream.push(MSG_CLOSE_BLOB_STREAM);
@@ -199,7 +219,8 @@ pub fn decode_container(payload: &[u8]) -> CodecResult<DecodedContainer> {
     while cur.remaining() != 0 {
         if actions
             .last()
-            .is_some_and(|action: &Action| !action.success)
+            .and_then(|bracket: &Vec<Action>| bracket.last())
+            .is_some_and(|action| !action.success)
         {
             warn!(
                 rollup_id,
@@ -207,7 +228,7 @@ pub fn decode_container(payload: &[u8]) -> CodecResult<DecodedContainer> {
                 "ActionAfterFailure: action follows failed return"
             );
         }
-        actions.push(decode_action(&mut cur, rollup_id)?);
+        actions.push(decode_bracket(&mut cur, rollup_id)?);
     }
     Ok(DecodedContainer {
         rollup_id,
@@ -245,7 +266,7 @@ pub fn decode_blob_container(blobs: &[Vec<u8>]) -> CodecResult<DecodedContainer>
     }
 }
 
-fn decode_action(cur: &mut Cursor<'_>, rollup_id: u64) -> CodecResult<Action> {
+fn decode_bracket(cur: &mut Cursor<'_>, rollup_id: u64) -> CodecResult<Vec<Action>> {
     expect_message(cur, MSG_INITIATE)?;
     let source_rollup_id = u64::from_le_bytes(cur.take_array::<8>("initiate chain_id")?);
     // Generic EEZ leaves `tx_data` chain-defined; Rollup0 V1 requires empty.
@@ -253,7 +274,30 @@ fn decode_action(cur: &mut Cursor<'_>, rollup_id: u64) -> CodecResult<Action> {
         return Err(CodecError::NonEmptyTransactionData);
     }
 
+    // At least one call; after each return, either a sibling or the finish.
     expect_message(cur, MSG_CALL)?;
+    let mut bracket = Vec::new();
+    loop {
+        bracket.push(decode_call(cur, rollup_id, source_rollup_id)?);
+        match cur.byte("message type")? {
+            MSG_CALL if bracket.last().is_some_and(|action| !action.success) => warn!(
+                rollup_id,
+                bracket_actions = bracket.len(),
+                "ActionAfterFailure: action follows failed return"
+            ),
+            MSG_CALL => {}
+            MSG_FINISH => return Ok(bracket),
+            _ => {
+                return Err(CodecError::UnexpectedMessage {
+                    expected: MSG_FINISH,
+                });
+            }
+        }
+    }
+}
+
+/// One sibling call, its `Call` type byte already consumed.
+fn decode_call(cur: &mut Cursor<'_>, rollup_id: u64, source_rollup_id: u64) -> CodecResult<Action> {
     let target_rollup_id = u64::from_le_bytes(cur.take_array::<8>("to_chain")?);
     validate_target_rollup(rollup_id, target_rollup_id)?;
     let source_address = cur.take_array::<20>("from_address")?;
@@ -268,7 +312,6 @@ fn decode_action(cur: &mut Cursor<'_>, rollup_id: u64) -> CodecResult<Action> {
         other => return Err(CodecError::UnknownMessage(other)),
     };
     let return_data = take_bytes(cur, "return_data")?.to_vec();
-    expect_message(cur, MSG_FINISH)?;
 
     Ok(Action {
         source_rollup_id,
@@ -385,12 +428,60 @@ mod tests {
 
     #[test]
     fn round_trips_span_and_actions() {
-        let actions = vec![action(true), action(false)];
+        let actions = vec![vec![action(true)], vec![action(false)]];
         let encoded = encode_container(ROLLUP, &span(), &actions).unwrap();
         let decoded = decode_container(&encoded).unwrap();
         assert_eq!(decoded.span.block_tx_counts, vec![1, 0]);
         assert_eq!(decoded.actions, actions);
         assert_eq!(decoded.rollup_id, ROLLUP);
+    }
+
+    /// Sibling calls share one bracket: the stream drops the inner `Finish` and
+    /// `Initiate`, and a singleton bracket stays byte-identical.
+    #[test]
+    fn sibling_calls_share_one_bracket() {
+        let siblings = vec![vec![action(true), action(true)]];
+        let encoded = encode_container(ROLLUP, &span(), &siblings).unwrap();
+        assert_eq!(decode_container(&encoded).unwrap().actions, siblings);
+
+        let singletons =
+            encode_container(ROLLUP, &span(), &[vec![action(true)], vec![action(true)]]).unwrap();
+        let single = encode_container(ROLLUP, &span(), &[vec![action(true)]]).unwrap();
+        let finish_at = single.len() - 1;
+        assert_eq!(single[finish_at], MSG_FINISH);
+        // The second bracket's `Call` follows its 10-byte `Initiate` header.
+        let mut expected = single[..finish_at].to_vec();
+        expected.extend_from_slice(&singletons[single.len() + 10..]);
+        assert_eq!(encoded, expected);
+    }
+
+    #[test]
+    fn malformed_brackets_are_rejected() {
+        assert_eq!(
+            encode_container(ROLLUP, &span(), &[Vec::new()]).unwrap_err(),
+            CodecError::InvalidBracket,
+        );
+        let mut other_source = action(true);
+        other_source.source_rollup_id = ROLLUP;
+        assert_eq!(
+            encode_container(ROLLUP, &span(), &[vec![action(true), other_source]]).unwrap_err(),
+            CodecError::InvalidBracket,
+        );
+
+        let mut empty = encode_container(ROLLUP, &span(), &[]).unwrap();
+        empty.extend_from_slice(&[MSG_INITIATE, 0, 0, 0, 0, 0, 0, 0, 0, 0, MSG_FINISH]);
+        assert_eq!(
+            decode_container(&empty).unwrap_err(),
+            CodecError::UnexpectedMessage { expected: MSG_CALL },
+        );
+        let mut unclosed = encode_container(ROLLUP, &span(), &[vec![action(true)]]).unwrap();
+        *unclosed.last_mut().unwrap() = MSG_INITIATE;
+        assert_eq!(
+            decode_container(&unclosed).unwrap_err(),
+            CodecError::UnexpectedMessage {
+                expected: MSG_FINISH
+            },
+        );
     }
 
     #[test]
@@ -411,7 +502,7 @@ mod tests {
             let mut item = action(true);
             item.data = (0..length).map(|i| i as u8).collect();
             item.return_data = vec![0xab; length];
-            let actions = vec![item];
+            let actions = vec![vec![item]];
             let calldata = encode_container(ROLLUP, &span(), &actions).unwrap();
             let blobs = encode_blob_container(ROLLUP, &span(), &actions).unwrap();
             assert!(blobs.iter().all(|blob| blob.len() == BYTES_PER_BLOB));
@@ -457,7 +548,7 @@ mod tests {
             Err(CodecError::CloseBlobStreamMissing)
         );
 
-        let mut route = encode_container(ROLLUP, &span(), &[action(true)]).unwrap();
+        let mut route = encode_container(ROLLUP, &span(), &[vec![action(true)]]).unwrap();
         let target_at = first_bracket_offset() + 11;
         route[target_at..target_at + 8].copy_from_slice(&(ROLLUP + 1).to_le_bytes());
         let expected = decode_container(&route).unwrap_err();
@@ -560,7 +651,7 @@ mod tests {
 
     #[test]
     fn a_padded_empty_tx_data_length_is_accepted() {
-        let encoded = encode_container(ROLLUP, &span(), &[action(true)]).unwrap();
+        let encoded = encode_container(ROLLUP, &span(), &[vec![action(true)]]).unwrap();
         let at = first_bracket_offset() + 9;
         assert_eq!(encoded[at], 0x00, "canonical empty tx_data length");
 
@@ -610,7 +701,7 @@ mod tests {
     #[test]
     fn value_is_little_endian_on_the_wire() {
         let a = action(true);
-        let encoded = encode_container(ROLLUP, &span(), std::slice::from_ref(&a)).unwrap();
+        let encoded = encode_container(ROLLUP, &span(), &[vec![a.clone()]]).unwrap();
         // Initiate: type(1) | chain_id(8) | tx_data len(1) = 10 bytes.
         // Call: type(1) | to_chain(8) | from(20) | to(20) → value at +49.
         let call = first_bracket_offset() + 10;
@@ -618,7 +709,7 @@ mod tests {
         assert_eq!(encoded[call + 49], 0x2a, "least-significant byte first");
         assert_eq!(encoded[call + 49 + 31], 0x00, "most-significant byte last");
         assert_eq!(
-            decode_container(&encoded).unwrap().actions[0].value,
+            decode_container(&encoded).unwrap().actions[0][0].value,
             a.value
         );
     }
@@ -626,7 +717,7 @@ mod tests {
     /// Rollup0 V1 rejects the whole container when `tx_data` is non-empty.
     #[test]
     fn a_non_empty_tx_data_is_rejected() {
-        let clean = encode_container(ROLLUP, &span(), &[action(true)]).unwrap();
+        let clean = encode_container(ROLLUP, &span(), &[vec![action(true)]]).unwrap();
         let mut forged = clean.clone();
         let at = first_bracket_offset();
         assert_eq!(forged[at], MSG_INITIATE);
@@ -641,7 +732,7 @@ mod tests {
 
     #[test]
     fn multibyte_tx_data_is_rejected() {
-        let mut forged = encode_container(ROLLUP, &span(), &[action(true)]).unwrap();
+        let mut forged = encode_container(ROLLUP, &span(), &[vec![action(true)]]).unwrap();
         let at = first_bracket_offset();
         forged[at + 9] = 0x02;
         forged.splice(at + 10..at + 10, [0xde, 0xad]);
@@ -654,7 +745,7 @@ mod tests {
 
     #[test]
     fn truncated_tx_data_is_rejected_as_truncated() {
-        let mut forged = encode_container(ROLLUP, &span(), &[action(true)]).unwrap();
+        let mut forged = encode_container(ROLLUP, &span(), &[vec![action(true)]]).unwrap();
         let at = first_bracket_offset();
         forged[at + 9] = 0x02;
         forged.truncate(at + 10);
@@ -669,10 +760,10 @@ mod tests {
     fn non_empty_tx_data_in_a_later_action_rejects_the_whole_container() {
         let first = action(true);
         let second = action(false);
-        let one_action_len = encode_container(ROLLUP, &span(), std::slice::from_ref(&first))
+        let one_action_len = encode_container(ROLLUP, &span(), &[vec![first.clone()]])
             .unwrap()
             .len();
-        let mut forged = encode_container(ROLLUP, &span(), &[first, second]).unwrap();
+        let mut forged = encode_container(ROLLUP, &span(), &[vec![first], vec![second]]).unwrap();
         assert_eq!(forged[one_action_len], MSG_INITIATE);
         forged[one_action_len + 9] = 0x01;
         forged.insert(one_action_len + 10, 0xff);
@@ -687,7 +778,7 @@ mod tests {
     fn action_after_failed_return_is_non_halting() {
         let failed = action(false);
         let succeeding = action(true);
-        let manifest = vec![failed.clone(), succeeding.clone()];
+        let manifest = vec![vec![failed.clone()], vec![succeeding.clone()]];
 
         let encoded = encode_container(ROLLUP, &span(), &manifest)
             .expect("encoding should not reject action after failed return");
@@ -695,13 +786,18 @@ mod tests {
             .expect("decoding should not reject action after failed return");
         assert_eq!(decoded.actions, manifest);
 
-        let mut forged = encode_container(ROLLUP, &span(), std::slice::from_ref(&failed)).unwrap();
-        let second = encode_container(ROLLUP, &span(), std::slice::from_ref(&succeeding)).unwrap();
+        let mut forged = encode_container(ROLLUP, &span(), &[vec![failed.clone()]]).unwrap();
+        let second = encode_container(ROLLUP, &span(), &[vec![succeeding.clone()]]).unwrap();
         forged.extend_from_slice(&second[first_bracket_offset()..]);
         assert_eq!(
             decode_container(&forged).unwrap().actions,
-            vec![failed, succeeding],
+            vec![vec![failed.clone()], vec![succeeding.clone()]],
         );
+
+        // Within one bracket, too: a sibling after a failed return decodes.
+        let siblings = vec![vec![failed, succeeding]];
+        let encoded = encode_container(ROLLUP, &span(), &siblings).unwrap();
+        assert_eq!(decode_container(&encoded).unwrap().actions, siblings);
     }
 
     #[test]
@@ -709,14 +805,14 @@ mod tests {
         let mut invalid = action(true);
         invalid.target_rollup_id = ROLLUP + 1;
         assert_eq!(
-            encode_container(ROLLUP, &span(), std::slice::from_ref(&invalid)).unwrap_err(),
+            encode_container(ROLLUP, &span(), &[vec![invalid.clone()]]).unwrap_err(),
             CodecError::InvalidTargetRollup {
                 rollup_id: ROLLUP,
                 actual: ROLLUP + 1,
             },
         );
 
-        let mut forged = encode_container(ROLLUP, &span(), &[action(true)]).unwrap();
+        let mut forged = encode_container(ROLLUP, &span(), &[vec![action(true)]]).unwrap();
         let to_chain_at = first_bracket_offset() + 11;
         forged[to_chain_at..to_chain_at + 8].copy_from_slice(&(ROLLUP + 1).to_le_bytes());
         assert_eq!(
@@ -730,7 +826,7 @@ mod tests {
 
     #[test]
     fn every_truncated_action_prefix_is_rejected() {
-        let encoded = encode_container(ROLLUP, &span(), &[action(true)]).unwrap();
+        let encoded = encode_container(ROLLUP, &span(), &[vec![action(true)]]).unwrap();
         let action_at = first_bracket_offset();
         for cut in action_at + 1..encoded.len() {
             assert!(
@@ -753,14 +849,17 @@ mod tests {
             success: false,
             return_data: vec![0xa5; 128],
         };
-        let encoded = encode_container(ROLLUP, &span(), std::slice::from_ref(&action)).unwrap();
-        assert_eq!(decode_container(&encoded).unwrap().actions, vec![action]);
+        let encoded = encode_container(ROLLUP, &span(), &[vec![action.clone()]]).unwrap();
+        assert_eq!(
+            decode_container(&encoded).unwrap().actions,
+            vec![vec![action]]
+        );
     }
 
     /// A bracket must be complete: truncating anywhere fails the whole stream.
     #[test]
     fn a_truncated_stream_is_rejected() {
-        let encoded = encode_container(ROLLUP, &span(), &[action(true)]).unwrap();
+        let encoded = encode_container(ROLLUP, &span(), &[vec![action(true)]]).unwrap();
         for cut in [encoded.len() - 1, encoded.len() - 6, encoded.len() / 2] {
             assert!(
                 decode_container(&encoded[..cut]).is_err(),
@@ -827,6 +926,7 @@ mod tests {
                 for action in actions.iter_mut().take(non_terminal) {
                     action.success = true;
                 }
+                let actions = actions.into_iter().map(|action| vec![action]).collect::<Vec<_>>();
                 let encoded = encode_container(rollup_id, &span(), &actions)
                     .expect("bounded generated manifest encodes");
                 let decoded = decode_container(&encoded)
