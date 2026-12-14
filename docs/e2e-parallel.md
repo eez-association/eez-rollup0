@@ -13,7 +13,12 @@ scripts/provers-cargo.sh build -p eez-prover-stateless --bin eez-proof-signer --
 scripts/provers-cargo.sh --stateful build -p eez-prover-stateful --bin eez-prover-stateful --target-dir "${CARGO_TARGET_DIR:-target}"
 
 cargo nextest run -p eez-node-e2e --profile local --no-fail-fast
+# The same in the pair topology:
+EEZ_TEST_TOPOLOGY=pair cargo nextest run -p eez-node-e2e --profile local --no-fail-fast --ignore-default-filter -E 'not (package(eez-node-e2e) & test(/(^|::)single_/))'
 ```
+
+In the pair topology each composer node runs as an `eez-sequencer` plus an `eez-composer`;
+tests named `pair_*` run only there, and tests named `single_*` only in the default one.
 
 ## What the profile does
 
@@ -56,6 +61,8 @@ Re-run that test alone with the default profile:
 
 ```bash
 cargo nextest run -p eez-node-e2e --test <suite> -- --exact <test>
+# In the pair topology, where a pair_ test runs:
+EEZ_TEST_TOPOLOGY=pair cargo nextest run -p eez-node-e2e --ignore-default-filter --test <suite> -- --exact <test>
 ```
 
 If it passes alone twice, it is load-sensitive: read its node logs (set `EEZ_TEST_LOG_DIR`

@@ -53,7 +53,7 @@ sequencer. The link adds or changes these:
 | `EEZ_COMPOSE_LISTEN` | sequencer | required | socket address composers subscribe on |
 | `EEZ_SEQUENCER_KEY` | sequencer | required | the key that signs the heads |
 | `EEZ_TICKET_TIMEOUT_MS` | sequencer | 500 | wait for a Live, Future or plain Sync ticket, ms; at least 100 and below the L2 block time; at a Sync trigger a ticket may get less, or none |
-| `EEZ_COMPOSE_TIME_MS` | sequencer | 0 | least time between a Sync trigger and its proof-start cutoff, ms; composers get it less 200 ms (see the limits) |
+| `EEZ_COMPOSE_TIME_MS` | sequencer | 0 | least time between a Sync trigger and its proof-start cutoff, ms; less 200 ms, the least time to the compose deadline, in which the trigger makes the blocks before the Sync block and the rich Sync ticket gets the rest (see the limits) |
 | `EEZ_L1_CHAIN` | both | `testing` | `testing`, `devnet` or `chiado` |
 | `EEZ_L1_CHAIN_PATH` | both | reth's `dev` chain | L1 genesis JSON for `testing` and `devnet` |
 | `EEZ_L2_FEE_RECIPIENT` | both | genesis fee collector, or zero | beneficiary of its own blocks |
@@ -576,8 +576,10 @@ certificate that does not name the URL's host, are all refused at the handshake:
   behind on that kind of ticket until it answers one in time. A rich Sync block it finishes within
   the last round trip of the ticket's time, as it counts it, arrives late: it is refused `LATE`
   and returned to the composer's pool uncharged.
-  `EEZ_COMPOSE_TIME_MS` gives far composers at least its value less the 200 ms margin, so it gives
-  them a rich Sync ticket only from 300 ms. It comes at a cost: each L2 block time of it adds one
+  `EEZ_COMPOSE_TIME_MS` is the least time from the trigger to the cutoff; less the 200 ms margin,
+  it is the least time to the compose deadline. The trigger makes the blocks before the Sync
+  block in that time, so a far composer's rich Sync ticket gets what is left of it once they are
+  made. It comes at a cost: each L2 block time of it adds one
   Future block per slot, so after a trigger a pure L2 tx can wait one L2 block time longer for a
   block, and a cross-chain tx must reach a composer's held pool one L2 block time earlier before
   its L1 slot.

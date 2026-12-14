@@ -2766,9 +2766,10 @@ impl NodeHandle {
             .clone()
     }
 
-    /// In pair topology, waits until blocks are produced through the
-    /// composers: the sequencer, since it last started, took an answer to a
-    /// ticket. Ok at once for a single process.
+    /// In pair topology, waits until the sequencer serves its composers: its
+    /// log holds an answer it took to a ticket.
+    /// It counts the whole log, so it is used right after a fresh start. Ok
+    /// at once for a single process.
     ///
     /// # Errors
     ///
@@ -2778,8 +2779,9 @@ impl NodeHandle {
             .await
     }
 
-    /// In pair topology, waits until the sequencer, since it last started,
-    /// logged `signal`. Ok at once for a single process.
+    /// In pair topology, waits until the sequencer's log holds `signal`,
+    /// counting the whole log, as right after a fresh start. Ok at once for a
+    /// single process.
     async fn wait_for_pair_signal(&self, signal: &str, timeout: Duration) -> Result<()> {
         if self.composers.is_empty() {
             return Ok(());
@@ -3188,8 +3190,11 @@ impl NodeHandle {
 
     /// Starts this process again, stopped by [`Self::stop`], on its datadir,
     /// ports and environment. Its output continues in the same log, so signal
-    /// cursors stay valid. The feed of a composer's embedded L1
-    /// ([`Self::stop`]) is not started again.
+    /// cursors stay valid: wait for what the new process logs from a cursor
+    /// taken before the call, since a wait that counts the whole log, as
+    /// [`Self::wait_for_pair_ready`] does, also counts the earlier launch's.
+    /// The feed of a composer's embedded L1 ([`Self::stop`]) is not started
+    /// again.
     ///
     /// # Errors
     ///
