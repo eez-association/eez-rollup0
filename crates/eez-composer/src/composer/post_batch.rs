@@ -16,7 +16,8 @@ use super::L1Posting;
 use super::batcher::{PreparePostBatchError, ensure_batch_registry_native};
 use super::blob::{PendingSidecar, PhysicalBlobs, finish_blob_carrier, target_blob_limit};
 use super::budget::{
-    MAX_PROOF_BYTES, attestation_gas, calldata_floor_gas, calldata_gas, projected_postbatch_gas,
+    MAX_PROOF_BYTES, attestation_gas, calldata_floor_gas, calldata_gas, extra_call_gas,
+    projected_postbatch_gas,
 };
 use crate::attestation_quorum::{Attestation, assign_proof_systems};
 use crate::local::SyncCandidates;
@@ -123,19 +124,71 @@ fn assemble_batch(
     // `[anchor | outbound | inbound]`. `dest=rid` is the settlement's source
     // rollup (not the call's MAINNET target); `_validateStructure` checks it.
     for (k, group) in outbound_entries.iter().enumerate() {
-        let Some(mut entry) = group.first().cloned() else {
-            return Err(format!("outbound group {k} has no entries"));
-        };
-        entry.l2ToL1Calls = group
-            .iter()
-            .flat_map(|oe| oe.l2ToL1Calls.iter().cloned())
-            .collect();
-        // The calls' results fold into the rolling hash at finalize.
-        entry.returnData = Bytes::new();
-        entry.destinationRollupId = rollup_id;
+        let entry = merge_outbound_group(rollup_id, group).map_err(|error| {
+            event!(
+                name: "eez.composer.post_batch.outbound_group_invalid",
+                Level::ERROR,
+                rollup_id,
+                group = k,
+                error = %error,
+                "outbound group cannot settle as one entry; refusing to build the postBatch",
+            );
+            format!("outbound group {k}: {error}")
+        })?;
         batch.entries.insert(1 + k, entry);
     }
     Ok(batch)
+}
+
+/// The one entry an outbound group settles as: the members' calls in order,
+/// no result (the calls' results fold into the rolling hash at finalize),
+/// destined for the settlement's source rollup. Since compose.v1 a group may
+/// come from a remote composer, so every member is checked to be one plain
+/// outbound call before its other fields are dropped.
+pub(super) fn merge_outbound_group(
+    rollup_id: u64,
+    group: &[ExecutionEntrySol],
+) -> Result<ExecutionEntrySol, String> {
+    if group.is_empty() {
+        return Err("group has no entries".into());
+    }
+    for (i, member) in group.iter().enumerate() {
+        if member.proxyEntryHash != B256::ZERO {
+            return Err(format!("member {i} has a nonzero proxyEntryHash"));
+        }
+        if !member.success {
+            return Err(format!("member {i} is not successful"));
+        }
+        if !member.expectedL1ToL2Calls.is_empty() {
+            return Err(format!(
+                "member {i} carries {} expectedL1ToL2Calls",
+                member.expectedL1ToL2Calls.len(),
+            ));
+        }
+        if member.l2ToL1Calls.len() != 1 {
+            return Err(format!(
+                "member {i} carries {} calls, not one",
+                member.l2ToL1Calls.len(),
+            ));
+        }
+    }
+    Ok(merged_outbound_entry(rollup_id, group))
+}
+
+/// [`merge_outbound_group`] without its checks: the entry a non-empty group
+/// becomes, which the drain prices.
+pub(super) fn merged_outbound_entry(
+    rollup_id: u64,
+    group: &[ExecutionEntrySol],
+) -> ExecutionEntrySol {
+    let mut entry = group.first().cloned().unwrap_or_default();
+    entry.l2ToL1Calls = group
+        .iter()
+        .flat_map(|member| member.l2ToL1Calls.iter().cloned())
+        .collect();
+    entry.returnData = Bytes::new();
+    entry.destinationRollupId = rollup_id;
+    entry
 }
 
 /// Map `proxyEntryHash → +V` for the value-bearing inbound deferred entries
@@ -401,7 +454,7 @@ pub(super) fn postbatch_gas_with_floor(
     let projected_gas = projected_postbatch_gas(
         batch.entries.len() as u64,
         calldata_gas(&projected),
-        outbound_target_gas,
+        outbound_target_gas.saturating_add(extra_call_gas(&batch.entries)),
     )
     .saturating_add(attestation_gas(attesters))
     .max(calldata_floor_gas(&projected));
@@ -580,6 +633,38 @@ mod tests {
             .is_err(),
             "an empty group is a composer bug, not an entry",
         );
+    }
+
+    /// A group may arrive from a remote composer, so each member must be one
+    /// plain outbound call before the merge drops its other fields.
+    #[test]
+    fn outbound_group_members_must_each_be_one_plain_call() {
+        let ok = outbound(0x01, 0, 0x11);
+        let merged = merge_outbound_group(ROLLUP, &[ok.clone(), ok.clone()]).unwrap();
+        assert_eq!(merged.l2ToL1Calls.len(), 2);
+        assert_eq!(merged.destinationRollupId, ROLLUP);
+        assert!(merged.returnData.is_empty());
+        let spoilers: [fn(&mut ExecutionEntrySol); 5] = [
+            |e| e.proxyEntryHash = B256::repeat_byte(0x01),
+            |e| e.success = false,
+            |e| {
+                e.expectedL1ToL2Calls = vec![eez_protocol::abi::ExpectedL1ToL2CallSol {
+                    expectedL1toL2Hash: B256::ZERO,
+                    l2ToL1Calls: Vec::new(),
+                    revertedOrStaticRollingHash: B256::ZERO,
+                    success: true,
+                    returnData: Bytes::new(),
+                }]
+            },
+            |e| e.l2ToL1Calls.clear(),
+            |e| e.l2ToL1Calls.push(e.l2ToL1Calls[0].clone()),
+        ];
+        for spoil in spoilers {
+            let mut member = ok.clone();
+            spoil(&mut member);
+            assert!(merge_outbound_group(ROLLUP, &[ok.clone(), member]).is_err());
+        }
+        assert!(merge_outbound_group(ROLLUP, &[]).is_err());
     }
 
     /// Each outbound group rides one DA bracket holding its calls in order; the

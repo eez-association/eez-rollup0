@@ -20,6 +20,7 @@ use super::budget::{
     gas_limit_violation,
 };
 use super::nonces::{partition_stale, source_nonces_in_state};
+use super::post_batch::merged_outbound_entry;
 use super::{
     CandidateOutcome, Composer, CrossChainWiring, RichSyncBlock, SlotTarget, SyncDrain, SyncTicket,
 };
@@ -1805,9 +1806,29 @@ impl CrossChainDrain {
             );
             match sim {
                 Ok((composition, mut sessions, target_gas)) => {
+                    // Only L1 calls settle in this postBatch; another target's
+                    // entries would merge into the L1 settlement entry silently.
+                    if let Some(other) = composition
+                        .targets
+                        .iter()
+                        .find(|t| t.rollup_id != eez_protocol::RollupId::MAINNET)
+                    {
+                        event!(
+                            name: "eez.composer.cc_compose.outbound_non_l1_target",
+                            Level::WARN,
+                            rollup_id,
+                            tx_idx = idx,
+                            tx_hash = %held.hash,
+                            target_rollup_id = other.rollup_id.0,
+                            "outbound tx calls a rollup other than L1; evicting because only L1 calls settle from an outbound tx (resubmit required)",
+                        );
+                        push_poison_root(&mut self.poison, &mut self.poison_gaps, held);
+                        continue;
+                    }
                     let l1_entries: Vec<eez_protocol::abi::ExecutionEntrySol> = composition
                         .targets
                         .iter()
+                        .filter(|t| t.rollup_id == eez_protocol::RollupId::MAINNET)
                         .flat_map(|t| t.batch.entries.iter().cloned())
                         .collect();
                     if l1_entries.is_empty() {
@@ -1944,8 +1965,11 @@ impl CrossChainDrain {
                     }
                     // Gate before accept: this entry settles inline, so over
                     // the cap the whole bundle dies silently (invariant 7).
+                    // One merged entry in `batch.entries`, as the final check
+                    // counts it; DA still carries each call with its result.
+                    let settled = merged_outbound_entry(rollup_id, &l1_entries);
                     let cost = candidate_budget.tx_cost(
-                        &l1_entries,
+                        std::slice::from_ref(&settled),
                         &l1_entries,
                         &held.raw_tx,
                         target_gas,

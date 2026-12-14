@@ -22,6 +22,39 @@ const POSTBATCH_BASE_GAS_PIN: u64 = 160_000;
 /// deploy for a new sender. Same pin test; measured 334k worst case, 10% slack.
 const POSTBATCH_ENTRY_GAS_PIN: u64 = 370_000;
 
+/// Each call past an entry's first (an outbound group's siblings) costs its
+/// hashing and the inline call. Same pin test; measured 15,216 worst case,
+/// 10% slack.
+const POSTBATCH_CALL_GAS_PIN: u64 = 17_000;
+
+/// Each distinct source past an entry's first may be first-ever and
+/// CREATE2-deploy its proxy. Same pin test; measured 287,290 worst case,
+/// 10% slack.
+const POSTBATCH_PROXY_GAS_PIN: u64 = 317_000;
+
+/// What the calls of `entries` add past each entry's first, which
+/// [`POSTBATCH_ENTRY_GAS_PIN`] already covers with its source's proxy deploy.
+/// A group whose calls share one source pays one proxy deploy. Only immediate
+/// entries (outbound groups) run their calls in the postBatch.
+pub(super) fn extra_call_gas(entries: &[eez_protocol::abi::ExecutionEntrySol]) -> u64 {
+    entries
+        .iter()
+        .filter(|entry| entry.proxyEntryHash.is_zero())
+        .map(|entry| {
+            let calls = entry.l2ToL1Calls.len() as u64;
+            let sources = entry
+                .l2ToL1Calls
+                .iter()
+                .map(|call| (call.sourceAddress, call.sourceRollupId))
+                .collect::<std::collections::HashSet<_>>()
+                .len() as u64;
+            POSTBATCH_CALL_GAS_PIN
+                .saturating_mul(calls.saturating_sub(1))
+                .saturating_add(POSTBATCH_PROXY_GAS_PIN.saturating_mul(sources.saturating_sub(1)))
+        })
+        .fold(0, u64::saturating_add)
+}
+
 /// Each `ECDSAProofSystem` past the first costs a manager vkey read and its
 /// verify call. Same pin test; measured 12,264 worst case (sixteen), 10% slack.
 const POSTBATCH_ECDSA_PROOF_SYSTEM_GAS_PIN: u64 = 14_000;
@@ -75,7 +108,8 @@ pub(super) struct TxL1Gas {
     pub(super) entries: u64,
     /// Standard-rate gas for every byte it puts in the postBatch calldata.
     pub(super) calldata_gas: u64,
-    /// Probed cost of the target call EEZ.sol runs inline (outbound only).
+    /// Probed cost of the target calls EEZ.sol runs inline (outbound only),
+    /// plus [`extra_call_gas`] for a group's calls past the first.
     pub(super) target_gas: u64,
 }
 
@@ -99,7 +133,7 @@ fn projected_tx_l1_gas(
         calldata_gas: encoded(batch_entries)
             .saturating_add(encoded(da_entries))
             .saturating_add(calldata_gas(da_tx)),
-        target_gas,
+        target_gas: target_gas.saturating_add(extra_call_gas(batch_entries)),
     }
 }
 
@@ -504,6 +538,8 @@ mod tests {
         for (name, rust) in [
             ("POSTBATCH_BASE_GAS_PIN", POSTBATCH_BASE_GAS_PIN),
             ("POSTBATCH_ENTRY_GAS_PIN", POSTBATCH_ENTRY_GAS_PIN),
+            ("POSTBATCH_CALL_GAS_PIN", POSTBATCH_CALL_GAS_PIN),
+            ("POSTBATCH_PROXY_GAS_PIN", POSTBATCH_PROXY_GAS_PIN),
             (
                 "POSTBATCH_ECDSA_PROOF_SYSTEM_GAS_PIN",
                 POSTBATCH_ECDSA_PROOF_SYSTEM_GAS_PIN,
@@ -583,6 +619,27 @@ mod tests {
             success: true,
             ..Default::default()
         }
+    }
+
+    /// A group pays per call past its first and per distinct source past its
+    /// first, so one from a single wrapper contract pays one proxy deploy.
+    #[test]
+    fn extra_call_gas_charges_calls_and_distinct_sources_past_the_first() {
+        let mut group = outbound_entry();
+        assert_eq!(extra_call_gas(std::slice::from_ref(&group)), 0);
+        group.l2ToL1Calls = vec![group.l2ToL1Calls[0].clone(); 4];
+        assert_eq!(
+            extra_call_gas(std::slice::from_ref(&group)),
+            3 * POSTBATCH_CALL_GAS_PIN
+        );
+        group.l2ToL1Calls[3].sourceAddress = Address::repeat_byte(0x33);
+        assert_eq!(
+            extra_call_gas(std::slice::from_ref(&group)),
+            3 * POSTBATCH_CALL_GAS_PIN + POSTBATCH_PROXY_GAS_PIN
+        );
+        // A deferred (inbound) entry's calls run at consumption, not here.
+        group.proxyEntryHash = alloy_primitives::B256::repeat_byte(0x01);
+        assert_eq!(extra_call_gas(std::slice::from_ref(&group)), 0);
     }
 
     #[test]
