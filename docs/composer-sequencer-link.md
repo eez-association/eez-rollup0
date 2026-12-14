@@ -67,7 +67,8 @@ sequencer. The link adds or changes these:
 - `EEZ_SEQUENCER_ADDRESS` is the address of the sequencer's `EEZ_SEQUENCER_KEY`.
 - `EEZ_COMPOSE_TIME_MS` sets the slot layout of the sequencer, and of the single process
   (`eez-composer` without `EEZ_SEQUENCER_URL`). A composer process and `eez-follower` only check
-  it with the other timing variables at startup, and the subscription does not compare it.
+  at startup that it fits the L1 block with the proof time and slack, not where the Sync trigger
+  fires, and the subscription does not compare it.
 - `EEZ_COMPOSER_NAME` proves nothing; the logs show at most 64 characters of it.
 - The sequencer runs no L1 node. It reads the L1 chain spec from `EEZ_L1_CHAIN` and
   `EEZ_L1_CHAIN_PATH` for the blob schedule and the chain id `EEZ_L1_RPC_URL` must serve. A
@@ -538,11 +539,13 @@ certificate that does not name the URL's host, are all refused at the handshake:
   `EEZ_COMPOSE_TIME_MS` it is less than one L2 block time and `EEZ_SUBMISSION_SLACK_MS` moves it;
   when `EEZ_PROOF_TIME_MS` plus `EEZ_SUBMISSION_SLACK_MS` is a whole multiple of the L2 block time
   it would be zero: the trigger would fire at the cutoff and every Sync slot would be deferred as
-  late, posting no batch of its own, so every node refuses that timing at startup. The refusal
-  asks for an `EEZ_COMPOSE_TIME_MS` of 1 or more, or another proof time or slack, when a compose
-  time of 1 ms fits the timing; when `EEZ_PROOF_TIME_MS` plus `EEZ_SUBMISSION_SLACK_MS` already
-  equals the L1 block time less one L2 block time, none fits, and it asks for a lower proof time
-  or slack. No other time fails that check, however short. The single process defers a Sync slot
+  late, posting no batch of its own, so the single process refuses that timing at startup and the
+  sequencer refuses it by its own floor (below). The single process's refusal asks for an
+  `EEZ_COMPOSE_TIME_MS` of at least 1 ms, or another proof time or slack, when a compose time of
+  1 ms fits the timing; when `EEZ_PROOF_TIME_MS` plus `EEZ_SUBMISSION_SLACK_MS` already equals the
+  L1 block time less one L2 block time, none fits, and it asks for a lower proof time or slack. No
+  other time fails that check, however short. A composer process and a follower fire no Sync
+  trigger and start with that timing. The single process defers a Sync slot
   as late (the WARN `eez.sequencer.sync_slot.deferred_late`: an empty Sync block, the pool held)
   when the proof-start cutoff has passed by the time its trigger has made the blocks before the
   Sync block; with 1 ms from the trigger to the cutoff, that is every slot where the trigger's
