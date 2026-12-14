@@ -11,7 +11,8 @@ pub(super) const MAX_PROOF_BYTES: usize = 128;
 pub(super) const DEFAULT_MAX_POSTBATCH_GAS: u64 = 16_777_216;
 
 /// The belt prices bytes the drain cannot see (ABI framing, proof, DA shape), so
-/// the drain must stop earlier or the same set requeues forever. Gap seen: 230k.
+/// the drain must stop earlier or every drain takes the same set again. Gap
+/// seen: 230k.
 const POSTBATCH_DRAIN_MARGIN: u64 = 600_000;
 
 /// Execution for a batch with just the leading immediate entry, calldata aside.
@@ -614,7 +615,7 @@ mod tests {
 
         let mut budget = PostBatchGasBudget::new(DEFAULT_MAX_POSTBATCH_GAS, 1);
         // The drain leaves the belt's margin below the cap, or the belt refuses
-        // what the drain accepted and the same set requeues forever.
+        // what the drain accepted and every drain takes the same set again.
         assert_eq!(
             budget.cap,
             DEFAULT_MAX_POSTBATCH_GAS - POSTBATCH_DRAIN_MARGIN

@@ -1,5 +1,5 @@
 //! What the composer does with its held txs for each candidate outcome, and
-//! when a Sync ticket drains them at all.
+//! which of them a Sync ticket drains.
 
 use alloy_consensus::{SignableTransaction as _, TxLegacy};
 use alloy_network::TxSignerSync as _;
@@ -8,16 +8,14 @@ use alloy_provider::{ProviderBuilder, mock::Asserter};
 use alloy_signer_local::PrivateKeySigner;
 use eez_protocol::ChainDialect;
 use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
+use reth_storage_api::BlockHashReader as _;
 
 use super::*;
 use crate::composer::tests::{BLOCK_GAS_LIMIT, chain_spec, held};
 use crate::composer::{BlobBytes, CrossChainExecCtx};
-use crate::disposition::TxDisposition;
-use crate::in_flight::InFlightBatches;
 use crate::local::LocalComposeClients;
 use crate::rollup::RollupConfig;
 
-const BATCH: B256 = B256::repeat_byte(0xb1);
 const A: Address = Address::repeat_byte(0x0a);
 const B: Address = Address::repeat_byte(0x0b);
 /// Where the L1 node records which proxies stand for which rollup's targets.
@@ -52,11 +50,19 @@ struct Fixture {
     l1: MockEthProvider,
     /// The best block of `l1`, the L1 parent of every candidate.
     l1_parent: L1BlockRef,
+    /// The L2 parent of every ticket, canonical on `l2`.
+    parent: SealedHeader<Header>,
 }
+
+/// The rich Sync block [`Fixture::pending`] records its txs as built into,
+/// on no chain.
+const PENDING: BlockNumHash = BlockNumHash::new(2, B256::repeat_byte(0xc0));
 
 impl Fixture {
     fn new() -> Self {
         let l2 = Arc::new(MockEthProvider::new());
+        let parent = header(1, 1_000);
+        l2.add_header(parent.hash(), parent.header().clone());
         let evm_config = EezEvmConfig::new(Arc::new(chain_spec())).unwrap();
         let client = crate::LocalChainClient::new_entry(
             l2.as_ref().clone(),
@@ -76,6 +82,10 @@ impl Fixture {
             ChainDialect::EvmL1Style,
         );
         let pool = Arc::new(HeldPool::new());
+        let canonical = Arc::clone(&l2);
+        pool.read_canonical_chain(Box::new(move |number| {
+            canonical.block_hash(number).ok().flatten()
+        }));
         let composer = LocalComposer::new(
             HashMap::from([(
                 1,
@@ -87,7 +97,6 @@ impl Fixture {
                     },
                     l2_provider: Arc::clone(&l2),
                     held_pool: Arc::clone(&pool),
-                    in_flight: Arc::new(InFlightBatches::new()),
                 },
             )]),
             evm_config,
@@ -126,24 +135,26 @@ impl Fixture {
             l2,
             l1,
             l1_parent: l1_ref(&best),
+            parent,
         }
     }
 
-    /// Admit `txs` and the `queued` behind them, then drain `txs` into a rich
-    /// Sync block awaiting its outcome.
+    /// Admit `txs` and the `queued` behind them, with `txs` built into
+    /// [`PENDING`], the rich Sync block awaiting its outcome.
     fn pending(&self, txs: &[&HeldTx], queued: &[&HeldTx]) {
         for tx in txs.iter().chain(queued) {
             self.pool.push_contiguous((*tx).clone(), 0).unwrap();
         }
-        let survivors = self.pool.pop_n(txs.len());
-        self.composer.hold(
+        let built: Vec<TxHash> = txs.iter().map(|tx| tx.hash).collect();
+        self.pool.record_block(&built, PENDING);
+        self.composer.candidates.lock().unwrap().insert(
             1,
             Candidate {
-                parent: header(1, 1_000),
+                parent: self.parent.clone(),
                 timestamp: 1_012,
                 l1_parent: self.l1_parent,
                 target: BundleTarget::NextBlock,
-                survivors,
+                block: PENDING,
             },
         );
     }
@@ -152,21 +163,23 @@ impl Fixture {
         self.composer.candidate_outcome(1, outcome).await
     }
 
-    /// A Sync ticket naming `l1_parent`, its target that block's child.
-    async fn compose(
+    /// A Sync ticket on `parent` naming `l1_parent`, its target that block's
+    /// child.
+    async fn compose_on(
         &self,
+        parent: &SealedHeader<Header>,
         l1_parent: L1BlockRef,
         blob: Result<Option<BlobBytes>, String>,
     ) -> Result<SyncDrain, String> {
         self.composer
             .compose_sync(SyncTicket {
                 rollup_id: 1,
-                parent: header(1, 1_000),
-                timestamp: 1_012,
+                parent: parent.clone(),
+                timestamp: parent.timestamp + 12,
                 l1_parent,
                 target: BundleTarget::Exact {
                     block: l1_parent.number + 1,
-                    timestamp: 1_012,
+                    timestamp: parent.timestamp + 12,
                 },
                 budget: budget(blob),
                 cursor: 0,
@@ -174,20 +187,23 @@ impl Fixture {
             .await
     }
 
-    /// Hash and attempts of every queued tx, front first; leaves the pool empty.
-    fn queued(&self) -> Vec<(TxHash, u32)> {
-        let queued = self.pool.pop_all();
-        self.pool.release_in_flight_batch(&queued);
-        queued.iter().map(|tx| (tx.hash, tx.attempts)).collect()
+    /// A Sync ticket on [`Self::parent`] naming `l1_parent`.
+    async fn compose(
+        &self,
+        l1_parent: L1BlockRef,
+        blob: Result<Option<BlobBytes>, String>,
+    ) -> Result<SyncDrain, String> {
+        let parent = self.parent.clone();
+        self.compose_on(&parent, l1_parent, blob).await
     }
 
-    /// Whether a new tx may take `tx`'s nonce: its reservation is gone.
-    fn nonce_is_free(&self, tx: &HeldTx) -> bool {
-        let mut replacement = tx.clone();
-        replacement.hash = TxHash::repeat_byte(0xee);
-        let free = self.pool.push_contiguous(replacement, tx.nonce).is_ok();
-        self.queued();
-        free
+    /// Hash and attempts of every held tx, in order.
+    fn held(&self) -> Vec<(TxHash, u32)> {
+        self.pool
+            .txs()
+            .iter()
+            .map(|tx| (tx.hash, tx.attempts))
+            .collect()
     }
 
     /// An L1 contract that calls a proxy for an L2 target, which EEZL2 then
@@ -291,37 +307,18 @@ fn at_attempts(mut tx: HeldTx, attempts: u32) -> HeldTx {
     tx
 }
 
+/// Each outcome carries out on the txs built into its block: a refused
+/// block, a charging prover failure and a rejection without a culprit charge
+/// each an attempt; the others charge nothing. The txs stay held in order.
 #[tokio::test]
-async fn a_staged_candidate_keeps_its_bodies_for_recovery() {
-    let fixture = Fixture::new();
-    let tx = held(A, Direction::Inbound, 0, 1);
-    fixture.pending(&[&tx], &[]);
-
-    let staged = fixture
-        .outcome(CandidateOutcome::Staged { batch_id: BATCH })
-        .await;
-    assert!(matches!(staged, Ok(None)));
-    assert!(fixture.queued().is_empty(), "in flight, not queued");
-    assert!(!fixture.nonce_is_free(&tx), "its nonce stays reserved");
-
-    // Recovery can return it, so its body was kept under the batch.
-    fixture.composer.dispose(
-        1,
-        vec![BatchDisposition {
-            batch_id: BATCH,
-            refuse_at: None,
-            txs: vec![(tx.hash, TxDisposition::Requeue)],
-            keep_released: false,
-        }],
-    );
-    assert_eq!(fixture.queued(), vec![(tx.hash, 0)]);
-}
-
-/// A candidate that posts nothing returns to the front of the pool, each tx
-/// charged an attempt only when its outcome says so.
-#[tokio::test]
-async fn an_unposted_candidate_requeues_charged_as_its_outcome_says() {
+async fn each_outcome_charges_the_blocks_txs_as_it_says() {
     let rows = [
+        (
+            CandidateOutcome::Staged {
+                batch_id: B256::ZERO,
+            },
+            0,
+        ),
         (CandidateOutcome::NotPosted, 0),
         (
             CandidateOutcome::ProverFailed {
@@ -342,35 +339,27 @@ async fn an_unposted_candidate_requeues_charged_as_its_outcome_says() {
             },
             1,
         ),
+        (CandidateOutcome::BlockRefused, 1),
     ];
     for (outcome, attempts) in rows {
         let fixture = Fixture::new();
         let first = held(A, Direction::Inbound, 0, 1);
-        let second = held(B, Direction::Outbound, 0, 2);
-        fixture.pending(&[&first, &second], &[]);
+        let second = at_attempts(held(B, Direction::Outbound, 0, 2), 1);
+        let queued = held(A, Direction::Inbound, 1, 3);
+        fixture.pending(&[&first, &second], &[&queued]);
 
         let answer = fixture.outcome(outcome.clone()).await;
         assert!(matches!(answer, Ok(None)), "{outcome:?}");
         assert_eq!(
-            fixture.queued(),
-            vec![(first.hash, attempts), (second.hash, attempts)],
+            fixture.held(),
+            vec![
+                (first.hash, attempts),
+                (second.hash, 1 + attempts),
+                (queued.hash, 0)
+            ],
             "{outcome:?}"
         );
     }
-}
-
-/// A block the sequencer's reth refused charges each of its txs an attempt;
-/// they re-queue in drain order.
-#[tokio::test]
-async fn a_refused_block_charges_each_of_its_txs() {
-    let fixture = Fixture::new();
-    let first = held(A, Direction::Inbound, 0, 1);
-    let second = at_attempts(held(B, Direction::Outbound, 0, 2), 1);
-    fixture.pending(&[&first, &second], &[]);
-
-    let refused = fixture.outcome(CandidateOutcome::BlockRefused).await;
-    assert!(matches!(refused, Ok(None)));
-    assert_eq!(fixture.queued(), vec![(first.hash, 1), (second.hash, 2)]);
 }
 
 #[tokio::test]
@@ -383,7 +372,7 @@ async fn a_culprit_leaves_with_its_nonce_suffix_and_the_rest_recomposes() {
     fixture.pending(&[&culprit, &suffix, &other], &[&queued_suffix]);
 
     // An unsized blob budget fails the recomposition before it classifies the
-    // rest, which therefore re-queues untouched.
+    // rest, which therefore stays held, uncharged.
     let rejected = fixture
         .outcome(CandidateOutcome::Rejected {
             culprit: Some(culprit.hash),
@@ -391,23 +380,23 @@ async fn a_culprit_leaves_with_its_nonce_suffix_and_the_rest_recomposes() {
         })
         .await;
     assert_eq!(rejected.unwrap_err(), "no blob fork");
-    assert_eq!(fixture.queued(), vec![(other.hash, 0)]);
-    assert!(
-        fixture.nonce_is_free(&culprit),
+    assert_eq!(
+        fixture.held(),
+        vec![(other.hash, 0)],
         "the whole suffix is evicted"
     );
 }
 
-/// A recomposition that succeeds is the candidate the next outcome answers:
-/// staged, exactly its survivors go in flight.
+/// A recomposition that succeeds records its block on its survivors, and is
+/// the candidate the next outcome answers.
 #[tokio::test]
-async fn a_recomposed_candidate_is_staged_with_only_its_survivors() {
+async fn a_recomposition_records_its_block_on_its_survivors() {
     let fixture = Fixture::new();
     let survivor = inbound_tx(&fixture.sender(0), fixture.inbound_call(), 0);
     let culprit = held(A, Direction::Inbound, 0, 1);
     let suffix = held(A, Direction::Inbound, 1, 2);
     let queued_suffix = held(A, Direction::Inbound, 2, 4);
-    // Not a valid tx: retried, but it does not survive the recomposition.
+    // Not a valid tx: retried, but evicted by the recomposition.
     let dropped = held(B, Direction::Inbound, 0, 3);
     fixture.pending(&[&culprit, &suffix, &dropped, &survivor], &[&queued_suffix]);
 
@@ -416,34 +405,24 @@ async fn a_recomposed_candidate_is_staged_with_only_its_survivors() {
             culprit: Some(culprit.hash),
             budget: budget(Ok(None)),
         })
-        .await;
-    assert!(matches!(recomposed, Ok(Some(_))), "the rest recomposes");
-    assert!(matches!(
-        fixture
-            .outcome(CandidateOutcome::Staged { batch_id: BATCH })
-            .await,
-        Ok(None)
-    ));
-    // Re-queueing every tx of the first candidate returns only what is in flight.
-    let requeue = [&culprit, &suffix, &dropped, &survivor]
-        .map(|tx| (tx.hash, TxDisposition::Requeue))
-        .to_vec();
-    fixture.composer.dispose(
-        1,
-        vec![BatchDisposition {
-            batch_id: BATCH,
-            refuse_at: None,
-            txs: requeue,
-            keep_released: false,
-        }],
-    );
-    assert_eq!(fixture.queued(), vec![(survivor.hash, 0)]);
+        .await
+        .unwrap()
+        .expect("the rest recomposes");
+    let block = recomposed.header.num_hash();
+    assert_eq!(fixture.held(), vec![(survivor.hash, 0)]);
+    assert_eq!(fixture.pool.built_into(block)[0].hash, survivor.hash);
+    assert!(fixture.pool.built_into(PENDING).is_empty());
+    fixture
+        .outcome(CandidateOutcome::BlockRefused)
+        .await
+        .unwrap();
+    assert_eq!(fixture.held(), vec![(survivor.hash, 1)]);
 }
 
-/// An inbound tx whose nonce the ticket's L1 parent has used is stale: it is
-/// dropped alone, and the sender's next nonce is still composed.
+/// An inbound tx whose nonce the ticket's L1 parent has used waits, held:
+/// it is not composed, and the sender's next nonce is.
 #[tokio::test]
-async fn an_inbound_nonce_spent_at_the_l1_parent_is_stale_not_poison() {
+async fn an_inbound_nonce_spent_at_the_l1_parent_waits() {
     let fixture = Fixture::new();
     let to = fixture.inbound_call();
     let signer = fixture.sender(1);
@@ -459,96 +438,38 @@ async fn an_inbound_nonce_spent_at_the_l1_parent_is_stale_not_poison() {
         rich.txs.iter().map(|tx| tx.hash).collect::<Vec<_>>(),
         vec![next.hash]
     );
-    assert_eq!((rich.evicted_stale, rich.evicted_poison), (1, 0));
+    assert_eq!(rich.evicted_poison, 0);
+    assert_eq!(fixture.held(), vec![(spent.hash, 0), (next.hash, 0)]);
 }
 
-/// The batcher is gone: its candidate and every batch in flight return to the
-/// front of the pool uncharged, in drain order, ahead of what was queued; a
-/// body kept after its release, whose nonce is spent, does not.
+/// A tx built into a block that stands on the ticket's chain is not drained;
+/// once that block is off the chain of a later ticket, the tx is usable
+/// again and composed once more.
 #[tokio::test]
-async fn requeue_in_flight_returns_every_reserved_tx_uncharged_in_drain_order() {
+async fn a_tx_whose_block_left_the_chain_is_usable_again() {
     let fixture = Fixture::new();
-    let first = at_attempts(held(A, Direction::Inbound, 0, 1), 1);
-    let settled = held(B, Direction::Outbound, 0, 2);
-    fixture.pending(&[&first, &settled], &[]);
-    fixture
-        .outcome(CandidateOutcome::Staged { batch_id: BATCH })
+    let tx = inbound_tx(&fixture.sender(0), fixture.inbound_call(), 0);
+    fixture.pool.push_contiguous(tx.clone(), 0).unwrap();
+    let first = fixture.compose(fixture.l1_parent, Ok(None)).await.unwrap();
+    let built = first.block.expect("the tx is composed").header;
+    fixture.l2.add_header(built.hash(), built.header().clone());
+
+    let on_it = fixture
+        .compose_on(&built, fixture.l1_parent, Ok(None))
         .await
         .unwrap();
-    // Settled: released, its body kept until finality in case of an L1 reorg.
-    fixture.composer.dispose(
-        1,
-        vec![BatchDisposition {
-            batch_id: BATCH,
-            refuse_at: None,
-            txs: vec![(settled.hash, TxDisposition::Release)],
-            keep_released: true,
-        }],
-    );
-    let second = held(A, Direction::Inbound, 1, 3);
-    fixture.pending(&[&second], &[]);
-    let next_batch = B256::repeat_byte(0xb2);
-    fixture
-        .outcome(CandidateOutcome::Staged {
-            batch_id: next_batch,
-        })
-        .await
-        .unwrap();
-    let candidate = held(A, Direction::Inbound, 2, 4);
-    let queued = held(A, Direction::Inbound, 3, 5);
-    fixture.pending(&[&candidate], &[&queued]);
-
-    let requeued = fixture.composer.requeue_in_flight(1);
-
     assert_eq!(
-        requeued,
-        InFlightRequeued {
-            candidate_txs: 1,
-            batches: 2,
-            batch_txs: 2,
-            spent: 1,
-        }
+        (on_it.drained, on_it.block.is_none()),
+        (0, true),
+        "its block stands"
     );
-    assert_eq!(
-        fixture.queued(),
-        vec![
-            (first.hash, 1),
-            (second.hash, 0),
-            (candidate.hash, 0),
-            (queued.hash, 0),
-        ],
-        "in drain order, attempts as they were"
-    );
-    assert!(
-        fixture.outcome(CandidateOutcome::NotPosted).await.is_err(),
-        "no candidate awaits an outcome any more"
-    );
-    assert_eq!(
-        fixture.composer.requeue_in_flight(1),
-        InFlightRequeued::default(),
-        "nothing is left in flight"
-    );
-}
 
-/// A rich Sync block that never got its outcome: the next Sync ticket
-/// returns its txs to the pool uncharged, though nothing else is held.
-#[tokio::test]
-async fn a_candidate_with_no_outcome_is_released_at_the_next_sync_ticket() {
-    let fixture = Fixture::new();
-    let tx = at_attempts(held(A, Direction::Inbound, 0, 1), MAX_BUNDLE_ATTEMPTS - 1);
-    fixture.pending(&[&tx], &[]);
-
-    // An unsized blob budget fails the composition after the drain, so the
-    // error shows the released tx was drained again.
-    let composed = fixture
-        .compose(fixture.l1_parent, Err("no blob fork".to_owned()))
-        .await;
-    assert_eq!(composed.unwrap_err(), "no blob fork");
-    assert_eq!(fixture.queued(), vec![(tx.hash, MAX_BUNDLE_ATTEMPTS - 1)]);
-    assert!(
-        fixture.outcome(CandidateOutcome::NotPosted).await.is_err(),
-        "no candidate awaits an outcome any more"
-    );
+    // A ticket below the block, as after the sequencer dropped it.
+    let again = fixture.compose(fixture.l1_parent, Ok(None)).await.unwrap();
+    assert_eq!(again.drained, 1);
+    let rich = again.block.expect("the tx is composed again");
+    assert_eq!(rich.txs[0].hash, tx.hash);
+    assert_eq!(fixture.held(), vec![(tx.hash, 0)], "nothing left the store");
 }
 
 /// A ticket whose L1 parent is not this L1 node's best block drains nothing:
@@ -570,35 +491,28 @@ async fn a_ticket_on_another_l1_block_drains_nothing() {
     fixture.l1.add_header(child.hash(), child.header().clone());
     let composed = fixture.compose(parent, Ok(None)).await.unwrap();
     assert_eq!(composed.drained, 0);
-    assert_eq!(fixture.queued(), vec![(tx.hash, 0)]);
+    assert_eq!(fixture.held(), vec![(tx.hash, 0)]);
 }
 
-/// A composer process settles a rejection naming a culprit without
-/// recomposing: the culprit leaves with its nonce suffix, the rest goes back
-/// to the pool uncharged for the next Sync slot, and no candidate is held.
+/// A composer process carries out a rejection naming a culprit without
+/// recomposing: the culprit leaves with its nonce suffix, and the rest stay
+/// held, uncharged, for the next Sync slot.
 #[tokio::test]
-async fn a_culprit_settled_without_recomposing_leaves_the_rest_queued() {
+async fn a_culprit_applied_without_recomposing_leaves_the_rest_held() {
     let fixture = Fixture::new();
-    let survivor = inbound_tx(&fixture.sender(0), fixture.inbound_call(), 0);
+    let survivor = held(B, Direction::Inbound, 0, 3);
     let culprit = held(A, Direction::Inbound, 0, 1);
     let suffix = held(A, Direction::Inbound, 1, 2);
     let queued_suffix = held(A, Direction::Inbound, 2, 4);
     fixture.pending(&[&culprit, &suffix, &survivor], &[&queued_suffix]);
 
-    fixture.composer.settle_candidate(
+    fixture.composer.apply_outcome(
         1,
+        PENDING,
         CandidateOutcome::Rejected {
             culprit: Some(culprit.hash),
             budget: budget(Ok(None)),
         },
     );
-    assert_eq!(fixture.queued(), vec![(survivor.hash, 0)]);
-    assert!(
-        fixture.nonce_is_free(&culprit),
-        "the whole suffix is evicted"
-    );
-    assert!(
-        fixture.outcome(CandidateOutcome::NotPosted).await.is_err(),
-        "no candidate is held"
-    );
+    assert_eq!(fixture.held(), vec![(survivor.hash, 0)]);
 }

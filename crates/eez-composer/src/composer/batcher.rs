@@ -586,7 +586,6 @@ where
             tx_count = bundle.len(),
             entry_count = total_entries,
             evicted_poison = rich.evicted_poison,
-            evicted_stale = rich.evicted_stale,
             "rich bundle staged; sent when the Sync block commits",
         );
         self.begin_batch(
@@ -613,7 +612,6 @@ where
                 dispatched: Dispatched::Rich {
                     entry_count: total_entries,
                     evicted_poison: rich.evicted_poison,
-                    evicted_stale: rich.evicted_stale,
                 },
             }),
         );
@@ -1653,7 +1651,6 @@ pub(super) enum Dispatched {
     Rich {
         entry_count: usize,
         evicted_poison: usize,
-        evicted_stale: usize,
     },
     /// `eez.composer.phase1.bundle.dispatched`: a minimal postBatch.
     Minimal,
@@ -1777,7 +1774,6 @@ fn log_dispatched(
         Dispatched::Rich {
             entry_count,
             evicted_poison,
-            evicted_stale,
         } => event!(
             name: "eez.composer.bundle.dispatched",
             Level::INFO,
@@ -1788,7 +1784,6 @@ fn log_dispatched(
             tx_count,
             entry_count,
             evicted_poison,
-            evicted_stale,
             commit_wait_ms,
             "Sync block committed; sending its rich bundle",
         ),

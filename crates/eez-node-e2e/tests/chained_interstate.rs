@@ -5,7 +5,7 @@
 //! records (`returnData` → rolling hash) match sequential on-chain execution.
 //! Isolated simulation over one pre-slot state produces claims the chain
 //! contradicts: delivery reverts with `RollingHashMismatch`, the proof signer
-//! rejects the window, and the drain re-queues the same set forever.
+//! rejects the window, and every drain takes the same set again, forever.
 
 use alloy_consensus::Transaction as _;
 use alloy_primitives::{Address, B256, Bytes, TxHash, U256, hex};
@@ -194,14 +194,18 @@ async fn batches(w: &CrossChainWorld) -> Vec<EvmBatch> {
         .expect("read posted batches")
 }
 
-/// Match the eviction MESSAGES, not the word. Every drain reports its counts as
-/// `evicted_poison=N evicted_stale=N`, so "evicted" hits those field names even
-/// at zero; "evicting" is only ever the verb, and every eviction path logs one
-/// of these per transaction.
+/// Match the eviction MESSAGES, not the word: the summaries of a drain and of
+/// a charge carry an `evicted` count, also at zero. Every eviction path logs
+/// one of these texts per transaction.
 fn assert_no_evictions(w: &CrossChainWorld) {
     assert_eq!(
         w.node
-            .log_count_matching(&["evicting", "evicted instead"])
+            .log_count_matching(&[
+                "evicting",
+                "user_tx evicted after",
+                "nonce-chain suffix evicted",
+                "evicted (resubmit in order)",
+            ])
             .unwrap(),
         0,
         "composable transactions must not be evicted",
@@ -330,7 +334,8 @@ async fn identical_outbound_calls_in_separate_transactions_chain_state() {
 /// Without the redesign each call is simulated against the same pre-slot state
 /// and all three claim `returnData = 1`. The second delivery re-executes for
 /// real, folds `2`, and reverts `RollingHashMismatch`; the signer rejects the
-/// window and the set re-queues forever — count stays 0 and nothing settles.
+/// window and every drain takes the set again — count stays 0 and nothing
+/// settles.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn three_order_dependent_inbound_calls_in_one_bundle() {
     let w = setup_cross_chain_with_env(&cap_env()).await.unwrap();
@@ -698,7 +703,8 @@ async fn poison_mid_bundle_leaves_survivors_correct() {
 ///
 /// Without the redesign both simulate over the same L1 snapshot and claim
 /// against count 0 (`1` and `5`); the postBatch re-executes them sequentially,
-/// folds `1` and `6`, and reverts — the bundle drops and both txs re-queue.
+/// folds `1` and `6`, and reverts — the bundle drops and both txs are usable
+/// again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn same_sender_outbound_chain() {
     let w = setup_cross_chain_with_env(&cap_env()).await.unwrap();

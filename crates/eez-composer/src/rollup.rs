@@ -5,7 +5,7 @@
 //! [`Batcher`](crate::Batcher) reads while settling batches: the local L2
 //! provider, the L1-confirmed cursor and the optimistic ledger.
 //! [`RollupPool`] is what the [`LocalComposer`](crate::LocalComposer) drains:
-//! the held pool and the bodies of the txs in flight.
+//! the held pool.
 //!
 //! Single-rollup-in-`HashMap<RollupId, _>` from day one (S4.2 has one
 //! entry; stage-N grows to N entries without restructuring).
@@ -21,7 +21,6 @@ use eez_l1::{L1CanonicalHead, L1Error, L1Result};
 use eez_protocol::abi::{rollupsCall, rollupsReturn};
 
 use crate::held_pool::HeldPool;
-use crate::in_flight::InFlightBatches;
 use crate::optimistic::OptimisticallyIncluded;
 
 /// Immutable per-rollup configuration. Sourced from env at startup.
@@ -200,9 +199,6 @@ pub struct RollupPool<L2> {
     /// Per-rollup cross-chain held-tx pool, drained on each Sync-slot
     /// trigger by [`Composer::compose_sync`](crate::Composer::compose_sync).
     pub held_pool: Arc<HeldPool>,
-    /// Bodies of the held txs in each in-flight batch, until recovery
-    /// disposes of them.
-    pub in_flight: Arc<InFlightBatches>,
 }
 
 /// The registry's record of `rollup_id` at the latest L1 block.

@@ -4,9 +4,9 @@
 //! Optimistic composition commits the rich Sync block immediately and
 //! observes the L1 bundle in the background; between commit and
 //! settlement the drained user txs' records live here, keyed by Sync-block
-//! L2 height. Their bodies stay with the composer
-//! ([`InFlightBatches`](crate::InFlightBatches)), which carries out what
-//! recovery decides for each. Three resolution paths:
+//! L2 height. Their bodies stay in the composer's
+//! [`HeldPool`](crate::HeldPool), which carries out the charges recovery
+//! decides. Three resolution paths:
 //!
 //! - **Settled**: retained until L1 finality so a reorg can still
 //!   recover the txs ([`OptimisticallyIncluded::take_rolled_out`]); at
@@ -748,34 +748,14 @@ mod tests {
     }
 
     #[test]
-    fn reinserted_failure_preserves_charge_and_nonce_reservations() {
-        let held_pool = crate::HeldPool::new();
-        let original = crate::composer::tests::held(
-            alloy_primitives::Address::repeat_byte(1),
-            crate::ingress::Direction::Inbound,
-            1,
-            1,
-        );
-        held_pool.push_contiguous(original.clone(), 1).unwrap();
-        let reserved = held_pool.pop_n(1);
-
+    fn reinserted_failure_preserves_charge() {
         let optimistic = OptimisticallyIncluded::new();
-        let _ = optimistic.begin(
-            10,
-            pb_hash(0xa),
-            hdr(),
-            B256::ZERO,
-            reserved.iter().map(BatchTx::from).collect(),
-        );
+        let _ = optimistic.begin(10, pb_hash(0xa), hdr(), B256::ZERO, vec![tx(1)]);
         optimistic.mark_failed(10, pb_hash(0xa), AttemptCharge::Excluded);
         let failed = optimistic.take_failed_for_recovery(0).unwrap();
         assert_eq!(failed.charge, AttemptCharge::Excluded);
         optimistic.reinsert_failed(failed);
 
-        let mut replacement = original;
-        replacement.hash = TxHash::repeat_byte(0xff);
-        replacement.raw_tx = alloy_primitives::Bytes::from(vec![0xff; 4]);
-        assert!(held_pool.push_contiguous(replacement, 1).is_err());
         assert_eq!(optimistic.blocking_height(0), Some(10));
         assert_eq!(
             optimistic.take_failed_for_recovery(0).unwrap().charge,

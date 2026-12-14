@@ -180,8 +180,8 @@ async fn signal_after(node: &NodeHandle, cursor: SignalCursor, name: &str) -> No
     .unwrap_or_else(|err| panic!("no {name} after the cursor: {err:#}"))
 }
 
-/// Waits until the composer applied a staged outcome after `cursor`: the txs
-/// of that rich Sync block are in flight. Returns the composer's record of it.
+/// Waits until the composer applied a staged outcome after `cursor`: that rich
+/// Sync block's bundle is staged. Returns the composer's record of it.
 async fn wait_for_staged(node: &NodeHandle, cursor: SignalCursor) -> NodeSignal {
     wait_for(SETTLE_TIMEOUT, || async {
         Ok(node.signals_since(cursor)?.into_iter().find(|signal| {
@@ -193,13 +193,27 @@ async fn wait_for_staged(node: &NodeHandle, cursor: SignalCursor) -> NodeSignal 
     .expect("no rich Sync block of the submitted txs was staged")
 }
 
-/// Kills the sequencer once the composer holds the txs of a staged rich Sync
-/// block in flight and starts it again two L1 blocks later; returns those txs
-/// once the composer re-queued them and a ticket of the new process was
-/// answered. With `drop_bundle` the builder drops that block's bundle, so none
-/// of its txs lands before the restart; without it, the kill waits until the
-/// sequencer sent that bundle.
-async fn restart_with_txs_in_flight(
+/// The first `held.returned` signal of `node` after `cursor` for a tx built
+/// into the block at `height`.
+async fn returned_from(node: &NodeHandle, cursor: SignalCursor, height: u64) -> NodeSignal {
+    wait_for(SETTLE_TIMEOUT, || async {
+        Ok(node.signals_since(cursor)?.into_iter().find(|signal| {
+            signal.name == signals::COMPOSER_HELD_RETURNED
+                && signal.u64("block.number").ok() == Some(height)
+        }))
+    })
+    .await
+    .unwrap_or_else(|err| panic!("no tx of block {height} returned: {err:#}"))
+}
+
+/// Kills the sequencer once the composer's rich Sync block of the txs sent is
+/// staged and starts it again two L1 blocks later; returns those txs once a
+/// ticket of the new process was answered. With `drop_bundle` the builder
+/// drops that block's bundle, so none of its txs lands before the restart,
+/// and the composer finds them usable again once the block is off the new
+/// process's chain; without it, the kill waits until the sequencer sent that
+/// bundle.
+async fn restart_with_a_staged_block(
     w: &CrossChainWorld,
     drop_bundle: bool,
     first_value: u64,
@@ -215,8 +229,8 @@ async fn restart_with_txs_in_flight(
     let inbound = send_inbound(w, 2, first_value).await;
     let outbound = send_outbound(w, 2, first_value + 500).await;
     let staged = wait_for_staged(node, cursor).await;
+    let sync_height = staged.u64("block.number").unwrap();
     if !drop_bundle {
-        let sync_height = staged.u64("block.number").unwrap();
         wait_for(SETTLE_TIMEOUT, || async {
             Ok(node.signals_since(cursor)?.into_iter().find(|signal| {
                 signal.name == signals::COMPOSER_BUNDLE_DISPATCHED
@@ -238,26 +252,22 @@ async fn restart_with_txs_in_flight(
     .expect("L1 stopped while the sequencer was down");
     let restarted = node.signal_cursor().unwrap();
     node.start_again().unwrap();
-    let restart = signal_after(node, restarted, signals::COMPOSER_SEQUENCER_RESTARTED).await;
-    let requeued = restart.u64("candidate_txs").unwrap() + restart.u64("batch_txs").unwrap();
-    assert!(
-        requeued > 0,
-        "the composer held the staged txs in flight, yet re-queued none: {:?}",
-        restart.fields
-    );
+    signal_after(node, restarted, signals::COMPOSER_SEQUENCER_RESTARTED).await;
+    if drop_bundle {
+        returned_from(node, restarted, sync_height).await;
+    }
     signal_after(node, restarted, signals::SEQUENCER_TICKET_ANSWERED).await;
     (inbound, outbound)
 }
 
 /// The composer's link to its sequencer is cut across several L1 slots while
 /// its rich Sync block's bundle fails and more cross-chain txs queue at its
-/// fronts: the disposition the sequencer queues meanwhile reaches the same
-/// composer process once the link is back, once and in order. Then the
-/// sequencer restarts alone, twice, while the composer holds cross-chain txs in
-/// flight, once after their bundle went to L1 and once with the builder set
-/// to drop it: the composer re-queues them uncharged. Every tx takes effect
-/// exactly once, a later tx from each sender lands, L1 settles the chain and
-/// the pair converges.
+/// fronts: once the link is back, the composer follows the sequencer past the
+/// block that replaced the failed one and finds each of its txs usable again,
+/// once. Then the sequencer restarts alone, twice, while a rich Sync block of
+/// the composer's is staged, once after its bundle went to L1 and once with
+/// the builder set to drop it. Every tx takes effect exactly once, a later tx
+/// from each sender lands, L1 settles the chain and the pair converges.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pair_a_cut_link_or_a_restarted_sequencer_strands_no_cross_chain_tx() {
     require_topology(Topology::Pair);
@@ -284,7 +294,7 @@ async fn pair_a_cut_link_or_a_restarted_sequencer_strands_no_cross_chain_tx() {
     let sync_height = staged.u64("block.number").unwrap();
     let cut = node.signal_cursor().unwrap();
     node.composer(0).unwrap().set_link_open(false).unwrap();
-    // Queued at the composer's fronts behind the txs in flight.
+    // Held at the composer's fronts behind the txs of that rich Sync block.
     let queued_in = send_from(&w, Direction::Inbound, in_nonce + 1, 2, 5_100).await;
     let queued_out = send_from(&w, Direction::Outbound, out_nonce + 1, 2, 6_100).await;
     signal_after(node, cut, signals::COMPOSER_RECOVERY_SUBSTITUTED).await;
@@ -297,13 +307,24 @@ async fn pair_a_cut_link_or_a_restarted_sequencer_strands_no_cross_chain_tx() {
     w.set_builder_mode(BuilderStubMode::Forward).await.unwrap();
     let restored = node.signal_cursor().unwrap();
     node.composer(0).unwrap().set_link_open(true).unwrap();
-    let re_pushed = signal_after(node, restored, signals::COMPOSER_RE_PUSHED).await;
-    assert_eq!(re_pushed.u64("sync_height").unwrap(), sync_height);
-    assert_eq!(
-        re_pushed.u64("re_pushed").unwrap(),
-        2,
-        "{:?}",
-        re_pushed.fields
+    let failed_txs = [first_in.hashes[0], first_out.hashes[0]];
+    let returned = wait_for(SETTLE_TIMEOUT, || async {
+        let returned: Vec<TxHash> = node
+            .signals_since(restored)?
+            .iter()
+            .filter(|s| {
+                s.name == signals::COMPOSER_HELD_RETURNED
+                    && s.u64("block.number").ok() == Some(sync_height)
+            })
+            .map(|s| s.b256("tx_hash"))
+            .collect::<anyhow::Result<_>>()?;
+        Ok((returned.len() >= failed_txs.len()).then_some(returned))
+    })
+    .await
+    .expect("the composer never found the failed block's txs usable again");
+    assert!(
+        failed_txs.iter().all(|tx| returned.contains(tx)),
+        "{returned:?}"
     );
     let inbound = [first_in, queued_in];
     let outbound = [first_out, queued_out];
@@ -324,30 +345,30 @@ async fn pair_a_cut_link_or_a_restarted_sequencer_strands_no_cross_chain_tx() {
         "the same process got a new session"
     );
     assert_eq!(count(signals::COMPOSER_SEQUENCER_RESTARTED), 0);
-    let re_pushes = since_start
+    let returns = since_start
         .iter()
         .filter(|s| {
-            s.name == signals::COMPOSER_RE_PUSHED && s.u64("sync_height").ok() == Some(sync_height)
+            s.name == signals::COMPOSER_HELD_RETURNED
+                && s.u64("block.number").ok() == Some(sync_height)
         })
         .count();
     assert_eq!(
-        re_pushes, 1,
-        "the disposition was applied {re_pushes} times"
+        returns,
+        failed_txs.len(),
+        "the failed block's txs returned {returns} times"
     );
-    // The composer applies an outcome only for the rich Sync block it holds
-    // and refuses one that arrives twice or out of order.
-    assert_eq!(count("eez.composer.outcome.refused"), 0);
 
     let (mut all_inbound, mut all_outbound) = (values(&inbound), values(&outbound));
     for (drop_bundle, first_value) in [(false, 1_000), (true, 1_100)] {
-        let (inbound, outbound) = restart_with_txs_in_flight(&w, drop_bundle, first_value).await;
+        let (inbound, outbound) = restart_with_a_staged_block(&w, drop_bundle, first_value).await;
         assert_all_transactions_succeeded(&w, &w.l1_rpc(), &inbound.hashes, "inbound").await;
         assert_all_transactions_succeeded(&w, &w.l2_rpc(), &outbound.hashes, "outbound").await;
         assert_each_applied_once(&w, &inbound.values, &outbound.values).await;
         all_inbound.extend(inbound.values);
         all_outbound.extend(outbound.values);
     }
-    // A stuck reservation would refuse or strand the next nonce of a sender.
+    // A tx left behind in the held pool would refuse or strand a sender's next
+    // nonce.
     let inbound_after = send_inbound(&w, 1, 1_200).await;
     let outbound_after = send_outbound(&w, 1, 1_700).await;
     assert_all_transactions_succeeded(&w, &w.l1_rpc(), &inbound_after.hashes, "inbound after")

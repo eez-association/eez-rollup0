@@ -104,8 +104,8 @@ impl ComposerStart {
         Ok((node, start))
     }
 
-    /// What the L2 pool turns away: the cross-chain txs the held pool holds
-    /// queued or in flight, or refused.
+    /// What the L2 pool turns away: the cross-chain txs the held pool holds,
+    /// in any state, or refused.
     pub(crate) fn pool_refusals(&self) -> PoolRefusals {
         let held = Arc::clone(&self.held_pool);
         PoolRefusals::new(self.held_pool.refused()).with_held(move |hash| held.contains(hash))
@@ -114,7 +114,7 @@ impl ComposerStart {
 
 /// What the composer side gives the sequencer side.
 pub(crate) struct ComposerHandles {
-    /// Composes rich Sync blocks and carries out recovery's pool decisions.
+    /// Composes rich Sync blocks and carries out recovery's charges.
     pub(crate) composer: Arc<dyn Composer>,
     /// Builds the Live, Future and plain Sync blocks.
     pub(crate) block_builder: Arc<dyn BlockBuilder<EezEngineTypes>>,
@@ -221,7 +221,8 @@ impl ComposerSide {
     }
 
     /// Builds the [`LocalComposer`] over the held pool and the embedded L1,
-    /// and the [`LocalBlockBuilder`] on `block_committer`.
+    /// and the [`LocalBlockBuilder`] on `block_committer`; the held pool reads
+    /// the canonical L2 chain from now on.
     ///
     /// # Errors
     ///
@@ -250,11 +251,27 @@ impl ComposerSide {
         let eez_registry = shared.eez_registry;
         let eezl2_address = shared.eezl2_address;
 
+        let canonical = shared.provider.clone();
+        self.held_pool.read_canonical_chain(Box::new(move |number| {
+            match canonical.block_hash(number) {
+                Ok(hash) => hash,
+                Err(error) => {
+                    event!(
+                        name: "eez.composer.held.canonical_read_failed",
+                        Level::WARN,
+                        event_name = "eez.composer.held.canonical_read_failed",
+                        number,
+                        %error,
+                        "cannot read the canonical L2 block at #{{number}}: {{error}}",
+                    );
+                    None
+                }
+            }
+        }));
         let rollup_pool = RollupPool {
             config: shared.rollup_config.clone(),
             l2_provider: Arc::new(shared.provider.clone()),
             held_pool: Arc::clone(&self.held_pool),
-            in_flight: Arc::new(eez_composer::InFlightBatches::new()),
         };
         let mut pools = HashMap::with_capacity(1);
         pools.insert(rollup_id, rollup_pool);

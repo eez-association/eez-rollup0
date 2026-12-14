@@ -145,10 +145,11 @@ async fn deposit(w: &CrossChainWorld, front: &str, key: &str, nonce: u64, bit: u
 /// peers. Plain L2 txs sent to each composer land in blocks that composer built
 /// and is paid for; one sent to a composer cut from its sequencer lands in a
 /// block another built. Deposits held by either composer settle; one held by
-/// both settles once, the other drops its copy as spent, and the sender's next
-/// deposit still lands. A cross-chain tx enters no node's normal pool, not when
-/// it is held and not when the rich Sync block that carries it is rolled back,
-/// and settles at the retry. The follower derives the chain L1 settles.
+/// both settles once, the other finds its copy spent and keeps it waiting
+/// until its nonce is final, and the sender's next deposit still lands. A
+/// cross-chain tx enters no node's normal pool, not when it is held and not
+/// when the rich Sync block that carries it is rolled back, and settles at
+/// the retry. The follower derives the chain L1 settles.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pair_two_composers_share_one_sequencer() {
     require_topology(Topology::Pair);
@@ -268,20 +269,20 @@ async fn pair_two_composers_share_one_sequencer() {
     .await
     .expect("L2 never credited every deposit exactly once");
     wait_for(TIMEOUT, || async {
-        let mut dropped = false;
+        let mut waits = false;
         for index in [0, second] {
-            dropped |= node
+            waits |= node
                 .composer_signals_since(index, SignalCursor::START)?
                 .iter()
                 .any(|signal| {
-                    signal.name == signals::COMPOSER_STALE_NONCE_EVICTED
+                    signal.name == signals::COMPOSER_HELD_WAITING
                         && signal.b256("tx_hash").ok() == Some(double)
                 });
         }
-        Ok(dropped.then_some(()))
+        Ok(waits.then_some(()))
     })
     .await
-    .expect("no composer dropped its copy of the double deposit as spent");
+    .expect("no composer found its copy of the double deposit spent");
     let evicted: Vec<NodeSignal> = node
         .signals_since(start)
         .unwrap()

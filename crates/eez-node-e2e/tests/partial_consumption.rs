@@ -337,13 +337,13 @@ async fn inclusion_revert_settles_a_mixed_prefix_and_follower_converges() {
             record.name == signals::COMPOSER_SETTLED_PARTIAL
                 && record.u64("sync_height").ok() == Some(partial_sync_height)
         });
-        let nonce_burned = records.iter().any(|record| {
-            record.name == signals::COMPOSER_NONCE_BURNED
+        let gated_waits = records.iter().any(|record| {
+            record.name == signals::COMPOSER_HELD_WAITING
                 && record
                     .b256("tx_hash")
                     .is_ok_and(|tx_hash| gated_hashes.contains(&tx_hash))
         });
-        Ok((classified && nonce_burned).then_some(()))
+        Ok((classified && gated_waits).then_some(()))
     })
     .await
     .expect("composer did not finish recovering the partial settlement");

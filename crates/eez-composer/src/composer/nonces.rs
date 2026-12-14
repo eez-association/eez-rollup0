@@ -97,22 +97,36 @@ pub(super) fn source_nonces_in_state(
         if tx.direction() != direction || source_nonces.contains_key(&key) {
             continue;
         }
-        match state.account_nonce(&tx.sender()) {
-            Ok(nonce) => {
-                source_nonces.insert(key, nonce.unwrap_or(0));
-            }
-            Err(err) => event!(
-                name: "eez.composer.cc_compose.source_nonce_check_failed",
-                Level::WARN,
-                rollup_id,
-                sender = %tx.sender(),
-                direction = ?tx.direction(),
-                error = %err,
-                "source nonce read failed",
-            ),
+        if let Some(nonce) = source_nonce(state, rollup_id, tx.sender(), direction) {
+            source_nonces.insert(key, nonce);
         }
     }
     source_nonces
+}
+
+/// Read `sender`'s next nonce in `direction` from `state`; `None`, logged,
+/// when the read fails.
+pub(super) fn source_nonce(
+    state: &dyn StateProvider,
+    rollup_id: u64,
+    sender: Address,
+    direction: Direction,
+) -> Option<u64> {
+    match state.account_nonce(&sender) {
+        Ok(nonce) => Some(nonce.unwrap_or(0)),
+        Err(err) => {
+            event!(
+                name: "eez.composer.cc_compose.source_nonce_check_failed",
+                Level::WARN,
+                rollup_id,
+                sender = %sender,
+                direction = ?direction,
+                error = %err,
+                "source nonce read failed",
+            );
+            None
+        }
+    }
 }
 
 pub(super) fn partition_stale<T: SenderNonce>(

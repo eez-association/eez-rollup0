@@ -1052,27 +1052,10 @@ mod recovery_tests;
 mod tests {
     use super::*;
     use crate::composer::tests::held;
-    use crate::held_pool::{HeldPool, HeldTx};
-    use crate::in_flight::{InFlightBatches, MAX_BUNDLE_ATTEMPTS, MAX_EXCLUSIONS, dispose};
 
     /// The ledger's record of a held tx.
     fn record(sender: Address, direction: Direction, nonce: u64, hash_byte: u8) -> BatchTx {
         BatchTx::from(&held(sender, direction, nonce, hash_byte))
-    }
-
-    /// Recovery's disposition of `drained`, applied to the batch that carried them.
-    fn dispose_recovered(
-        pool: &HeldPool,
-        drained: Vec<HeldTx>,
-        landed: &[TxHash],
-        charge: AttemptCharge,
-    ) {
-        let batch_id = B256::repeat_byte(0xba);
-        let records: Vec<BatchTx> = drained.iter().map(BatchTx::from).collect();
-        let batches = InFlightBatches::new();
-        batches.begin(batch_id, drained);
-        let disposition = recovered_disposition(batch_id, 100, &records, landed, charge, false);
-        dispose(1, pool, &batches, vec![disposition]);
     }
 
     /// Every relay answer, L1 outcome and waiver: only an accepted, unwaived
@@ -1191,35 +1174,6 @@ mod tests {
         }
     }
 
-    /// The safety property: a spent nonce is released and never re-queued; an
-    /// unspent one must come back.
-    #[test]
-    fn a_partial_settlement_releases_what_landed_and_requeues_only_the_tail() {
-        let pool = crate::HeldPool::new();
-        let sender = Address::repeat_byte(0x11);
-        for (nonce, byte) in [(1u64, 0xA1u8), (2, 0xA2), (3, 0xA3)] {
-            pool.push_contiguous(held(sender, Direction::Inbound, nonce, byte), 1)
-                .unwrap();
-        }
-        let drained = pool.pop_n(3);
-        assert_eq!(drained.len(), 3);
-
-        // L1 consumed the first two entries; the third never ran.
-        let landed = [TxHash::repeat_byte(0xA1), TxHash::repeat_byte(0xA2)];
-        dispose_recovered(&pool, drained, &landed, AttemptCharge::None);
-
-        let queued = pool.pop_all();
-        assert_eq!(
-            queued.iter().map(|t| t.hash).collect::<Vec<_>>(),
-            vec![TxHash::repeat_byte(0xA3)],
-            "only the unconsumed tail is re-queued; burned nonces are not",
-        );
-        assert_eq!(
-            queued[0].attempts, 0,
-            "an uncharged disposition leaves attempts alone",
-        );
-    }
-
     /// A tx is spent once its sender's nonce moves past it, in either
     /// direction; of the rest, the first outbound one is where L1 stopped.
     #[test]
@@ -1286,91 +1240,5 @@ mod tests {
         let (spent, culprit) = partial_disposition(&txs, &nonces);
         assert_eq!(spent.len(), 2);
         assert_eq!(culprit, None);
-    }
-
-    /// A burned nonce must release its reservation, else the resubmission is
-    /// blocked. Probed with a different hash, since re-pushing one is idempotent.
-    #[test]
-    fn a_burned_nonce_releases_its_in_flight_reservation() {
-        let pool = crate::HeldPool::new();
-        let sender = Address::repeat_byte(0x22);
-        pool.push_contiguous(held(sender, Direction::Inbound, 1, 0xB1), 1)
-            .unwrap();
-        let drained = pool.pop_n(1);
-
-        let resubmission = held(sender, Direction::Inbound, 1, 0xB2);
-        assert!(
-            pool.push_contiguous(resubmission.clone(), 1).is_err(),
-            "an in-flight reservation must block the nonce before disposition",
-        );
-
-        dispose_recovered(
-            &pool,
-            drained,
-            &[TxHash::repeat_byte(0xB1)],
-            AttemptCharge::None,
-        );
-        pool.push_contiguous(resubmission, 1)
-            .expect("the nonce must be free once the burned tx releases its reservation");
-        assert_eq!(pool.len(), 1);
-    }
-
-    /// The eviction backstop still applies where the bundle genuinely failed and
-    /// we cannot tell whose fault it was.
-    #[test]
-    fn a_charged_attempt_still_evicts_at_the_cap() {
-        let pool = crate::HeldPool::new();
-        let sender = Address::repeat_byte(0x44);
-        let mut tx = held(sender, Direction::Inbound, 1, 0xD1);
-        tx.attempts = MAX_BUNDLE_ATTEMPTS - 1;
-        pool.push_contiguous(tx, 1).unwrap();
-        let drained = pool.pop_n(1);
-
-        dispose_recovered(&pool, drained, &[], AttemptCharge::Settlement);
-        assert_eq!(pool.len(), 0, "at MAX_BUNDLE_ATTEMPTS the tx is evicted");
-        assert!(
-            pool.refused().refuses(&TxHash::repeat_byte(0xD1)),
-            "an evicted tx stays refused, so reth cannot re-add it from the dropped block",
-        );
-    }
-
-    #[test]
-    fn settlement_charge_preserves_exclusions_and_none_preserves_both_counters() {
-        let pool = HeldPool::new();
-        let mut tx = held(Address::repeat_byte(0xa), Direction::Inbound, 0, 1);
-        tx.exclusions = MAX_EXCLUSIONS - 1;
-        let hash = tx.hash;
-        dispose_recovered(&pool, vec![tx], &[], AttemptCharge::Settlement);
-        let queued = pool.pop_all();
-        assert_eq!(queued.len(), 1);
-        assert_eq!(
-            (queued[0].hash, queued[0].attempts, queued[0].exclusions),
-            (hash, 1, MAX_EXCLUSIONS - 1)
-        );
-        dispose_recovered(&pool, queued, &[], AttemptCharge::None);
-        let queued = pool.pop_all();
-        assert_eq!(queued.len(), 1);
-        assert_eq!(
-            (queued[0].hash, queued[0].attempts, queued[0].exclusions),
-            (hash, 1, MAX_EXCLUSIONS - 1)
-        );
-    }
-
-    #[test]
-    fn excluded_drops_do_not_use_the_settlement_bound() {
-        let pool = HeldPool::new();
-        let mut tx = held(Address::repeat_byte(0xa), Direction::Inbound, 0, 1);
-        tx.attempts = MAX_BUNDLE_ATTEMPTS - 1;
-        let hash = tx.hash;
-        let mut queued = vec![tx];
-        for exclusions in 1..=3 {
-            dispose_recovered(&pool, queued, &[], AttemptCharge::Excluded);
-            queued = pool.pop_all();
-            assert_eq!(queued.len(), 1, "exclusion {exclusions} evicted the tx");
-            assert_eq!(
-                (queued[0].hash, queued[0].attempts, queued[0].exclusions),
-                (hash, MAX_BUNDLE_ATTEMPTS - 1, exclusions)
-            );
-        }
     }
 }

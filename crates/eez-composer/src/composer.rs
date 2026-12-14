@@ -56,7 +56,7 @@ mod compose;
 pub(crate) mod nonces;
 mod post_batch;
 mod recovery;
-pub use crate::in_flight::{MAX_BUNDLE_ATTEMPTS, MAX_EXCLUSIONS};
+pub use crate::charges::{MAX_BUNDLE_ATTEMPTS, MAX_EXCLUSIONS};
 use batcher::{
     EmissionLimits, NoPostReason, SlotEmission, SlotInputs, bundle_targets_for_slot,
     ensure_submission_identity, slot_emission,
@@ -64,7 +64,7 @@ use batcher::{
 pub use blob::BlobPostingConfig;
 use blob::blob_fee;
 pub use budget::{BatchBudget, BlobBytes};
-pub use compose::{InFlightRequeued, LocalComposer};
+pub use compose::LocalComposer;
 use recovery::RecoveryOutcome;
 
 /// The Sync slot a block is built for: the block it extends, its timestamp and
@@ -79,17 +79,17 @@ struct SlotTarget<'a> {
 
 /// The composition side as the [`Batcher`] drives it: compose a rich Sync
 /// block, hear what became of it before commit, and carry out recovery's
-/// decisions on the held pool. Every message is plain owned data.
+/// charges on the held pool. Every message is plain owned data.
 #[async_trait]
 pub trait Composer: Send + Sync + 'static {
     /// Compose a rich Sync block from the ticket's rollup's held txs.
     ///
     /// # Errors
     ///
-    /// No rich Sync block, its txs already dealt with by the composer that
-    /// drained them: re-queued, or each charged an attempt when the
-    /// sequencer's reth refused the block. The Sequencer then commits a
-    /// plain Sync block with no post.
+    /// No rich Sync block: the drained txs stay held with the composer that
+    /// drained them, or are each charged an attempt when the sequencer's reth
+    /// refused the block. The Sequencer then commits a plain Sync block with
+    /// no post.
     async fn compose_sync(&self, ticket: SyncTicket) -> Result<SyncDrain, String>;
 
     /// Hear what became of `rollup_id`'s last rich Sync block; the composer
@@ -103,7 +103,7 @@ pub trait Composer: Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// The recomposition failed before classifying its txs, which re-queue;
+    /// The recomposition failed before classifying its txs, which stay held;
     /// or no rich Sync block of `rollup_id` awaits an outcome.
     async fn candidate_outcome(
         &self,
@@ -111,7 +111,7 @@ pub trait Composer: Send + Sync + 'static {
         outcome: CandidateOutcome,
     ) -> Result<Option<RichSyncBlock>, String>;
 
-    /// Carry out recovery's decisions on `rollup_id`'s held pool in one pass.
+    /// Carry out recovery's charges on `rollup_id`'s held pool.
     fn dispose(&self, rollup_id: u64, dispositions: Vec<BatchDisposition>);
 
     /// Keep `hashes` out of `rollup_id`'s L2 pool past `height`: the user txs
@@ -145,12 +145,23 @@ pub struct SyncTicket {
 /// What the composer gives back for a [`SyncTicket`].
 #[derive(Debug)]
 pub struct SyncDrain {
-    /// How many held txs the drain took from the pool.
+    /// How many usable held txs the drain took.
     pub drained: usize,
     /// `None` when nothing survived or a systemic step failed after the drain
     /// was classified: the composer has done its pool work, and the batcher
     /// posts a minimal batch on an empty Sync block.
     pub block: Option<RichSyncBlock>,
+}
+
+/// Why a composer drains nothing for a [`SyncTicket`] when it might hold a
+/// usable tx.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ComposeError {
+    /// The ticket's parent is not this composer's canonical block at its
+    /// height: it cannot build on the ticket yet.
+    NotReady(String),
+    /// A step failed.
+    Failed(String),
 }
 
 /// A rich Sync block and everything its postBatch is built from.
@@ -181,8 +192,6 @@ pub struct RichSyncBlock {
     pub txs: Vec<BatchTx>,
     /// Held txs the drain evicted as poison.
     pub evicted_poison: usize,
-    /// Held txs the drain evicted with a stale nonce.
-    pub evicted_stale: usize,
 }
 
 /// What became of a rich Sync block before commit.
@@ -194,14 +203,14 @@ pub enum CandidateOutcome {
         batch_id: B256,
     },
     /// No postBatch was built for it, also when the proof-start cutoff had
-    /// passed before its proof could start: its txs re-queue uncharged.
+    /// passed before its proof could start: its txs stay held, uncharged.
     NotPosted,
     /// The sequencer's reth refused the block when it imported it: each tx is
-    /// charged an attempt and re-queues, and one that reaches
-    /// [`MAX_BUNDLE_ATTEMPTS`] leaves with its nonce suffix.
+    /// charged an attempt, and one that reaches [`MAX_BUNDLE_ATTEMPTS`] leaves
+    /// with its nonce suffix.
     BlockRefused,
     /// The prover could not finish its proof: it was unavailable, ran out of
-    /// time or aborted. Its txs re-queue; `charge_attempt` charges each an
+    /// time or aborted. Its txs stay held; `charge_attempt` charges each an
     /// attempt.
     ProverFailed {
         /// Whether each tx is charged an attempt.
@@ -210,7 +219,7 @@ pub enum CandidateOutcome {
     /// The prover rejected it. A `culprit` is a held tx the batcher matched to a
     /// validated rejection: the composer evicts its nonce suffix, and a local
     /// composer recomposes the rest against `budget`, a composer process
-    /// re-queues it for the next Sync slot. Without one, as after a prover
+    /// leaves them held for the next Sync slot. Without one, as after a prover
     /// error that is not retryable, every tx is charged an attempt.
     Rejected {
         /// The held tx the rejection names.

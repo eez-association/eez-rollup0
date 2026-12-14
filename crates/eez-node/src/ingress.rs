@@ -60,10 +60,11 @@ pub enum Admission {
 /// Checks the target's code, the nonce and the balance on the SOURCE chain
 /// (`validation_provider`), then holds the tx under `direction`.
 ///
-/// A new nonce must be the first unreserved nonce at or above the source-chain
-/// nonce for this direction. An existing queued nonce may be replaced in
-/// place. A gapped held tx would poison the all-or-nothing bundle and break
-/// bundle-mates' chains.
+/// A new nonce must be the next one after the held txs at or above the
+/// source-chain nonce for this direction. A held nonce may be replaced in place
+/// while its tx is built into no block, or into one another block has replaced
+/// at its height. A gapped held tx would poison the all-or-nothing bundle and
+/// break bundle-mates' chains.
 async fn gate_and_hold(
     envelope: &TxEnvelope,
     raw_tx: &Bytes,
@@ -860,7 +861,7 @@ mod tests {
             1,
             "duplicate submission must not duplicate work"
         );
-        assert_eq!(pool.pop_all()[0].hash, first_hash);
+        assert_eq!(pool.txs()[0].hash, first_hash);
     }
 
     #[tokio::test]
@@ -1112,8 +1113,11 @@ mod tests {
         (envelope, raw)
     }
 
+    /// The first tx landed while it is still held: its nonce is spent, the
+    /// next one follows the source nonce, and the held tx is not counted a
+    /// second time.
     #[tokio::test]
-    async fn gate_handles_landed_but_not_derived_reservation() {
+    async fn gate_handles_a_landed_held_tx() {
         let signer = PrivateKeySigner::from_bytes(&B256::with_last_byte(1)).unwrap();
         let (first, first_raw) = signed_transfer(&signer, 0, 1, 1);
         let (same_nonce, same_nonce_raw) = signed_transfer(&signer, 0, 2, 2);
@@ -1123,20 +1127,15 @@ mod tests {
         let asserter = Asserter::new();
         let provider = ProviderBuilder::default().connect_mocked_client(asserter.clone());
 
-        for _ in 0..2 {
-            push_admission_lookups(&asserter, 1_000_000, 0);
+        push_admission_lookups(&asserter, 1_000_000, 0);
+        for _ in 0..3 {
+            push_admission_lookups(&asserter, 1_000_000, 1);
         }
-        push_admission_lookups(&asserter, 1_000_000, 1);
-        push_admission_lookups(&asserter, 1_000_000, 1);
 
         assert!(matches!(
             gate_with_test_cap(&first, &first_raw, Direction::Inbound, &pool, 1, &provider,).await,
             Admission::Held(_)
         ));
-
-        let drained = pool.pop_n(1);
-        assert_eq!(drained.len(), 1);
-        assert_eq!(pool.len(), 0);
 
         let rejected = gate_with_test_cap(
             &same_nonce,
@@ -1148,7 +1147,7 @@ mod tests {
         )
         .await;
         let Admission::Rejected(message) = rejected else {
-            panic!("same nonce should be rejected while first tx is in flight");
+            panic!("the landed tx's nonce must be rejected");
         };
         assert!(message.contains("invalid nonce 0"), "{message}");
         assert!(message.contains("next unreserved nonce 1"), "{message}");
@@ -1240,7 +1239,7 @@ mod tests {
         };
 
         assert_ne!(original_hash, replacement_hash);
-        let queued = pool.pop_all();
+        let queued = pool.txs();
         assert_eq!(queued.len(), 2);
         assert_eq!(queued[0].hash, replacement_hash);
         assert_eq!(queued[0].nonce, 0);
@@ -1329,7 +1328,7 @@ mod tests {
             assert!(response.get("result").is_some(), "{response}");
         }
 
-        let queued = pool.pop_all();
+        let queued = pool.txs();
         assert_eq!(queued.len(), 3);
         assert_eq!(queued[0].hash.to_string(), replacement["result"]);
         assert_eq!(queued[0].direction, Direction::Inbound);
@@ -1380,12 +1379,12 @@ mod tests {
             refused["id"], 1,
             "the caller's id must come back: {refused}"
         );
-        assert!(pool.pop_all().is_empty(), "a refused tx must not be held");
+        assert!(pool.is_empty(), "a refused tx must not be held");
 
         ready.store(true, std::sync::atomic::Ordering::Relaxed);
         let accepted = send_raw(port, &tx, 2).await;
         assert!(accepted.get("error").is_none(), "{accepted}");
-        assert_eq!(pool.pop_all().len(), 1);
+        assert_eq!(pool.len(), 1);
 
         task.abort();
     }
@@ -1476,7 +1475,7 @@ mod tests {
             "the raw creation must be relayed verbatim: {}",
             bodies[0]
         );
-        assert!(pool.pop_all().is_empty(), "a creation must not be held");
+        assert!(pool.is_empty(), "a creation must not be held");
 
         task.abort();
     }
@@ -1520,7 +1519,7 @@ mod tests {
             "the padded bytes must be relayed verbatim: {}",
             bodies[0]
         );
-        assert!(pool.pop_all().is_empty(), "a padded tx must not be held");
+        assert!(pool.is_empty(), "a padded tx must not be held");
 
         task.abort();
     }
@@ -1558,7 +1557,7 @@ mod tests {
         assert!(msg.contains("has no code on the source chain"), "{msg}");
         assert!(msg.contains("createCrossChainProxy"), "{msg}");
         assert!(msg.contains("resubmit"), "{msg}");
-        assert!(pool.pop_all().is_empty(), "a rejected tx must not be held");
+        assert!(pool.is_empty(), "a rejected tx must not be held");
 
         task.abort();
     }

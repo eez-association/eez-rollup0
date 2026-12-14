@@ -417,7 +417,6 @@ impl Wire for RichSyncBlock {
                 .map(Wire::from_wire)
                 .collect::<Result<_, _>>()?,
             evicted_poison: 0,
-            evicted_stale: 0,
         };
         Ok(rich)
     }
