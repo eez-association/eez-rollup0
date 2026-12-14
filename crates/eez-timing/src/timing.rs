@@ -22,11 +22,8 @@
 //!
 //! Validation ([`RollupTiming::validate`]) refuses any of: non-integer K, K < 2,
 //! `proof_time + slack + compose_time ≥ l1_block_time`,
-//! `proof_time + slack + compose_time > (K-1) * l2_block_time`, a zero L1
-//! block time, L2 block time or proof time, or a zero compose window (no
-//! compose time, with `proof_time + slack` a whole multiple of the L2 block
-//! time), which fires the Sync trigger at the proof-start cutoff so that
-//! every Sync slot is deferred as late. Hard error at startup per
+//! `proof_time + slack + compose_time > (K-1) * l2_block_time`, or a zero L1
+//! block time, L2 block time or proof time. Hard error at startup per
 //! `invariant 7` — the Sequencer refuses to start on misconfig rather than
 //! producing surprising block patterns.
 //!
@@ -166,9 +163,6 @@ impl RollupTiming {
     /// - `proof_time + submission_slack + compose_time >= L1_block_time`
     /// - `proof_time + submission_slack + compose_time > (K - 1) *
     ///   L2_block_time` (no room for Future blocks before Sync)
-    /// - a zero [`Self::compose_window`]: the Sync trigger fires at the
-    ///   proof-start cutoff, so every Sync slot is deferred as late and
-    ///   posts no batch of its own
     pub fn validate(&self) -> Result<(), TimingError> {
         if self.l1_block_time_ms == 0 || self.l2_block_time_ms == 0 || self.proof_time_ms == 0 {
             return Err(TimingError(
@@ -215,17 +209,6 @@ impl RollupTiming {
                 k - 1,
                 self.l2_block_time_ms,
                 max_budget,
-            )));
-        }
-        if self.compose_window().is_zero() {
-            let fix = if self.with_compose_time(1).validate().is_ok() {
-                "set EEZ_COMPOSE_TIME_MS to 1 or more, or change EEZ_PROOF_TIME_MS or EEZ_SUBMISSION_SLACK_MS"
-            } else {
-                "no EEZ_COMPOSE_TIME_MS fits this timing: lower EEZ_PROOF_TIME_MS or EEZ_SUBMISSION_SLACK_MS"
-            };
-            return Err(TimingError(format!(
-                "proof_time ({} ms) + submission_slack ({} ms) is a whole multiple of the L2 block time ({} ms) and compose_time is 0, so the Sync trigger fires at the proof-start cutoff and every Sync slot misses its L1 block; {fix}",
-                self.proof_time_ms, self.submission_slack_ms, self.l2_block_time_ms,
             )));
         }
         Ok(())
@@ -598,8 +581,9 @@ mod tests {
 
     /// A compose time counts with proof and slack in the layout, and each
     /// timing's window runs from its trigger to the proof-start cutoff. A sum
-    /// with no room for a Future block is refused, and so is a timing whose
-    /// trigger fires at the cutoff.
+    /// with no room for a Future block is refused; a timing whose trigger
+    /// fires at the cutoff is not, since only a process that fires the
+    /// trigger refuses it.
     #[test]
     fn layout_counts_the_compose_time() {
         let far = RollupTiming::new(12_000, 2_000, 1_500, 500).with_compose_time(5_000);
@@ -626,19 +610,11 @@ mod tests {
         }
         let err = mainnet().with_compose_time(5_000).validate().unwrap_err();
         assert!(err.to_string().contains("compose_time (5000 ms)"), "{err}");
-        // With proof and slack a whole number of L2 blocks, only a compose
-        // time leaves the trigger any time before the cutoff. When proof and
-        // slack fill every L2 block before the Sync block, none fits.
         let at_the_cutoff = RollupTiming::new(12_000, 2_000, 1_900, 100);
-        let full = RollupTiming::new(4_000, 2_000, 1_900, 100);
-        for (t, fix) in [
-            (at_the_cutoff, "set EEZ_COMPOSE_TIME_MS to 1 or more"),
-            (full, "no EEZ_COMPOSE_TIME_MS fits this timing"),
-        ] {
-            let err = t.validate().unwrap_err().to_string();
-            assert!(err.contains(fix), "{err}");
-        }
-        at_the_cutoff.with_compose_time(1).validate().unwrap();
+        assert_eq!(
+            (at_the_cutoff.compose_window(), at_the_cutoff.validate()),
+            (Duration::ZERO, Ok(()))
+        );
     }
 
     #[test]

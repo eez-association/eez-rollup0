@@ -46,7 +46,7 @@ use eez_node_common::{
     L2NodeBuilder, NoRoleArgs, boot, node_cli, sync_mode_from_env, wait_for_idle_engine,
     wait_for_l1_ready, warn_on_deprecated_env,
 };
-use eez_timing::deadline::SYNC_PREPARE_MARGIN;
+use eez_timing::{TimingError, deadline::SYNC_PREPARE_MARGIN};
 use reth_chainspec::EthChainSpec as _;
 use reth_network::{NetworkInfo as _, PeersInfo as _};
 use tracing::{Level, event};
@@ -55,7 +55,9 @@ use crate::compose_listener::ComposeListener;
 use crate::composer::{ComposerHandles, ComposerSide, ComposerStart};
 
 /// Launch a production composer node: the whole stack in one process, or with
-/// `EEZ_SEQUENCER_URL` set, the composer role following that sequencer.
+/// `EEZ_SEQUENCER_URL` set, the composer role following that sequencer. In one
+/// process it refuses to start with a timing whose Sync trigger fires at the
+/// proof-start cutoff.
 pub fn run_composer() -> eyre::Result<()> {
     node_cli::<NoRoleArgs>()?.run(|builder, _| async move {
         match optional_env("EEZ_SEQUENCER_URL")? {
@@ -191,10 +193,27 @@ fn log_timing(timing: RollupTiming, ticket_timeout: Option<Duration>) {
     }
 }
 
-/// How to clear what a compose time of `needed` clears, the sequencer's
-/// refusal of `timing` or its WARN: set `EEZ_COMPOSE_TIME_MS` to at least
-/// that when `timing` validates with it, else lower what leaves it no room.
-/// With `ticket_timeout`, lowering `EEZ_TICKET_TIMEOUT_MS` comes first.
+/// The single process's refusal of a `timing` whose Sync trigger fires at the
+/// proof-start cutoff, where every Sync slot is deferred as late. Its fix
+/// comes from [`timing_fix`].
+fn check_compose_window(timing: RollupTiming) -> Result<(), TimingError> {
+    if !timing.compose_window().is_zero() {
+        return Ok(());
+    }
+    Err(TimingError(format!(
+        "proof_time ({} ms) + submission_slack ({} ms) is a whole multiple of the L2 block time ({} ms) and compose_time is 0, so the Sync trigger fires at the proof-start cutoff and every Sync slot misses its L1 block; {}",
+        millis(timing.proof_time()),
+        millis(timing.submission_slack()),
+        millis(timing.l2_block_time()),
+        timing_fix(timing, Duration::from_millis(1), false),
+    )))
+}
+
+/// How to clear what a compose time of `needed` clears, the single process's
+/// or the sequencer's refusal of `timing` or the sequencer's WARN: set
+/// `EEZ_COMPOSE_TIME_MS` to at least that when `timing` validates with it,
+/// else lower what leaves it no room. With `ticket_timeout`, lowering
+/// `EEZ_TICKET_TIMEOUT_MS` comes first.
 fn timing_fix(timing: RollupTiming, needed: Duration, ticket_timeout: bool) -> String {
     let needed_ms = millis(needed);
     let fits =
@@ -252,6 +271,7 @@ async fn launch_stack(builder: L2NodeBuilder, role: Role) -> eyre::Result<()> {
     // pool exists before the L2 launch, whose pool filter reads it.
     let side: Side<ComposerStart, ComposeListener> = match role {
         Role::Single => {
+            check_compose_window(timing)?;
             let (l1, start) =
                 ComposerStart::launch(eez_registry, eezl2_address, l2_chain_id).await?;
             l1.stop_with(builder.task_executor());
@@ -514,5 +534,21 @@ mod tests {
                 "{timing:?}"
             );
         }
+    }
+
+    /// A Sync trigger at the proof-start cutoff is refused with the fix that
+    /// clears it, and the timing that fix names starts.
+    #[test]
+    fn a_trigger_at_the_cutoff_is_refused() {
+        let at_the_cutoff = RollupTiming::new(12_000, 2_000, 1_900, 100);
+        let full = RollupTiming::new(4_000, 2_000, 1_900, 100);
+        for (timing, fix) in [
+            (at_the_cutoff, "set EEZ_COMPOSE_TIME_MS to at least 1 ms"),
+            (full, "no EEZ_COMPOSE_TIME_MS fits this timing"),
+        ] {
+            let error = check_compose_window(timing).unwrap_err().to_string();
+            assert!(error.contains(fix), "{error}");
+        }
+        check_compose_window(at_the_cutoff.with_compose_time(1)).unwrap();
     }
 }
