@@ -160,7 +160,7 @@ impl Conductor {
         let listener = tokio::net::TcpListener::bind(config.listen).await?;
         let store = storage::Store::open(
             config.storage.clone(),
-            format!("v3:{}:{}", config.cluster, config.id),
+            format!("v4:{}:{}", config.cluster, config.id),
         )
         .await?;
         let raft_config = Arc::new(

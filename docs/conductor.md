@@ -93,6 +93,14 @@ the composers. Ordinary Reth RPC reads remain available on replicas.
 2. Each production operation captures `(term, member ID)` before starting.
    The block committer first requires engine validation, then commits the complete
    execution payload and header through Raft before canonicalizing the block.
+   During a Sync burst the leader may adopt up to 16 ancestors locally before
+   the next write carries them together. Local RPC can serve them as `latest`,
+   the prover can receive witnesses and remote composers can follow provisional
+   parents. Public gossip and L1 submission wait for commitment. A shortened
+   burst flushes its last adopted head. Catch-up flushes its Live tail before a
+   historical chunk can settle it. After uncertain writes, recovery uses the
+   committed branch. A replicated sequencer also withholds a Live tick less
+   than half an L2 interval before the armed trigger to leave time for Sync.
    A head update also includes any missing parents adopted locally by the Deriver.
    The state machine checks a contiguous path to the L1-settled L2 base before
    accepting the head or its delivery. This also covers a produced child racing
@@ -169,9 +177,10 @@ HTTP peer RPCs and temporary redb databases. They cover leader death, snapshot
 installation after log compaction, restart, prepared-data survival, rewinds,
 quorum loss, and a suspended former leader resuming after takeover. Test children
 are killed/reaped and their temporary databases removed, including on failure.
-Driver tests use a mocked engine to check validation and authorization order.
-A loopback RPC test pins one connection to a standby and redirects the next to
-the leader. A signer test uses three voters and a mock block provider.
+Driver tests use a mock engine to check validation and authorization order,
+bounded burst writes and early termination. A loopback RPC test pins one
+connection to a standby and redirects the next to the leader. A signer test
+uses three voters and a mock block provider.
 HTTP relay tests check that HA never uses the mempool fallback or resubmits an
 expired target.
 
@@ -193,6 +202,13 @@ Changing leader can reset a composer session. A body already released by its
 composer cannot be reconstructed from a ledger entry on the successor.
 An admission response gives no quorum durability guarantee.
 
-The database records its storage format (currently `v3`) with the cluster identity,
+The database records its storage format (currently `v4`) with the cluster identity,
 and a member refuses a database written in another format. All voters must run the
 same build; rolling upgrades from earlier draft formats are unsupported.
+
+
+Format `v4` embeds valid JSON payloads directly and keeps base64 for
+other byte strings. Old readers may fail on the embedded representation.
+Do not reuse a v3 database. Begin with a coordinated cutover and fresh storage
+after outstanding work has settled. Peer requests above 1 KiB use zstd.
+The receiver limits inflated bodies to 64 MiB.

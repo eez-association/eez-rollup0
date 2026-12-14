@@ -49,6 +49,9 @@ use eez_timing::{L1BlockRef, RollupTiming, SharedClock, SlotComposition, SlotEve
 /// miner uses.
 const FCU_REFRESH: Duration = Duration::from_secs(1);
 
+/// Most burst blocks one Raft write carries as unjournaled ancestors.
+const MAX_DEFERRED: usize = 16;
+
 /// Max speculative gap the Sequencer can run ahead of L1-confirmed
 /// cursor. Pauses beyond this so reth's state-retention
 /// window keeps recent ancestors alive for the Deriver's replay.
@@ -111,6 +114,12 @@ where
     /// Consecutive Sync blocks skipped for off-grid drift. A skip self-heals
     /// next trigger; a run of them is a stall and must be loud (invariant 7).
     off_grid_skips: u32,
+    /// The newest burst block adopted without its own Raft write. The burst's
+    /// Sync block journals it as an ancestor; a burst that ends before its Sync
+    /// block journals it in [`Self::flush_deferred`].
+    deferred: Option<(alloy_rpc_types_engine::ExecutionData, SealedHeader<Header>)>,
+    /// Blocks adopted since the last journaled one; bounds a write's branch.
+    deferred_count: usize,
 }
 
 impl<T> fmt::Debug for Sequencer<T>
@@ -165,6 +174,8 @@ where
             max_speculative_depth,
             l1_head,
             off_grid_skips: 0,
+            deferred: None,
+            deferred_count: 0,
         }
     }
 
@@ -311,7 +322,10 @@ where
         if self.speculative_limit_paused(head) {
             return Ok(());
         }
-        match self.commit_one(SlotKind::Live, &last_header, None).await {
+        match self
+            .commit_one(SlotKind::Live, &last_header, None, false)
+            .await
+        {
             Ok(()) => Ok(()),
             Err(err) if ends_trigger(&err, "live_tick") => Ok(()),
             Err(err) => Err(err),
@@ -344,6 +358,47 @@ where
     /// Live/Future/Sync split via
     /// [`RollupTiming::per_trigger_composition`], produce accordingly.
     async fn advance_sync_slot(
+        &mut self,
+        sync_slot_block_height: u64,
+        sync_slot_timestamp: u64,
+        l1_head: L1BlockRef,
+    ) -> DriverResult<()> {
+        let result = self
+            .produce_sync_slot(sync_slot_block_height, sync_slot_timestamp, l1_head)
+            .await;
+        let flushed = self.flush_deferred().await;
+        result.and(flushed)
+    }
+
+    /// Journal the deferred head (its write carries the deferred ancestors), so
+    /// nothing stays adopted without a Raft write. Journal only: the block is
+    /// already imported and adopted, and adopting it again would feed its
+    /// witness to the prover twice. A head moved by another path is not ours.
+    async fn flush_deferred(&mut self) -> DriverResult<()> {
+        let Some((payload, header)) = self.deferred.take() else {
+            return Ok(());
+        };
+        self.deferred_count = 0;
+        let Some(journal) = self.committer.journal() else {
+            return Ok(());
+        };
+        // Under the lock, as in `commit_one_prebuilt`: a Deriver retreat between
+        // the check and the write would otherwise leave the write naming a
+        // block the Deriver just removed.
+        let _reconcile_guard = self.committer.begin_reconcile().await;
+        if self.committer.last_header().hash() != header.hash() {
+            return Ok(());
+        }
+        let session = journal
+            .authority()
+            .local_session()
+            .map_err(|e| DriverError::Coordination(e.to_string()))?;
+        journal.commit(session, &payload, &header).await?;
+        journal.authority().progress().await;
+        Ok(())
+    }
+
+    async fn produce_sync_slot(
         &mut self,
         sync_slot_block_height: u64,
         sync_slot_timestamp: u64,
@@ -388,12 +443,20 @@ where
                 // produce that many Live blocks then the terminal Sync.
                 for _ in 0..live {
                     let last_header = self.committer.last_header();
-                    match self.commit_one(SlotKind::Live, &last_header, None).await {
+                    match self
+                        .commit_one(SlotKind::Live, &last_header, None, true)
+                        .await
+                    {
                         Ok(()) => {}
                         Err(err) if ends_trigger(&err, "catchup.live") => return Ok(()),
                         Err(err) => return Err(err),
                     }
                 }
+
+                // A Catchup's batch may fall back to a historical chunk, which
+                // settles a block below the Sync height and sends at once,
+                // before the Sync write: journal the deferred Live tail first.
+                self.flush_deferred().await?;
 
                 // Terminal Sync block, parent-paced. Empty
                 // (`SyncSlotMode::Catchup`): a behind block can't ts-align its
@@ -424,7 +487,7 @@ where
                     .prepare_sync_slot(rollup_id, parent, sync_ts, l1_head, SyncSlotMode::Catchup)
                     .await;
                 if let Some(built) = prebuilt {
-                    if let Err(err) = self.commit_one_prebuilt(SlotKind::Sync, built).await {
+                    if let Err(err) = self.commit_one_prebuilt(SlotKind::Sync, built, false).await {
                         if ends_trigger(&err, "catchup.sync.prebuilt") {
                             return Ok(());
                         }
@@ -432,7 +495,10 @@ where
                     }
                     self.off_grid_skips = 0;
                 } else {
-                    match self.commit_one(SlotKind::Sync, &last_header, None).await {
+                    match self
+                        .commit_one(SlotKind::Sync, &last_header, None, false)
+                        .await
+                    {
                         Ok(()) => {}
                         Err(err) if ends_trigger(&err, "catchup.sync") => return Ok(()),
                         Err(err) => return Err(err),
@@ -455,7 +521,10 @@ where
                         sync_slot_timestamp,
                         live - made + future,
                     );
-                    match self.commit_one(SlotKind::Live, &last_header, within).await {
+                    match self
+                        .commit_one(SlotKind::Live, &last_header, within, true)
+                        .await
+                    {
                         Ok(()) => {}
                         Err(err) if ends_trigger(&err, "slot.live") => return Ok(()),
                         Err(err) => return Err(err),
@@ -473,7 +542,7 @@ where
                         future - made,
                     );
                     match self
-                        .commit_one(SlotKind::Future, &last_header, within)
+                        .commit_one(SlotKind::Future, &last_header, within, true)
                         .await
                     {
                         Ok(()) => {}
@@ -552,7 +621,7 @@ where
                         .await
                 };
                 if let Some(built) = prebuilt {
-                    match self.commit_one_prebuilt(SlotKind::Sync, built).await {
+                    match self.commit_one_prebuilt(SlotKind::Sync, built, false).await {
                         Ok(()) => {}
                         Err(err) if ends_trigger(&err, "slot.sync.prebuilt") => {}
                         Err(err) => return Err(err),
@@ -561,7 +630,10 @@ where
                     return Ok(());
                 }
 
-                match self.commit_one(SlotKind::Sync, &last_header, None).await {
+                match self
+                    .commit_one(SlotKind::Sync, &last_header, None, false)
+                    .await
+                {
                     Ok(()) => {}
                     Err(err) if ends_trigger(&err, "slot.sync") => return Ok(()),
                     Err(err) => return Err(err),
@@ -605,6 +677,7 @@ where
         &mut self,
         kind: SlotKind,
         built: crate::slot::SyncSlotBlock,
+        defer: bool,
     ) -> DriverResult<()> {
         let crate::slot::SyncSlotBlock {
             payload,
@@ -630,7 +703,29 @@ where
         let block_hash = header.hash();
         let block_timestamp = header.timestamp();
         // Keep the payload-bearing production future out of each slot's stack.
-        let outcome = Box::pin(self.committer.commit_produced(payload, header)).await;
+        // A burst commits its blocks back to back; journaling each costs a quorum
+        // write inside the bundle's deadline. The burst's Sync block write journals
+        // the deferred ones atomically as ancestors instead.
+        // Bound the branch one write carries: a long Catchup journals every
+        // MAX_DEFERRED blocks instead of in one oversized Raft entry.
+        let outcome =
+            if defer && self.deferred_count < MAX_DEFERRED && self.committer.journal().is_some() {
+                let deferred = (payload.clone(), header.clone());
+                let outcome =
+                    Box::pin(self.committer.commit_produced_deferred(payload, header)).await;
+                if outcome.is_ok() {
+                    self.deferred = Some(deferred);
+                    self.deferred_count += 1;
+                }
+                outcome
+            } else {
+                // Cleared even on failure: the write may have landed before the
+                // adopt failed, and flushing an ancestor would move the agreed head
+                // back. The error path reconciles instead.
+                self.deferred = None;
+                self.deferred_count = 0;
+                Box::pin(self.committer.commit_produced(payload, header)).await
+            };
         match (&outcome, release) {
             (Ok(imported), Some(release)) => release.committed(imported.block_hash),
             // Reth rejected the block; any other error drops the release.
@@ -660,6 +755,7 @@ where
         kind: SlotKind,
         parent: &SealedHeader<Header>,
         within: Option<Duration>,
+        defer: bool,
     ) -> DriverResult<()> {
         let next_ts = parent
             .timestamp()
@@ -673,7 +769,7 @@ where
             header,
             release: None,
         };
-        self.commit_one_prebuilt(kind, built).await
+        self.commit_one_prebuilt(kind, built, defer).await
     }
 }
 
@@ -1232,5 +1328,119 @@ mod tests {
         f.live_tick().await;
         assert_eq!(f.head(), 1);
         assert_eq!(f.build_calls(), [(0, None)], "a live tick sets no limit");
+    }
+    /// Records each journaled head; delivery and checkpoint are not reached.
+    struct RecordingJournal {
+        conductor: eez_conductor::Conductor,
+        heads: Mutex<Vec<u64>>,
+    }
+
+    #[async_trait]
+    impl crate::block_committer::PayloadJournal<EthEngineTypes> for RecordingJournal {
+        fn authority(&self) -> Arc<dyn crate::block_committer::Authority> {
+            Arc::new(self.conductor.clone())
+        }
+        async fn commit(
+            &self,
+            _: eez_conductor::state::Session,
+            _: &ExecutionData,
+            header: &SealedHeader,
+        ) -> DriverResult<()> {
+            self.heads.lock().unwrap().push(header.number);
+            Ok(())
+        }
+        async fn checkpoint(&self, _: eez_conductor::state::Session) -> DriverResult<()> {
+            unreachable!()
+        }
+        async fn delivery(
+            &self,
+            _: eez_conductor::state::Session,
+            _: String,
+            _: Vec<u8>,
+            _: Option<(&ExecutionData, &SealedHeader)>,
+        ) -> DriverResult<()> {
+            unreachable!()
+        }
+    }
+
+    async fn journaled(
+        f: &Fixture,
+        name: &str,
+    ) -> (eez_conductor::testing::LeaderCluster, Arc<RecordingJournal>) {
+        let cluster = eez_conductor::testing::leader_cluster(name).await;
+        let journal = Arc::new(RecordingJournal {
+            conductor: cluster.leader.clone(),
+            heads: Mutex::default(),
+        });
+        f.sequencer
+            .committer
+            .install_journal(journal.clone())
+            .unwrap();
+        (cluster, journal)
+    }
+
+    #[tokio::test]
+    async fn burst_is_one_journal_write_at_the_sync_block() {
+        let mut f = Fixture::new(
+            TRIGGER_MS,
+            DEFAULT_MAX_SPECULATIVE_DEPTH,
+            L1CanonicalHead::default(),
+        );
+        let (cluster, journal) = journaled(&f, "burst-one-write").await;
+        f.sync_slot(SYNC_TS).await;
+
+        assert_eq!(f.head(), SYNC_HEIGHT);
+        assert_eq!(*journal.heads.lock().unwrap(), vec![SYNC_HEIGHT]);
+        cluster.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn burst_cut_short_journals_its_head() {
+        let l1_head = L1CanonicalHead::default();
+        l1_head.seed(
+            BatchRecord {
+                post: PostId {
+                    l1_block: 1,
+                    l1_block_hash: B256::repeat_byte(1),
+                    log_index: 0,
+                },
+                tx_hash: B256::repeat_byte(2),
+                last_l2_block: 1,
+            },
+            1,
+        );
+        let mut f = Fixture::new(TRIGGER_MS, 3, l1_head);
+        let (cluster, journal) = journaled(&f, "burst-cut-short").await;
+        f.sync_slot(SYNC_TS).await;
+
+        // The cap holds the Sync block; the deferred head is journaled anyway.
+        assert_eq!(f.head(), 4);
+        assert_eq!(*journal.heads.lock().unwrap(), vec![4]);
+        cluster.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn long_catchup_journals_every_max_deferred_blocks() {
+        let mut f = Fixture::new(
+            TRIGGER_MS,
+            DEFAULT_MAX_SPECULATIVE_DEPTH,
+            L1CanonicalHead::default(),
+        );
+        let (cluster, journal) = journaled(&f, "catchup-bounded").await;
+        // Seven slots behind: one Catchup of 41 blocks, then its Sync block.
+        f.sequencer
+            .advance(SlotEvent::SyncSlot {
+                block_height: 42,
+                timestamp: GENESIS_TS + 84,
+                l1_head: L1_HEAD,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(f.head(), 42);
+        // Every MAX_DEFERRED blocks, then the Live tail (41) before the Sync
+        // block: a historical chunk may settle a tail block before 42's write.
+        assert_eq!(*journal.heads.lock().unwrap(), vec![17, 34, 41, 42]);
+        cluster.shutdown().await;
     }
 }

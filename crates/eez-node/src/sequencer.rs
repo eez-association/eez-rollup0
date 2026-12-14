@@ -284,6 +284,7 @@ pub(crate) fn p2p_config_from_env(
 
 /// What the sequencer side reads from the environment before it is built.
 pub(crate) struct Settings {
+    pub(crate) replicated: bool,
     pub(crate) sequencer_key: Option<PrivateKeySigner>,
     pub(crate) proving: Proving,
     pub(crate) blob_da: bool,
@@ -345,6 +346,7 @@ where
         sync_mode: SyncMode,
     ) -> eyre::Result<Self> {
         let Settings {
+            replicated,
             sequencer_key,
             proving:
                 Proving {
@@ -520,6 +522,7 @@ where
             timing,
             l2_genesis_timestamp,
             Arc::clone(&clock),
+            replicated,
         );
         let sequencer = Sequencer::composer(
             block_builder,

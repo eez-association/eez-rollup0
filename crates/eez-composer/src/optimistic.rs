@@ -97,7 +97,12 @@ struct InFlight {
     /// Hash of the bundle's postBatch L1 tx — the finality audit
     /// checks its receipt before the entry is dropped.
     post_batch_hash: TxHash,
-    parent: SealedHeader<alloy_consensus::Header>,
+    /// Needed only to replace a failed Sync block, so it is dropped once the
+    /// entry settles, which is final. Every checkpoint carries the whole
+    /// ledger until L1 finality: a header per settled entry made up most of
+    /// each conductor write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent: Option<SealedHeader<alloy_consensus::Header>>,
     block: alloy_primitives::B256,
     resolution: Resolution,
     /// Whether the Deriver cursor has confirmed this entry. This is
@@ -161,7 +166,7 @@ impl OptimisticallyIncluded {
             InFlight {
                 txs,
                 post_batch_hash,
-                parent,
+                parent: Some(parent),
                 block,
                 resolution: Resolution::Pending,
                 cursor_confirmed: false,
@@ -235,7 +240,7 @@ impl OptimisticallyIncluded {
         Some(FailedBatch {
             sync_height: h,
             post_batch_hash: entry.post_batch_hash,
-            parent: entry.parent.clone(),
+            parent: entry.parent.clone()?,
             block: entry.block,
             // Copied, not drained: disposition awaits nonce reads, and a reorg
             // in that window must still find every tx here to recover. The full
@@ -267,6 +272,7 @@ impl OptimisticallyIncluded {
         };
         entry.txs = spent;
         entry.resolution = Resolution::Settled;
+        entry.parent = None;
         entry.cursor_confirmed = true;
         true
     }
@@ -283,6 +289,7 @@ impl OptimisticallyIncluded {
             && entry.post_batch_hash == post_batch_hash
         {
             entry.resolution = Resolution::Settled;
+            entry.parent = None;
         }
     }
 
@@ -325,7 +332,7 @@ impl OptimisticallyIncluded {
         Some(FailedBatch {
             sync_height: h,
             post_batch_hash: entry.post_batch_hash,
-            parent: entry.parent.clone(),
+            parent: entry.parent.clone()?,
             block: entry.block,
             txs: entry.txs.clone(),
             charge: entry.charge,
@@ -634,6 +641,10 @@ mod tests {
                     .filter(|(_, entry)| entry.resolution != Resolution::Settled)
                     .count();
                 prop_assert!(unresolved <= 1, "more than one optimistic batch is unresolved");
+                prop_assert!(
+                    map.values().all(|e| e.parent.is_some() != (e.resolution == Resolution::Settled)),
+                    "only a settled entry drops its parent"
+                );
                 let expected_blocking = map.range(cursor.saturating_add(1)..).next().map(|(h, _)| *h);
                 drop(map);
                 prop_assert_eq!(ledger.blocking_height(cursor), expected_blocking);
@@ -790,6 +801,25 @@ mod tests {
         assert!(pool.finish_failed_recovery(batch.sync_height, batch.post_batch_hash));
         assert!(pool.failed_for_recovery(0).is_none());
         assert_eq!(pool.blocking_height(0), None);
+    }
+
+    #[test]
+    fn a_settled_entry_checkpoints_without_its_parent() {
+        let pool = OptimisticallyIncluded::new();
+        let _ = pool.begin(10, pb_hash(0xa), hdr(), B256::ZERO, vec![tx(1)]);
+        let pending = pool.checkpoint().unwrap().len();
+        pool.mark_settled(10, pb_hash(0xa));
+        let settled = pool.checkpoint().unwrap();
+        assert!(settled.len() < pending, "{} >= {pending}", settled.len());
+        let restored = OptimisticallyIncluded::new();
+        restored.restore(&settled).unwrap();
+        assert_eq!(restored.settled_above(0), vec![(10, pb_hash(0xa))]);
+        assert_eq!(
+            restored
+                .take_finalized(10, pb_hash(0xa))
+                .map(|txs| txs.len()),
+            Some(1)
+        );
     }
 
     #[test]

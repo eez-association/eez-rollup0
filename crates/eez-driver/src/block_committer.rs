@@ -143,6 +143,9 @@ enum CommitCommand<T: PayloadTypes> {
     },
     Derive {
         session: Option<Session>,
+        /// Journal this block now. False defers it to the next journaled
+        /// descendant, whose branch carries it atomically (a Sync-slot burst).
+        journal: bool,
         payload: <T as PayloadTypes>::ExecutionData,
         header: SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>,
         /// Emit this block to the prover witness feed. TRUE only for a PRODUCED
@@ -608,7 +611,8 @@ where
     ) -> DriverResult<DeriveOutcome> {
         // L1 reconciliation and replica replay are authoritative independently
         // of production leadership. Witness capture must not imply journaling.
-        self.send_derived(payload, header, feed_witness, None).await
+        self.send_derived(payload, header, feed_witness, None, true)
+            .await
     }
 
     /// Commit locally produced work under the caller's production authority.
@@ -617,7 +621,21 @@ where
         payload: <T as PayloadTypes>::ExecutionData,
         header: SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>,
     ) -> DriverResult<DeriveOutcome> {
-        self.send_derived(payload, header, true, self.production_session()?)
+        self.send_derived(payload, header, true, self.production_session()?, true)
+            .await
+    }
+
+    /// Like [`Self::commit_produced`], but leaves journaling to the next
+    /// journaled descendant: its Raft write carries this block in its branch.
+    /// Saves one quorum write per block in a burst. The block is adopted
+    /// locally. It can be a provisional parent on compose.v1, but no public
+    /// signature can be issued for it before that write commits.
+    pub async fn commit_produced_deferred(
+        &self,
+        payload: <T as PayloadTypes>::ExecutionData,
+        header: SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>,
+    ) -> DriverResult<DeriveOutcome> {
+        self.send_derived(payload, header, true, self.production_session()?, false)
             .await
     }
 
@@ -627,11 +645,13 @@ where
         header: SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>,
         feed_witness: bool,
         session: Option<Session>,
+        journal: bool,
     ) -> DriverResult<DeriveOutcome> {
         let (response_tx, response_rx) = oneshot::channel();
         self.sender
             .send(CommitCommand::Derive {
                 session,
+                journal,
                 payload,
                 header,
                 feed_witness,
@@ -738,13 +758,14 @@ where
                 }
                 CommitCommand::Derive {
                     session,
+                    journal,
                     payload,
                     header,
                     feed_witness,
                     response,
                 } => {
                     let result = self
-                        .process_derive(payload, header, feed_witness, session)
+                        .process_derive(payload, header, feed_witness, session, journal)
                         .await;
                     let _ = response.send(result);
                 }
@@ -911,6 +932,7 @@ where
         header: SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>,
         feed_witness: bool,
         session: Option<Session>,
+        journal: bool,
     ) -> DriverResult<DeriveOutcome> {
         // Fail fast without a quorum read: `Journal::commit` below is the fence.
         if let Some(session) = session
@@ -928,7 +950,9 @@ where
         let block_hash = payload.block_hash();
         let block_number = payload.block_number();
         self.import(payload.clone()).await?;
-        if let Some(session) = session {
+        if let Some(session) = session
+            && journal
+        {
             self.journal
                 .get()
                 .expect("journal required for session")
@@ -1107,6 +1131,7 @@ mod tests {
                 header: header.clone(),
                 feed_witness: true,
                 session: Some(Session { term: 1, node: 1 }),
+                journal: true,
                 response,
             })
             .await
