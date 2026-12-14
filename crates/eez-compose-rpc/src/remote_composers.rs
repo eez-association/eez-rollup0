@@ -4,7 +4,10 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -139,6 +142,8 @@ pub(crate) struct Inner {
     /// This node's L2 pool filter.
     pub(crate) refused: RefusedTxs,
     state: Mutex<State>,
+    /// See [`RemoteComposers::composer_has_joined`].
+    composer_has_joined: Arc<AtomicBool>,
     /// See [`RemoteComposers::pushed`].
     outbox_pushed: watch::Sender<()>,
 }
@@ -210,9 +215,16 @@ impl RemoteComposers {
                 clock,
                 refused,
                 state: Mutex::default(),
+                composer_has_joined: Arc::default(),
                 outbox_pushed: watch::Sender::new(()),
             }),
         }
+    }
+
+    /// Set once a composer process has subscribed to this sequencer process.
+    #[must_use]
+    pub fn composer_has_joined(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.inner.composer_has_joined)
     }
 
     /// This sequencer process, as its welcome names it.
@@ -238,6 +250,9 @@ impl RemoteComposers {
         let mut state = self.lock();
         let next_ticket = state.last_ticket + 1;
         let mut joined = state.sessions.subscribe(instance, name, next_ticket)?;
+        self.inner
+            .composer_has_joined
+            .store(true, Ordering::Relaxed);
         let (replaced, evicted) = (joined.replaced.take(), joined.evicted.take());
         let name = joined.name.as_str();
         let sessions = state.sessions.connected().count();

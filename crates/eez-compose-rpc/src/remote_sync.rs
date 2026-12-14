@@ -36,27 +36,12 @@ use crate::ticket::{Ticket, TicketKind};
 use crate::wire::{RichSyncTerms, TicketOutcome, Wire};
 
 /// The time from the Sync trigger to the Sync block's compose deadline under
-/// `timing`: the trigger fires `ceil((proof + slack) / L2) × L2` before the
-/// Sync block, the proof-start cutoff is `proof + slack` before it, and the
-/// compose deadline [`SYNC_PREPARE_MARGIN`] before the cutoff. Zero when the
-/// margin takes all of it.
+/// `timing`: [`RollupTiming::compose_window`], the time from the trigger to
+/// the proof-start cutoff, less [`SYNC_PREPARE_MARGIN`]. Zero when the margin
+/// takes all of it.
 #[must_use]
 pub fn sync_compose_time(timing: RollupTiming) -> Duration {
-    trigger_to_cutoff(timing).saturating_sub(SYNC_PREPARE_MARGIN)
-}
-
-/// The time from the Sync trigger to the slot's proof-start cutoff.
-fn trigger_to_cutoff(timing: RollupTiming) -> Duration {
-    trigger_to_sync(timing).saturating_sub(timing.proof_time() + timing.submission_slack())
-}
-
-/// The time from the Sync trigger to the Sync block: the trigger fires
-/// [`RollupTiming::proof_window_open`] after the L1 block it is anchored on,
-/// and the Sync block is the next L1 block's.
-fn trigger_to_sync(timing: RollupTiming) -> Duration {
-    timing
-        .l1_block_time()
-        .saturating_sub(timing.proof_window_open())
+    timing.compose_window().saturating_sub(SYNC_PREPARE_MARGIN)
 }
 
 /// [`sync_compose_time`], unless it is under [`MIN_TICKET_TIME`]: with less,
@@ -65,25 +50,23 @@ fn trigger_to_sync(timing: RollupTiming) -> Duration {
 ///
 /// # Errors
 ///
-/// The time is under [`MIN_TICKET_TIME`]; the error states the times and
-/// what to change.
+/// The time is under [`MIN_TICKET_TIME`]; the error states the timing and the
+/// times it gives, and the caller how to clear it.
 pub fn check_sync_compose_time(timing: RollupTiming) -> Result<Duration, TimingError> {
     let left = sync_compose_time(timing);
     if left >= MIN_TICKET_TIME {
         return Ok(left);
     }
-    let needed = SYNC_PREPARE_MARGIN + MIN_TICKET_TIME;
     Err(TimingError(format!(
-        "EEZ_PROOF_TIME_MS={} and EEZ_SUBMISSION_SLACK_MS={} on {} ms L2 blocks fire the Sync trigger {} ms before the proof-start cutoff, which leaves {} ms to the Sync block's compose deadline, {} ms before the cutoff, under the {} ms a rich Sync ticket needs, so no composer can compose a cross-chain block; change EEZ_PROOF_TIME_MS or EEZ_SUBMISSION_SLACK_MS so that their sum is at least {} ms below a whole multiple of the L2 block time, such as {} ms",
+        "EEZ_PROOF_TIME_MS={}, EEZ_SUBMISSION_SLACK_MS={} and EEZ_COMPOSE_TIME_MS={} on {} ms L2 blocks fire the Sync trigger {} ms before the proof-start cutoff, which leaves {} ms to the Sync block's compose deadline, {} ms before the cutoff, under the {} ms a rich Sync ticket needs, so no composer can compose a cross-chain block",
         millis(timing.proof_time()),
         millis(timing.submission_slack()),
+        millis(timing.compose_time()),
         millis(timing.l2_block_time()),
-        millis(trigger_to_cutoff(timing)),
+        millis(timing.compose_window()),
         millis(left),
         millis(SYNC_PREPARE_MARGIN),
         millis(MIN_TICKET_TIME),
-        millis(needed),
-        millis(trigger_to_sync(timing).saturating_sub(needed)),
     )))
 }
 
