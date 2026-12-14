@@ -1973,6 +1973,17 @@ async fn pair_the_sequencer_builds_the_blocks_while_its_composer_is_down() {
                 .find(|signal| signal.name == name))
         })
     };
+    // A ticket answered with a block; a rich Sync ticket answered "nothing"
+    // carries none.
+    let took_a_block = |cursor| {
+        let node = &node;
+        wait_for(DEFAULT_TIMEOUT, move || async move {
+            Ok(node.signals_since(cursor)?.into_iter().find(|signal| {
+                signal.name == signals::SEQUENCER_TICKET_ANSWERED
+                    && signal.u64("block.number").is_ok()
+            }))
+        })
+    };
 
     let cursor = node.signal_cursor().unwrap();
     node.composer(0).unwrap().pause().unwrap();
@@ -2043,7 +2054,7 @@ async fn pair_the_sequencer_builds_the_blocks_while_its_composer_is_down() {
         .await
         .expect("the follower did not derive the blocks the sequencer built itself");
     // Killed once it is served again, so the next fallback is the kill's.
-    after(resumed, signals::SEQUENCER_TICKET_ANSWERED)
+    took_a_block(resumed)
         .await
         .expect("the sequencer never took a block of the resumed composer");
 
@@ -2057,7 +2068,7 @@ async fn pair_the_sequencer_builds_the_blocks_while_its_composer_is_down() {
     after(restarted, signals::SEQUENCER_COMPOSER_JOINED)
         .await
         .expect("the sequencer never took the new composer process for another one");
-    after(restarted, signals::SEQUENCER_TICKET_ANSWERED)
+    took_a_block(restarted)
         .await
         .expect("the sequencer never took a block of the new composer process");
     follower.assert_no_process_death();
