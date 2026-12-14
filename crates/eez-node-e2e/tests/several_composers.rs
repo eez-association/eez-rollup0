@@ -191,7 +191,15 @@ async fn pair_two_composers_share_one_sequencer() {
     .unwrap();
     let block = landed(node, 0, cut).await;
     let builder = node.composer_that_built(block).await.unwrap();
-    assert_ne!(builder, Some(0), "the cut composer built block {block}");
+    assert_eq!(
+        builder,
+        Some(second),
+        "block {block}, with the cut composer's tx, was built by {}",
+        builder.map_or_else(
+            || "the sequencer".to_owned(),
+            |index| format!("composer {index}")
+        )
+    );
     let restored = node.signal_cursor().unwrap();
     node.composer(0).unwrap().set_link_open(true).unwrap();
     node.wait_for_composer_served(0, restored, TIMEOUT)

@@ -334,21 +334,18 @@ async fn pair_a_cut_link_or_a_restarted_sequencer_strands_no_cross_chain_tx() {
         re_pushes, 1,
         "the disposition was applied {re_pushes} times"
     );
-    let mut applied: Vec<u64> = since_start
-        .iter()
-        .filter(|s| s.name == signals::COMPOSER_OUTCOME_APPLIED)
-        .map(|s| s.u64("ticket").unwrap())
-        .collect();
-    let outcomes = applied.len();
-    applied.sort_unstable();
-    applied.dedup();
-    assert_eq!(applied.len(), outcomes, "an outcome was applied twice");
+    // The composer applies an outcome only for the rich Sync block it holds
+    // and refuses one that arrives twice or out of order.
+    assert_eq!(count("eez.composer.outcome.refused"), 0);
 
+    let (mut all_inbound, mut all_outbound) = (values(&inbound), values(&outbound));
     for (drop_bundle, first_value) in [(false, 1_000), (true, 1_100)] {
         let (inbound, outbound) = restart_with_txs_in_flight(&w, drop_bundle, first_value).await;
         assert_all_transactions_succeeded(&w, &w.l1_rpc(), &inbound.hashes, "inbound").await;
         assert_all_transactions_succeeded(&w, &w.l2_rpc(), &outbound.hashes, "outbound").await;
         assert_each_applied_once(&w, &inbound.values, &outbound.values).await;
+        all_inbound.extend(inbound.values);
+        all_outbound.extend(outbound.values);
     }
     // A stuck reservation would refuse or strand the next nonce of a sender.
     let inbound_after = send_inbound(&w, 1, 1_200).await;
@@ -358,8 +355,13 @@ async fn pair_a_cut_link_or_a_restarted_sequencer_strands_no_cross_chain_tx() {
     assert_all_transactions_succeeded(&w, &w.l2_rpc(), &outbound_after.hashes, "outbound after")
         .await;
     assert_each_applied_once(&w, &inbound_after.values, &outbound_after.values).await;
+    all_inbound.extend(inbound_after.values);
+    all_outbound.extend(outbound_after.values);
 
     assert_l1_commitment_is_l2_safe(&w).await;
+    // Every phase's values again: a later phase that replayed an earlier
+    // phase's tx would pass its own check.
+    assert_each_applied_once(&w, &all_inbound, &all_outbound).await;
     node.assert_pair_converged().await;
     node.assert_no_divergence_failure_logs();
 }
