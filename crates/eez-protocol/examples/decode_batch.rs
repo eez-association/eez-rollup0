@@ -119,21 +119,15 @@ fn main() {
         })
         .collect();
 
-    // ── Deriver-style partition over the rebuilt entries ──
-    println!("######## DERIVER PARTITION (over rebuilt entries) ########");
-    let (outbound, inbound): (Vec<_>, Vec<_>) = entries
-        .clone()
-        .into_iter()
-        .filter(|e| !e.l2ToL1Calls.is_empty())
-        .partition(|e| e.proxyEntryHash == B256::ZERO);
-    println!(
-        "outbound (proxyEntryHash==0, non-empty l2ToL1Calls) = {}",
-        outbound.len()
-    );
-    println!(
-        "inbound (proxyEntryHash!=0, non-empty l2ToL1Calls) = {}",
-        inbound.len()
-    );
+    // ── Deriver-style partition: one group per DA bracket ──
+    println!("######## DERIVER PARTITION (by DA bracket) ########");
+    let mut rebuilt = entries.iter();
+    let (outbound, inbound): (Vec<_>, Vec<_>) = actions
+        .iter()
+        .map(|bracket| rebuilt.by_ref().take(bracket.len()).collect::<Vec<_>>())
+        .partition(|group| group.iter().all(|e| e.proxyEntryHash == B256::ZERO));
+    println!("outbound groups (one per outbound tx) = {}", outbound.len());
+    println!("inbound brackets = {}", inbound.len());
     let sync_user_count = d.block_tx_counts.last().map_or(0, |c| *c as usize);
     let user_start = d.transactions.len().saturating_sub(sync_user_count);
     println!("sync_user_count (last block tx count) = {sync_user_count}");

@@ -1895,7 +1895,7 @@ where
             tx_hash = %tx_hash,
             from_block,
             block_count = decoded.block_count(),
-            actions = actions.len(),
+            brackets = actions.len(),
             cross_chain = self.inner.system_tx_cfg.is_some(),
             "reconcile_batch_blocks entered",
         );
@@ -1911,7 +1911,7 @@ where
         // off the settled roots — the anchor cannot be assumed to have run, since
         // a competing same-block batch can supply its hop.
         //
-        // `gate_outbound`: outbound entries L1 paid, stashed for the post-replay
+        // `gate_outbound`: outbound groups L1 paid, stashed for the post-replay
         // gate (empty in the pure-user-tx path → no-op).
         let mut gate_outbound: Vec<eez_protocol::abi::ExecutionEntrySol> = Vec::new();
         let sync_block_txs: Option<Vec<eez_protocol::system_tx::PlannedTransaction>> = match self
@@ -1977,20 +1977,20 @@ where
                     .iter()
                     .map(|t| Bytes::from(t.clone()))
                     .collect();
-                // Every claimed outbound entry owns the user tx at its ordinal.
-                // An entry L1 did not apply leaves its tx out of the rebuilt
+                // Every claimed outbound group owns the user tx at its ordinal.
+                // A group L1 did not apply leaves its tx out of the rebuilt
                 // block, and the composer re-queues it.
                 if sync_user_txs.len() < original_outbound_len {
                     return Err(DeriverError::LocalDiverged {
                         l2_block: from_block,
                         detail: Some(format!(
-                            "outbound entries ({original_outbound_len}) exceed Sync-block user txs ({})",
+                            "outbound groups ({original_outbound_len}) exceed Sync-block user txs ({})",
                             sync_user_txs.len(),
                         )),
                     });
                 }
-                // Each outbound entry takes its OWN ordinal's user tx, so a
-                // skipped entry never shifts the pairing of the rest.
+                // Each outbound group takes its OWN ordinal's user tx, so a
+                // skipped group never shifts the pairing of the rest.
                 let slots = select_applied_slots(settlement, &outbound, &inbound, &sync_user_txs)
                     .map_err(|e| DeriverError::LocalDiverged {
                     l2_block: from_block,
@@ -2854,7 +2854,7 @@ fn select_applied_slots(
                 else {
                     return Err(format!(
                         "L1 applied outbound entry {} (ordinal {ordinal}) but the DA carries {} \
-                         outbound entries and {} Sync-block user txs",
+                         outbound groups and {} Sync-block user txs",
                         applied.entry_index,
                         outbound.len(),
                         sync_user_txs.len(),

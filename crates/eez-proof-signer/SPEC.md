@@ -37,12 +37,13 @@ where:
 
 - the anchor commits the validated L2 state transition before settlement
   effects;
-- each outbound effect represents one successful mutable L2-to-L1 call; and
+- each outbound effect represents one L2 transaction's successful mutable
+  L2-to-L1 calls, settled as one entry; and
 - each inbound effect represents one successful mutable L1-to-L2 delivery.
 
 The profile supports exactly one nonzero rollup ID, one nonzero proof-system
 address, and one nonzero proof-system verification key. It does not support
-static entries, nested calls, multiple calls per effect, explicit call gas,
+static entries, nested calls, explicit call gas,
 force-revert spans, historical L1 block selectors, sender binding, or multiple
 proof systems. Live batches can bind the intended L1 parent and inclusion time.
 

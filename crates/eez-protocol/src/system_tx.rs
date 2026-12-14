@@ -68,7 +68,7 @@ pub fn build_inbound_system_txs(
 ///
 /// # Errors
 /// Reject invalid targets and source-index overflow.
-pub fn build_outbound_load_table_txs(
+pub fn build_outbound_group_load(
     entries: &[L2ExecutionEntrySol],
     cfg: &SystemTxContext,
     source: SourceEntry,
@@ -162,7 +162,7 @@ pub struct SyncPair {
 /// followed by its user tx (if any) — `[s_1, u_1?, s_2, u_2?, …]`.
 ///
 /// INTERLEAVED, not system-first: GIVEN the per-outbound-load failure-isolation
-/// choice (see `build_outbound_load_table_txs`), each `loadExecutionTable` wipes
+/// choice (see `build_outbound_group_load`), each `loadExecutionTable` wipes
 /// + resets the cursor in `_loadExecutionTable`, so each load's user tx must run
 /// before the next load. Both `build_sync_block` (the composer) and the
 /// deriver's reconstruction build their tx list through THIS fn, so the order
@@ -183,12 +183,9 @@ pub fn interleave_sync_block_txs(pairs: &[SyncPair]) -> Vec<PlannedTransaction> 
 
 /// Reject the entry shapes the Sync-block lowering cannot represent.
 ///
-/// N>=2 multi-call is NOT yet supported. An entry with multiple l2ToL1Calls
-/// cannot be represented by the one-call outbound lowering or an
-/// [`InboundSidecar`]. Fail LOUD until multi-call lands (design
-/// parked; no doc yet). Today the composer only ever produces single-call
-/// entries, so this never fires on the happy path; it is the safe boundary for
-/// the parked feature.
+/// An entry carries one call: a transaction's sibling calls form a group of
+/// entries, one call each. An entry with more calls cannot be represented by
+/// the outbound lowering or an [`InboundSidecar`].
 ///
 /// The composer calls this per entry at accept time and
 /// [`build_cross_chain_sync_pairs`] calls it over the whole drained set, so
@@ -201,8 +198,8 @@ pub fn interleave_sync_block_txs(pairs: &[SyncPair]) -> Vec<PlannedTransaction> 
 pub fn check_entry_shape(entry: &ExecutionEntrySol, dir: &str) -> Result<(), String> {
     if entry.l2ToL1Calls.len() > 1 {
         return Err(format!(
-            "N>=2 multi-call {dir} entry not yet supported \
-             (l2ToL1Calls={}); multi-call support is parked",
+            "{dir} entry carries {} calls; an entry carries one call \
+             (a transaction's sibling calls form a group of entries)",
             entry.l2ToL1Calls.len(),
         ));
     }
@@ -260,7 +257,7 @@ pub fn build_outbound_pair(
             .map_err(|error| error.to_string())
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let loads = build_outbound_load_table_txs(&l2_entries, cfg, source)?;
+    let loads = build_outbound_group_load(&l2_entries, cfg, source)?;
     Ok(loads
         .into_iter()
         .map(|load| SyncPair {
@@ -390,7 +387,7 @@ mod tests {
     }
 
     /// One outbound L2→L1 immediate entry (`proxyEntryHash == 0`, the L2→L1
-    /// call in `l2ToL1Calls[0]`), the shape `build_outbound_load_table_txs`
+    /// call in `l2ToL1Calls[0]`), the shape `build_outbound_group_load`
     /// lowers to a `loadExecutionTable` system tx.
     fn outbound_entry() -> ExecutionEntrySol {
         ExecutionEntrySol {
@@ -472,7 +469,7 @@ mod tests {
     /// Two `l2ToL1Calls` would lower to only call[0] today (the
     /// outbound `.first()` + build_inbound_system_txs read only [0]); the guard
     /// turns that root-diverging footgun into a clear error naming the
-    /// offending call count for the parked multi-call feature.
+    /// offending call count.
     #[test]
     fn cross_chain_sync_pairs_rejects_multicall_entries() {
         let cfg = ctx();
@@ -485,14 +482,13 @@ mod tests {
         let err =
             build_cross_chain_sync_pairs(&[(vec![multi_out], user.clone())], &[], &cfg, source(0))
                 .expect_err("N>=2 outbound must be rejected, not silently truncated");
-        assert!(err.contains("multi-call outbound"), "err: {err}");
         assert!(
-            err.contains("multi-call support is parked"),
-            "error must state the feature is parked: {err}",
+            err.contains("outbound entry carries 2 calls; an entry carries one call"),
+            "error must name the offending call count: {err}",
         );
         assert!(
-            err.contains("l2ToL1Calls=2"),
-            "error must name the offending call count: {err}",
+            err.contains("a transaction's sibling calls form a group of entries"),
+            "error must state the rule: {err}",
         );
 
         // Inbound entry with two calls → rejected.
@@ -501,7 +497,7 @@ mod tests {
         multi_in.l2ToL1Calls.push(extra_in);
         let err = build_cross_chain_sync_pairs(&[], &[multi_in], &cfg, source(0))
             .expect_err("N>=2 inbound must be rejected");
-        assert!(err.contains("multi-call inbound"), "err: {err}");
+        assert!(err.contains("inbound entry carries 2 calls"), "err: {err}");
 
         // A single call still builds fine — the
         // guard is a no-op on the only shape the composer produces today.
@@ -564,7 +560,7 @@ mod tests {
         let n = 3u64;
         let user = Bytes::from(vec![0x01]);
 
-        // Outbound-only == build_outbound_load_table_txs at the same source_index.
+        // Outbound-only == build_outbound_group_load at the same source_index.
         let out_pairs = build_cross_chain_sync_pairs(
             &[(vec![outbound_entry()], user.clone())],
             &[],
@@ -583,7 +579,7 @@ mod tests {
         })
         .unwrap();
         let direct_out =
-            build_outbound_load_table_txs(std::slice::from_ref(&l2e), &cfg, source(n)).unwrap();
+            build_outbound_group_load(std::slice::from_ref(&l2e), &cfg, source(n)).unwrap();
         assert_eq!(out_pairs.len(), 1);
         assert_eq!(
             out_pairs[0].system_tx, direct_out[0],
@@ -913,7 +909,7 @@ mod tests {
         .unwrap();
 
         let emitted =
-            build_outbound_load_table_txs(std::slice::from_ref(&entry), &cfg, source(source_index))
+            build_outbound_group_load(std::slice::from_ref(&entry), &cfg, source(source_index))
                 .unwrap();
         assert_eq!(
             emitted.len(),
@@ -931,14 +927,14 @@ mod tests {
         let decoded =
             loadExecutionTableCall::abi_decode(&calldata).expect("loadExecutionTable round-trips");
         let rebuilt =
-            build_outbound_load_table_txs(&decoded._entries, &cfg, source(source_index)).unwrap();
+            build_outbound_group_load(&decoded._entries, &cfg, source(source_index)).unwrap();
         assert_eq!(
             emitted, rebuilt,
             "composer-emit must equal deriver-rebuild byte-for-byte"
         );
 
         // Non-vacuous: the native bytes vary with the source_index.
-        let at99 = build_outbound_load_table_txs(&[entry], &cfg, source(99)).unwrap();
+        let at99 = build_outbound_group_load(&[entry], &cfg, source(99)).unwrap();
         assert_ne!(
             emitted, at99,
             "different source_index must change the native bytes"

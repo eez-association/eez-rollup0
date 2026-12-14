@@ -219,9 +219,11 @@ pub fn finalize_l1_rolling_hashes_with_results(
             return Err(crate::ProtocolError::Unsupported(NESTED_CALL));
         }
         if results.len() != entry.l2ToL1Calls.len() {
-            return Err(crate::ProtocolError::Unsupported(
-                "each flat call in an L1 entry needs exactly one result",
-            ));
+            return Err(crate::ProtocolError::InvalidEncoding(format!(
+                "{} call results for the {} flat calls of L1 entry {entry_index}",
+                results.len(),
+                entry.l2ToL1Calls.len(),
+            )));
         }
 
         let mut rolling_hash = EntryRollingHash::seed_for_l1(
