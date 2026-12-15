@@ -1046,6 +1046,10 @@ where
         // admitted at N during the drain leaves no gap, and stays.
         for tx in &poison {
             let evicted = pool.evict_with_later_nonces(tx.hash, None);
+            // Still held, it was spared with its block, which the held pool logged.
+            if evicted.is_empty() && pool.contains(&tx.hash) {
+                continue;
+            }
             if evicted.is_empty() {
                 event!(
                     name: "eez.composer.cc_compose.poison_not_held",

@@ -495,8 +495,8 @@ impl HeldPool {
     /// canonical chain or whose height cannot be read: they stay until that
     /// block or their nonce is final.
     /// `charged` is `None` for an eviction no block's fate decided. A tx no
-    /// longer held, replaced at its nonce or dropped, evicts nothing: its
-    /// nonce leaves no gap. Returns the evicted txs.
+    /// longer held, replaced at its nonce or dropped, or itself spared,
+    /// evicts nothing: its nonce leaves no gap. Returns the evicted txs.
     #[must_use]
     pub fn evict_with_later_nonces(
         &self,
@@ -504,25 +504,29 @@ impl HeldPool {
         charged: Option<BlockNumHash>,
     ) -> Vec<HeldTx> {
         let mut standing_blocks: HashMap<BlockNumHash, bool> = HashMap::new();
+        let mut spared_by = |block: Option<BlockNumHash>| {
+            block.filter(|block| {
+                Some(*block) != charged
+                    && *standing_blocks
+                        .entry(*block)
+                        .or_insert_with(|| self.may_stand(*block))
+            })
+        };
         let mut entries = self.entries();
-        let Some((sender, direction, nonce)) = entries
-            .iter()
-            .find(|entry| entry.tx.hash == hash)
-            .map(|entry| (entry.tx.sender, entry.tx.direction, entry.tx.nonce))
-        else {
+        let Some(root) = entries.iter().find(|entry| entry.tx.hash == hash) else {
             return Vec::new();
         };
+        let (sender, direction, nonce) = (root.tx.sender, root.tx.direction, root.tx.nonce);
+        let root_spared = spared_by(root.block).is_some();
         let mut evicted = Vec::new();
         entries.retain(|entry| {
-            if !entry.in_chain(sender, direction) || entry.tx.nonce < nonce {
+            if !entry.in_chain(sender, direction)
+                || entry.tx.nonce < nonce
+                || (root_spared && entry.tx.hash != hash)
+            {
                 return true;
             }
-            if let Some(block) = entry.block
-                && Some(block) != charged
-                && *standing_blocks
-                    .entry(block)
-                    .or_insert_with(|| self.may_stand(block))
-            {
+            if let Some(block) = spared_by(entry.block) {
                 event!(
                     name: "eez.composer.held.eviction_spared",
                     Level::WARN,
@@ -534,7 +538,7 @@ impl HeldPool {
                     gap_at = nonce,
                     block.number = block.number,
                     block.hash = %block.hash,
-                    "held tx {{tx_hash}} is not evicted: block {{block.number}}, which carries it, stands; it stays held until that block or its nonce is final",
+                    "held tx {{tx_hash}} is not evicted: block {{block.number}}, which carries it, stands or its height cannot be read; it stays held until that block or its nonce is final",
                 );
                 return true;
             }
@@ -933,6 +937,26 @@ mod tests {
 
         assert_eq!(hashes(&evicted), [TxHash::repeat_byte(1)]);
         assert_eq!(hashes(&pool.txs()), [TxHash::repeat_byte(2)]);
+    }
+
+    /// A tx spared for its block keeps its later nonces: it leaves no gap.
+    #[test]
+    fn a_spared_tx_keeps_its_later_nonces() {
+        let pool = pool_on(&[(5, 0x55)]);
+        pool.push_contiguous(held(A, Direction::Inbound, 0, 1), 0)
+            .unwrap();
+        pool.push_contiguous(held(A, Direction::Inbound, 1, 2), 0)
+            .unwrap();
+        pool.record_block(&[TxHash::repeat_byte(1)], block(5, 0x55));
+
+        assert!(
+            pool.evict_with_later_nonces(TxHash::repeat_byte(1), None)
+                .is_empty()
+        );
+        assert_eq!(
+            hashes(&pool.txs()),
+            [1, 2].map(TxHash::repeat_byte).to_vec()
+        );
     }
 
     /// A tx whose block stands is not usable; another reads its sender's nonce:
