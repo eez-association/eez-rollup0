@@ -696,8 +696,8 @@ where
     /// # Errors
     ///
     /// [`ComposeError::NotReady`] when `parent` is not this node's canonical
-    /// block at its height, [`ComposeError::Failed`] when a parent's state
-    /// cannot be opened; both logged.
+    /// block at its height, [`ComposeError::Failed`] when that block cannot be
+    /// read or a parent's state cannot be opened; both logged.
     fn drain(
         &self,
         rollup_id: u64,
@@ -711,8 +711,23 @@ where
         let parent_ref = parent.num_hash();
         // The block-hash reads that decide whether a block stands describe the
         // parent's chain only while the parent is canonical.
-        let canonical = l2.block_hash(parent_ref.number);
-        if !matches!(canonical, Ok(Some(hash)) if hash == parent_ref.hash) {
+        let canonical = l2.block_hash(parent_ref.number).map_err(|error| {
+            event!(
+                name: "eez.composer.drain.parent_unread",
+                Level::WARN,
+                event_name = "eez.composer.drain.parent_unread",
+                rollup_id,
+                parent.number = parent_ref.number,
+                parent.hash = %parent_ref.hash,
+                %error,
+                "not draining: cannot read the canonical block at the ticket's parent height #{{parent.number}}: {{error}}",
+            );
+            ComposeError::Failed(format!(
+                "cannot read the canonical block at the ticket's parent height #{}: {error}",
+                parent_ref.number
+            ))
+        })?;
+        if canonical != Some(parent_ref.hash) {
             event!(
                 name: "eez.composer.drain.parent_not_canonical",
                 Level::WARN,
