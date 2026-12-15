@@ -239,9 +239,12 @@ impl Fixture {
         }
         // One suffix is in the batch and one remains outside it.
         let records = txs[..2].iter().map(BatchTx::from).collect();
+        let block = header(10).num_hash();
         let _ = rollup
             .optimistic
-            .begin(10, BATCH, header(9), header(10).hash(), records);
+            .begin(10, BATCH, header(9), block.hash, records);
+        let batched: Vec<_> = txs[..2].iter().map(|tx| tx.hash).collect();
+        self.pool.record_block(&batched, block);
         rollup
             .l1_head
             .append(record(100, 9, B256::repeat_byte(0x90)));
