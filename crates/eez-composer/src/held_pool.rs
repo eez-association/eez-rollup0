@@ -323,12 +323,14 @@ impl HeldPool {
     /// (inbound: the pinned L1 parent; outbound: the L2 parent): a nonce it has
     /// not passed is usable, a passed one waits, and a failed read (`None`)
     /// skips the sender for this drain. A tx whose block left the chain forgets
-    /// it once its nonce is read. Nothing leaves the held pool.
+    /// it once its nonce is read. A usable tx above a lower nonce of its sender,
+    /// not passed, that the drain does not take is not taken either: it cannot
+    /// run without it. Nothing leaves the held pool.
     ///
     /// `stands` and `nonce` run without the held pool's lock. What they decide
     /// applies only to a tx still held with the block it had when read: a tx
     /// admitted, replaced or built into another block meanwhile waits for the
-    /// next drain.
+    /// next drain, and so do its sender's later nonces.
     pub fn drain(
         &self,
         rollup_id: u64,
@@ -365,16 +367,31 @@ impl HeldPool {
             found.insert(entry.tx.hash, (entry.block, class));
         }
 
+        // The lowest nonce of each sender and direction, not passed, that this
+        // drain leaves: a later nonce cannot run without it.
+        let mut left_at: HashMap<(Address, Direction), u64> = HashMap::new();
         let mut drained = Drained::default();
         let mut entries = self.entries();
         for entry in entries.iter_mut() {
-            let Some(&(block, class)) = found.get(&entry.tx.hash) else {
+            let (sender, direction) = (entry.tx.sender, entry.tx.direction);
+            let class = match found.get(&entry.tx.hash) {
+                Some(&(block, class)) if entry.block == block => Some(class),
+                _ => None,
+            };
+            let taken = matches!(class, Some(Found::Usable))
+                && drained.usable.len() < max
+                && !left_at.contains_key(&(sender, direction));
+            let not_passed = nonces
+                .get(&(sender, direction))
+                .copied()
+                .flatten()
+                .is_some_and(|source_nonce| source_nonce <= entry.tx.nonce);
+            if !taken && not_passed {
+                left_at.entry((sender, direction)).or_insert(entry.tx.nonce);
+            }
+            let Some(class) = class else {
                 continue;
             };
-            if entry.block != block {
-                continue;
-            }
-            let (sender, direction) = (entry.tx.sender, entry.tx.direction);
             match class {
                 Found::Standing => drained.standing += 1,
                 Found::Unread => drained.skipped += 1,
@@ -416,7 +433,7 @@ impl HeldPool {
                             "held tx {{tx_hash}} is usable again: block {{block.number}}, which carried it, is not on the ticket's chain",
                         );
                     }
-                    if drained.usable.len() < max {
+                    if taken {
                         drained.usable.push(entry.tx.clone());
                     }
                 }
@@ -1019,15 +1036,16 @@ mod tests {
 
     /// A drain reads the chains without the held pool's lock, and what it found
     /// applies only to a tx still held with the block it had when read: a
-    /// replaced tx, its replacement and a tx built into another block meanwhile
-    /// keep their state until the next drain.
+    /// replaced tx, its replacement, its later nonce and a tx built into
+    /// another block meanwhile keep their state until the next drain.
     #[test]
     fn a_drain_applies_what_it_read_only_to_the_tx_it_read() {
         let pool = HeldPool::new();
         let replaced = held(A, Direction::Inbound, 0, 1);
         let rebuilt = held(B, Direction::Outbound, 0, 2);
         let replacement = held(A, Direction::Inbound, 0, 9);
-        for tx in [&replaced, &rebuilt] {
+        let later = held(A, Direction::Inbound, 1, 3);
+        for tx in [&replaced, &rebuilt, &later] {
             pool.push_contiguous(tx.clone(), 0).unwrap();
         }
         let (left, rebuilt_into) = (block(5, 0x55), block(6, 0x66));
@@ -1051,8 +1069,30 @@ mod tests {
         let drained = pool.drain(1, usize::MAX, |_| false, |_, _| Some(0));
         assert_eq!(
             hashes(&drained.usable),
-            vec![replacement.hash, rebuilt.hash]
+            vec![replacement.hash, rebuilt.hash, later.hash]
         );
+    }
+
+    /// A drain takes a sender's txs in nonce order: a usable tx above a nonce
+    /// not passed whose block stands is not taken, and is once that nonce has
+    /// passed.
+    #[test]
+    fn a_drain_takes_no_tx_above_a_nonce_it_leaves() {
+        let pool = HeldPool::new();
+        let (standing, next) = (
+            held(A, Direction::Inbound, 0, 1),
+            held(A, Direction::Inbound, 1, 2),
+        );
+        for tx in [&standing, &next] {
+            pool.push_contiguous(tx.clone(), 0).unwrap();
+        }
+        pool.record_block(&[standing.hash], block(5, 0x55));
+
+        let drained = pool.drain(1, usize::MAX, |_| true, |_, _| Some(0));
+        assert!(drained.usable.is_empty(), "{drained:?}");
+
+        let drained = pool.drain(1, usize::MAX, |_| true, |_, _| Some(1));
+        assert_eq!(hashes(&drained.usable), vec![next.hash]);
     }
 
     /// The sweep drops a tx whose block stands at or below the finalized L2
