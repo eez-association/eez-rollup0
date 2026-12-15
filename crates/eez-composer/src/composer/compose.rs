@@ -20,6 +20,7 @@ use super::budget::{
     gas_limit_violation,
 };
 use super::nonces::source_nonce;
+use super::post_batch::merged_outbound_entry;
 use super::{
     CandidateOutcome, ComposeError, Composer, CrossChainWiring, RichSyncBlock, SlotTarget,
     SyncDrain, SyncTicket,
@@ -1525,12 +1526,12 @@ struct CrossChainDrain {
     survivor_comps: Vec<(eez_protocol::Composition, B256)>,
     /// Staged for the post-drain canonical rebuild, which must reproduce
     /// `sync_txs` byte-for-byte. `pending_out` pairs an outbound settlement
-    /// entry with its user tx; `pending_in` holds inbound target-side
-    /// derivation entries; and `outbound_entries` holds settlement entries
+    /// group with its user tx; `pending_in` holds inbound target-side
+    /// derivation entries; and `outbound_entries` holds settlement groups
     /// spliced into `postBatch`.
-    pending_out: Vec<(eez_protocol::abi::ExecutionEntrySol, Bytes)>,
+    pending_out: Vec<(Vec<eez_protocol::abi::ExecutionEntrySol>, Bytes)>,
     pending_in: Vec<eez_protocol::abi::ExecutionEntrySol>,
-    outbound_entries: Vec<eez_protocol::abi::ExecutionEntrySol>,
+    outbound_entries: Vec<Vec<eez_protocol::abi::ExecutionEntrySol>>,
     /// Probed gas of the accepted outbound target calls; they re-execute
     /// inside postAndVerifyBatch, so its gas limit must cover them.
     outbound_target_gas: u64,
@@ -1725,9 +1726,29 @@ impl CrossChainDrain {
             );
             match sim {
                 Ok((composition, mut sessions, target_gas)) => {
+                    // Only L1 calls settle in this postBatch; another target's
+                    // entries would merge into the L1 settlement entry silently.
+                    if let Some(other) = composition
+                        .targets
+                        .iter()
+                        .find(|t| t.rollup_id != eez_protocol::RollupId::MAINNET)
+                    {
+                        event!(
+                            name: "eez.composer.cc_compose.outbound_non_l1_target",
+                            Level::WARN,
+                            rollup_id,
+                            tx_idx = idx,
+                            tx_hash = %held.hash,
+                            target_rollup_id = other.rollup_id.0,
+                            "outbound tx calls a rollup other than L1; evicting because only L1 calls settle from an outbound tx (resubmit required)",
+                        );
+                        push_poison_root(&mut self.poison, &mut self.poison_gaps, held);
+                        continue;
+                    }
                     let l1_entries: Vec<eez_protocol::abi::ExecutionEntrySol> = composition
                         .targets
                         .iter()
+                        .filter(|t| t.rollup_id == eez_protocol::RollupId::MAINNET)
                         .flat_map(|t| t.batch.entries.iter().cloned())
                         .collect();
                     if l1_entries.is_empty() {
@@ -1742,32 +1763,14 @@ impl CrossChainDrain {
                         push_poison_root(&mut self.poison, &mut self.poison_gaps, held);
                         continue;
                     }
-                    // `check_entry_shape` covers multiple calls within one entry;
-                    // this guard covers one transaction producing multiple
-                    // entries. Each entry would pair with the same nonce-bearing
-                    // raw transaction, causing the Sync block to include it more
-                    // than once and fail replay.
-                    if l1_entries.len() > 1 {
-                        event!(
-                            name: "eez.composer.cc_compose.outbound_multicall_unsupported",
-                            Level::WARN,
-                            event_name = "eez.composer.cc_compose.outbound_multicall_unsupported",
-                            rollup_id,
-                            tx_idx = idx,
-                            tx_hash = %held.hash,
-                            entries = l1_entries.len(),
-                            "outbound tx made multiple cross-chain calls; evicting because one source transaction cannot back multiple entries",
-                        );
-                        push_poison_root(&mut self.poison, &mut self.poison_gaps, held);
-                        continue;
-                    }
                     // Defer a withdrawal that currently exceeds the rollup's L1
                     // escrow; an inbound deposit may make it valid next slot.
-                    // "ether out" is the amount of Ether being withdrawn in this outbound settlement entry.
+                    // "ether out" is the amount of Ether being withdrawn across the group's calls.
                     // If missing, the entry is malformed and must be evicted.
                     // Review once reentrancy is available
-                    let Some(need) = eez_protocol::entries::outbound_ether_out(&l1_entries[0])
-                    else {
+                    let Some(need) = l1_entries.iter().try_fold(U256::ZERO, |total, entry| {
+                        total.checked_add(eez_protocol::entries::outbound_ether_out(entry)?)
+                    }) else {
                         event!(name: "eez.composer.cc_compose.outbound_ether_out_missing", Level::WARN, rollup_id, tx_idx = idx, tx_hash = %held.hash, "outbound tx is missing ether out entry, likely malformed; evicting");
                         push_poison_root(&mut self.poison, &mut self.poison_gaps, held);
                         continue;
@@ -1879,8 +1882,11 @@ impl CrossChainDrain {
                     }
                     // Gate before accept: this entry settles inline, so over
                     // the cap the whole bundle dies silently (invariant 7).
+                    // One merged entry in `batch.entries`, as the final check
+                    // counts it; DA still carries each call with its result.
+                    let settled = merged_outbound_entry(rollup_id, &l1_entries);
                     let cost = candidate_budget.tx_cost(
-                        &l1_entries,
+                        std::slice::from_ref(&settled),
                         &l1_entries,
                         &held.raw_tx,
                         target_gas,
@@ -1900,7 +1906,7 @@ impl CrossChainDrain {
                     // the shape gate itself, so an entry the Sync-block lowering
                     // cannot represent comes back as its `Err`.
                     let pairs_k = match eez_protocol::system_tx::build_outbound_pair(
-                        &l1_entries[0],
+                        &l1_entries,
                         &held.raw_tx,
                         stf_cfg,
                         self.live_source.with_index(self.system_txs_appended),
@@ -2035,8 +2041,8 @@ impl CrossChainDrain {
 
                     self.budget = candidate_budget;
                     self.pending_out
-                        .push((l1_entries[0].clone(), held.raw_tx.clone()));
-                    self.outbound_entries.extend(l1_entries);
+                        .push((l1_entries.clone(), held.raw_tx.clone()));
+                    self.outbound_entries.push(l1_entries);
                     self.outbound_target_gas = self.outbound_target_gas.saturating_add(target_gas);
                     // NOT pushed to `survivor_comps`: its `source.batch` is OUR
                     // L2's entries (a dest=MAINNET call that must not settle on

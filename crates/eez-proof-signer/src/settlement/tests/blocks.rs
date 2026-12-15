@@ -530,3 +530,37 @@ fn malformed_intermediate_block_rlp_reports_its_block_number() {
         ));
     }
 }
+
+#[test]
+fn a_reverted_group_load_pairs_with_its_user_transaction() {
+    // A multi-call transaction's load carries one row per sibling call.
+    let batch = effect_batch(&[B256::ZERO; 3], &[ClaimedEntryShape::Outbound]);
+    let mut row = batch.entries[1].clone();
+    row.rollupUpdates.clear();
+    row.rollingHash = B256::ZERO;
+    let (_, mut user_payload) = block_and_payload_transactions(vec![user_transaction(7)]);
+    let user = user_payload.pop().unwrap();
+    let pairs = eez_protocol::system_tx::build_cross_chain_sync_pairs(
+        &[(vec![row.clone(), row], Bytes::from(user.clone()))],
+        &[],
+        &system_transaction_context(),
+        crate::testkit::native_source(0),
+    )
+    .unwrap();
+    let transactions = eez_protocol::system_tx::interleave_sync_block_txs(&pairs)
+        .into_iter()
+        .map(|plan| {
+            let raw = plan.at_position(30_000_000, 0).unwrap();
+            <eez_primitives::EezTxEnvelope as alloy_eips::Decodable2718>::decode_2718_exact(
+                raw.as_ref(),
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let block = validated_block(41, block_rlp(transactions), vec![true, false]);
+
+    assert_eq!(
+        crate::settlement::paired_outbound_transaction(&block, 0),
+        Some((1, alloy_primitives::keccak256(&user)))
+    );
+}

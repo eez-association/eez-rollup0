@@ -325,10 +325,10 @@ fn classify_claimed_entry(
         };
     }
     if !entry.l2ToL1Calls.is_empty() {
-        return if entry.l2ToL1Calls.len() == 1
-            && entry.l2ToL1Calls[0].revertNextNCalls == 0
-            && !entry.l2ToL1Calls[0].isStatic
-            && entry.l2ToL1Calls[0].gas == 0
+        return if entry
+            .l2ToL1Calls
+            .iter()
+            .all(|call| call.revertNextNCalls == 0 && !call.isStatic && call.gas == 0)
         {
             ClaimedEntryShape::Outbound
         } else {

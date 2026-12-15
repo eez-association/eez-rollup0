@@ -32,8 +32,6 @@ pub const COMPOSER_SYNC_SLOT_INVOKED: &str = "eez.composer.sync_slot.invoked";
 pub const COMPOSER_SYNC_SLOT_DRAIN: &str = "eez.composer.sync_slot.drain";
 pub const COMPOSER_PHASE1_BUNDLE_DISPATCHED: &str = "eez.composer.phase1.bundle.dispatched";
 pub const COMPOSER_HISTORICAL_CHUNK: &str = "eez.composer.emission.historical_chunk";
-pub const COMPOSER_OUTBOUND_MULTICALL_UNSUPPORTED: &str =
-    "eez.composer.cc_compose.outbound_multicall_unsupported";
 pub const COMPOSER_POISON_EVICTION_COMPLETED: &str =
     "eez.composer.cc_compose.poison_eviction_completed";
 pub const POOL_TX_REJECTED: &str = "eez.node.pool.tx_rejected";

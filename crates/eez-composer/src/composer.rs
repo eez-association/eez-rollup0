@@ -180,8 +180,10 @@ pub struct RichSyncBlock {
     /// Each inbound survivor's composition with its held tx's hash, in drain
     /// order.
     pub compositions: Vec<(eez_protocol::Composition, TxHash)>,
-    /// Outbound settlement entries, spliced into the postBatch after the anchor.
-    pub outbound_entries: Vec<ExecutionEntrySol>,
+    /// Outbound settlement groups, one per outbound tx in drain order, each
+    /// holding the tx's sibling calls; each group becomes one postBatch entry
+    /// after the anchor.
+    pub outbound_entries: Vec<Vec<ExecutionEntrySol>>,
     /// The user halves of the block's outbound pairs, carried in DA.
     pub outbound_user_txs: Vec<Bytes>,
     /// Probed gas of the outbound target calls the postBatch runs inline.

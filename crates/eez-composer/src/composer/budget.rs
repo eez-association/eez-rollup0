@@ -23,6 +23,39 @@ const POSTBATCH_BASE_GAS_PIN: u64 = 160_000;
 /// deploy for a new sender. Same pin test; measured 334k worst case, 10% slack.
 const POSTBATCH_ENTRY_GAS_PIN: u64 = 370_000;
 
+/// Each call past an entry's first (an outbound group's siblings) costs its
+/// hashing and the inline call. Same pin test; measured 15,216 worst case,
+/// 10% slack.
+const POSTBATCH_CALL_GAS_PIN: u64 = 17_000;
+
+/// Each distinct source past an entry's first may be first-ever and
+/// CREATE2-deploy its proxy. Same pin test; measured 287,290 worst case,
+/// 10% slack.
+const POSTBATCH_PROXY_GAS_PIN: u64 = 317_000;
+
+/// What the calls of `entries` add past each entry's first, which
+/// [`POSTBATCH_ENTRY_GAS_PIN`] already covers with its source's proxy deploy.
+/// A group whose calls share one source pays one proxy deploy. Only immediate
+/// entries (outbound groups) run their calls in the postBatch.
+pub(super) fn extra_call_gas(entries: &[eez_protocol::abi::ExecutionEntrySol]) -> u64 {
+    entries
+        .iter()
+        .filter(|entry| entry.proxyEntryHash.is_zero())
+        .map(|entry| {
+            let calls = entry.l2ToL1Calls.len() as u64;
+            let sources = entry
+                .l2ToL1Calls
+                .iter()
+                .map(|call| (call.sourceAddress, call.sourceRollupId))
+                .collect::<std::collections::HashSet<_>>()
+                .len() as u64;
+            POSTBATCH_CALL_GAS_PIN
+                .saturating_mul(calls.saturating_sub(1))
+                .saturating_add(POSTBATCH_PROXY_GAS_PIN.saturating_mul(sources.saturating_sub(1)))
+        })
+        .fold(0, u64::saturating_add)
+}
+
 /// Each `ECDSAProofSystem` past the first costs a manager vkey read and its
 /// verify call. Same pin test; measured 12,264 worst case (sixteen), 10% slack.
 const POSTBATCH_ECDSA_PROOF_SYSTEM_GAS_PIN: u64 = 14_000;
@@ -76,7 +109,8 @@ pub(super) struct TxL1Gas {
     pub(super) entries: u64,
     /// Standard-rate gas for every byte it puts in the postBatch calldata.
     pub(super) calldata_gas: u64,
-    /// Probed cost of the target call EEZ.sol runs inline (outbound only).
+    /// Probed cost of the target calls EEZ.sol runs inline (outbound only),
+    /// plus [`extra_call_gas`] for a group's calls past the first.
     pub(super) target_gas: u64,
 }
 
@@ -100,7 +134,7 @@ fn projected_tx_l1_gas(
         calldata_gas: encoded(batch_entries)
             .saturating_add(encoded(da_entries))
             .saturating_add(calldata_gas(da_tx)),
-        target_gas,
+        target_gas: target_gas.saturating_add(extra_call_gas(batch_entries)),
     }
 }
 
@@ -190,6 +224,13 @@ impl PostBatchGasBudget {
                 .map_err(|e| format!("DA action for drain: {e}"))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        // An outbound tx's group shares one bracket; each inbound delivery has
+        // its own.
+        let actions = if user.is_some() && !actions.is_empty() {
+            vec![actions]
+        } else {
+            actions.into_iter().map(|action| vec![action]).collect()
+        };
         // Outbound users travel in blob DA; inbound users are already on L1.
         let block = eez_payload_codec::SpanBlock {
             extra_data: eez_driver::BUILDER_EXTRA_DATA.to_vec(),
@@ -276,7 +317,7 @@ pub(super) const fn gas_limit_violation(declared: u64, cap: Option<u64>) -> Opti
 pub(super) fn blob_stream_len(
     rollup_id: u64,
     blocks: &[eez_payload_codec::SpanBlock],
-    actions: &[eez_payload_codec::Action],
+    actions: &[Vec<eez_payload_codec::Action>],
 ) -> Result<usize, String> {
     eez_payload_codec::encode_container(rollup_id, blocks, actions)
         .map(|stream| stream.len().saturating_add(1))
@@ -376,6 +417,38 @@ mod tests {
         assert_eq!(fit(floor, limit), BlockGasFit::Unfittable);
     }
 
+    /// An outbound tx's sibling calls are charged as the one bracket they are
+    /// posted in, not a bracket each.
+    #[test]
+    fn blob_budget_charges_an_outbound_group_as_one_bracket() {
+        let action = eez_payload_codec::Action {
+            source_rollup_id: 1,
+            success: true,
+            data: vec![0x42; 100],
+            ..Default::default()
+        };
+        let entry =
+            eez_protocol::entries::manifest::entry_from_action(&action, eez_protocol::RollupId(1))
+                .unwrap();
+        let user = Bytes::from(vec![0x42; 100]);
+        let block = eez_payload_codec::SpanBlock {
+            extra_data: eez_driver::BUILDER_EXTRA_DATA.to_vec(),
+            transactions: vec![user.to_vec()],
+            ..Default::default()
+        };
+        let mut budget = blob_budget(ONE_EMPTY_BLOB);
+        assert_eq!(
+            budget
+                .try_accept_da(1, &[entry.clone(), entry], Some(&user))
+                .unwrap(),
+            BlockGasFit::Accept
+        );
+        assert_eq!(
+            budget.blob.unwrap().used,
+            blob_stream_len(1, &[block], &[vec![action.clone(), action]]).unwrap(),
+        );
+    }
+
     #[test]
     fn blob_budget_matches_single_transaction_capacity() {
         let capacity = eez_payload_codec::LOGICAL_BYTES_PER_BLOB;
@@ -432,13 +505,13 @@ mod tests {
                 .unwrap()
                 == BlockGasFit::Accept
             {
-                actions.push(
+                actions.push(vec![
                     eez_protocol::entries::manifest::action_from_entry(
                         &entry,
                         eez_protocol::RollupId(1),
                     )
                     .unwrap(),
-                );
+                ]);
                 if outbound {
                     blocks.last_mut().unwrap().transactions.push(user.to_vec());
                 }
@@ -466,6 +539,8 @@ mod tests {
         for (name, rust) in [
             ("POSTBATCH_BASE_GAS_PIN", POSTBATCH_BASE_GAS_PIN),
             ("POSTBATCH_ENTRY_GAS_PIN", POSTBATCH_ENTRY_GAS_PIN),
+            ("POSTBATCH_CALL_GAS_PIN", POSTBATCH_CALL_GAS_PIN),
+            ("POSTBATCH_PROXY_GAS_PIN", POSTBATCH_PROXY_GAS_PIN),
             (
                 "POSTBATCH_ECDSA_PROOF_SYSTEM_GAS_PIN",
                 POSTBATCH_ECDSA_PROOF_SYSTEM_GAS_PIN,
@@ -545,6 +620,27 @@ mod tests {
             success: true,
             ..Default::default()
         }
+    }
+
+    /// A group pays per call past its first and per distinct source past its
+    /// first, so one from a single wrapper contract pays one proxy deploy.
+    #[test]
+    fn extra_call_gas_charges_calls_and_distinct_sources_past_the_first() {
+        let mut group = outbound_entry();
+        assert_eq!(extra_call_gas(std::slice::from_ref(&group)), 0);
+        group.l2ToL1Calls = vec![group.l2ToL1Calls[0].clone(); 4];
+        assert_eq!(
+            extra_call_gas(std::slice::from_ref(&group)),
+            3 * POSTBATCH_CALL_GAS_PIN
+        );
+        group.l2ToL1Calls[3].sourceAddress = Address::repeat_byte(0x33);
+        assert_eq!(
+            extra_call_gas(std::slice::from_ref(&group)),
+            3 * POSTBATCH_CALL_GAS_PIN + POSTBATCH_PROXY_GAS_PIN
+        );
+        // A deferred (inbound) entry's calls run at consumption, not here.
+        group.proxyEntryHash = alloy_primitives::B256::repeat_byte(0x01);
+        assert_eq!(extra_call_gas(std::slice::from_ref(&group)), 0);
     }
 
     #[test]
