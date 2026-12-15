@@ -74,6 +74,17 @@ anchor_count() {
         ] | length
     ' "$NODE_LOG"
 }
+# Gated txs a drain found waiting: L1 ran them, so their nonce is spent and
+# they stay held until it is final instead of being composed again.
+waiting_count() {
+    refresh_log
+    jq -Rsc --arg gated "${GADDR,,}" '
+        [split("\n")[] | fromjson? | .fields
+            | select(.event_name == "eez.composer.held.waiting"
+                and ((.sender // "") | ascii_downcase) == $gated)
+        ] | length
+    ' "$NODE_LOG"
+}
 prefix_count() {
     refresh_log
     jq -Rsc '
@@ -163,10 +174,10 @@ echo "==> ParityGate=$GATE (reverts on odd L1 blocks, forwards to $PROXY)"
 
 BASE_SETTLED=$(count 'eez.composer.recovery.settled_partial')
 BASE_PARTIAL=$(prefix_count)
-BASE_BURNED=$(count 'eez.composer.recovery.nonce_burned')
+BASE_WAITING=$(waiting_count)
 BASE_ANCHOR=$(anchor_count)
 BASE_DIVERGED=$(refresh_log; grep -cE 'eez\.deriver\.state\.diverged_(pre|post)' "$NODE_LOG" || true)
-echo "==> baselines settled=$BASE_SETTLED partial=$BASE_PARTIAL anchor=$BASE_ANCHOR burned=$BASE_BURNED diverged=$BASE_DIVERGED"
+echo "==> baselines settled=$BASE_SETTLED partial=$BASE_PARTIAL anchor=$BASE_ANCHOR waiting=$BASE_WAITING diverged=$BASE_DIVERGED"
 echo
 
 for r in $(seq 1 "$ROUNDS"); do
@@ -193,10 +204,10 @@ for r in $(seq 1 "$ROUNDS"); do
     S=$(count 'eez.composer.recovery.settled_partial')
     P=$(prefix_count)
     A=$(anchor_count)
-    B=$(count 'eez.composer.recovery.nonce_burned')
-    printf '  round %2d/%s  settled=%s partial=%s anchor=%s burned=%s  L1=%s\n' \
+    W=$(waiting_count)
+    printf '  round %2d/%s  settled=%s partial=%s anchor=%s waiting=%s  L1=%s\n' \
         "$r" "$ROUNDS" "$((S - BASE_SETTLED))" "$((P - BASE_PARTIAL))" \
-        "$((A - BASE_ANCHOR))" "$((B - BASE_BURNED))" \
+        "$((A - BASE_ANCHOR))" "$((W - BASE_WAITING))" \
         "$(cast block-number --rpc-url "$L1")"
 done
 
@@ -204,7 +215,7 @@ echo
 sleep 20
 SETTLED=$(( $(count 'eez.composer.recovery.settled_partial') - BASE_SETTLED ))
 PARTIAL=$(( $(prefix_count) - BASE_PARTIAL ))
-BURNED=$(( $(count 'eez.composer.recovery.nonce_burned') - BASE_BURNED ))
+WAITING=$(( $(waiting_count) - BASE_WAITING ))
 ANCHOR=$(( $(anchor_count) - BASE_ANCHOR ))
 refresh_log
 DIVERGED=$(( $(grep -cE 'eez\.deriver\.state\.diverged_(pre|post)' "$NODE_LOG" || true) - BASE_DIVERGED ))
@@ -218,7 +229,7 @@ if [[ "$MODE" == "prefix" ]]; then
 else
     (( ANCHOR > 0 )) && echo "  ✓ deriver advanced through $ANCHOR anchor-only settlement(s)" || { echo "  ✗ no anchor-only settlement observed"; ok=0; }
 fi
-(( BURNED  > 0 )) && echo "  ✓ $BURNED reverted-with-receipt nonce(s) burned, not requeued" || echo "  ℹ no nonce-burn recorded"
+(( WAITING > 0 )) && echo "  ✓ $WAITING gated tx(s) that L1 ran wait, held, for their spent nonce to finalize, not composed again" || echo "  ℹ no gated tx waited for a spent nonce"
 (( DIVERGED == 0 )) && echo "  ✓ zero state divergence" || { echo "  ✗ $DIVERGED divergence event(s)"; ok=0; }
 echo "  ℹ ParityGate Forwarded events (even-block passes): $FORWARDED"
 

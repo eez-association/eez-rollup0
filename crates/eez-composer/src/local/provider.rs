@@ -15,10 +15,11 @@
 
 use std::sync::Arc;
 
+use alloy_eips::BlockNumHash;
 use alloy_primitives::B256;
 use eez_evm::EezEvmConfig;
 use reth_storage_api::{
-    BlockNumReader, HeaderProvider, StateProviderBox, StateProviderFactory,
+    BlockIdReader, HeaderProvider, StateProviderBox, StateProviderFactory,
     errors::provider::ProviderResult,
 };
 
@@ -58,11 +59,14 @@ pub trait HeaderReader: Send + Sync {
 
     /// Highest known block number.
     fn best_block_number(&self) -> Result<u64, Box<dyn std::error::Error + Send + Sync>>;
+
+    /// The finalized block; `Ok(None)` while the chain reports none.
+    fn finalized(&self) -> Result<Option<BlockNumHash>, Box<dyn std::error::Error + Send + Sync>>;
 }
 
 impl<T> HeaderReader for T
 where
-    T: HeaderProvider<Header = alloy_consensus::Header> + BlockNumReader + Send + Sync,
+    T: HeaderProvider<Header = alloy_consensus::Header> + BlockIdReader + Send + Sync,
 {
     fn header_by_number(
         &self,
@@ -72,7 +76,11 @@ where
     }
 
     fn best_block_number(&self) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-        BlockNumReader::best_block_number(self).map_err(|e| Box::new(e) as _)
+        reth_storage_api::BlockNumReader::best_block_number(self).map_err(|e| Box::new(e) as _)
+    }
+
+    fn finalized(&self) -> Result<Option<BlockNumHash>, Box<dyn std::error::Error + Send + Sync>> {
+        BlockIdReader::finalized_block_num_hash(self).map_err(|e| Box::new(e) as _)
     }
 }
 

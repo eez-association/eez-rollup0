@@ -1,14 +1,12 @@
 //! The composer processes the sequencer serves, one session each: its latest
-//! subscription, its outcome and dispose frames, and its standing in the
-//! choice of blocks.
-
-use std::collections::VecDeque;
+//! subscription with the queues its tickets and its outcome and dispose
+//! frames go out on, and its standing in the choice of blocks.
 
 use alloy_primitives::{B128, hex};
+use eez_control_rpc::compose::v1::Frame;
 use tokio::sync::{mpsc, mpsc::error::TrySendError, oneshot};
 use tonic::Status;
 
-use crate::outbox::{MAX_UNACKNOWLEDGED, Outbox};
 use crate::selection::TicketOut;
 use crate::ticket::{Ticket, TicketKind};
 
@@ -25,8 +23,10 @@ pub(crate) const NEWLY_JOINED_TICKETS: u64 = 32;
 /// Tickets queued for one subscriber's writer.
 const TICKET_QUEUE: usize = 4;
 
-/// Refused composer processes remembered.
-const REFUSED_REMEMBERED: usize = 64;
+/// Outcome and dispose frames queued for one subscriber's writer, apart from
+/// its tickets: the writer sends each at once, so the queue holds a frame
+/// only while the subscriber reads too slowly.
+const FRAME_QUEUE: usize = 16;
 
 /// The longest name the logs show, in characters.
 const MAX_NAME_CHARS: usize = 64;
@@ -39,11 +39,13 @@ pub(crate) const MAX_REASON_CHARS: usize = 512;
 /// secret.
 pub(crate) struct Session {
     pub(crate) instance: B128,
+    /// Unique within this sequencer process: a process whose session was
+    /// dropped comes back in a new session, with a new id.
+    pub(crate) id: u64,
     /// For the logs.
     pub(crate) name: String,
     /// The latest subscription, while it is open.
     subscription: Option<Subscription>,
-    pub(crate) outbox: Outbox,
     /// The last ticket for which a strike ranks its blocks last.
     strike_until: u64,
     /// The id of the next ticket when the session was created, its first:
@@ -71,6 +73,7 @@ pub(crate) struct Pace {
 pub(crate) struct Subscription {
     pub(crate) id: u64,
     tickets: mpsc::Sender<TicketOut>,
+    frames: mpsc::Sender<Frame>,
     end: oneshot::Sender<String>,
 }
 
@@ -78,12 +81,9 @@ pub(crate) struct Subscription {
 #[derive(Default)]
 pub(crate) struct Sessions {
     table: Vec<Session>,
-    /// Composer processes that left [`MAX_UNACKNOWLEDGED`] frames
-    /// unacknowledged, the latest [`REFUSED_REMEMBERED`].
-    refused: VecDeque<B128>,
     next_subscription: u64,
-    /// The numbering of the last session's frames.
-    last_numbering: u64,
+    /// The id of the last session.
+    last_session: u64,
 }
 
 /// Where a composer's blocks rank against the others', best first.
@@ -103,10 +103,12 @@ pub(crate) enum Standing {
 pub(crate) struct Joined {
     pub(crate) id: u64,
     pub(crate) name: String,
-    pub(crate) numbering: u64,
+    /// The id of its session.
+    pub(crate) session: u64,
     /// The first ticket of its session.
     pub(crate) first_ticket: u64,
     pub(crate) tickets: mpsc::Receiver<TicketOut>,
+    pub(crate) frames: mpsc::Receiver<Frame>,
     pub(crate) ended: oneshot::Receiver<String>,
     /// The process got a new session.
     pub(crate) new: bool,
@@ -143,6 +145,18 @@ impl Session {
             })
     }
 
+    /// Queues `frame`, an outcome or dispose frame, for the session's writer.
+    pub(crate) fn queue_frame(&self, frame: Frame) -> Result<(), &'static str> {
+        let subscription = self.subscription.as_ref().ok_or("it is disconnected")?;
+        subscription
+            .frames
+            .try_send(frame)
+            .map_err(|error| match error {
+                TrySendError::Full(_) => "its frame queue is full",
+                TrySendError::Closed(_) => "it is disconnected",
+            })
+    }
+
     /// Ends its subscription, if one is open, with `reason`.
     pub(crate) fn end(&mut self, reason: String) {
         if let Some(subscription) = self.subscription.take() {
@@ -162,15 +176,13 @@ impl Session {
 
 impl Sessions {
     /// Serves composer process `instance`, named `name`, on a new
-    /// subscription in its own session, which keeps its frames, numbering
-    /// and first ticket, or in a new one whose first ticket is `next_ticket`,
-    /// which takes the place of the oldest disconnected one when the table is
-    /// full.
+    /// subscription in its own session, which keeps its id and first ticket,
+    /// or in a new one whose first ticket is `next_ticket`, which takes the
+    /// place of the oldest disconnected one when the table is full.
     ///
     /// # Errors
     ///
-    /// `instance` left too many frames unacknowledged (`FAILED_PRECONDITION`),
-    /// or every one of [`MAX_COMPOSERS`] sessions is connected
+    /// Every one of [`MAX_COMPOSERS`] sessions is connected
     /// (`RESOURCE_EXHAUSTED`).
     pub(crate) fn subscribe(
         &mut self,
@@ -178,11 +190,6 @@ impl Sessions {
         name: &str,
         next_ticket: u64,
     ) -> Result<Joined, Status> {
-        if self.refused.contains(&instance) {
-            return Err(Status::failed_precondition(format!(
-                "composer process {instance} left {MAX_UNACKNOWLEDGED} outcome and dispose frames unacknowledged and missed the ones after; restart it"
-            )));
-        }
         let existing = self.table.iter().position(|s| s.instance == instance);
         let evicted = match existing {
             None if self.table.len() >= MAX_COMPOSERS => {
@@ -196,10 +203,16 @@ impl Sessions {
             _ => None,
         };
         let (tickets, ticket_queue) = mpsc::channel(TICKET_QUEUE);
+        let (frames, frame_queue) = mpsc::channel(FRAME_QUEUE);
         let (end, ended) = oneshot::channel();
         let id = self.next_subscription;
         self.next_subscription += 1;
-        let subscription = Subscription { id, tickets, end };
+        let subscription = Subscription {
+            id,
+            tickets,
+            frames,
+            end,
+        };
         let name = log_name(name, instance);
         let (session, replaced) = if let Some(index) = existing {
             let session = &mut self.table[index];
@@ -207,12 +220,12 @@ impl Sessions {
             let replaced = session.subscription.replace(subscription);
             (&*session, replaced)
         } else {
-            self.last_numbering += 1;
+            self.last_session += 1;
             self.table.push(Session {
                 instance,
+                id: self.last_session,
                 name,
                 subscription: Some(subscription),
-                outbox: Outbox::new(self.last_numbering),
                 strike_until: 0,
                 first_ticket: next_ticket,
                 block_pace: Pace::default(),
@@ -223,9 +236,10 @@ impl Sessions {
         Ok(Joined {
             id,
             name: session.name.clone(),
-            numbering: session.outbox.numbering(),
+            session: session.id,
             first_ticket: session.first_ticket,
             tickets: ticket_queue,
+            frames: frame_queue,
             ended,
             new: existing.is_none(),
             replaced,
@@ -255,19 +269,11 @@ impl Sessions {
         }
     }
 
-    /// Drops the session of `instance`, with its frames.
+    /// Drops the session of `instance`.
+    #[cfg(test)]
     pub(crate) fn remove(&mut self, instance: B128) -> Option<Session> {
         let index = self.table.iter().position(|s| s.instance == instance)?;
         Some(self.table.remove(index))
-    }
-
-    /// Drops the session of `instance` and refuses that process from now on.
-    pub(crate) fn refuse(&mut self, instance: B128) -> Option<Session> {
-        if self.refused.len() >= REFUSED_REMEMBERED {
-            self.refused.pop_front();
-        }
-        self.refused.push_back(instance);
-        self.remove(instance)
     }
 
     /// The connected sessions, oldest first.
@@ -329,12 +335,6 @@ impl Sessions {
         } else {
             Standing::Established
         }
-    }
-
-    /// Every session, oldest first.
-    #[cfg(test)]
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &Session> {
-        self.table.iter()
     }
 }
 

@@ -26,6 +26,7 @@ eez-follower.workspace      = true
 eez-timing.workspace        = true
 
 # reth
+reth-chain-state.workspace                = true
 reth-chainspec.workspace                  = true
 reth-cli.workspace                        = true
 reth-db.workspace                         = true

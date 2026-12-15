@@ -323,7 +323,6 @@ impl Fixture {
                 })
                 .collect(),
             evicted_poison: 0,
-            evicted_stale: 0,
             payload: built.payload,
             header: built.header,
             block: built.block,
