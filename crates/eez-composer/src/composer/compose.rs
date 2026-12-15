@@ -696,8 +696,9 @@ where
     /// # Errors
     ///
     /// [`ComposeError::NotReady`] when `parent` is not this node's canonical
-    /// block at its height, [`ComposeError::Failed`] when that block cannot be
-    /// read or a parent's state cannot be opened; both logged.
+    /// block at its height, [`ComposeError::Failed`] when that block or this
+    /// composer's L1 node cannot be read or a parent's state cannot be opened;
+    /// both logged.
     fn drain(
         &self,
         rollup_id: u64,
@@ -779,7 +780,10 @@ where
             };
             return Ok((None, standing));
         }
-        let Some(l1_state) = self.pin_l1_parent(rollup_id, l1_parent) else {
+        let Some(l1_state) = self
+            .pin_l1_parent(rollup_id, l1_parent)
+            .map_err(ComposeError::Failed)?
+        else {
             return Ok((None, Drained::default()));
         };
         let states = l2
@@ -1447,9 +1451,17 @@ where
     /// This composer's L1 state pinned at `l1_parent`, the block a slot's
     /// bundle is built on. `None`, logged, when this composer's L1 node does
     /// not hold it as its best block.
-    fn pin_l1_parent(&self, rollup_id: u64, l1_parent: L1BlockRef) -> Option<L1SlotState> {
+    ///
+    /// # Errors
+    ///
+    /// When this composer's L1 node cannot be read; logged.
+    fn pin_l1_parent(
+        &self,
+        rollup_id: u64,
+        l1_parent: L1BlockRef,
+    ) -> Result<Option<L1SlotState>, String> {
         let error = match L1SlotState::open(&self.cross_chain.local.l1_entry, l1_parent) {
-            Ok(l1_state) => return Some(l1_state),
+            Ok(l1_state) => return Ok(Some(l1_state)),
             Err(error) => error,
         };
         event!(
@@ -1462,7 +1474,13 @@ where
             %error,
             "not composing against L1 parent #{{l1_parent.number}}: {{error}}",
         );
-        None
+        match error {
+            L1ParentError::NotBest { .. } => Ok(None),
+            L1ParentError::Read(_) => Err(format!(
+                "cannot read this composer's L1 node at the L1 parent #{}: {error}",
+                l1_parent.number
+            )),
+        }
     }
 
     /// Recompose `rest`, the txs of `candidate` that a rejection naming a
@@ -1486,7 +1504,7 @@ where
         // Each recursive attempt receives strictly fewer held transactions,
         // bounding recomposition by the original drain size. Exact-slot
         // attempts also retain the timestamp-based proof cutoff.
-        let Some(l1_state) = self.pin_l1_parent(rollup_id, l1_parent) else {
+        let Some(l1_state) = self.pin_l1_parent(rollup_id, l1_parent)? else {
             return Ok(None);
         };
         let slot = SlotTarget {
