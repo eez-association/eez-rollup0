@@ -482,22 +482,28 @@ impl HeldPool {
         Charged::Counted(entry.tx.clone())
     }
 
-    /// Evicts the held txs of one sender and direction at or above `nonce`,
-    /// except those built into a block other than `charged`, the block whose
-    /// charge or rejection evicts them, that stands on the canonical chain:
-    /// they stay until that block or their nonce is final. `charged` is
-    /// `None` for an eviction no block's fate decided. Returns the evicted
-    /// txs.
+    /// Evicts the held tx `hash` with the held txs of its sender and direction
+    /// at higher nonces, except those built into a block other than `charged`,
+    /// the block whose charge or rejection evicts them, that stands on the
+    /// canonical chain: they stay until that block or their nonce is final.
+    /// `charged` is `None` for an eviction no block's fate decided. A tx no
+    /// longer held, replaced at its nonce or dropped, evicts nothing: its
+    /// nonce leaves no gap. Returns the evicted txs.
     #[must_use]
-    pub fn evict_chain_at_or_above(
+    pub fn evict_with_later_nonces(
         &self,
-        sender: Address,
-        direction: Direction,
-        nonce: u64,
+        hash: TxHash,
         charged: Option<BlockNumHash>,
     ) -> Vec<HeldTx> {
         let mut standing_blocks: HashMap<BlockNumHash, bool> = HashMap::new();
         let mut entries = self.entries();
+        let Some((sender, direction, nonce)) = entries
+            .iter()
+            .find(|entry| entry.tx.hash == hash)
+            .map(|entry| (entry.tx.sender, entry.tx.direction, entry.tx.nonce))
+        else {
+            return Vec::new();
+        };
         let mut evicted = Vec::new();
         entries.retain(|entry| {
             if !entry.in_chain(sender, direction) || entry.tx.nonce < nonce {
@@ -858,7 +864,8 @@ mod tests {
     }
 
     /// One sender and direction loses its suffix from the evicted nonce up,
-    /// apart from a tx whose block stands; other chains are untouched.
+    /// apart from a tx whose block stands; other chains are untouched. A tx
+    /// replaced at its nonce evicts nothing.
     #[test]
     fn nonce_chain_eviction_spares_a_tx_whose_block_stands() {
         let pool = pool_on(&[(5, 0x55)]);
@@ -875,12 +882,25 @@ mod tests {
         pool.record_block(&[TxHash::repeat_byte(5)], block(5, 0x55));
         pool.record_block(&[TxHash::repeat_byte(2)], block(6, 0x66));
 
-        let evicted = pool.evict_chain_at_or_above(A, Direction::Inbound, 1, None);
+        let evicted = pool.evict_with_later_nonces(TxHash::repeat_byte(2), None);
 
         assert_eq!(hashes(&evicted), [2, 6].map(TxHash::repeat_byte).to_vec());
         assert_eq!(
             hashes(&pool.txs()),
             [1, 3, 4, 5].map(TxHash::repeat_byte).to_vec()
+        );
+
+        pool.push_contiguous(held(B, Direction::Inbound, 1, 7), 0)
+            .unwrap();
+        pool.push_contiguous(held(B, Direction::Inbound, 0, 8), 0)
+            .unwrap();
+        assert!(
+            pool.evict_with_later_nonces(TxHash::repeat_byte(4), None)
+                .is_empty()
+        );
+        assert_eq!(
+            hashes(&pool.txs()),
+            [1, 3, 8, 5, 7].map(TxHash::repeat_byte).to_vec()
         );
     }
 

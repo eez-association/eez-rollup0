@@ -154,8 +154,7 @@ fn unknown_rollup(rollup_id: u64, call: &'static str) {
 /// Evicts `poison`, a culprit the prover named in the rejected `block`, with
 /// its nonce-chain suffix.
 fn evict_culprit(rollup_id: u64, pool: &HeldPool, block: BlockNumHash, poison: &HeldTx) {
-    let evicted =
-        pool.evict_chain_at_or_above(poison.sender, poison.direction, poison.nonce, Some(block));
+    let evicted = pool.evict_with_later_nonces(poison.hash, Some(block));
     for evicted in evicted {
         event!(
             name: "eez.composer.prover.poison_evicted",
@@ -1028,9 +1027,24 @@ where
         } = drain;
 
         // Evict the poison txs' gapped higher nonces from the pool — once
-        // a sender's nonce N is evicted, N+1.. can never land.
+        // a sender's nonce N is evicted, N+1.. can never land. A replacement
+        // admitted at N during the drain leaves no gap, and stays.
         for tx in &poison {
-            let evicted = pool.evict_chain_at_or_above(tx.sender, tx.direction, tx.nonce, None);
+            let evicted = pool.evict_with_later_nonces(tx.hash, None);
+            if evicted.is_empty() {
+                event!(
+                    name: "eez.composer.cc_compose.poison_not_held",
+                    Level::INFO,
+                    event_name = "eez.composer.cc_compose.poison_not_held",
+                    rollup_id,
+                    tx_hash = %tx.hash,
+                    sender = %tx.sender,
+                    nonce = tx.nonce,
+                    direction = ?tx.direction,
+                    "poison transaction {{tx_hash}} is no longer held: replaced at its nonce, dropped or evicted since the drain took it; nothing evicted",
+                );
+                continue;
+            }
             event!(
                 name: "eez.composer.cc_compose.poison_eviction_completed",
                 Level::WARN,

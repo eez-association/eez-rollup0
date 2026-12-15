@@ -95,38 +95,10 @@ pub(crate) fn charge(
             outcome.charged += 1;
             continue;
         }
-        if charge == AttemptCharge::Settlement {
-            event!(
-                name: "eez.composer.recovery.poison_evicted",
-                Level::ERROR,
-                event_name = "eez.composer.recovery.poison_evicted",
-                rollup_id,
-                source = ?source,
-                tx_hash = %tx.hash,
-                sender = %tx.sender,
-                direction = ?tx.direction,
-                nonce = tx.nonce,
-                attempts = tx.attempts,
-                "potentially valid user_tx evicted after MAX_BUNDLE_ATTEMPTS failed settlement episodes to preserve chain liveness; repeated component disagreement requires investigation; resubmit required",
-            );
-        } else {
-            event!(
-                name: "eez.composer.recovery.exclusion_evicted",
-                Level::ERROR,
-                event_name = "eez.composer.recovery.exclusion_evicted",
-                rollup_id,
-                tx_hash = %tx.hash,
-                sender = %tx.sender,
-                direction = ?tx.direction,
-                nonce = tx.nonce,
-                attempts = tx.attempts,
-                exclusions = tx.exclusions,
-                "user_tx evicted after MAX_EXCLUSIONS excluded bundles; resubmit required",
-            );
-        }
         // Without the missing nonce, later transactions cannot execute and would
-        // keep invalidating batches that include them.
-        for gone in pool.evict_chain_at_or_above(tx.sender, tx.direction, tx.nonce, Some(block)) {
+        // keep invalidating batches that include them. A replacement admitted
+        // since the charge leaves no gap, and nothing is evicted.
+        for gone in pool.evict_with_later_nonces(tx.hash, Some(block)) {
             if gone.hash != tx.hash {
                 event!(
                     name: "eez.composer.recovery.nonce_chain_evicted",
@@ -140,6 +112,34 @@ pub(crate) fn charge(
                     nonce = gone.nonce,
                     gap_at = tx.nonce,
                     "potentially valid same-sender tx depends on an evicted nonce; evicting nonce suffix for liveness (resubmit in order)",
+                );
+            } else if charge == AttemptCharge::Settlement {
+                event!(
+                    name: "eez.composer.recovery.poison_evicted",
+                    Level::ERROR,
+                    event_name = "eez.composer.recovery.poison_evicted",
+                    rollup_id,
+                    source = ?source,
+                    tx_hash = %tx.hash,
+                    sender = %tx.sender,
+                    direction = ?tx.direction,
+                    nonce = tx.nonce,
+                    attempts = tx.attempts,
+                    "potentially valid user_tx evicted after MAX_BUNDLE_ATTEMPTS failed settlement episodes to preserve chain liveness; repeated component disagreement requires investigation; resubmit required",
+                );
+            } else {
+                event!(
+                    name: "eez.composer.recovery.exclusion_evicted",
+                    Level::ERROR,
+                    event_name = "eez.composer.recovery.exclusion_evicted",
+                    rollup_id,
+                    tx_hash = %tx.hash,
+                    sender = %tx.sender,
+                    direction = ?tx.direction,
+                    nonce = tx.nonce,
+                    attempts = tx.attempts,
+                    exclusions = tx.exclusions,
+                    "user_tx evicted after MAX_EXCLUSIONS excluded bundles; resubmit required",
                 );
             }
             outcome.evicted += 1;
