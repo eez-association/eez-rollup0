@@ -474,6 +474,11 @@ parent:
 3. When the read fails, the drain skips that sender's txs, which keep their block, with the WARN
    `eez.composer.cc_compose.source_nonce_check_failed`.
 
+A drain takes each sender's usable txs in nonce order. A usable tx above a lower nonce of the same
+sender and direction that is not past and that the drain does not take (its block stands, the
+drain is full, or that tx changed during the drain) cannot run without it, and stays held as it
+is for a later drain.
+
 A drain runs only while some held tx, a waiting one included, is built into no block that stands
 on the chain of the ticket's L2 parent: otherwise nothing is usable, and the composer answers
 "nothing to compose" without pinning the L1 parent. A composer whose L2 chain does not hold the
@@ -485,7 +490,8 @@ cannot open the state of either parent answers "failed", with the WARN
 no batch on "failed": it logs the ERROR `eez.composer.cc_compose.failed` and commits the Sync
 block without one, and the next batch covers that slot's blocks. One whose L1 node does
 not hold the L1 parent as its best block when the drain starts answers "nothing to compose", with
-the WARN `eez.composer.l1_parent.unavailable`. A tx that waits for its nonce does not make a
+the WARN `eez.composer.l1_parent.unavailable`, and one that cannot read its L1 node there answers
+"failed", with the same WARN. A tx that waits for its nonce does not make a
 composer wait for the L1 parent; every drain that runs classifies it again.
 
 When the composer starts, and then on each move of the L2 finalized head or the embedded L1's, a
