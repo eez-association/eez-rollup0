@@ -478,8 +478,10 @@ A drain runs only while some held tx, a waiting one included, is built into no b
 on the chain of the ticket's L2 parent: otherwise nothing is usable, and the composer answers
 "nothing to compose" without pinning the L1 parent. A composer whose L2 chain does not hold the
 ticket's parent when the drain starts answers "not ready", with the WARN
-`eez.composer.drain.parent_not_canonical`; one that cannot open the state of either parent
-answers "failed", with the WARN `eez.composer.drain.state_unavailable`. One whose L1 node does
+`eez.composer.drain.parent_not_canonical`; one that cannot read its canonical block at the
+parent's height answers "failed", with the WARN `eez.composer.drain.parent_unread`, and one that
+cannot open the state of either parent answers "failed", with the WARN
+`eez.composer.drain.state_unavailable`. One whose L1 node does
 not hold the L1 parent as its best block when the drain starts answers "nothing to compose", with
 the WARN `eez.composer.l1_parent.unavailable`. A tx that waits for its nonce does not make a
 composer wait for the L1 parent; every drain that runs classifies it again.
@@ -510,8 +512,9 @@ read the canonical L2 block at a tx's height does not drop that tx by its block,
 
 Charges come from the sequencer's frames (see "The Sync slot"): a tx is evicted, with its later
 nonces, at 3 attempts or 24 exclusions, also while the charged block stands on the composer's
-chain; a later nonce built into another block is spared while that block stands, with the WARN
-`eez.composer.held.eviction_spared`. A charge skips a tx built into another block than the one it
+chain; a later nonce built into another block is spared while that block stands or its canonical
+block cannot be read, with the WARN `eez.composer.held.eviction_spared`. An eviction names the tx
+it evicts: once a replacement has taken that tx's nonce, it evicts nothing. A charge skips a tx built into another block than the one it
 names, with the INFO `eez.composer.recovery.charge_skipped`, and a charge naming txs the composer
 does not hold logs the WARN `eez.composer.recovery.unknown_txs`. A front takes
 a same-nonce replacement of a held tx only while that tx is in no block, or in one another block
@@ -794,6 +797,11 @@ certificate that does not name the URL's host, are all refused at the handshake:
   txs one attempt more than the bound, and a lost culprit eviction gives the culprit one more
   Sync slot. Nothing else depends on a frame: which txs a drain takes, and which the sweep drops,
   the composer reads from the chains.
+- **A replacement can lose to its original.** A front takes a replacement while the held tx is in
+  no block, also while a drain is building with it. The block then carries the original, and the
+  replacement, once a drain finds its nonce passed, waits and is dropped at finality; if the block
+  leaves the chain, the replacement is usable. A prover culprit naming the replaced original is not
+  held, so the block's other txs are charged as for a rejection without a culprit.
 - **A partial settlement's charge can miss its culprit.** When recovery cannot read a sender's
   nonce for a partially settled batch, it tries again at the next slot. If a drain built the
   culprit into another rich Sync block meanwhile, the charge names the old block and is skipped,
