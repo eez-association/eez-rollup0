@@ -272,7 +272,9 @@ impl HeldPool {
     /// if the held one may be replaced ([`Self::replaceable`]) and the new one
     /// bumps both fees by [`REPLACEMENT_TX_COST_PERCENT`]. Held txs below
     /// `on_chain` have landed and do not advance the expected nonce a second
-    /// time. Duplicate hashes are idempotent.
+    /// time. Duplicate hashes are idempotent, also once their nonce is below
+    /// `on_chain`: a held tx stays held until finality, and resubmitting it
+    /// answers as its first submission did, though it may have spent that nonce.
     pub fn push_contiguous(&self, tx: HeldTx, on_chain: u64) -> Result<(), AdmissionError> {
         let mut entries = self.entries();
         if entries.iter().any(|entry| entry.tx.hash == tx.hash) {
