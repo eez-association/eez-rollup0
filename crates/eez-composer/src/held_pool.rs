@@ -100,9 +100,9 @@ fn min_replacement_fee(replaced: u128) -> u128 {
     replaced.saturating_add(required_increase)
 }
 
-/// Reads the canonical L2 block hash at a height: `None` above the head, or
-/// when the read fails.
-pub type CanonicalHash = Box<dyn Fn(u64) -> Option<B256> + Send + Sync>;
+/// Reads the canonical L2 block hash at a height: `None` above the head,
+/// `Err` when the read fails, which the reader logs.
+pub type CanonicalHash = Box<dyn Fn(u64) -> Result<Option<B256>, ()> + Send + Sync>;
 
 /// A held tx and what the held pool knows of it.
 #[derive(Debug, Clone)]
@@ -242,21 +242,28 @@ impl HeldPool {
         }
     }
 
-    fn canonical_hash(&self, number: u64) -> Option<B256> {
-        self.canonical.get().and_then(|read| read(number))
+    fn canonical_hash(&self, number: u64) -> Result<Option<B256>, ()> {
+        self.canonical.get().map_or(Ok(None), |read| read(number))
     }
 
     /// Whether `block` is on the canonical chain.
     fn stands(&self, block: BlockNumHash) -> bool {
-        self.canonical_hash(block.number) == Some(block.hash)
+        self.canonical_hash(block.number) == Ok(Some(block.hash))
+    }
+
+    /// Whether `block` is on the canonical chain or its height cannot be read.
+    fn may_stand(&self, block: BlockNumHash) -> bool {
+        match self.canonical_hash(block.number) {
+            Ok(hash) => hash == Some(block.hash),
+            Err(()) => true,
+        }
     }
 
     /// Whether `entry` may be replaced by a new tx at its nonce: it is built
     /// into no block, or another block is canonical at its block's height.
     fn replaceable(&self, entry: &HeldEntry) -> bool {
         entry.block.is_none_or(|block| {
-            self.canonical_hash(block.number)
-                .is_some_and(|hash| hash != block.hash)
+            matches!(self.canonical_hash(block.number), Ok(Some(hash)) if hash != block.hash)
         })
     }
 
@@ -485,7 +492,8 @@ impl HeldPool {
     /// Evicts the held tx `hash` with the held txs of its sender and direction
     /// at higher nonces, except those built into a block other than `charged`,
     /// the block whose charge or rejection evicts them, that stands on the
-    /// canonical chain: they stay until that block or their nonce is final.
+    /// canonical chain or whose height cannot be read: they stay until that
+    /// block or their nonce is final.
     /// `charged` is `None` for an eviction no block's fate decided. A tx no
     /// longer held, replaced at its nonce or dropped, evicts nothing: its
     /// nonce leaves no gap. Returns the evicted txs.
@@ -513,7 +521,7 @@ impl HeldPool {
                 && Some(block) != charged
                 && *standing_blocks
                     .entry(block)
-                    .or_insert_with(|| self.stands(block))
+                    .or_insert_with(|| self.may_stand(block))
             {
                 event!(
                     name: "eez.composer.held.eviction_spared",
@@ -719,10 +727,10 @@ mod tests {
     fn pool_on(blocks: &'static [(u64, u8)]) -> HeldPool {
         let pool = HeldPool::new();
         pool.read_canonical_chain(Box::new(move |number| {
-            blocks
+            Ok(blocks
                 .iter()
                 .find(|(height, _)| *height == number)
-                .map(|(_, byte)| B256::repeat_byte(*byte))
+                .map(|(_, byte)| B256::repeat_byte(*byte)))
         }));
         pool
     }
@@ -902,6 +910,29 @@ mod tests {
             hashes(&pool.txs()),
             [1, 3, 8, 5, 7].map(TxHash::repeat_byte).to_vec()
         );
+    }
+
+    /// A later nonce whose block cannot be read is spared, as one whose block
+    /// stands.
+    #[test]
+    fn nonce_chain_eviction_spares_a_tx_whose_block_is_unread() {
+        let pool = HeldPool::new();
+        pool.read_canonical_chain(Box::new(|number| match number {
+            6 => Err(()),
+            _ => Ok(None),
+        }));
+        for tx in [
+            held(A, Direction::Inbound, 0, 1),
+            held(A, Direction::Inbound, 1, 2),
+        ] {
+            pool.push_contiguous(tx, 0).unwrap();
+        }
+        pool.record_block(&[TxHash::repeat_byte(2)], block(6, 0x66));
+
+        let evicted = pool.evict_with_later_nonces(TxHash::repeat_byte(1), None);
+
+        assert_eq!(hashes(&evicted), [TxHash::repeat_byte(1)]);
+        assert_eq!(hashes(&pool.txs()), [TxHash::repeat_byte(2)]);
     }
 
     /// A tx whose block stands is not usable; another reads its sender's nonce:

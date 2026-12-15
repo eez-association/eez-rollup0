@@ -84,7 +84,7 @@ impl Fixture {
         let pool = Arc::new(HeldPool::new());
         let canonical = Arc::clone(&l2);
         pool.read_canonical_chain(Box::new(move |number| {
-            canonical.block_hash(number).ok().flatten()
+            canonical.block_hash(number).map_err(|_| ())
         }));
         let composer = LocalComposer::new(
             HashMap::from([(

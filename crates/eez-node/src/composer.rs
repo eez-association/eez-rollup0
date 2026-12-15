@@ -264,20 +264,16 @@ impl ComposerSide {
 
         let canonical = shared.provider.clone();
         self.held_pool.read_canonical_chain(Box::new(move |number| {
-            match canonical.block_hash(number) {
-                Ok(hash) => hash,
-                Err(error) => {
-                    event!(
-                        name: "eez.composer.held.canonical_read_failed",
-                        Level::WARN,
-                        event_name = "eez.composer.held.canonical_read_failed",
-                        number,
-                        %error,
-                        "cannot read the canonical L2 block at #{{number}}: {{error}}",
-                    );
-                    None
-                }
-            }
+            canonical.block_hash(number).map_err(|error| {
+                event!(
+                    name: "eez.composer.held.canonical_read_failed",
+                    Level::WARN,
+                    event_name = "eez.composer.held.canonical_read_failed",
+                    number,
+                    %error,
+                    "cannot read the canonical L2 block at #{{number}}: {{error}}",
+                );
+            })
         }));
         let rollup_pool = RollupPool {
             config: shared.rollup_config.clone(),

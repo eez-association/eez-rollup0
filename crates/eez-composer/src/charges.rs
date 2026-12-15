@@ -298,7 +298,7 @@ mod tests {
         let charged_block = BlockNumHash::new(5, B256::repeat_byte(0x55));
         let pool = HeldPool::new();
         pool.read_canonical_chain(Box::new(move |number| {
-            (number == charged_block.number).then_some(charged_block.hash)
+            Ok((number == charged_block.number).then_some(charged_block.hash))
         }));
         let mut bounded = held(A, Direction::Inbound, 0, 1);
         bounded.attempts = MAX_BUNDLE_ATTEMPTS - 1;
