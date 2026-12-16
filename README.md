@@ -10,9 +10,15 @@ rebuild the whole L2 chain from L1 alone. The supported L1 is Gnosis **Chiado**
 
 ## What it does
 
-- **Produces L2 blocks** on a schedule tied to L1: ordinary blocks most of
-  the time, plus one special **Sync block** per L1 block that carries the
-  cross-chain work.
+- **Produces L2 blocks** one per L2 block time: ordinary blocks most of
+  the time, plus at most one special **Sync block** per L1 block that carries
+  the cross-chain work. Between L1 heads a clock tick builds the next block
+  when its timestamp arrives; Future and Sync blocks are built ahead of
+  their timestamps. A block a tick builds on a Sync height no trigger has
+  built is empty, so it can still end a batch. Ticks build nothing while a Sync
+  block's cross-chain batch awaits its verdict. L1 block timestamps must lie
+  on the L2 block grid, as PoS slots do: off it, settlement stops until the
+  speculative depth forces a catch-up.
 - **Routes cross-chain calls.** A transaction aimed at a cross-chain proxy
   (or sent from L1) is held aside, simulated, and packed into the next Sync
   block. The matching L1 `postAndVerifyBatch` call and the user's L1 transactions
