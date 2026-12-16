@@ -4930,6 +4930,8 @@ pub async fn deploy_inclusion_gate(
     key: &str,
     chain_id: u64,
     target: Address,
+    eez: Address,
+    rollup_id: u64,
 ) -> Result<Address> {
     let out = repo_root().join("contracts/out");
     deploy_raw(
@@ -4937,7 +4939,7 @@ pub async fn deploy_inclusion_gate(
         key,
         chain_id,
         &out.join("InclusionGate.sol/InclusionGate.json"),
-        target.abi_encode(),
+        (target, eez, rollup_id).abi_encode_params(),
     )
     .await
 }

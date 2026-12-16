@@ -3,8 +3,8 @@
 #
 # Prefix mode queues a direct inbound call followed by a call through
 # InclusionGate; anchor-only mode queues only the gated call. The composer
-# simulates with zero randomness and the bundle lands in a block with a real
-# value, so the gated call passes simulation and reverts at inclusion. The
+# simulates without the postBatch and the bundle lands in the block with it,
+# so the gated call passes simulation and reverts at inclusion. The
 # submitter whitelists user transactions in `revertingTxHashes`, allowing the
 # postBatch and its surviving prefix to settle.
 #
@@ -160,10 +160,10 @@ PROXY=$(cd "$REPO/contracts" && forge script script/CreateValueProxy.s.sol:Creat
 [[ -n "$PROXY" ]] || { echo "inbound proxy creation failed"; exit 1; }
 echo "==> L2 Value=$L2_VALUE  inbound proxy=$PROXY"
 
-# InclusionGate(target=proxy) on L1, straight from the forge artifact.
+# InclusionGate(target=proxy, eez, rollupId) on L1, straight from the forge artifact.
 GATE_BIN=$(jq -r '.bytecode.object' "$REPO/contracts/out/InclusionGate.sol/InclusionGate.json")
 GATE=$(cast send --rpc-url "$L1_FUND_RPC" --private-key "$FUND_KEY" --gas-price "$GAS" --json \
-    --create "${GATE_BIN}$(cast abi-encode 'c(address)' "$PROXY" | sed 's/^0x//')" \
+    --create "${GATE_BIN}$(cast abi-encode 'c(address,address,uint64)' "$PROXY" "$EEZ_REGISTRY_ADDRESS" "$EEZ_ROLLUP_ID" | sed 's/^0x//')" \
     | jq -r '.contractAddress')
 [[ "$GATE" =~ ^0x[0-9a-fA-F]{40}$ ]] || { echo "InclusionGate deploy failed: $GATE"; exit 1; }
 echo "==> InclusionGate=$GATE (reverts in mined L1 blocks, forwards to $PROXY)"

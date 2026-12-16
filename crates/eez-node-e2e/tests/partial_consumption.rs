@@ -232,9 +232,16 @@ async fn inclusion_revert_settles_a_mixed_prefix_and_follower_converges() {
     let w = setup_cross_chain().await.unwrap();
     let l1_rpc = w.l1_rpc();
     let l2_rpc = w.l2_rpc();
-    let gate = deploy_inclusion_gate(&l1_rpc, TARGET_DEPLOYER, DEV_CHAIN_ID, w.setter_proxy)
-        .await
-        .expect("InclusionGate deploys on L1");
+    let gate = deploy_inclusion_gate(
+        &l1_rpc,
+        TARGET_DEPLOYER,
+        DEV_CHAIN_ID,
+        w.setter_proxy,
+        w.dep.eez_address,
+        w.dep.rollup_id,
+    )
+    .await
+    .expect("InclusionGate deploys on L1");
     let signal_cursor = w.node.signal_cursor().unwrap();
 
     let mut partial_sync_height = None;
@@ -385,9 +392,16 @@ async fn inclusion_revert_can_settle_only_the_anchor() {
     let w = setup_cross_chain().await.unwrap();
     let l1_rpc = w.l1_rpc();
     let l2_rpc = w.l2_rpc();
-    let gate = deploy_inclusion_gate(&l1_rpc, TARGET_DEPLOYER, DEV_CHAIN_ID, w.setter_proxy)
-        .await
-        .expect("InclusionGate deploys on L1");
+    let gate = deploy_inclusion_gate(
+        &l1_rpc,
+        TARGET_DEPLOYER,
+        DEV_CHAIN_ID,
+        w.setter_proxy,
+        w.dep.eez_address,
+        w.dep.rollup_id,
+    )
+    .await
+    .expect("InclusionGate deploys on L1");
     let signal_cursor = w.node.signal_cursor().unwrap();
 
     let mut anchor_only = None;

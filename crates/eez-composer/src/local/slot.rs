@@ -21,7 +21,6 @@ use alloy_consensus::Header;
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, Bytes, U256};
 use alloy_sol_types::SolCall;
-use eez_driver::next_block_attributes;
 use eez_evm::{EezEvmConfig, EezEvmTypes};
 use eez_l1::BundleTarget;
 use eez_timing::L1BlockRef;
@@ -203,12 +202,14 @@ impl L1SlotState {
             BundleTarget::Exact { timestamp, .. } => evm_config.next_evm_env(
                 self.anchor.header(),
                 &NextBlockEnvAttributes {
+                    timestamp,
+                    suggested_fee_recipient: self.anchor.beneficiary,
+                    prev_randao: self.anchor.mix_hash,
                     gas_limit: self.anchor.gas_limit,
-                    ..next_block_attributes(
-                        evm_config.chain_spec().as_ref(),
-                        timestamp,
-                        self.anchor.beneficiary,
-                    )
+                    slot_number: None,
+                    parent_beacon_block_root: None,
+                    withdrawals: None,
+                    extra_data: Bytes::new(),
                 },
             ),
             // A target without a timestamp inherits the anchor's env.
