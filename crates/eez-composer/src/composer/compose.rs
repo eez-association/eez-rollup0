@@ -964,6 +964,7 @@ where
         let mut drain = CrossChainDrain {
             rollup_id,
             live_source,
+            target: bundle_target,
             l1_state,
             draft,
             sync_txs: Vec::new(),
@@ -1559,6 +1560,8 @@ struct CrossChainDrain {
     rollup_id: u64,
     /// Native group identity anchored to the intended L1 parent.
     live_source: eez_protocol::native_source::SourceEntry,
+    /// The L1 block the bundle targets; L1 simulations run as that block.
+    target: BundleTarget,
     l1_state: L1SlotState,
     draft: SyncBlockState,
     /// The Sync block's txs in canonical order, exactly as accepted: the
@@ -1747,14 +1750,15 @@ impl CrossChainDrain {
                 continue;
             }
 
-            let contexts = L1TargetSession::new(&self.l1_state, local.l1_entry.clone())
-                .map_err(|e| format!("L1TargetSession::new: {e}"))
-                .and_then(|exec| {
-                    self.draft
-                        .fork()
-                        .map(|fork| (exec, fork))
-                        .map_err(|e| format!("SyncBlockState::fork: {e}"))
-                });
+            let contexts =
+                L1TargetSession::new(&self.l1_state, local.l1_entry.clone(), self.target)
+                    .map_err(|e| format!("L1TargetSession::new: {e}"))
+                    .and_then(|exec| {
+                        self.draft
+                            .fork()
+                            .map(|fork| (exec, fork))
+                            .map_err(|e| format!("SyncBlockState::fork: {e}"))
+                    });
             let (l1_exec, mut l2_fork) = match contexts {
                 Ok(contexts) => contexts,
                 Err(e) => {
@@ -2212,7 +2216,7 @@ impl CrossChainDrain {
                 })
                 .and_then(|probe| {
                     self.l1_state
-                        .fork_state(&local.l1_entry)
+                        .fork_state(&local.l1_entry, self.target)
                         .map(|source| (probe, source))
                         .map_err(|e| format!("L1SlotState::fork_state: {e}"))
                 });

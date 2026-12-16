@@ -10,7 +10,7 @@ use alloy_rpc_types_eth::BlockNumberOrTag;
 use alloy_sol_types::SolCall;
 use eez_testkit::{
     DEV_CHAIN_ID, INBOUND_USER, IValue, NodeBinary, NodeConfig, NodeHandle, OUTBOUND_USER,
-    TARGET_DEPLOYER, batches_posted, block_number_and_hash_at, deploy_parity_gate, l2_value,
+    TARGET_DEPLOYER, batches_posted, block_number_and_hash_at, deploy_inclusion_gate, l2_value,
     onchain_nonce, rollup_commitment, safe_block_hash, setup_cross_chain, sign_and_send, signals,
     wait_for, wait_for_safe_chain_contains,
 };
@@ -19,9 +19,8 @@ const TIMEOUT: Duration = Duration::from_mins(6);
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
 const ATTEMPTS: usize = 3;
 
-/// Wait for a fresh even L1 head so `ParityGate` passes source simulation and
-/// reverts only when the exact-next-block bundle lands on the odd target.
-async fn wait_for_even_l1_head(l1_rpc: &str) {
+/// Wait for a fresh L1 head so a round's transactions reach the same slot.
+async fn wait_for_fresh_l1_head(l1_rpc: &str) {
     let initial = block_number_and_hash_at(l1_rpc, BlockNumberOrTag::Latest)
         .await
         .unwrap()
@@ -32,10 +31,10 @@ async fn wait_for_even_l1_head(l1_rpc: &str) {
             .await?
             .map(|block| block.0)
             .unwrap_or_default();
-        Ok((head > initial && head % 2 == 0).then_some(()))
+        Ok((head > initial).then_some(()))
     })
     .await
-    .expect("L1 did not produce a fresh even block");
+    .expect("L1 did not produce a fresh block");
 }
 
 fn assert_settlements_use_dispatched_sync_heights(
@@ -233,15 +232,15 @@ async fn inclusion_revert_settles_a_mixed_prefix_and_follower_converges() {
     let w = setup_cross_chain().await.unwrap();
     let l1_rpc = w.l1_rpc();
     let l2_rpc = w.l2_rpc();
-    let gate = deploy_parity_gate(&l1_rpc, TARGET_DEPLOYER, DEV_CHAIN_ID, w.setter_proxy)
+    let gate = deploy_inclusion_gate(&l1_rpc, TARGET_DEPLOYER, DEV_CHAIN_ID, w.setter_proxy)
         .await
-        .expect("ParityGate deploys on L1");
+        .expect("InclusionGate deploys on L1");
     let signal_cursor = w.node.signal_cursor().unwrap();
 
     let mut partial_sync_height = None;
     let mut gated_hashes = HashSet::new();
     for round in 0..ATTEMPTS {
-        wait_for_even_l1_head(&l1_rpc).await;
+        wait_for_fresh_l1_head(&l1_rpc).await;
         let inbound_nonce = onchain_nonce(&l1_rpc, INBOUND_USER).await.unwrap();
         let outbound_nonce = onchain_nonce(&l2_rpc, OUTBOUND_USER).await.unwrap();
         let value = u64::try_from(round).unwrap();
@@ -312,9 +311,6 @@ async fn inclusion_revert_settles_a_mixed_prefix_and_follower_converges() {
                     if let Some(advanced) = records.iter().find(|candidate| {
                         candidate.name == signals::DERIVER_SAFE_ADVANCED
                             && candidate.b256("tx_hash").ok() == Some(tx_hash)
-                            && candidate
-                                .u64("l1_block_number")
-                                .is_ok_and(|block| block % 2 == 1)
                     }) {
                         return Ok(Some(advanced.u64("to_block")?));
                     }
@@ -389,14 +385,14 @@ async fn inclusion_revert_can_settle_only_the_anchor() {
     let w = setup_cross_chain().await.unwrap();
     let l1_rpc = w.l1_rpc();
     let l2_rpc = w.l2_rpc();
-    let gate = deploy_parity_gate(&l1_rpc, TARGET_DEPLOYER, DEV_CHAIN_ID, w.setter_proxy)
+    let gate = deploy_inclusion_gate(&l1_rpc, TARGET_DEPLOYER, DEV_CHAIN_ID, w.setter_proxy)
         .await
-        .expect("ParityGate deploys on L1");
+        .expect("InclusionGate deploys on L1");
     let signal_cursor = w.node.signal_cursor().unwrap();
 
     let mut anchor_only = None;
     for round in 0..ATTEMPTS {
-        wait_for_even_l1_head(&l1_rpc).await;
+        wait_for_fresh_l1_head(&l1_rpc).await;
         let nonce = onchain_nonce(&l1_rpc, INBOUND_USER).await.unwrap();
         if sign_and_send(
             &w.l1_xchain(),
@@ -436,9 +432,6 @@ async fn inclusion_revert_can_settle_only_the_anchor() {
                     record.name == signals::DERIVER_SAFE_ADVANCED
                         && record.u64("applied_entries").ok() == Some(1)
                         && record.b256("tx_hash").ok() == Some(tx_hash)
-                        && record
-                            .u64("l1_block_number")
-                            .is_ok_and(|block| block % 2 == 1)
                 }) {
                     return Ok(Some((
                         advanced.u64("to_block")?,
