@@ -3764,17 +3764,6 @@ impl<'a> Chain<'a> {
         Ok(())
     }
 
-    /// Mine exactly one block.
-    pub async fn mine(&self) -> Result<()> {
-        let provider = ProviderBuilder::new().connect_http(self.rpc_url.parse()?);
-        let _: serde_json::Value = provider
-            .client()
-            .request("eez_mine", ())
-            .await
-            .context("eez_mine")?;
-        Ok(())
-    }
-
     /// Mines the next slot's block, stamped on the slot grid, once that slot
     /// has begun: a sequencer skips the slot of an L1 block off the grid. For
     /// an L1 whose mining is paused.
