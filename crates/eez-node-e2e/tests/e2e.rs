@@ -1744,6 +1744,20 @@ async fn fresh_follower_syncs_history_from_peers() {
     })
     .await
     .expect("L1 never finalized a root above L2 block 32");
+    // A move of the composer's L2 finalized block ran a sweep of its held
+    // txs: the startup sweep finds no block above genesis finalized.
+    wait_for(DEFAULT_TIMEOUT, || async {
+        let swept = composer
+            .signals_since(eez_testkit::SignalCursor::START)?
+            .iter()
+            .any(|signal| {
+                signal.name == signals::COMPOSER_HELD_SWEPT
+                    && signal.u64("l2_finalized").is_ok_and(|number| number > 0)
+            });
+        Ok(swept.then_some(()))
+    })
+    .await
+    .expect("no move of the L2 finalized block ran a sweep of the held txs");
 
     let mut follower_env = harness.follower_env().await.unwrap();
     peers_mode(&mut follower_env);

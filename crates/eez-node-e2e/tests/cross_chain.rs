@@ -948,7 +948,9 @@ async fn both_directions_return_value_and_wrapper_success_repeated_waves() {
     );
     assert!(
         w.node
-            .log_count_matching(&["temporarily underfunded outbound tx re-queued for a later slot"])
+            .log_count_matching(&[
+                "temporarily underfunded outbound tx stays held for a later slot"
+            ])
             .unwrap()
             >= WAVE_SETTERS.len(),
         "every deposit-funded withdrawal wave must exercise the bounded funding retry",
@@ -2428,7 +2430,7 @@ async fn inbound_capacity_in_empty_sync_block_is_evicted_and_nonce_released() {
         1_200_000,
     )
     .await
-    .expect("eviction must release the held nonce reservation");
+    .expect("eviction must free the evicted tx's nonce for a replacement");
     assert_all_transactions_succeeded(&w, &l1_rpc, &[replacement], "capacity replacement").await;
     wait_for(SETTLE_TIMEOUT, || async {
         Ok((l2.get_storage_at(target, U256::ZERO).await? == U256::from(1)).then_some(()))

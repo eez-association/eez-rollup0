@@ -22,7 +22,7 @@ use crate::support::{
 };
 use crate::{Ticket, TicketKind};
 
-/// A ticket goes out only after the head of its parent; frames pushed while it
+/// A ticket goes out only after the head of its parent; frames sent while it
 /// waits for that head go out meanwhile. It closes on its composer's block,
 /// before its deadline.
 #[tokio::test]
@@ -37,10 +37,12 @@ async fn a_ticket_goes_out_only_after_the_head_of_its_parent() {
     // The Sequencer builds on block 1 before its head is signed.
     let build = sequencer.build(SlotKind::Live, &blocks[1]);
     let dispose = frame::Kind::Dispose(Dispose::default());
-    sequencer
-        .composer
-        .push_frame(secret(0x1c).instance(), composer.numbering, dispose)
-        .unwrap();
+    let session = sequencer.session_of(secret(0x1c));
+    assert!(
+        sequencer
+            .composer
+            .send_frame(secret(0x1c).instance(), session, dispose)
+    );
     assert!(matches!(
         composer.next(WAIT).await,
         Some(frame::Kind::Dispose(_))

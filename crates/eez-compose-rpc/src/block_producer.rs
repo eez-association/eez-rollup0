@@ -10,8 +10,9 @@ use std::{
 use alloy_consensus::{Header, transaction::TxHashRef as _};
 use alloy_eips::{BlockNumHash, Encodable2718};
 use alloy_primitives::{B128, TxHash};
+use async_trait::async_trait;
 use eez_composer::{
-    CandidateOutcome, Composer, InFlightRequeued, LocalComposer, SyncDrain, SyncTicket,
+    CandidateOutcome, ComposeError, Composer, LocalComposer, SyncDrain, SyncTicket,
 };
 use eez_control_rpc::compose::v1::{
     Answer, SubmitRefusal, SubmitReply, Unit, answer::Kind, submit_reply,
@@ -29,7 +30,7 @@ use tokio::{
 };
 use tracing::{Level, event};
 
-use crate::client::{FrameNumber, Request};
+use crate::client::Request;
 use crate::newest_ticket::{NewestTicket, superseded};
 use crate::ticket::TicketKind;
 use crate::wire::{RichSyncTerms, TicketOutcome, Wire, outcome_name};
@@ -46,21 +47,26 @@ const L1_PARENT_POLL: Duration = Duration::from_millis(25);
 
 /// The composition side of a composer process as its block producer drives
 /// it: the batcher's [`Composer`], and the held pool and L1 node behind it.
+#[async_trait]
 pub trait HeldPoolComposer: Composer {
     /// Whether a composition for `rollup_id` against `l1_parent` should wait:
-    /// the rollup holds txs to drain and this composer's L1 node has not
-    /// reached the parent yet.
+    /// the rollup holds a tx, inbound or outbound, built into no block on the
+    /// chain and not waiting for its passed nonce, and this composer's L1
+    /// node has not reached the parent yet.
     fn awaits_l1_parent(&self, rollup_id: u64, l1_parent: L1BlockRef) -> bool;
 
-    /// Returns every tx `rollup_id` holds in flight to its pool, uncharged.
-    fn requeue_in_flight(&self, rollup_id: u64) -> InFlightRequeued;
+    /// Drains the held txs for `ticket` and composes its rich Sync block, or
+    /// says why it cannot: not ready for the ticket's parent, or failed.
+    async fn drain_and_compose(&self, ticket: SyncTicket) -> Result<SyncDrain, ComposeError>;
 
-    /// Carries out what became of `rollup_id`'s rich Sync block and composes
-    /// nothing: after a rejection naming a culprit, the rest of its txs wait
-    /// for the next Sync slot, uncharged.
-    fn settle_candidate(&self, rollup_id: u64, outcome: CandidateOutcome);
+    /// Carries out what became of `block`, a rich Sync block of `rollup_id`,
+    /// on the held txs built into it, and composes nothing: after a rejection
+    /// naming a culprit, the rest of its txs stay held for the next Sync
+    /// slot, uncharged.
+    fn apply_outcome(&self, rollup_id: u64, block: BlockNumHash, outcome: CandidateOutcome);
 }
 
+#[async_trait]
 impl<L2> HeldPoolComposer for LocalComposer<L2>
 where
     L2: BlockReader<Header = Header> + StateProviderFactory + Send + Sync + 'static,
@@ -70,12 +76,12 @@ where
         Self::awaits_l1_parent(self, rollup_id, l1_parent)
     }
 
-    fn requeue_in_flight(&self, rollup_id: u64) -> InFlightRequeued {
-        Self::requeue_in_flight(self, rollup_id)
+    async fn drain_and_compose(&self, ticket: SyncTicket) -> Result<SyncDrain, ComposeError> {
+        Self::drain_and_compose(self, ticket).await
     }
 
-    fn settle_candidate(&self, rollup_id: u64, outcome: CandidateOutcome) {
-        Self::settle_candidate(self, rollup_id, outcome);
+    fn apply_outcome(&self, rollup_id: u64, block: BlockNumHash, outcome: CandidateOutcome) {
+        Self::apply_outcome(self, rollup_id, block, outcome);
     }
 }
 
@@ -99,36 +105,24 @@ where
 /// before the deadline is answered "not ready", a build error "failed"; the
 /// deadline is counted on this process's monotonic clock from the ticket's
 /// arrival. Each answer goes out on a task of its own, which logs the reply,
-/// so its round trip does not hold up the next request; the refusal of a rich
-/// Sync answer comes back to this loop, which applies it as soon as it sees
-/// it: ahead of the frames and the ticket waiting, or during a wait, which
-/// goes on. A block refused for txs the sequencer refuses has those it
-/// carries refused here too, on the answer's task, so that a block built
-/// after is not built from them.
+/// so its round trip does not hold up the next request. A block refused for
+/// txs the sequencer refuses has those it carries refused here too, on the
+/// answer's task, so that a block built after is not built from them.
 ///
-/// It applies each outcome and dispose frame to `composer` and acknowledges
-/// it; it skips none. An outcome for a block it does not hold is logged and
-/// left alone. On [`Request::Restarted`] it drops the rich Sync block
-/// awaiting an outcome and re-queues every tx in flight, uncharged.
+/// It applies each outcome and dispose frame to `composer`; it skips none. An
+/// outcome names its block, and the composer applies it to the held txs built
+/// into that block. A refused rich Sync answer needs nothing: its block is
+/// never on the chain, so its txs are usable at the next drain.
 pub struct BlockProducer {
     inbox: Inbox,
-    /// Where an answer's task sends the rich Sync block whose answer the
-    /// sequencer refused.
-    refusals: mpsc::UnboundedSender<Answered>,
     head: watch::Receiver<SealedHeader<Header>>,
     builder: Arc<dyn BlockBuilder<EezEngineTypes>>,
     composer: Arc<dyn HeldPoolComposer>,
     sequencer: SequencerClient,
     rollup_id: u64,
-    /// The rich Sync block answered last and awaiting its outcome; its
-    /// outcome, the refusal of its answer or the next Sync ticket this
-    /// composer composes for releases it.
-    candidate: Option<Answered>,
     /// Refuses the txs the sequencer refused a block of this composer for,
     /// with this composer's head, and drops them from its L2 pool.
     refuse_txs: RefuseTxs,
-    /// The newest frame applied, for the acknowledging task.
-    applied: watch::Sender<Option<FrameNumber>>,
 }
 
 /// What the producer serves next.
@@ -141,37 +135,22 @@ enum Step {
         ticket: Ticket,
         deadline: Instant,
     },
-    /// The sequencer refused the answer that carried this rich Sync block.
-    Refused(Answered),
-}
-
-/// What interrupts a wait for a ticket's parent or L1 parent.
-enum Arrival {
-    /// A later ticket, by id: it supersedes the ticket waited for, and waits
-    /// to be taken.
-    Ticket(u64),
-    /// The sequencer refused the answer that carried this rich Sync block;
-    /// the wait goes on once it is applied.
-    Refused(Answered),
 }
 
 /// What the producer has not served yet: the outcome and dispose frames that
-/// arrived, the newest ticket not taken yet, and the refusals of rich Sync
-/// answers, which it serves as soon as it sees them.
+/// arrived, and the newest ticket not taken yet.
 struct Inbox {
     requests: mpsc::Receiver<Request>,
     newest: Arc<NewestTicket>,
-    refusals: mpsc::UnboundedReceiver<Answered>,
     /// Frames only, oldest first.
     waiting: VecDeque<Request>,
 }
 
 impl Inbox {
-    /// The next step: a refusal that came back, else the oldest frame, with
-    /// every frame that arrived meanwhile queued behind it, else, once no
-    /// frame waits, the ticket waiting. `None` once the request feed is
-    /// closed, every frame is taken and no refusal is waiting; a ticket left
-    /// waiting is then dropped.
+    /// The next step: the oldest frame, with every frame that arrived
+    /// meanwhile queued behind it, else, once no frame waits, the ticket
+    /// waiting. `None` once the request feed is closed and every frame is
+    /// taken; a ticket left waiting is then dropped.
     ///
     /// It notes which ticket waits before it empties the request queue and
     /// takes only that ticket, since the client passes a frame on before it
@@ -180,9 +159,6 @@ impl Inbox {
     /// next round.
     async fn next(&mut self) -> Option<Step> {
         loop {
-            if let Ok(refused) = self.refusals.try_recv() {
-                return Some(Step::Refused(refused));
-            }
             let noted = self.newest.waiting_identity();
             let closed = loop {
                 match self.requests.try_recv() {
@@ -202,25 +178,23 @@ impl Inbox {
             }
             tokio::select! {
                 biased;
-                Some(refused) = self.refusals.recv() => return Some(Step::Refused(refused)),
                 request = self.requests.recv() => self.waiting.push_back(request?),
                 _ = self.newest.waiting() => {}
             }
         }
     }
 
-    /// Returns a refusal as soon as it comes back, and the id of a ticket as
-    /// soon as one waits, which stays for [`Self::next`]; meanwhile moves each
-    /// frame that arrives to the waiting frames, unapplied. Completes only
-    /// when a refusal or a ticket arrives. Taking the frames keeps the
-    /// client's request queue from filling, so the client goes on reading the
-    /// stream that carries the signed heads the wait depends on.
-    async fn arrival(&mut self) -> Arrival {
+    /// Returns the id of a ticket as soon as one waits, which stays for
+    /// [`Self::next`]; meanwhile moves each frame that arrives to the waiting
+    /// frames, unapplied. Completes only when a ticket arrives. Taking the
+    /// frames keeps the client's request queue from filling, so the client
+    /// goes on reading the stream that carries the signed heads the wait
+    /// depends on.
+    async fn later_ticket(&mut self) -> u64 {
         loop {
             tokio::select! {
                 biased;
-                Some(refused) = self.refusals.recv() => return Arrival::Refused(refused),
-                id = self.newest.waiting() => return Arrival::Ticket(id),
+                id = self.newest.waiting() => return id,
                 Some(request) = self.requests.recv() => self.waiting.push_back(request),
             }
         }
@@ -235,15 +209,6 @@ enum Reply {
     Refused(Vec<TxHash>),
     /// The call failed: the sequencer may have taken the answer.
     Lost,
-}
-
-/// A rich Sync block this composer answered a ticket with.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Answered {
-    /// The sequencer process that issued the ticket.
-    sequencer_instance: B128,
-    ticket: u64,
-    block: BlockNumHash,
 }
 
 impl std::fmt::Debug for BlockProducer {
@@ -272,109 +237,32 @@ impl BlockProducer {
         rollup_id: u64,
         refuse_txs: RefuseTxs,
     ) -> Self {
-        let (refusals, refused) = mpsc::unbounded_channel();
         Self {
             inbox: Inbox {
                 requests,
                 newest,
-                refusals: refused,
                 waiting: VecDeque::new(),
             },
-            refusals,
             head,
             builder,
             composer,
             sequencer,
             rollup_id,
-            candidate: None,
             refuse_txs,
-            applied: watch::Sender::new(None),
         }
     }
 
     /// Serves every request until the request feed closes.
     pub async fn run(mut self) {
-        let (sequencer, mut applied) = (self.sequencer.clone(), self.applied.subscribe());
-        tokio::spawn(async move {
-            while applied.changed().await.is_ok() {
-                let frame = *applied.borrow_and_update();
-                if let Some(frame) = frame {
-                    sequencer.acknowledge(frame).await;
-                }
-            }
-        });
         while let Some(step) = self.inbox.next().await {
-            let request = match step {
-                Step::Request(request) => request,
-                Step::Ticket { ticket, deadline } => {
-                    self.produce(ticket, deadline).await;
-                    continue;
-                }
-                Step::Refused(refused) => {
-                    self.release_refused(&refused);
-                    continue;
-                }
-            };
-            match request {
-                Request::Outcome { frame, outcome } => {
-                    self.apply_outcome(frame.sequencer_instance, outcome);
-                    self.acknowledge(frame);
-                }
-                Request::Dispose {
-                    frame,
-                    dispositions,
-                } => {
+            match step {
+                Step::Request(Request::Outcome(outcome)) => self.apply_outcome(outcome),
+                Step::Request(Request::Dispose(dispositions)) => {
                     self.composer.dispose(self.rollup_id, dispositions);
-                    self.acknowledge(frame);
                 }
-                Request::Resent { frame } => self.acknowledge(frame),
-                Request::Restarted { reason } => self.restarted(&reason),
+                Step::Ticket { ticket, deadline } => self.produce(ticket, deadline).await,
             }
         }
-    }
-
-    /// Releases `refused`, uncharged, while it is the rich Sync block
-    /// awaiting an outcome: a refused answer gets none.
-    fn release_refused(&mut self, refused: &Answered) {
-        // Otherwise a restart or the next composition already released it.
-        if self.candidate.take_if(|held| held == refused).is_some() {
-            self.composer
-                .settle_candidate(self.rollup_id, CandidateOutcome::NotPosted);
-        }
-    }
-
-    /// Drops the rich Sync block awaiting an outcome and returns every tx held
-    /// in flight to the pool, uncharged: the sequencer that sends from now on
-    /// says nothing of them.
-    fn restarted(&mut self, reason: &str) {
-        let candidate = self.candidate.take();
-        let InFlightRequeued {
-            candidate_txs,
-            batches,
-            batch_txs,
-            spent,
-        } = self.composer.requeue_in_flight(self.rollup_id);
-        event!(
-            name: "eez.composer.sequencer.restarted",
-            Level::WARN,
-            event_name = "eez.composer.sequencer.restarted",
-            %reason,
-            candidate.ticket = candidate.as_ref().map(|held| held.ticket),
-            candidate.number = candidate.as_ref().map(|held| held.block.number),
-            candidate.hash = candidate.as_ref().map(|held| held.block.hash.to_string()),
-            candidate_txs,
-            batches,
-            batch_txs,
-            spent,
-            "{{reason}}; dropped the rich Sync block awaiting an outcome and re-queued {{candidate_txs}} of its txs and {{batch_txs}} of {{batches}} batches in flight, uncharged",
-        );
-    }
-
-    /// Acknowledges every frame through `frame`, without holding up the
-    /// next request. An acknowledgement covers every frame before it, so of
-    /// the frames applied while one is in flight only the newest is sent.
-    fn acknowledge(&self, frame: FrameNumber) {
-        self.applied.send_replace(Some(frame));
     }
 
     /// Builds or composes `ticket`'s block, due by `deadline`, unless a later
@@ -389,25 +277,19 @@ impl BlockProducer {
             .checked_sub(NOT_READY_MARGIN)
             .map_or(received, |ready_by| ready_by.max(received));
         let wanted = ticket.parent.hash;
-        let adopted = loop {
-            let head = &mut self.head;
-            // A later ticket wins over a parent adopted in the same poll.
-            let arrival = tokio::select! {
-                biased;
-                arrival = self.inbox.arrival() => arrival,
-                adopted = tokio::time::timeout_at(ready_by, async {
-                    head.wait_for(|head| head.hash() == wanted)
-                        .await
-                        .map(|head| head.clone())
-                }) => break adopted,
-            };
-            match arrival {
-                Arrival::Ticket(later) => {
-                    superseded(&ticket, later);
-                    return;
-                }
-                Arrival::Refused(refused) => self.release_refused(&refused),
+        let head = &mut self.head;
+        // A later ticket wins over a parent adopted in the same poll.
+        let adopted = tokio::select! {
+            biased;
+            later = self.inbox.later_ticket() => {
+                superseded(&ticket, later);
+                return;
             }
+            adopted = tokio::time::timeout_at(ready_by, async {
+                head.wait_for(|head| head.hash() == wanted)
+                    .await
+                    .map(|head| head.clone())
+            }) => adopted,
         };
         let parent = match adopted {
             Ok(Ok(parent)) => parent,
@@ -520,25 +402,19 @@ impl BlockProducer {
                 self.not_ready(ticket, &reason);
                 return;
             }
-            let arrival = tokio::select! {
+            tokio::select! {
                 biased;
-                arrival = self.inbox.arrival() => arrival,
-                () = tokio::time::sleep(L1_PARENT_POLL) => continue,
-            };
-            match arrival {
-                Arrival::Ticket(later) => {
+                later = self.inbox.later_ticket() => {
                     superseded(ticket, later);
                     return;
                 }
-                Arrival::Refused(refused) => self.release_refused(&refused),
+                () = tokio::time::sleep(L1_PARENT_POLL) => {}
             }
         }
-        // The composition side releases the block it holds, if any.
-        self.candidate = None;
         let composing = Instant::now();
         let composed = self
             .composer
-            .compose_sync(SyncTicket {
+            .drain_and_compose(SyncTicket {
                 rollup_id: self.rollup_id,
                 parent,
                 timestamp: ticket.timestamp,
@@ -555,77 +431,45 @@ impl BlockProducer {
             }) => {
                 let block = rich.header.num_hash();
                 let txs = rich.txs.len();
-                let answered = Answered {
-                    sequencer_instance: ticket.sequencer_instance,
-                    ticket: ticket.id,
-                    block,
-                };
-                // Held before the answer goes out: the sequencer may take it
-                // even when the reply is lost.
-                self.candidate = Some(answered.clone());
-                let refusals = self.refusals.clone();
+                let id = ticket.id;
+                // A refused answer's block is never on the chain, so its txs
+                // are usable at the next drain.
                 self.answer(ticket, Kind::Rich(rich.to_wire()), move |reply| {
-                    match reply {
-                        Reply::Accepted => {
-                            composed_rich(answered.ticket, block, txs, wait_ms, compose_ms);
-                        }
-                        // A refused answer gets no outcome: the loop releases
-                        // the block.
-                        Reply::Refused(_) => {
-                            let _ = refusals.send(answered);
-                        }
-                        Reply::Lost => {}
+                    if reply == Reply::Accepted {
+                        composed_rich(id, block, txs, wait_ms, compose_ms);
                     }
                 });
             }
             Ok(SyncDrain { block: None, .. }) => {
                 self.answer(ticket, Kind::Nothing(Unit {}), |_| {});
             }
-            Err(error) => self.failed(ticket, error),
+            Err(ComposeError::NotReady(reason)) => self.not_ready(ticket, &reason),
+            Err(ComposeError::Failed(error)) => self.failed(ticket, error),
         }
     }
 
     /// Carries out what became of a rich Sync block this composer answered
-    /// sequencer process `sequencer`. Nothing is composed for the ticket
-    /// again: after a rejection naming a culprit, the rest of the block's txs
-    /// wait for the next Sync slot.
-    fn apply_outcome(&mut self, sequencer: B128, outcome: TicketOutcome) {
+    /// with, on the held txs built into the block the outcome names. Nothing
+    /// is composed for the ticket again: after a rejection naming a culprit,
+    /// the rest of the block's txs stay held for the next Sync slot.
+    fn apply_outcome(&self, outcome: TicketOutcome) {
         let TicketOutcome {
             ticket_id,
             block,
-            outcome,
+            charge,
         } = outcome;
-        let held = self.candidate.take_if(|held| {
-            held.sequencer_instance == sequencer && held.ticket == ticket_id && held.block == block
-        });
-        let Some(held) = held else {
-            event!(
-                name: "eez.composer.outcome.refused",
-                Level::ERROR,
-                event_name = "eez.composer.outcome.refused",
-                %sequencer,
-                ticket = ticket_id,
-                block.number = block.number,
-                block.hash = %block.hash,
-                held.sequencer = self.candidate.as_ref().map(|held| held.sequencer_instance.to_string()),
-                held.ticket = self.candidate.as_ref().map(|held| held.ticket),
-                held.hash = self.candidate.as_ref().map(|held| held.block.hash.to_string()),
-                outcome = ?outcome,
-                "an outcome for a rich Sync block this composer does not hold; not applied",
-            );
-            return;
-        };
+        let outcome = charge.into_outcome();
         event!(
             name: "eez.composer.outcome.applied",
             Level::INFO,
             event_name = "eez.composer.outcome.applied",
             ticket = ticket_id,
-            block.number = held.block.number,
-            block.hash = %held.block.hash,
+            block.number = block.number,
+            block.hash = %block.hash,
             outcome = outcome_name(&outcome),
             "the sequencer's outcome for the rich Sync block {{block.number}}: {{outcome}}",
         );
-        self.composer.settle_candidate(self.rollup_id, outcome);
+        self.composer.apply_outcome(self.rollup_id, block, outcome);
     }
 
     fn not_ready(&self, ticket: &Ticket, reason: &str) {

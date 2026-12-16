@@ -15,11 +15,15 @@ use reth_primitives_traits::SealedBlock;
 use tokio::time::Instant;
 use tonic::Code;
 
+use crate::secret::Secret;
 use crate::sessions::MAX_COMPOSERS;
 use crate::support::{
     EngineCall, Sequencer, WAIT, changed, config, ended, eventually, fuller, is_accepted,
     next_ticket, refusal, secret, several, unavailable,
 };
+
+/// Long enough to tell that no frame comes.
+const QUIET: Duration = Duration::from_millis(300);
 
 /// The block answers of a ticket, imported best first until reth accepts
 /// one: the fuller block A and B both sent is imported once, refused, and
@@ -265,8 +269,7 @@ async fn an_answer_whose_session_ended_during_its_checks_is_refused() {
 
 /// With every session connected a ninth composer is refused as the table is
 /// full; once one disconnects, the ninth takes its session's place. Back, the
-/// third gets a session with a new numbering, which no frame of its old one
-/// reaches.
+/// third gets a new session, which no frame of its old one reaches.
 #[tokio::test]
 async fn a_ninth_composer_is_refused_or_takes_the_place_of_a_disconnected_one() {
     let sequencer = Sequencer::start(WAIT).await;
@@ -284,7 +287,8 @@ async fn a_ninth_composer_is_refused_or_takes_the_place_of_a_disconnected_one() 
     assert_eq!(status.code(), Code::ResourceExhausted, "{status:?}");
 
     let all_but_one = || sequencer.composer.connected().len() == MAX_COMPOSERS - 1;
-    let old = composers.remove(2).numbering;
+    let old = sequencer.session_of(secret(3));
+    drop(composers.remove(2));
     eventually("the third disconnects", all_but_one).await;
     let _ninth = sequencer.subscribe_as(ninth).await;
     {
@@ -298,14 +302,82 @@ async fn a_ninth_composer_is_refused_or_takes_the_place_of_a_disconnected_one() 
 
     drop(composers.remove(0));
     eventually("the first disconnects", all_but_one).await;
-    let third = sequencer.subscribe_as(secret(3)).await;
-    assert_ne!(third.numbering, old);
-    let push = |numbering| {
+    let mut third = sequencer.subscribe_as(secret(3)).await;
+    let new = sequencer.session_of(secret(3));
+    assert_ne!(new, old);
+    let send = |session| {
         let dispose = frame::Kind::Dispose(Dispose::default());
         sequencer
             .composer
-            .push_frame(secret(3).instance(), numbering, dispose)
+            .send_frame(secret(3).instance(), session, dispose)
     };
-    assert_eq!(push(old), None, "a frame of the old session is dropped");
-    assert_eq!(push(third.numbering), Some(1));
+    assert!(!send(old), "a frame of the old session is dropped");
+    assert!(send(new));
+    assert!(matches!(
+        third.next(WAIT).await,
+        Some(frame::Kind::Dispose(_))
+    ));
+}
+
+/// A composer process subscribing again, even before its old connection is
+/// noticed dead, ends the older subscription with ABORTED and keeps its
+/// session. A frame goes out once, to the subscription open when it is sent:
+/// one sent while the process is away is not sent again. Another session's
+/// stream goes on untouched.
+#[tokio::test]
+async fn a_reconnect_keeps_the_session_and_frames_go_out_once() {
+    let sequencer = Sequencer::start(WAIT).await;
+    let (a, b) = (secret(0xa), secret(0xb));
+    let mut first = sequencer.subscribe_as(a).await;
+    let mut other = sequencer.subscribe_as(b).await;
+    let session = sequencer.session_of(a);
+    let send = |secret: Secret| {
+        let dispose = frame::Kind::Dispose(Dispose::default());
+        let session = sequencer.session_of(secret);
+        sequencer
+            .composer
+            .send_frame(secret.instance(), session, dispose)
+    };
+    assert!(send(a) && send(b));
+    for subscriber in [&mut first, &mut other] {
+        assert!(matches!(
+            subscriber.next(WAIT).await,
+            Some(frame::Kind::Dispose(_))
+        ));
+    }
+
+    let mut again = sequencer.subscribe_as(a).await;
+    let ended = tokio::time::timeout(WAIT, async {
+        loop {
+            match first.stream.message().await {
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("the stream ended without its reason"),
+                Err(status) => return status,
+            }
+        }
+    })
+    .await
+    .expect("the older subscription was not ended");
+    assert_eq!(ended.code(), Code::Aborted, "{ended:?}");
+    assert_eq!(sequencer.session_of(a), session, "the session stays");
+    assert!(again.next(QUIET).await.is_none(), "nothing is sent again");
+    assert!(send(a) && send(b));
+    assert!(matches!(
+        again.next(WAIT).await,
+        Some(frame::Kind::Dispose(_))
+    ));
+    assert!(
+        matches!(other.next(WAIT).await, Some(frame::Kind::Dispose(_))),
+        "B's stream goes on"
+    );
+
+    drop(again);
+    eventually("A disconnects", || {
+        sequencer.composer.connected() == [b.instance()]
+    })
+    .await;
+    assert!(!send(a), "a frame for a disconnected session is dropped");
+    let mut back = sequencer.subscribe_as(a).await;
+    assert_eq!(sequencer.session_of(a), session);
+    assert!(back.next(QUIET).await.is_none(), "nothing is sent again");
 }

@@ -1979,7 +1979,7 @@ where
                     .collect();
                 // Every claimed outbound group owns the user tx at its ordinal.
                 // A group L1 did not apply leaves its tx out of the rebuilt
-                // block, and the composer re-queues it.
+                // block, and the composer finds the tx usable again.
                 if sync_user_txs.len() < original_outbound_len {
                     return Err(DeriverError::LocalDiverged {
                         l2_block: from_block,

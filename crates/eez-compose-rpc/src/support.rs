@@ -23,7 +23,7 @@ use alloy_signer_local::PrivateKeySigner;
 use async_trait::async_trait;
 use eez_composer::local::SyncCandidates;
 use eez_composer::{
-    BatchBudget, BatchDisposition, BatchTx, CandidateOutcome, Direction, InFlightRequeued,
+    BatchBudget, BatchDisposition, BatchTx, CandidateOutcome, ComposeError, Direction,
     RichSyncBlock, SyncDrain, SyncTicket,
 };
 use eez_control_rpc::compose::v1::{
@@ -366,7 +366,6 @@ pub(crate) fn rich_block(
             },
         ],
         evicted_poison: 1,
-        evicted_stale: 2,
     }
 }
 
@@ -617,9 +616,14 @@ impl Sequencer {
             rpc,
             stream,
             sequencer: B128::from_slice(&welcome.instance),
-            numbering: welcome.numbering.expect("the welcome names the numbering"),
             secret,
         }
+    }
+
+    /// The id of the session of the composer process with `secret`.
+    pub(crate) fn session_of(&self, secret: Secret) -> u64 {
+        let state = self.composer.lock();
+        state.sessions.get(secret.instance()).unwrap().id
     }
 
     /// Whether the composer process with `byte`'s secret is struck for the
@@ -675,8 +679,6 @@ pub(crate) struct Subscriber {
     pub(crate) stream: Streaming<Frame>,
     /// The sequencer process its welcome named.
     pub(crate) sequencer: B128,
-    /// The numbering of its frames, as its welcome named it.
-    pub(crate) numbering: u64,
     /// The secret it subscribed with.
     pub(crate) secret: Secret,
 }
@@ -850,30 +852,24 @@ impl BlockBuilder<EezEngineTypes> for ChildBuilder {
 /// result scripted.
 #[derive(Default)]
 pub(crate) struct ScriptedComposition {
-    /// What each `compose_sync` returns, in order; nothing when empty.
+    /// What each `drain_and_compose` returns, in order; nothing when empty.
     pub(crate) drains: Mutex<VecDeque<SyncDrain>>,
     pub(crate) composed: Mutex<Vec<SyncTicket>>,
-    pub(crate) outcomes: Mutex<Vec<CandidateOutcome>>,
+    /// Each outcome applied, with the block it names.
+    pub(crate) outcomes: Mutex<Vec<(BlockNumHash, CandidateOutcome)>>,
     /// Whether the composer's L1 node has not reached the L1 parent yet.
     pub(crate) l1_behind: AtomicBool,
 }
 
 #[async_trait]
 impl eez_composer::Composer for ScriptedComposition {
-    async fn compose_sync(&self, ticket: SyncTicket) -> Result<SyncDrain, String> {
-        self.composed.lock().unwrap().push(ticket);
-        Ok(self
-            .drains
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or(SyncDrain {
-                drained: 0,
-                block: None,
-            }))
+    /// A composer process composes through
+    /// [`HeldPoolComposer::drain_and_compose`].
+    async fn compose_sync(&self, _ticket: SyncTicket) -> Result<SyncDrain, String> {
+        panic!("a composer process composed through the batcher's call")
     }
 
-    /// A composer process never asks for this: it settles its candidate
+    /// A composer process never asks for this: it applies each outcome
     /// without recomposing.
     async fn candidate_outcome(
         &self,
@@ -888,17 +884,27 @@ impl eez_composer::Composer for ScriptedComposition {
     fn refuse(&self, _rollup_id: u64, _hashes: Vec<alloy_primitives::TxHash>, _height: u64) {}
 }
 
+#[async_trait]
 impl HeldPoolComposer for ScriptedComposition {
     fn awaits_l1_parent(&self, _rollup_id: u64, _l1_parent: L1BlockRef) -> bool {
         self.l1_behind.load(Ordering::Relaxed)
     }
 
-    fn requeue_in_flight(&self, _rollup_id: u64) -> InFlightRequeued {
-        InFlightRequeued::default()
+    async fn drain_and_compose(&self, ticket: SyncTicket) -> Result<SyncDrain, ComposeError> {
+        self.composed.lock().unwrap().push(ticket);
+        Ok(self
+            .drains
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(SyncDrain {
+                drained: 0,
+                block: None,
+            }))
     }
 
-    fn settle_candidate(&self, _rollup_id: u64, outcome: CandidateOutcome) {
-        self.outcomes.lock().unwrap().push(outcome);
+    fn apply_outcome(&self, _rollup_id: u64, block: BlockNumHash, outcome: CandidateOutcome) {
+        self.outcomes.lock().unwrap().push((block, outcome));
     }
 }
 

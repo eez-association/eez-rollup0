@@ -1,53 +1,49 @@
-//! Per-rollup pool of cross-chain transactions awaiting Sync-slot
-//! composition.
+//! Each rollup's held cross-chain txs, in admission order.
 //!
-//! Cross-chain txs (detected at `TxIngress` time per §5.4.5) sit here
-//! between submission and the next Sync slot, where they're drained,
-//! handed to the umbrella's [`crate::Composer`] for simulation, and the
-//! resulting `system_txs` get bundled into the Sync block.
+//! A tx keeps its place in the held pool from admission until an eviction or
+//! the finality sweep removes it. A drain for a Sync ticket reads the chains
+//! and picks the usable txs in order ([`HeldPool::drain`]); the held pool
+//! records the block this composer built each into, so that a later drain can
+//! tell whether that block still stands. What a drain or the sweep decides on
+//! is read from a chain; a message can only charge a tx or name it as the
+//! prover's culprit, which may evict it.
 //!
-//! Held-pool drain semantics:
-//!
-//! - [`HeldPool::pop_n`] / [`HeldPool::pop_all`] — drain queued transactions
-//!   and reserve their nonces as in-flight. Called by the umbrella on Sync-slot
-//!   trigger after the composer's batch is built and the bundle is
-//!   queued for submission. Cross-chain reorg recovery (re-injecting
-//!   pre-composed txs after L1 reorg or bundle drop) replays into the
-//!   pool via [`HeldPool::push_front_batch`].
-//!
-//! Concurrency: one `Mutex<PoolState>` keeps queue membership, hash
-//! dedupe, and in-flight nonce reservations atomic. Held-pool operations
-//! are infrequent (per sync slot, per L1 event) and never hot-path.
+//! Concurrency: one `Mutex` over the entries, which the L2 pool's validator
+//! also takes for each tx it checks. A drain and the sweep copy what they
+//! need under it, read the chains without it, and apply what they found under
+//! it again. Admission reads the canonical hash of one block under it, and an
+//! eviction that of each block the evicted sender's txs are built into.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use alloy_primitives::{Address, Bytes, TxHash};
+use alloy_eips::BlockNumHash;
+use alloy_primitives::{Address, B256, Bytes, TxHash};
 use eez_driver::RefusedTxs;
 use tracing::{Level, event};
 
 use crate::disposition::BatchTx;
 use crate::ingress::Direction;
+use crate::optimistic::AttemptCharge;
 
-/// A cross-chain transaction held between submission and Sync-slot
-/// composition.
+/// A cross-chain transaction held between submission and the finality of its
+/// nonce or of the block it is built into.
 #[derive(Debug, Clone)]
 pub struct HeldTx {
     /// RLP-encoded source transaction (signed envelope). Handed to
     /// the composer's chained simulation verbatim.
     pub raw_tx: Bytes,
-    /// Cached hash of the signed envelope, used for queued/in-flight dedupe.
+    /// Cached hash of the signed envelope, by which the held pool dedupes.
     pub hash: TxHash,
     /// Charged settlement failures, prover failures and funding deferrals.
     pub attempts: u32,
     /// Accepted bundles that missed their target, counted apart from
     /// `attempts`.
     pub exclusions: u32,
-    /// Recovered L1 sender. Together with `nonce`, lets the pool and
-    /// the eviction path keep each sender's nonce chain CONTIGUOUS:
-    /// ingress rejects out-of-sequence submissions, and evicting a tx
-    /// cascades to the sender's higher nonces (they can never land
-    /// once the gap exists — bundling them only poisons bundles).
+    /// Recovered sender. Together with `nonce`, lets the held pool and the
+    /// eviction path keep each sender's nonce chain contiguous: ingress rejects
+    /// out-of-sequence submissions, and evicting a tx cascades to the sender's
+    /// higher nonces (they can never land once the gap exists).
     pub sender: Address,
     /// The tx's nonce, in the sender's chain for this `direction`
     /// (inbound: the originating chain's nonce; outbound: this L2's).
@@ -55,8 +51,9 @@ pub struct HeldTx {
     /// Cross-chain axis. Inbound and outbound txs of the same EOA keep
     /// independent nonce chains, keyed on `(sender, direction)`.
     pub direction: Direction,
-    /// Declared `max_fee_per_gas` (legacy: `gas_price`). The pool is FIFO,
-    /// so this buys no priority — it only enforces the replacement bump.
+    /// Declared `max_fee_per_gas` (legacy: `gas_price`). The held pool is in
+    /// admission order, so this buys no priority — it only enforces the
+    /// replacement bump.
     pub max_fee_per_gas: u128,
     /// Effective priority fee (legacy/2930: `gas_price`, which is both cap
     /// and tip). Replacements must bump it alongside the cap (geth rule).
@@ -74,7 +71,7 @@ impl From<&HeldTx> for BatchTx {
     }
 }
 
-/// Minimum bump (percent) a queued-nonce replacement must offer on BOTH
+/// Minimum bump (percent) a same-nonce replacement must offer on BOTH
 /// `max_fee_per_gas` and the priority fee, each over its replaced value
 /// (geth's price-bump rule). The cap bump bounds churn via the ingress
 /// balance check; the tip bump keeps a replacement a real better offer.
@@ -83,9 +80,10 @@ pub const REPLACEMENT_TX_COST_PERCENT: u128 = 10;
 /// A pool admission failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdmissionError {
-    /// Nonce is burned, reserved in-flight, or not the next unreserved slot.
+    /// The nonce is spent, taken by a held tx that may not be replaced, or not
+    /// the next one after the held txs.
     Nonce { expected: u64, on_chain: u64 },
-    /// Queued-nonce replacement did not bump both fees by the required
+    /// Same-nonce replacement did not bump both fees by the required
     /// percent. `required_*` values are what the replacement had to offer.
     UnderpricedReplacement {
         offered_max_fee: u128,
@@ -102,85 +100,122 @@ fn min_replacement_fee(replaced: u128) -> u128 {
     replaced.saturating_add(required_increase)
 }
 
-/// All pool state under one lock, so queue membership, hash dedupe and
-/// nonce reservations can never disagree with each other.
-#[derive(Debug, Default)]
-struct PoolState {
-    /// Queued txs awaiting the next Sync-slot drain, in FIFO order.
-    txs: VecDeque<HeldTx>,
-    /// Hashes of the queued txs — O(1) duplicate-submission check.
-    by_hash: HashSet<TxHash>,
-    /// Txs drained into a bundle whose outcome is not yet known
-    /// (`hash → (sender, direction, nonce)`). The nonce stays reserved —
-    /// still counted by admission, not replaceable — until the bundle
-    /// settles (release) or fails (recovery re-queues the tx).
-    /// Invariant: every drained tx must eventually be released, re-queued,
-    /// or evicted by its caller; a forgotten reservation bricks its nonce
-    /// slot (admission forever expects past it).
-    in_flight: HashMap<TxHash, (Address, Direction, u64)>,
+/// Reads the canonical L2 block hash at a height: `None` above the head,
+/// `Err` when the read fails, which the reader logs.
+pub type CanonicalHash = Box<dyn Fn(u64) -> Result<Option<B256>, ()> + Send + Sync>;
+
+/// A held tx and what the held pool knows of it.
+#[derive(Debug, Clone)]
+struct HeldEntry {
+    tx: HeldTx,
+    /// The block this composer built the tx into, until a drain finds that
+    /// block off its ticket's chain.
+    block: Option<BlockNumHash>,
+    /// The last drain that read the tx's nonce found it passed.
+    waiting: bool,
 }
 
-impl PoolState {
-    /// Next nonce that keeps the `(sender, direction)` chain contiguous:
-    /// one past the highest queued-or-in-flight reservation, or `on_chain`
-    /// if there is none. Reservations below `on_chain` already landed and
-    /// are ignored. `None` on nonce overflow (chain is at `u64::MAX`).
-    fn next_expected_nonce(
-        &self,
-        sender: Address,
-        direction: Direction,
-        on_chain: u64,
-    ) -> Option<u64> {
-        let highest_reserved = self
-            .txs
-            .iter()
-            .filter(|tx| tx.sender == sender && tx.direction == direction)
-            .map(|tx| tx.nonce)
-            .chain(
-                self.in_flight
-                    .values()
-                    .filter(|(s, d, _)| *s == sender && *d == direction)
-                    .map(|(_, _, nonce)| *nonce),
-            )
-            .filter(|nonce| *nonce >= on_chain)
-            .max();
-        match highest_reserved {
-            Some(nonce) => nonce.checked_add(1),
-            None => Some(on_chain),
+impl HeldEntry {
+    fn new(tx: HeldTx) -> Self {
+        Self {
+            tx,
+            block: None,
+            waiting: false,
         }
     }
 
-    /// Move a recovered tx from in-flight back to the queue front,
-    /// skipping the re-queue if the hash is already queued (idempotent).
-    fn push_front_recovered(&mut self, tx: HeldTx) {
-        self.release_in_flight(&tx);
-        if self.by_hash.insert(tx.hash) {
-            self.txs.push_front(tx);
-        }
+    fn in_chain(&self, sender: Address, direction: Direction) -> bool {
+        self.tx.sender == sender && self.tx.direction == direction
     }
+}
 
-    /// Reserve a drained tx's nonce until its bundle resolves.
-    fn mark_in_flight(&mut self, tx: &HeldTx) {
-        self.in_flight
-            .entry(tx.hash)
-            .or_insert((tx.sender, tx.direction, tx.nonce));
+/// Next nonce that keeps the `(sender, direction)` chain contiguous: one past
+/// the highest held nonce at or above `on_chain`, held in any state, or
+/// `on_chain` if there is none. `None` on nonce overflow.
+fn next_expected_nonce(
+    entries: &[HeldEntry],
+    sender: Address,
+    direction: Direction,
+    on_chain: u64,
+) -> Option<u64> {
+    let highest = entries
+        .iter()
+        .filter(|entry| entry.in_chain(sender, direction) && entry.tx.nonce >= on_chain)
+        .map(|entry| entry.tx.nonce)
+        .max();
+    match highest {
+        Some(nonce) => nonce.checked_add(1),
+        None => Some(on_chain),
     }
+}
 
-    /// Drop a tx's nonce reservation (bundle settled, tx evicted, or
-    /// re-queued by recovery).
-    fn release_in_flight(&mut self, tx: &HeldTx) {
-        self.in_flight.remove(&tx.hash);
-    }
+/// What a drain found of one held tx.
+#[derive(Debug, Clone, Copy)]
+enum Found {
+    /// Its block stands on the ticket's chain.
+    Standing,
+    /// Its sender's nonce could not be read.
+    Unread,
+    /// Its sender's nonce, `source_nonce`, has passed it.
+    Waiting { source_nonce: u64 },
+    /// Its sender's nonce has not passed it.
+    Usable,
+}
+
+/// What a drain found among the held txs.
+#[derive(Debug, Default)]
+pub struct Drained {
+    /// The usable txs it took, at most the drain's `max`, in admission order.
+    pub usable: Vec<HeldTx>,
+    /// Txs whose block stands on the ticket's chain.
+    pub standing: usize,
+    /// Txs whose nonce has passed at the ticket's parent.
+    pub waiting: usize,
+    /// Txs whose sender's nonce could not be read.
+    pub skipped: usize,
+}
+
+/// What a sweep dropped.
+#[derive(Debug, Default)]
+pub struct Swept {
+    /// The dropped txs, in admission order.
+    pub dropped: Vec<HeldTx>,
+    /// How many of them were built into a block that stands at or below the
+    /// finalized L2 block.
+    pub in_final_block: usize,
+}
+
+/// What a charge did to a held tx.
+#[derive(Debug)]
+pub(crate) enum Charged {
+    /// Counted: the tx with its new counts.
+    Counted(HeldTx),
+    /// The held pool does not hold it.
+    NotHeld,
+    /// It is built into this block, another than the one the charge is
+    /// about.
+    InAnotherBlock(BlockNumHash),
 }
 
 /// Per-rollup pool of held cross-chain transactions.
 ///
 /// Every [`RollupPool`](crate::RollupPool) owned by a composer has one;
 /// follower and development binaries do not construct `RollupPool`.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct HeldPool {
-    state: Mutex<PoolState>,
+    entries: Mutex<Vec<HeldEntry>>,
     refused: RefusedTxs,
+    /// The canonical L2 chain, once the L2 node is up.
+    canonical: OnceLock<CanonicalHash>,
+}
+
+impl std::fmt::Debug for HeldPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeldPool")
+            .field("held", &self.len())
+            .field("reads_canonical_chain", &self.canonical.get().is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl HeldPool {
@@ -190,40 +225,79 @@ impl HeldPool {
         Self::default()
     }
 
-    /// Admit `tx` into the contiguous queued + in-flight nonce chain for
-    /// `(sender, direction)`. A new hash at an existing queued nonce replaces
-    /// that transaction in place, if it bumps `max_fee_per_gas` by
-    /// [`REPLACEMENT_TX_COST_PERCENT`]. In-flight nonces cannot be replaced.
-    /// Reservations below `on_chain` have already landed and do not advance
-    /// the expected nonce a second time. Duplicate hashes are idempotent.
+    fn entries(&self) -> MutexGuard<'_, Vec<HeldEntry>> {
+        self.entries.lock().expect("held_pool mutex poisoned")
+    }
+
+    /// Reads the canonical L2 chain through `canonical_hash` from now on. Set
+    /// once, when the L2 node is up; a second reader is refused, logged.
+    pub fn read_canonical_chain(&self, canonical_hash: CanonicalHash) {
+        if self.canonical.set(canonical_hash).is_err() {
+            event!(
+                name: "eez.composer.held.canonical_reader_refused",
+                Level::ERROR,
+                event_name = "eez.composer.held.canonical_reader_refused",
+                "the held pool already reads a canonical chain; keeping the first reader",
+            );
+        }
+    }
+
+    fn canonical_hash(&self, number: u64) -> Result<Option<B256>, ()> {
+        self.canonical.get().map_or(Ok(None), |read| read(number))
+    }
+
+    /// Whether `block` is on the canonical chain.
+    fn stands(&self, block: BlockNumHash) -> bool {
+        self.canonical_hash(block.number) == Ok(Some(block.hash))
+    }
+
+    /// Whether `block` is on the canonical chain or its height cannot be read.
+    fn may_stand(&self, block: BlockNumHash) -> bool {
+        match self.canonical_hash(block.number) {
+            Ok(hash) => hash == Some(block.hash),
+            Err(()) => true,
+        }
+    }
+
+    /// Whether `entry` may be replaced by a new tx at its nonce: it is built
+    /// into no block, or another block is canonical at its block's height.
+    fn replaceable(&self, entry: &HeldEntry) -> bool {
+        entry.block.is_none_or(|block| {
+            matches!(self.canonical_hash(block.number), Ok(Some(hash)) if hash != block.hash)
+        })
+    }
+
+    /// Admit `tx` into the contiguous held nonce chain for `(sender,
+    /// direction)`. A new hash at a held nonce replaces that tx in its place,
+    /// if the held one may be replaced ([`Self::replaceable`]) and the new one
+    /// bumps both fees by [`REPLACEMENT_TX_COST_PERCENT`]. Held txs below
+    /// `on_chain` have landed and do not advance the expected nonce a second
+    /// time. Duplicate hashes are idempotent, also once their nonce is below
+    /// `on_chain`: a held tx stays held until finality, and resubmitting it
+    /// answers as its first submission did, though it may have spent that nonce.
     pub fn push_contiguous(&self, tx: HeldTx, on_chain: u64) -> Result<(), AdmissionError> {
-        let mut state = self.state.lock().expect("held_pool mutex poisoned");
-        if state.by_hash.contains(&tx.hash) || state.in_flight.contains_key(&tx.hash) {
+        let mut entries = self.entries();
+        if entries.iter().any(|entry| entry.tx.hash == tx.hash) {
             return Ok(());
         }
-
-        let target_sender = tx.sender;
-        let target_direction = tx.direction;
-        let target_nonce = tx.nonce;
-        let same_chain = |sender: Address, direction: Direction| {
-            sender == target_sender && direction == target_direction
+        let expected = next_expected_nonce(&entries, tx.sender, tx.direction, on_chain);
+        let refused = AdmissionError::Nonce {
+            expected: expected.unwrap_or(u64::MAX),
+            on_chain,
         };
-        let queued_match = state.txs.iter().position(|queued| {
-            same_chain(queued.sender, queued.direction) && queued.nonce == target_nonce
-        });
-
-        if target_nonce < on_chain {
-            let expected = state
-                .next_expected_nonce(target_sender, target_direction, on_chain)
-                .unwrap_or(u64::MAX);
-            return Err(AdmissionError::Nonce { expected, on_chain });
+        if tx.nonce < on_chain {
+            return Err(refused);
         }
-
-        if let Some(queued_idx) = queued_match {
+        let same_nonce = entries.iter().position(|entry| {
+            entry.in_chain(tx.sender, tx.direction) && entry.tx.nonce == tx.nonce
+        });
+        if let Some(at) = same_nonce {
+            if !self.replaceable(&entries[at]) {
+                return Err(refused);
+            }
             // Geth price-bump rule: BOTH fees must bump over the replaced tx.
-            let required_max_fee = min_replacement_fee(state.txs[queued_idx].max_fee_per_gas);
-            let required_priority_fee =
-                min_replacement_fee(state.txs[queued_idx].priority_fee_per_gas);
+            let required_max_fee = min_replacement_fee(entries[at].tx.max_fee_per_gas);
+            let required_priority_fee = min_replacement_fee(entries[at].tx.priority_fee_per_gas);
             if tx.max_fee_per_gas < required_max_fee
                 || tx.priority_fee_per_gas < required_priority_fee
             {
@@ -234,168 +308,391 @@ impl HeldPool {
                     required_priority_fee,
                 });
             }
-            let replacement_hash = tx.hash;
-            let previous_hash = state.txs[queued_idx].hash;
-            state.txs[queued_idx] = tx;
-            state.by_hash.remove(&previous_hash);
-            state.by_hash.insert(replacement_hash);
+            entries[at] = HeldEntry::new(tx);
             return Ok(());
         }
-
-        if state.in_flight.values().any(|(sender, direction, nonce)| {
-            same_chain(*sender, *direction) && *nonce == target_nonce
-        }) {
-            return Err(AdmissionError::Nonce {
-                expected: state
-                    .next_expected_nonce(target_sender, target_direction, on_chain)
-                    .unwrap_or(u64::MAX),
-                on_chain,
-            });
+        if Some(tx.nonce) != expected {
+            return Err(refused);
         }
-
-        let Some(expected) = state.next_expected_nonce(target_sender, target_direction, on_chain)
-        else {
-            return Err(AdmissionError::Nonce {
-                expected: u64::MAX,
-                on_chain,
-            });
-        };
-        if target_nonce != expected {
-            return Err(AdmissionError::Nonce { expected, on_chain });
-        }
-        state.by_hash.insert(tx.hash);
-        state.txs.push_back(tx);
+        entries.push(HeldEntry::new(tx));
         Ok(())
     }
 
-    /// Re-queue recovered txs at the front, unless a newer queued replacement
-    /// owns that nonce; then discard the recovered root and suffix.
-    pub fn push_front_batch(&self, recovered: Vec<HeldTx>) {
-        let mut state = self.state.lock().expect("held_pool mutex poisoned");
-        let mut replacement_roots: HashMap<(Address, Direction), (u64, TxHash)> = HashMap::new();
-        for tx in &recovered {
-            let replacement = state.txs.iter().find(|queued| {
-                queued.sender == tx.sender
-                    && queued.direction == tx.direction
-                    && queued.nonce == tx.nonce
-                    && queued.hash != tx.hash
-            });
-            if let Some(replacement) = replacement {
-                replacement_roots
-                    .entry((tx.sender, tx.direction))
-                    .and_modify(|(nonce, hash)| {
-                        if tx.nonce < *nonce {
-                            *nonce = tx.nonce;
-                            *hash = replacement.hash;
-                        }
-                    })
-                    .or_insert((tx.nonce, replacement.hash));
-            }
-        }
-
-        for tx in recovered.into_iter().rev() {
-            if let Some(&(conflict_nonce, replacement_hash)) =
-                replacement_roots.get(&(tx.sender, tx.direction))
-                && tx.nonce >= conflict_nonce
-            {
-                state.release_in_flight(&tx);
-                event!(
-                    name: "eez.held_pool.recovery_conflict",
-                    Level::WARN,
-                    recovered_hash = %tx.hash,
-                    replacement_hash = %replacement_hash,
-                    sender = %tx.sender,
-                    direction = ?tx.direction,
-                    nonce = tx.nonce,
-                    conflict_nonce,
-                    "newer queued replacement wins; discarding recovered nonce-chain suffix",
-                );
-                continue;
-            }
-            state.push_front_recovered(tx);
-        }
-    }
-
-    /// Release txs that were drained into an optimistic bundle and are now
-    /// known not to need nonce reservation anymore.
-    pub fn release_in_flight_batch(&self, txs: &[HeldTx]) {
-        let mut state = self.state.lock().expect("held_pool mutex poisoned");
-        for tx in txs {
-            state.release_in_flight(tx);
-        }
-    }
-
-    /// Splits `txs` into those whose nonce is still reserved in flight and
-    /// those released already.
-    pub(crate) fn partition_reserved(&self, txs: Vec<HeldTx>) -> (Vec<HeldTx>, Vec<HeldTx>) {
-        let state = self.state.lock().expect("held_pool mutex poisoned");
-        txs.into_iter()
-            .partition(|tx| state.in_flight.contains_key(&tx.hash))
-    }
-
-    /// Release the nonce reservations of `hashes`; a reservation is keyed by
-    /// hash, so no body is needed.
-    pub(crate) fn release_by_hash(&self, hashes: impl IntoIterator<Item = TxHash>) {
-        let mut state = self.state.lock().expect("held_pool mutex poisoned");
-        for hash in hashes {
-            state.in_flight.remove(&hash);
-        }
-    }
-
-    /// Atomically evict every queued and in-flight reservation at or above
-    /// `nonce` in one sender/direction chain. Returns queued transactions that
-    /// were removed; callers already own any matching in-flight transactions.
-    #[must_use]
-    pub fn evict_chain_at_or_above(
+    /// Classifies every held tx for a Sync ticket and takes up to `max` usable
+    /// ones, in admission order. A tx whose block `stands` on the chain of the
+    /// ticket's L2 parent is not usable. Of the others, `nonce` reads the
+    /// sender's next nonce on the tx's source chain at the ticket's parent
+    /// (inbound: the pinned L1 parent; outbound: the L2 parent): a nonce it has
+    /// not passed is usable, a passed one waits, and a failed read (`None`)
+    /// skips the sender for this drain. A tx whose block left the chain forgets
+    /// it once its nonce is read. A usable tx above a lower nonce of its sender,
+    /// not passed, that the drain does not take is not taken either: it cannot
+    /// run without it. Nothing leaves the held pool.
+    ///
+    /// `stands` and `nonce` run without the held pool's lock. What they decide
+    /// applies only to a tx still held with the block it had when read: a tx
+    /// admitted, replaced or built into another block meanwhile waits for the
+    /// next drain, and so do its sender's later nonces.
+    pub fn drain(
         &self,
-        sender: Address,
-        direction: Direction,
-        nonce: u64,
-    ) -> Vec<HeldTx> {
-        let mut state = self.state.lock().expect("held_pool mutex poisoned");
-        let mut evicted = Vec::new();
-        let queued = std::mem::take(&mut state.txs);
-        let mut kept = VecDeque::with_capacity(queued.len());
-        for tx in queued {
-            if tx.sender == sender && tx.direction == direction && tx.nonce >= nonce {
-                state.by_hash.remove(&tx.hash);
-                evicted.push(tx);
+        rollup_id: u64,
+        max: usize,
+        mut stands: impl FnMut(BlockNumHash) -> bool,
+        mut nonce: impl FnMut(Address, Direction) -> Option<u64>,
+    ) -> Drained {
+        let held: Vec<HeldEntry> = self.entries().clone();
+        let mut standing_blocks: HashMap<BlockNumHash, bool> = HashMap::new();
+        let mut nonces: HashMap<(Address, Direction), Option<u64>> = HashMap::new();
+        let mut found: HashMap<TxHash, (Option<BlockNumHash>, Found)> =
+            HashMap::with_capacity(held.len());
+        for entry in held {
+            let standing = entry.block.is_some_and(|block| {
+                *standing_blocks
+                    .entry(block)
+                    .or_insert_with(|| stands(block))
+            });
+            let (sender, direction) = (entry.tx.sender, entry.tx.direction);
+            let class = if standing {
+                Found::Standing
             } else {
-                kept.push_back(tx);
-            }
+                match *nonces
+                    .entry((sender, direction))
+                    .or_insert_with(|| nonce(sender, direction))
+                {
+                    None => Found::Unread,
+                    Some(source_nonce) if source_nonce > entry.tx.nonce => {
+                        Found::Waiting { source_nonce }
+                    }
+                    Some(_) => Found::Usable,
+                }
+            };
+            found.insert(entry.tx.hash, (entry.block, class));
         }
-        state.txs = kept;
-        state
-            .in_flight
-            .retain(|_, (s, d, n)| !(*s == sender && *d == direction && *n >= nonce));
-        evicted
-    }
 
-    /// Drain every queued transaction and reserve its nonce as in-flight.
-    /// Recovery paths can return the batch with [`Self::push_front_batch`].
-    pub fn pop_all(&self) -> Vec<HeldTx> {
-        self.pop_n(usize::MAX)
-    }
-
-    /// Drain up to `max` held txs (FIFO). A bundle is all-or-nothing, so one
-    /// un-includable tx drops the whole bundle; capping bounds how many good txs
-    /// that takes down, at the cost of more Sync slots to drain a large pool.
-    pub fn pop_n(&self, max: usize) -> Vec<HeldTx> {
-        let mut state = self.state.lock().expect("held_pool mutex poisoned");
-        let count = max.min(state.txs.len());
-        let drained: Vec<_> = state.txs.drain(..count).collect();
-        for tx in &drained {
-            state.by_hash.remove(&tx.hash);
-            state.mark_in_flight(tx);
+        // The lowest nonce of each sender and direction, not passed, that this
+        // drain leaves: a later nonce cannot run without it.
+        let mut left_at: HashMap<(Address, Direction), u64> = HashMap::new();
+        let mut drained = Drained::default();
+        let mut entries = self.entries();
+        for entry in entries.iter_mut() {
+            let (sender, direction) = (entry.tx.sender, entry.tx.direction);
+            let class = match found.get(&entry.tx.hash) {
+                Some(&(block, class)) if entry.block == block => Some(class),
+                _ => None,
+            };
+            let taken = matches!(class, Some(Found::Usable))
+                && drained.usable.len() < max
+                && !left_at.contains_key(&(sender, direction));
+            let not_passed = nonces
+                .get(&(sender, direction))
+                .copied()
+                .flatten()
+                .is_some_and(|source_nonce| source_nonce <= entry.tx.nonce);
+            if !taken && not_passed {
+                left_at.entry((sender, direction)).or_insert(entry.tx.nonce);
+            }
+            let Some(class) = class else {
+                continue;
+            };
+            match class {
+                Found::Standing => drained.standing += 1,
+                Found::Unread => drained.skipped += 1,
+                Found::Waiting { source_nonce } => {
+                    let left = entry.block.take();
+                    if !entry.waiting {
+                        event!(
+                            name: "eez.composer.held.waiting",
+                            Level::INFO,
+                            event_name = "eez.composer.held.waiting",
+                            rollup_id,
+                            tx_hash = %entry.tx.hash,
+                            sender = %sender,
+                            direction = ?direction,
+                            nonce = entry.tx.nonce,
+                            source_nonce,
+                            left.number = left.map(|block| block.number),
+                            left.hash = left.map(|block| block.hash.to_string()),
+                            "held tx {{tx_hash}}: its sender's nonce has passed it at the ticket's parent; it waits, held, until that nonce is final",
+                        );
+                    }
+                    entry.waiting = true;
+                    drained.waiting += 1;
+                }
+                Found::Usable => {
+                    entry.waiting = false;
+                    if let Some(left) = entry.block.take() {
+                        event!(
+                            name: "eez.composer.held.returned",
+                            Level::INFO,
+                            event_name = "eez.composer.held.returned",
+                            rollup_id,
+                            tx_hash = %entry.tx.hash,
+                            sender = %sender,
+                            direction = ?direction,
+                            nonce = entry.tx.nonce,
+                            block.number = left.number,
+                            block.hash = %left.hash,
+                            "held tx {{tx_hash}} is usable again: block {{block.number}}, which carried it, is not on the ticket's chain",
+                        );
+                    }
+                    if taken {
+                        drained.usable.push(entry.tx.clone());
+                    }
+                }
+            }
         }
         drained
     }
 
-    /// Whether `hash` is queued or in flight. The L2 pool refuses these, and
+    /// Records `block` as the block this composer built each of `hashes`
+    /// into, in place of any block recorded before.
+    pub fn record_block(&self, hashes: &[TxHash], block: BlockNumHash) {
+        let mut entries = self.entries();
+        for entry in entries
+            .iter_mut()
+            .filter(|entry| hashes.contains(&entry.tx.hash))
+        {
+            entry.block = Some(block);
+            entry.waiting = false;
+        }
+    }
+
+    /// The held txs this composer built into `block`, in admission order.
+    #[must_use]
+    pub fn built_into(&self, block: BlockNumHash) -> Vec<HeldTx> {
+        self.entries()
+            .iter()
+            .filter(|entry| entry.block == Some(block))
+            .map(|entry| entry.tx.clone())
+            .collect()
+    }
+
+    /// Keeps the attempts and exclusions of `txs`, copies a drain charged, on
+    /// the held txs with the same hashes.
+    pub(crate) fn keep_counts(&self, txs: &[HeldTx]) {
+        let mut entries = self.entries();
+        for tx in txs {
+            if let Some(entry) = entries.iter_mut().find(|entry| entry.tx.hash == tx.hash) {
+                entry.tx.attempts = tx.attempts;
+                entry.tx.exclusions = tx.exclusions;
+            }
+        }
+    }
+
+    /// Counts one `charge` against the held tx `hash`, built into no block or
+    /// into `block`, the one the charge is about. A tx built into another
+    /// block is not counted. Whether `block` stands does not matter: a charge
+    /// is issued only for a block that does not stay on the chain as built.
+    pub(crate) fn charge(
+        &self,
+        hash: TxHash,
+        charge: AttemptCharge,
+        block: BlockNumHash,
+    ) -> Charged {
+        let mut entries = self.entries();
+        let Some(entry) = entries.iter_mut().find(|entry| entry.tx.hash == hash) else {
+            return Charged::NotHeld;
+        };
+        if let Some(built) = entry.block
+            && built != block
+        {
+            return Charged::InAnotherBlock(built);
+        }
+        match charge {
+            AttemptCharge::Settlement => entry.tx.attempts = entry.tx.attempts.saturating_add(1),
+            AttemptCharge::Excluded => {
+                entry.tx.exclusions = entry.tx.exclusions.saturating_add(1);
+            }
+            AttemptCharge::None => {}
+        }
+        Charged::Counted(entry.tx.clone())
+    }
+
+    /// Evicts the held tx `hash` with the held txs of its sender and direction
+    /// at higher nonces, except those built into a block other than `charged`,
+    /// the block whose charge or rejection evicts them, that stands on the
+    /// canonical chain or whose height cannot be read: they stay until that
+    /// block or their nonce is final.
+    /// `charged` is `None` for an eviction no block's fate decided. A tx no
+    /// longer held, replaced at its nonce or dropped, or itself spared,
+    /// evicts nothing: its nonce leaves no gap. Returns the evicted txs.
+    #[must_use]
+    pub fn evict_with_later_nonces(
+        &self,
+        hash: TxHash,
+        charged: Option<BlockNumHash>,
+    ) -> Vec<HeldTx> {
+        let mut standing_blocks: HashMap<BlockNumHash, bool> = HashMap::new();
+        let mut spared_by = |block: Option<BlockNumHash>| {
+            block.filter(|block| {
+                Some(*block) != charged
+                    && *standing_blocks
+                        .entry(*block)
+                        .or_insert_with(|| self.may_stand(*block))
+            })
+        };
+        let mut entries = self.entries();
+        let Some(root) = entries.iter().find(|entry| entry.tx.hash == hash) else {
+            return Vec::new();
+        };
+        let (sender, direction, nonce) = (root.tx.sender, root.tx.direction, root.tx.nonce);
+        let root_spared = spared_by(root.block).is_some();
+        let mut evicted = Vec::new();
+        entries.retain(|entry| {
+            if !entry.in_chain(sender, direction)
+                || entry.tx.nonce < nonce
+                || (root_spared && entry.tx.hash != hash)
+            {
+                return true;
+            }
+            if let Some(block) = spared_by(entry.block) {
+                event!(
+                    name: "eez.composer.held.eviction_spared",
+                    Level::WARN,
+                    event_name = "eez.composer.held.eviction_spared",
+                    tx_hash = %entry.tx.hash,
+                    sender = %sender,
+                    direction = ?direction,
+                    nonce = entry.tx.nonce,
+                    gap_at = nonce,
+                    block.number = block.number,
+                    block.hash = %block.hash,
+                    "held tx {{tx_hash}} is not evicted: block {{block.number}}, which carries it, stands or its height cannot be read; it stays held until that block or its nonce is final",
+                );
+                return true;
+            }
+            evicted.push(entry.tx.clone());
+            false
+        });
+        evicted
+    }
+
+    /// Whether a tx is held that is built into no block, or into one that
+    /// `stands` finds off the chain: a tx a drain on that chain classifies by
+    /// its nonce, a waiting one included. `stands` runs without the held pool's
+    /// lock.
+    pub fn holds_tx_outside_standing_blocks(
+        &self,
+        mut stands: impl FnMut(BlockNumHash) -> bool,
+    ) -> bool {
+        // `None` when some held tx is built into no block.
+        let blocks: Option<HashSet<BlockNumHash>> =
+            self.entries().iter().map(|entry| entry.block).collect();
+        blocks.is_none_or(|blocks| blocks.into_iter().any(|block| !stands(block)))
+    }
+
+    /// Whether a tx is held, inbound or outbound, that a drain may take: it is
+    /// built into no block on the canonical chain and does not wait for its
+    /// passed nonce. The blocks are read without the held pool's lock.
+    #[must_use]
+    pub fn holds_tx_a_drain_may_take(&self) -> bool {
+        // `None` when some such tx is built into no block.
+        let blocks: Option<HashSet<BlockNumHash>> = self
+            .entries()
+            .iter()
+            .filter(|entry| !entry.waiting)
+            .map(|entry| entry.block)
+            .collect();
+        blocks.is_none_or(|blocks| blocks.into_iter().any(|block| !self.stands(block)))
+    }
+
+    /// Drops each held tx that has run for good: its sender's nonce at the
+    /// finalized state of its source chain, as `finalized_nonce` reads it,
+    /// has passed it, or the block it is built into stands on the canonical
+    /// L2 chain at or below `finalized_l2`, the finalized L2 block's number,
+    /// also when that nonce never passes it. `None` from `finalized_nonce`
+    /// drops nothing of that sender by its nonce; `finalized_l2` `None`
+    /// drops no tx by its block.
+    ///
+    /// The chains are read without the held pool's lock. A finalized nonce past
+    /// a tx's stays past it, so that drop applies as well to a tx of a sender
+    /// read that was admitted meanwhile; a final block drops only a tx still
+    /// held with the block it had when read.
+    pub fn drop_finalized(
+        &self,
+        rollup_id: u64,
+        finalized_l2: Option<u64>,
+        mut finalized_nonce: impl FnMut(Address, Direction) -> Option<u64>,
+    ) -> Swept {
+        let (senders, built): (HashSet<(Address, Direction)>, Vec<(TxHash, BlockNumHash)>) = {
+            let entries = self.entries();
+            let senders = entries
+                .iter()
+                .map(|entry| (entry.tx.sender, entry.tx.direction))
+                .collect();
+            let built = entries
+                .iter()
+                .filter_map(|entry| Some((entry.tx.hash, entry.block?)))
+                .filter(|(_, block)| {
+                    finalized_l2.is_some_and(|finalized| block.number <= finalized)
+                })
+                .collect();
+            (senders, built)
+        };
+        let finalized: HashMap<(Address, Direction), u64> = senders
+            .into_iter()
+            .filter_map(|(sender, direction)| {
+                finalized_nonce(sender, direction).map(|nonce| ((sender, direction), nonce))
+            })
+            .collect();
+        let mut standing_blocks: HashMap<BlockNumHash, bool> = HashMap::new();
+        let in_final_block: HashSet<(TxHash, BlockNumHash)> = built
+            .into_iter()
+            .filter(|(_, block)| {
+                *standing_blocks
+                    .entry(*block)
+                    .or_insert_with(|| self.stands(*block))
+            })
+            .collect();
+        let mut swept = Swept::default();
+        self.entries().retain(|entry| {
+            let (sender, direction) = (entry.tx.sender, entry.tx.direction);
+            let final_block = entry
+                .block
+                .filter(|block| in_final_block.contains(&(entry.tx.hash, *block)));
+            let nonce_passed = finalized
+                .get(&(sender, direction))
+                .is_some_and(|finalized| *finalized > entry.tx.nonce);
+            if let Some(block) = final_block {
+                event!(
+                    name: "eez.composer.held.dropped",
+                    Level::DEBUG,
+                    event_name = "eez.composer.held.dropped",
+                    rollup_id,
+                    tx_hash = %entry.tx.hash,
+                    sender = %sender,
+                    direction = ?direction,
+                    nonce = entry.tx.nonce,
+                    block.number = block.number,
+                    block.hash = %block.hash,
+                    "held tx {{tx_hash}} dropped: block {{block.number}}, which carries it, is final",
+                );
+                swept.in_final_block += 1;
+            } else if nonce_passed {
+                event!(
+                    name: "eez.composer.held.dropped",
+                    Level::DEBUG,
+                    event_name = "eez.composer.held.dropped",
+                    rollup_id,
+                    tx_hash = %entry.tx.hash,
+                    sender = %sender,
+                    direction = ?direction,
+                    nonce = entry.tx.nonce,
+                    "held tx {{tx_hash}} dropped: its nonce is final",
+                );
+            } else {
+                return true;
+            }
+            swept.dropped.push(entry.tx.clone());
+            false
+        });
+        swept
+    }
+
+    /// Whether `hash` is held, in any state. The L2 pool refuses these, and
     /// the [`Self::refused`] ones: only the composer includes a cross-chain tx.
     pub fn contains(&self, hash: &TxHash) -> bool {
-        let state = self.state.lock().expect("held_pool mutex poisoned");
-        state.by_hash.contains(hash) || state.in_flight.contains_key(hash)
+        self.entries().iter().any(|entry| entry.tx.hash == *hash)
     }
 
     /// The refused part of this pool, which the L2 pool's filter expires as
@@ -406,22 +703,27 @@ impl HeldPool {
     }
 
     /// Refuse `hashes` ([`RefusedTxs::refuse`]): cross-chain txs in blocks a
-    /// reorg drops up to `last_dropped`, which this pool may release before
-    /// reth re-adds them, or never have held.
+    /// reorg drops up to `last_dropped`, which this pool may not hold when
+    /// reth re-adds them.
     pub fn refuse(&self, hashes: impl IntoIterator<Item = TxHash>, last_dropped: u64) {
         self.refused.refuse(hashes, last_dropped);
     }
 
-    /// Number of currently-held txs.
-    pub fn len(&self) -> usize {
-        self.state
-            .lock()
-            .expect("held_pool mutex poisoned")
-            .txs
-            .len()
+    /// The held txs, in admission order.
+    #[must_use]
+    pub fn txs(&self) -> Vec<HeldTx> {
+        self.entries()
+            .iter()
+            .map(|entry| entry.tx.clone())
+            .collect()
     }
 
-    /// True iff the pool is empty.
+    /// Number of held txs.
+    pub fn len(&self) -> usize {
+        self.entries().len()
+    }
+
+    /// True iff no tx is held.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -430,163 +732,84 @@ impl HeldPool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_primitives::B256;
-    use proptest::prelude::*;
+    use crate::composer::tests::held;
 
-    fn insert(pool: &HeldPool, tx: HeldTx, on_chain: u64) {
-        pool.push_contiguous(tx, on_chain).unwrap();
+    const A: Address = Address::repeat_byte(0x0a);
+    const B: Address = Address::repeat_byte(0x0b);
+    const C: Address = Address::repeat_byte(0x0c);
+
+    fn block(number: u64, byte: u8) -> BlockNumHash {
+        BlockNumHash::new(number, B256::repeat_byte(byte))
     }
 
-    fn tx(byte: u8) -> HeldTx {
-        tx_dir(byte, Direction::Inbound)
+    fn hashes(txs: &[HeldTx]) -> Vec<TxHash> {
+        txs.iter().map(|tx| tx.hash).collect()
     }
 
-    fn tx_dir(byte: u8, direction: Direction) -> HeldTx {
-        HeldTx {
-            raw_tx: Bytes::from(vec![byte; 32]),
-            hash: TxHash::from(B256::repeat_byte(byte)),
-            attempts: 0,
-            exclusions: 0,
-            max_fee_per_gas: u128::from(byte),
-            priority_fee_per_gas: u128::from(byte),
-            sender: Address::repeat_byte(byte),
-            nonce: u64::from(byte),
-            direction,
-        }
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(192))]
-
-        /// Arbitrary admission/drain/recovery/settlement interleavings preserve
-        /// FIFO within each sender+direction chain and keep every live
-        /// transaction represented exactly once.
-        #[test]
-        fn held_pool_state_machine_preserves_fifo_and_ownership(
-            operations in proptest::collection::vec((0u8..4, 0u8..4, any::<bool>(), 0usize..8), 1..160),
-        ) {
-            let pool = HeldPool::new();
-            let mut next_hash = 1u8;
-            let mut drained = Vec::<HeldTx>::new();
-            let mut live = HashSet::<TxHash>::new();
-
-            for (kind, sender_tag, outbound, amount) in operations {
-                match kind {
-                    0 => {
-                        let sender = Address::repeat_byte(sender_tag.saturating_add(1));
-                        let direction = if outbound { Direction::Outbound } else { Direction::Inbound };
-                        let nonce = pool
-                            .state
-                            .lock()
-                            .unwrap()
-                            .next_expected_nonce(sender, direction, 0)
-                            .unwrap_or(u64::MAX);
-                        let hash = TxHash::from(B256::with_last_byte(next_hash));
-                        next_hash = next_hash.wrapping_add(1);
-                        let tx = HeldTx {
-                            raw_tx: Bytes::from(hash.as_slice().to_vec()),
-                            hash,
-                            attempts: 0,
-                            exclusions: 0,
-                            max_fee_per_gas: 1_000,
-                            priority_fee_per_gas: 100,
-                            sender,
-                            nonce,
-                            direction,
-                        };
-                        if pool.push_contiguous(tx, 0).is_ok() {
-                            live.insert(hash);
-                        }
-                    }
-                    1 => drained.extend(pool.pop_n(amount)),
-                    2 => {
-                        pool.push_front_batch(std::mem::take(&mut drained));
-                    }
-                    _ => {
-                        pool.release_in_flight_batch(&drained);
-                        for tx in drained.drain(..) {
-                            live.remove(&tx.hash);
-                        }
-                    }
-                }
-
-                let state = pool.state.lock().unwrap();
-                let represented = state
-                    .txs
-                    .iter()
-                    .map(|tx| tx.hash)
-                    .chain(state.in_flight.keys().copied())
-                    .collect::<Vec<_>>();
-                let unique = represented.iter().copied().collect::<HashSet<_>>();
-                prop_assert_eq!(represented.len(), unique.len(), "a tx exists in two pool states");
-                prop_assert_eq!(&unique, &live, "a live tx was duplicated or silently lost");
-
-                for sender_tag in 1u8..=4 {
-                    let sender = Address::repeat_byte(sender_tag);
-                    for direction in [Direction::Inbound, Direction::Outbound] {
-                        let nonces = state
-                            .txs
-                            .iter()
-                            .filter(|tx| tx.sender == sender && tx.direction == direction)
-                            .map(|tx| tx.nonce)
-                            .collect::<Vec<_>>();
-                        prop_assert!(
-                            nonces.windows(2).all(|pair| pair[0] < pair[1]),
-                            "per-sender FIFO violated: {:?}",
-                            nonces,
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn push_then_pop_returns_fifo() {
+    /// A pool whose canonical chain holds `blocks`, one per height.
+    fn pool_on(blocks: &'static [(u64, u8)]) -> HeldPool {
         let pool = HeldPool::new();
-        insert(&pool, tx(1), 1);
-        insert(&pool, tx(2), 2);
-        insert(&pool, tx(3), 3);
-        let drained = pool.pop_all();
-        assert_eq!(drained.len(), 3);
-        assert_eq!(drained[0].hash, TxHash::from(B256::repeat_byte(1)));
-        assert_eq!(drained[2].hash, TxHash::from(B256::repeat_byte(3)));
-        assert!(pool.is_empty());
+        pool.read_canonical_chain(Box::new(move |number| {
+            Ok(blocks
+                .iter()
+                .find(|(height, _)| *height == number)
+                .map(|(_, byte)| B256::repeat_byte(*byte)))
+        }));
+        pool
     }
 
+    /// Duplicates are idempotent; each sender and direction keeps its own
+    /// contiguous chain from the source nonce, counting held txs in any state
+    /// at or above it; a spent or gapped nonce is refused.
     #[test]
-    fn push_dedupes_by_hash() {
+    fn admission_keeps_each_senders_nonces_contiguous() {
         let pool = HeldPool::new();
-        let original = tx(1);
-        insert(&pool, original.clone(), 1);
-        pool.push_contiguous(original.clone(), 1).unwrap();
-        assert_eq!(pool.len(), 1);
-
-        let drained = pool.pop_all();
-        pool.push_contiguous(original.clone(), 1).unwrap();
-        let mut replacement = original;
-        replacement.hash = TxHash::from(B256::repeat_byte(9));
+        pool.push_contiguous(held(A, Direction::Inbound, 0, 1), 0)
+            .unwrap();
+        pool.push_contiguous(held(A, Direction::Inbound, 0, 1), 0)
+            .unwrap();
+        pool.push_contiguous(held(A, Direction::Outbound, 0, 2), 0)
+            .unwrap();
+        // Nonce 0 landed: the source nonce is 1 and the held tx is not
+        // counted a second time.
+        pool.push_contiguous(held(A, Direction::Inbound, 1, 3), 1)
+            .unwrap();
         assert_eq!(
-            pool.push_contiguous(replacement, 1).unwrap_err(),
-            AdmissionError::Nonce {
+            pool.push_contiguous(held(A, Direction::Inbound, 3, 4), 1),
+            Err(AdmissionError::Nonce {
                 expected: 2,
                 on_chain: 1
-            }
+            })
         );
-        pool.release_in_flight_batch(&drained);
+        assert_eq!(
+            pool.push_contiguous(held(A, Direction::Inbound, 0, 5), 1),
+            Err(AdmissionError::Nonce {
+                expected: 2,
+                on_chain: 1
+            }),
+            "a spent nonce"
+        );
+        // The highest nonce has no next one, and its tx can still be replaced.
+        pool.push_contiguous(held(B, Direction::Inbound, u64::MAX, 6), u64::MAX)
+            .unwrap();
+        pool.push_contiguous(held(B, Direction::Inbound, u64::MAX, 7), u64::MAX)
+            .unwrap();
+        assert_eq!(
+            hashes(&pool.txs()),
+            [1, 2, 3, 7].map(TxHash::repeat_byte).to_vec()
+        );
     }
 
     #[test]
     fn underpriced_replacement_is_rejected() {
         let pool = HeldPool::new();
-        let mut original = tx(1);
+        let mut original = held(A, Direction::Inbound, 1, 1);
         original.max_fee_per_gas = 100;
         original.priority_fee_per_gas = 10;
-        insert(&pool, original, 1);
+        pool.push_contiguous(original, 1).unwrap();
 
         // Cap bumped but tip not (geth rule: BOTH must bump).
-        let mut replacement = tx(1);
-        replacement.hash = TxHash::from(B256::repeat_byte(9));
+        let mut replacement = held(A, Direction::Inbound, 1, 9);
         replacement.max_fee_per_gas = 110;
         replacement.priority_fee_per_gas = 10;
         assert_eq!(
@@ -607,332 +830,321 @@ mod tests {
         // Both bumped → replaces.
         replacement.max_fee_per_gas = 110;
         pool.push_contiguous(replacement.clone(), 1).unwrap();
-        assert_eq!(pool.pop_all()[0].hash, replacement.hash);
-    }
-
-    #[test]
-    fn contiguity_is_isolated_per_direction() {
-        // Same EOA, two independent nonce chains. Admission / draining one
-        // direction must never touch the other.
-        let pool = HeldPool::new();
-        let sender = Address::repeat_byte(7);
-        let mk = |nonce: u64, dir: Direction, h: u8| HeldTx {
-            raw_tx: Bytes::from(vec![h; 4]),
-            hash: TxHash::from(B256::repeat_byte(h)),
-            attempts: 0,
-            exclusions: 0,
-            max_fee_per_gas: u128::from(h),
-            priority_fee_per_gas: u128::from(h),
-            sender,
-            nonce,
-            direction: dir,
-        };
-        insert(&pool, mk(0, Direction::Inbound, 1), 0);
-        insert(&pool, mk(1, Direction::Inbound, 2), 0);
-        insert(&pool, mk(0, Direction::Outbound, 3), 0);
-        insert(&pool, mk(1, Direction::Outbound, 4), 0);
-
-        let evicted = pool.evict_chain_at_or_above(sender, Direction::Outbound, 1);
-        assert_eq!(evicted.len(), 1);
-        assert_eq!(evicted[0].nonce, 1);
-        assert_eq!(evicted[0].direction, Direction::Outbound);
-
-        let remaining = pool.pop_n(usize::MAX);
-        assert_eq!(
-            remaining
-                .iter()
-                .filter(|tx| tx.direction == Direction::Inbound)
-                .count(),
-            2,
-            "inbound chain must remain untouched"
-        );
-        assert!(
-            remaining
-                .iter()
-                .any(|tx| { tx.direction == Direction::Outbound && tx.nonce == 0 })
-        );
+        assert_eq!(hashes(&pool.txs()), vec![replacement.hash]);
     }
 
     #[test]
     fn queued_nonce_replacement_preserves_position_and_suffix() {
         let pool = HeldPool::new();
-        let sender = Address::repeat_byte(9);
-        let other_sender = Address::repeat_byte(8);
-        let mk = |sender: Address, nonce: u64, direction: Direction, h: u8| HeldTx {
-            raw_tx: Bytes::from(vec![h; 4]),
-            hash: TxHash::from(B256::repeat_byte(h)),
-            attempts: 0,
-            exclusions: 0,
-            max_fee_per_gas: u128::from(h),
-            priority_fee_per_gas: u128::from(h),
-            sender,
-            nonce,
-            direction,
-        };
+        for tx in [
+            held(A, Direction::Inbound, 0, 1),
+            held(B, Direction::Inbound, 0, 10),
+            held(A, Direction::Inbound, 1, 2),
+            held(A, Direction::Outbound, 0, 20),
+            held(A, Direction::Inbound, 2, 3),
+        ] {
+            pool.push_contiguous(tx, 0).unwrap();
+        }
 
-        insert(&pool, mk(sender, 0, Direction::Inbound, 1), 0);
-        insert(&pool, mk(other_sender, 0, Direction::Inbound, 10), 0);
-        insert(&pool, mk(sender, 1, Direction::Inbound, 2), 0);
-        insert(&pool, mk(sender, 0, Direction::Outbound, 20), 0);
-        insert(&pool, mk(sender, 2, Direction::Inbound, 3), 0);
-        insert(&pool, mk(other_sender, 1, Direction::Inbound, 11), 0);
-        insert(&pool, mk(sender, 1, Direction::Outbound, 21), 0);
-
-        pool.push_contiguous(mk(sender, 1, Direction::Inbound, 9), 0)
+        pool.push_contiguous(held(A, Direction::Inbound, 1, 9), 0)
             .unwrap();
 
-        let drained = pool.pop_all();
-        assert!(drained.iter().any(|tx| {
-            tx.sender == sender
-                && tx.direction == Direction::Outbound
-                && tx.nonce == 1
-                && tx.hash == TxHash::from(B256::repeat_byte(21))
-        }));
-        let hashes: Vec<_> = drained.iter().map(|tx| tx.hash).collect();
         assert_eq!(
-            hashes,
-            vec![
-                TxHash::from(B256::repeat_byte(1)),
-                TxHash::from(B256::repeat_byte(10)),
-                TxHash::from(B256::repeat_byte(9)),
-                TxHash::from(B256::repeat_byte(20)),
-                TxHash::from(B256::repeat_byte(3)),
-                TxHash::from(B256::repeat_byte(11)),
-                TxHash::from(B256::repeat_byte(21)),
-            ]
+            hashes(&pool.txs()),
+            [1, 10, 9, 20, 3].map(TxHash::repeat_byte).to_vec()
         );
     }
 
+    /// A same-nonce replacement takes the held tx's place only while that tx
+    /// is usable: built into no block, or into one another block replaced at
+    /// its height. Its block standing, or above the head, refuses it.
     #[test]
-    fn queued_replacement_allows_lower_in_flight_but_not_in_flight_nonce() {
-        let pool = HeldPool::new();
-        let sender = Address::repeat_byte(9);
-        let mk = |nonce: u64, h: u8| HeldTx {
-            raw_tx: Bytes::from(vec![h; 4]),
-            hash: TxHash::from(B256::repeat_byte(h)),
-            attempts: 0,
-            exclusions: 0,
-            max_fee_per_gas: u128::from(h),
-            priority_fee_per_gas: u128::from(h),
-            sender,
-            nonce,
-            direction: Direction::Inbound,
-        };
-        for nonce in 0..=2 {
-            insert(&pool, mk(nonce, nonce as u8 + 1), 0);
+    fn a_replacement_is_refused_unless_its_tx_is_usable() {
+        let pool = pool_on(&[(5, 0x55), (6, 0x66)]);
+        let replacement = |nonce, byte| held(A, Direction::Inbound, nonce, byte);
+        for nonce in 0..4 {
+            pool.push_contiguous(replacement(nonce, nonce as u8 + 1), 0)
+                .unwrap();
         }
-        let drained = pool.pop_n(1);
-        assert_eq!(drained[0].nonce, 0);
+        pool.record_block(&[TxHash::repeat_byte(1)], block(5, 0x55));
+        pool.record_block(&[TxHash::repeat_byte(2)], block(6, 0xee));
+        pool.record_block(&[TxHash::repeat_byte(3)], block(7, 0x77));
+        let refused = Err(AdmissionError::Nonce {
+            expected: 4,
+            on_chain: 0,
+        });
 
-        pool.push_contiguous(mk(1, 9), 0).unwrap();
         assert_eq!(
-            pool.push_contiguous(mk(0, 8), 0).unwrap_err(),
-            AdmissionError::Nonce {
-                expected: 3,
-                on_chain: 0
-            }
+            pool.push_contiguous(replacement(0, 0x91), 0),
+            refused,
+            "its block stands"
         );
-        pool.push_contiguous(mk(2, 7), 0).unwrap();
-
-        let queued = pool.pop_all();
-        assert_eq!(queued.len(), 2);
-        assert_eq!(queued[0].hash, TxHash::from(B256::repeat_byte(9)));
-        assert_eq!(queued[1].hash, TxHash::from(B256::repeat_byte(7)));
-    }
-
-    #[test]
-    fn contiguous_push_handles_landed_but_not_derived_reservation() {
-        let pool = HeldPool::new();
-        let sender = Address::repeat_byte(0xa);
-        let mk = |nonce: u64, h: u8| HeldTx {
-            raw_tx: Bytes::from(vec![h; 4]),
-            hash: TxHash::from(B256::repeat_byte(h)),
-            attempts: 0,
-            exclusions: 0,
-            max_fee_per_gas: u128::from(h),
-            priority_fee_per_gas: u128::from(h),
-            sender,
-            nonce,
-            direction: Direction::Inbound,
-        };
-
-        pool.push_contiguous(mk(0, 1), 0).unwrap();
-        let drained = pool.pop_n(1);
-        assert_eq!(drained.len(), 1);
-        assert!(pool.is_empty());
-
-        // Before landing, nonce 0 is supplied by the in-flight reservation.
-        pool.push_contiguous(mk(1, 2), 0).unwrap();
-
-        // Once nonce 0 lands, the source-chain nonce advances to 1 while the
-        // reservation remains until Deriver confirmation. It must not be
-        // counted a second time; queued nonce 1 makes nonce 2 the next value.
-        pool.push_contiguous(mk(2, 3), 1).unwrap();
-        let err = pool.push_contiguous(mk(4, 4), 1).unwrap_err();
         assert_eq!(
-            err,
-            AdmissionError::Nonce {
-                expected: 3,
-                on_chain: 1
-            }
+            pool.push_contiguous(replacement(2, 0x93), 0),
+            refused,
+            "above the head"
         );
-
-        pool.release_in_flight_batch(&drained);
-    }
-
-    #[test]
-    fn max_nonce_can_be_replaced_while_queued_but_not_in_flight() {
-        let pool = HeldPool::new();
-        let sender = Address::repeat_byte(0xd);
-        let mk = |h: u8| HeldTx {
-            raw_tx: Bytes::from(vec![h; 4]),
-            hash: TxHash::from(B256::repeat_byte(h)),
-            attempts: 0,
-            exclusions: 0,
-            max_fee_per_gas: u128::from(h),
-            priority_fee_per_gas: u128::from(h),
-            sender,
-            nonce: u64::MAX,
-            direction: Direction::Inbound,
-        };
-
-        insert(&pool, mk(1), u64::MAX);
-        pool.push_contiguous(mk(2), u64::MAX).unwrap();
-        let drained = pool.pop_all();
-        assert_eq!(drained[0].hash, TxHash::from(B256::repeat_byte(2)));
+        pool.push_contiguous(replacement(1, 0x92), 0)
+            .expect("another block is canonical at its block's height");
+        pool.push_contiguous(replacement(3, 0x94), 0)
+            .expect("built into no block");
         assert_eq!(
-            pool.push_contiguous(mk(3), u64::MAX).unwrap_err(),
-            AdmissionError::Nonce {
-                expected: u64::MAX,
-                on_chain: u64::MAX
-            }
+            hashes(&pool.txs()),
+            [1, 0x92, 3, 0x94].map(TxHash::repeat_byte).to_vec()
         );
     }
 
+    /// One sender and direction loses its suffix from the evicted nonce up,
+    /// apart from a tx whose block stands; other chains are untouched. A tx
+    /// replaced at its nonce evicts nothing.
     #[test]
-    fn nonce_chain_eviction_removes_queued_and_in_flight_suffix_atomically() {
-        let pool = HeldPool::new();
-        let sender = Address::repeat_byte(0xe);
-        let mk = |nonce: u64, h: u8| HeldTx {
-            raw_tx: Bytes::from(vec![h; 4]),
-            hash: TxHash::from(B256::repeat_byte(h)),
-            attempts: 0,
-            exclusions: 0,
-            max_fee_per_gas: u128::from(h),
-            priority_fee_per_gas: u128::from(h),
-            sender,
-            nonce,
-            direction: Direction::Inbound,
-        };
-        for nonce in 0..=3 {
-            insert(&pool, mk(nonce, nonce as u8 + 1), 0);
+    fn nonce_chain_eviction_spares_a_tx_whose_block_stands() {
+        let pool = pool_on(&[(5, 0x55)]);
+        for tx in [
+            held(A, Direction::Inbound, 0, 1),
+            held(A, Direction::Inbound, 1, 2),
+            held(A, Direction::Outbound, 0, 3),
+            held(B, Direction::Inbound, 0, 4),
+            held(A, Direction::Inbound, 2, 5),
+            held(A, Direction::Inbound, 3, 6),
+        ] {
+            pool.push_contiguous(tx, 0).unwrap();
         }
-        let drained = pool.pop_n(3);
+        pool.record_block(&[TxHash::repeat_byte(5)], block(5, 0x55));
+        pool.record_block(&[TxHash::repeat_byte(2)], block(6, 0x66));
+
+        let evicted = pool.evict_with_later_nonces(TxHash::repeat_byte(2), None);
+
+        assert_eq!(hashes(&evicted), [2, 6].map(TxHash::repeat_byte).to_vec());
         assert_eq!(
-            drained.iter().map(|tx| tx.nonce).collect::<Vec<_>>(),
-            vec![0, 1, 2]
+            hashes(&pool.txs()),
+            [1, 3, 4, 5].map(TxHash::repeat_byte).to_vec()
         );
 
-        let queued = pool.evict_chain_at_or_above(sender, Direction::Inbound, 1);
-
-        assert_eq!(
-            queued.iter().map(|tx| tx.nonce).collect::<Vec<_>>(),
-            vec![3]
-        );
+        pool.push_contiguous(held(B, Direction::Inbound, 1, 7), 0)
+            .unwrap();
+        pool.push_contiguous(held(B, Direction::Inbound, 0, 8), 0)
+            .unwrap();
         assert!(
-            !pool
-                .state
-                .lock()
-                .unwrap()
-                .in_flight
-                .values()
-                .any(|(s, d, nonce)| { *s == sender && *d == Direction::Inbound && *nonce >= 1 }),
-            "inclusive eviction must release the root's own reservation"
+            pool.evict_with_later_nonces(TxHash::repeat_byte(4), None)
+                .is_empty()
         );
-        pool.push_contiguous(mk(1, 5), 0).unwrap();
-    }
-
-    #[test]
-    fn recovery_preserves_newer_replacement_and_discards_old_suffix() {
-        let pool = HeldPool::new();
-        let sender = Address::repeat_byte(0xf);
-        let mk = |nonce: u64, h: u8| HeldTx {
-            raw_tx: Bytes::from(vec![h; 4]),
-            hash: TxHash::from(B256::repeat_byte(h)),
-            attempts: 0,
-            exclusions: 0,
-            max_fee_per_gas: u128::from(h),
-            priority_fee_per_gas: u128::from(h),
-            sender,
-            nonce,
-            direction: Direction::Inbound,
-        };
-        let old_root = mk(0, 1);
-        let old_suffix = mk(1, 2);
-        insert(&pool, old_root.clone(), 0);
-        insert(&pool, old_suffix.clone(), 0);
-        let old_batch = pool.pop_n(2);
-
-        pool.release_in_flight_batch(&old_batch);
-        let replacement = mk(0, 9);
-        insert(&pool, replacement.clone(), 0);
-        pool.push_front_batch(old_batch);
-
-        let state = pool.state.lock().unwrap();
-        assert_eq!(state.txs.len(), 1);
-        assert_eq!(state.txs[0].hash, replacement.hash);
-        assert!(!state.in_flight.contains_key(&old_root.hash));
-        assert!(!state.in_flight.contains_key(&old_suffix.hash));
-    }
-
-    #[test]
-    fn same_hash_recovery_is_idempotent() {
-        let pool = HeldPool::new();
-        let original = tx(1);
-        insert(&pool, original.clone(), 1);
-        let drained = pool.pop_n(1);
-
-        pool.push_front_batch(drained.clone());
-        pool.push_front_batch(drained);
-
-        let state = pool.state.lock().unwrap();
-        assert_eq!(state.txs.len(), 1);
-        assert_eq!(state.txs[0].hash, original.hash);
-        assert!(state.in_flight.is_empty());
-    }
-
-    #[test]
-    fn pop_n_drains_fifo_prefix() {
-        let pool = HeldPool::new();
-        let sender_a = Address::repeat_byte(0xa);
-        let sender_b = Address::repeat_byte(0xb);
-        let mk = |sender: Address, nonce: u64, h: u8| HeldTx {
-            raw_tx: Bytes::from(vec![h; 4]),
-            hash: TxHash::from(B256::repeat_byte(h)),
-            attempts: 0,
-            exclusions: 0,
-            max_fee_per_gas: u128::from(h),
-            priority_fee_per_gas: u128::from(h),
-            sender,
-            nonce,
-            direction: Direction::Inbound,
-        };
-
-        insert(&pool, mk(sender_a, 0, 1), 0);
-        insert(&pool, mk(sender_a, 1, 2), 0);
-        insert(&pool, mk(sender_a, 2, 3), 0);
-        insert(&pool, mk(sender_b, 0, 4), 0);
-
-        let drained = pool.pop_n(3);
-        let hashes: Vec<_> = drained.iter().map(|tx| tx.hash).collect();
         assert_eq!(
-            hashes,
-            vec![
-                TxHash::from(B256::repeat_byte(1)),
-                TxHash::from(B256::repeat_byte(2)),
-                TxHash::from(B256::repeat_byte(3)),
-            ]
+            hashes(&pool.txs()),
+            [1, 3, 8, 5, 7].map(TxHash::repeat_byte).to_vec()
         );
-        assert_eq!(pool.pop_all()[0].hash, TxHash::from(B256::repeat_byte(4)));
+    }
+
+    /// A later nonce whose block cannot be read is spared, as one whose block
+    /// stands.
+    #[test]
+    fn nonce_chain_eviction_spares_a_tx_whose_block_is_unread() {
+        let pool = HeldPool::new();
+        pool.read_canonical_chain(Box::new(|number| match number {
+            6 => Err(()),
+            _ => Ok(None),
+        }));
+        for tx in [
+            held(A, Direction::Inbound, 0, 1),
+            held(A, Direction::Inbound, 1, 2),
+        ] {
+            pool.push_contiguous(tx, 0).unwrap();
+        }
+        pool.record_block(&[TxHash::repeat_byte(2)], block(6, 0x66));
+
+        let evicted = pool.evict_with_later_nonces(TxHash::repeat_byte(1), None);
+
+        assert_eq!(hashes(&evicted), [TxHash::repeat_byte(1)]);
+        assert_eq!(hashes(&pool.txs()), [TxHash::repeat_byte(2)]);
+    }
+
+    /// A tx spared for its block keeps its later nonces: it leaves no gap.
+    #[test]
+    fn a_spared_tx_keeps_its_later_nonces() {
+        let pool = pool_on(&[(5, 0x55)]);
+        pool.push_contiguous(held(A, Direction::Inbound, 0, 1), 0)
+            .unwrap();
+        pool.push_contiguous(held(A, Direction::Inbound, 1, 2), 0)
+            .unwrap();
+        pool.record_block(&[TxHash::repeat_byte(1)], block(5, 0x55));
+
+        assert!(
+            pool.evict_with_later_nonces(TxHash::repeat_byte(1), None)
+                .is_empty()
+        );
+        assert_eq!(
+            hashes(&pool.txs()),
+            [1, 2].map(TxHash::repeat_byte).to_vec()
+        );
+    }
+
+    /// A tx whose block stands is not usable; another reads its sender's nonce:
+    /// not passed is usable, passed waits, and a failed read skips the sender.
+    /// Usable txs come in admission order, capped at `max`, a block that left
+    /// the chain is forgotten, and nothing leaves the held pool.
+    #[test]
+    fn a_drain_classifies_each_tx_from_the_chains() {
+        let pool = HeldPool::new();
+        let built = held(A, Direction::Inbound, 0, 1);
+        let returned = held(A, Direction::Outbound, 4, 2);
+        let spent = held(B, Direction::Inbound, 2, 3);
+        let unread = held(C, Direction::Inbound, 0, 4);
+        let next = held(B, Direction::Inbound, 3, 5);
+        let unread_next = held(C, Direction::Inbound, 1, 6);
+        let fresh = held(B, Direction::Outbound, 0, 7);
+        for tx in [
+            &built,
+            &returned,
+            &spent,
+            &unread,
+            &next,
+            &unread_next,
+            &fresh,
+        ] {
+            pool.push_contiguous(tx.clone(), tx.nonce).unwrap();
+        }
+        let (standing, left) = (block(5, 0x55), block(6, 0x66));
+        pool.record_block(&[built.hash], standing);
+        pool.record_block(&[returned.hash], left);
+        let nonce = |sender, direction| match (sender, direction) {
+            (A, Direction::Outbound) => Some(4),
+            (B, Direction::Inbound) => Some(3),
+            (B, Direction::Outbound) => Some(0),
+            _ => None,
+        };
+
+        let drained = pool.drain(1, 2, |block| block == standing, nonce);
+        assert_eq!(hashes(&drained.usable), vec![returned.hash, next.hash]);
+        assert_eq!(
+            (drained.standing, drained.waiting, drained.skipped),
+            (1, 1, 2)
+        );
+        assert_eq!(pool.len(), 7, "a drain removes nothing");
+        assert_eq!(pool.built_into(standing)[0].hash, built.hash);
+        assert!(
+            pool.built_into(left).is_empty(),
+            "the left block is forgotten"
+        );
+
+        // Every block off the chain, every source nonce at 1: the spent tx's
+        // nonce went back, so it is usable again.
+        let drained = pool.drain(1, usize::MAX, |_| false, |_, _| Some(1));
+        assert_eq!(
+            hashes(&drained.usable),
+            vec![returned.hash, spent.hash, next.hash, unread_next.hash]
+        );
+        assert_eq!(drained.waiting, 3, "{drained:?}");
+    }
+
+    /// A drain reads the chains without the held pool's lock, and what it found
+    /// applies only to a tx still held with the block it had when read: a
+    /// replaced tx, its replacement, its later nonce and a tx built into
+    /// another block meanwhile keep their state until the next drain.
+    #[test]
+    fn a_drain_applies_what_it_read_only_to_the_tx_it_read() {
+        let pool = HeldPool::new();
+        let replaced = held(A, Direction::Inbound, 0, 1);
+        let rebuilt = held(B, Direction::Outbound, 0, 2);
+        let replacement = held(A, Direction::Inbound, 0, 9);
+        let later = held(A, Direction::Inbound, 1, 3);
+        for tx in [&replaced, &rebuilt, &later] {
+            pool.push_contiguous(tx.clone(), 0).unwrap();
+        }
+        let (left, rebuilt_into) = (block(5, 0x55), block(6, 0x66));
+        pool.record_block(&[rebuilt.hash], left);
+
+        let drained = pool.drain(
+            1,
+            usize::MAX,
+            |_| false,
+            |sender, _| {
+                if sender == A {
+                    pool.push_contiguous(replacement.clone(), 0).unwrap();
+                    pool.record_block(&[rebuilt.hash], rebuilt_into);
+                }
+                Some(0)
+            },
+        );
+
+        assert!(drained.usable.is_empty(), "{drained:?}");
+        assert_eq!(hashes(&pool.built_into(rebuilt_into)), vec![rebuilt.hash]);
+        let drained = pool.drain(1, usize::MAX, |_| false, |_, _| Some(0));
+        assert_eq!(
+            hashes(&drained.usable),
+            vec![replacement.hash, rebuilt.hash, later.hash]
+        );
+    }
+
+    /// A drain takes a sender's txs in nonce order: a usable tx above a nonce
+    /// not passed whose block stands is not taken, and is once that nonce has
+    /// passed.
+    #[test]
+    fn a_drain_takes_no_tx_above_a_nonce_it_leaves() {
+        let pool = HeldPool::new();
+        let (standing, next) = (
+            held(A, Direction::Inbound, 0, 1),
+            held(A, Direction::Inbound, 1, 2),
+        );
+        for tx in [&standing, &next] {
+            pool.push_contiguous(tx.clone(), 0).unwrap();
+        }
+        pool.record_block(&[standing.hash], block(5, 0x55));
+
+        let drained = pool.drain(1, usize::MAX, |_| true, |_, _| Some(0));
+        assert!(drained.usable.is_empty(), "{drained:?}");
+
+        let drained = pool.drain(1, usize::MAX, |_| true, |_, _| Some(1));
+        assert_eq!(hashes(&drained.usable), vec![next.hash]);
+    }
+
+    /// The sweep drops a tx whose block stands at or below the finalized L2
+    /// block though its nonce has not passed, and keeps one whose block
+    /// stands above it or whose height holds another block.
+    #[test]
+    fn the_sweep_drops_a_tx_whose_block_is_final() {
+        let pool = pool_on(&[(5, 0x55), (6, 0x66)]);
+        let in_final_block = held(A, Direction::Inbound, 0, 1);
+        let above_final = held(B, Direction::Outbound, 0, 2);
+        let off_chain = held(C, Direction::Inbound, 0, 3);
+        for tx in [&in_final_block, &above_final, &off_chain] {
+            pool.push_contiguous(tx.clone(), 0).unwrap();
+        }
+        pool.record_block(&[in_final_block.hash], block(5, 0x55));
+        pool.record_block(&[above_final.hash], block(6, 0x66));
+        pool.record_block(&[off_chain.hash], block(5, 0xee));
+
+        let swept = pool.drop_finalized(1, Some(5), |_, _| Some(0));
+
+        assert_eq!(hashes(&swept.dropped), vec![in_final_block.hash]);
+        assert_eq!(swept.in_final_block, 1);
+        assert_eq!(hashes(&pool.txs()), vec![above_final.hash, off_chain.hash]);
+    }
+
+    /// An outbound tx in no standing block makes the composition wait for
+    /// the L1 parent as an inbound one does, and a drain run; a tx whose
+    /// block stands does neither. A tx waiting for its passed nonce makes a
+    /// drain run, which classifies it again, but no composition wait.
+    #[test]
+    fn a_held_tx_of_either_direction_outside_a_standing_block_counts() {
+        let pool = pool_on(&[(5, 0x55)]);
+        let standing = block(5, 0x55);
+        let stands = |built: BlockNumHash| built == standing;
+        assert!(!pool.holds_tx_a_drain_may_take());
+        assert!(!pool.holds_tx_outside_standing_blocks(stands));
+        let outbound = held(A, Direction::Outbound, 0, 1);
+        pool.push_contiguous(outbound.clone(), 0).unwrap();
+        assert!(pool.holds_tx_a_drain_may_take());
+        assert!(pool.holds_tx_outside_standing_blocks(stands));
+        pool.record_block(&[outbound.hash], standing);
+        assert!(!pool.holds_tx_a_drain_may_take());
+        assert!(!pool.holds_tx_outside_standing_blocks(stands));
+        pool.record_block(&[outbound.hash], block(5, 0xee));
+        assert!(pool.holds_tx_a_drain_may_take(), "its block left");
+        assert!(pool.holds_tx_outside_standing_blocks(stands));
+
+        let drained = pool.drain(1, usize::MAX, stands, |_, _| Some(1));
+        assert_eq!(drained.waiting, 1, "{drained:?}");
+        assert!(!pool.holds_tx_a_drain_may_take(), "it waits");
+        assert!(pool.holds_tx_outside_standing_blocks(stands));
     }
 }
