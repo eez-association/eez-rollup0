@@ -334,7 +334,6 @@ fn unexpected_outbound_observation(observation: &OutboundEventObservation) -> Ou
     }
 }
 
-/// `observation` is `None` exactly for a static read.
 /// `observations` holds one event per mutable call; static reads have none.
 fn authorize_outbound_effect(
     effect: &BoundEffect<'_>,
