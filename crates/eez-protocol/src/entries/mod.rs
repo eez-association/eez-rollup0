@@ -523,8 +523,8 @@ pub fn build_l2_outbound_entry(entry: OutboundEntry) -> ProtocolResult<L2Executi
 
 /// Build the top-level source-L2 static entry for an outbound read.
 ///
-/// The user transaction reads it right after its load, before any mutable
-/// entry is consumed, so it is pinned at `expectedEntryIndex` zero. It carries
+/// `EEZL2` serves it only while its entry cursor is at `expected_entry_index`,
+/// the number of the transaction's mutable calls before the read. It carries
 /// no callbacks, so its static rolling hash stays at the zero seed.
 ///
 /// # Errors
@@ -532,6 +532,7 @@ pub fn build_l2_outbound_entry(entry: OutboundEntry) -> ProtocolResult<L2Executi
 /// Returns an error for an unsuccessful outcome or a nonzero value.
 pub fn build_l2_static_outbound_entry(
     entry: OutboundEntry,
+    expected_entry_index: usize,
 ) -> ProtocolResult<L2StaticExecutionEntrySol> {
     let OutboundEntry {
         target,
@@ -563,7 +564,7 @@ pub fn build_l2_static_outbound_entry(
     );
 
     Ok(L2StaticExecutionEntrySol {
-        expectedEntryIndex: U256::ZERO,
+        expectedEntryIndex: U256::from(expected_entry_index),
         proxyEntryHash: proxy_entry_hash,
         incomingCalls: Vec::new(),
         rollingHash: StaticCallRollingHash::new().current(),
@@ -1314,9 +1315,9 @@ mod tests {
             return_data: Bytes::from_static(&[3]),
             success: true,
         };
-        let entry = build_l2_static_outbound_entry(outbound.clone()).unwrap();
+        let entry = build_l2_static_outbound_entry(outbound.clone(), 2).unwrap();
 
-        assert_eq!(entry.expectedEntryIndex, U256::ZERO);
+        assert_eq!(entry.expectedEntryIndex, U256::from(2));
         assert_eq!(
             entry.proxyEntryHash,
             l2_outbound_call_hash(
@@ -1346,7 +1347,7 @@ mod tests {
                 ..outbound
             },
         ] {
-            assert!(build_l2_static_outbound_entry(invalid).is_err());
+            assert!(build_l2_static_outbound_entry(invalid, 0).is_err());
         }
     }
 

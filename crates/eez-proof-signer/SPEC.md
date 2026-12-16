@@ -563,7 +563,8 @@ All outbound effects MUST precede all inbound effects.
 
 An outbound candidate transaction MUST be immediately preceded by a
 `SYSTEM_ADDRESS` transaction. The load MUST stage at least one entry: one
-mutable entry per mutable call and one static entry per static read. The
+mutable entry per mutable call and one static entry per static read, whose
+`expectedEntryIndex` is the number of mutable calls before it. The
 candidate MUST have exactly one matching current six-field
 `EEZL2.CrossChainCallExecuted` event per mutable `l2ToL1Call`, in call order. A
 static read is served by the view `staticCrossChainCall`, emits no event, and
