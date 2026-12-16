@@ -1,8 +1,8 @@
 //! Entry construction and ABI encoding for the pinned protocol.
 //!
 //! The materializer accepts successful, top-level calls with no revert span; a
-//! static call must be an L2-to-L1 read. It rejects other shapes before
-//! emitting entries.
+//! static call must be a read between L1 and an L2. It rejects other shapes
+//! before emitting entries.
 
 use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_sol_types::{SolCall, SolValue};
@@ -12,14 +12,14 @@ pub mod manifest;
 
 use crate::abi::{
     CrossChainCallSol, EvmBatch, ExecutionEntrySol, L2ExecutionEntrySol, L2StaticExecutionEntrySol,
-    L2ToL1CallSol, postAndVerifyBatchCall,
+    L2ToL1CallSol, StaticExecutionEntrySol, postAndVerifyBatchCall,
 };
 use crate::action::{CallHashInput, CallMode, common_cross_chain_call_hash, l2_outbound_call_hash};
 use crate::rolling_hash::{EntryRollingHash, StaticCallRollingHash};
 use crate::{ExecutedAction, ProtocolResult, RollupId};
 
 const UNSUCCESSFUL_CALL: &str = "unsuccessful cross-chain calls are not supported";
-const STATIC_CALL: &str = "static cross-chain calls are only supported from L2 to L1";
+const STATIC_CALL: &str = "static cross-chain calls are only supported between L1 and an L2";
 const STATIC_VALUE: &str = "static cross-chain calls cannot carry value";
 const REVERT_SPAN: &str = "cross-chain call revert spans are not supported";
 const NESTED_CALL: &str = "nested cross-chain calls are not supported";
@@ -60,12 +60,13 @@ pub(crate) fn ensure_source_side_calls<'a>(
 /// L2 source entries are seed-only: the user transaction performs the outer
 /// call, so the table stores its precomputed result without re-executing it.
 /// L1 entries remain unfinalized until their `RollupUpdate`s are attached and
-/// [`finalize_l1_rolling_hashes`] is called.
+/// [`finalize_l1_rolling_hashes`] is called. An L1 read becomes a static entry,
+/// unpinned until the Composer attaches its expected root.
 ///
 /// # Errors
 ///
 /// Returns an error for pending, unsuccessful, reverted-span, or nested calls,
-/// and for static calls other than L2-to-L1 reads.
+/// and for static calls other than reads between L1 and an L2.
 #[tracing::instrument(level = "debug", name = "build_batch", skip_all, fields(source = %source_rollup_id), err)]
 pub fn build_batch(
     recorded: &[ExecutedAction],
@@ -80,6 +81,13 @@ pub fn build_batch(
         .collect::<Vec<_>>();
 
     ensure_source_side_calls(group.iter().copied(), source_rollup_id)?;
+
+    let (reads, group): (Vec<_>, Vec<_>) =
+        group.into_iter().partition(|call| is_inbound_read(call));
+    let static_entries = reads
+        .into_iter()
+        .map(|call| build_inbound_static_entry(call, Vec::new()))
+        .collect::<ProtocolResult<Vec<_>>>()?;
 
     let entries = group
         .into_iter()
@@ -111,10 +119,14 @@ pub fn build_batch(
         %source_rollup_id,
         recorded = recorded.len(),
         entries = entries.len(),
+        static_entries = static_entries.len(),
         "source execution table built",
     );
 
-    Ok(batch_with_entries(entries, 0))
+    Ok(EvmBatch {
+        staticEntries: static_entries,
+        ..batch_with_entries(entries, 0)
+    })
 }
 
 /// Build immediate L1 entries for successful L2-to-L1 calls.
@@ -167,6 +179,9 @@ pub(crate) fn build_l1_postbatch(
 /// retain their simulated call result only until it has been folded into the
 /// rolling hash, so finalize an entry exactly once.
 ///
+/// Static entries make no sub-calls, so their zero `rollingHash` is already
+/// final; each must be a successful read pinned to an expected root.
+///
 /// # Errors
 ///
 /// Returns an error when any entry is incomplete or outside that profile.
@@ -198,8 +213,18 @@ pub fn finalize_l1_rolling_hashes_with_results(
     batch: &mut EvmBatch,
     call_results: &[Vec<Bytes>],
 ) -> ProtocolResult<()> {
-    if !batch.staticEntries.is_empty() {
-        return Err(crate::ProtocolError::Unsupported(STATIC_CALL));
+    for (entry_index, entry) in batch.staticEntries.iter().enumerate() {
+        if entry.expectedRoots.is_empty() {
+            return Err(crate::ProtocolError::InvalidEncoding(format!(
+                "L1 static entry {entry_index} has no expected root"
+            )));
+        }
+        if !entry.success {
+            return Err(crate::ProtocolError::Unsupported(UNSUCCESSFUL_CALL));
+        }
+        if !entry.l2ToL1Calls.is_empty() || entry.rollingHash != B256::ZERO {
+            return Err(crate::ProtocolError::Unsupported(NESTED_CALL));
+        }
     }
     if call_results.len() != batch.entries.len() {
         return Err(crate::ProtocolError::InvalidEncoding(format!(
@@ -523,8 +548,8 @@ pub fn build_l2_outbound_entry(entry: OutboundEntry) -> ProtocolResult<L2Executi
 
 /// Build the top-level source-L2 static entry for an outbound read.
 ///
-/// The user transaction reads it right after its load, before any mutable
-/// entry is consumed, so it is pinned at `expectedEntryIndex` zero. It carries
+/// `EEZL2` serves it only while its entry cursor is at `expected_entry_index`,
+/// the number of the transaction's mutable calls before the read. It carries
 /// no callbacks, so its static rolling hash stays at the zero seed.
 ///
 /// # Errors
@@ -532,6 +557,7 @@ pub fn build_l2_outbound_entry(entry: OutboundEntry) -> ProtocolResult<L2Executi
 /// Returns an error for an unsuccessful outcome or a nonzero value.
 pub fn build_l2_static_outbound_entry(
     entry: OutboundEntry,
+    expected_entry_index: usize,
 ) -> ProtocolResult<L2StaticExecutionEntrySol> {
     let OutboundEntry {
         target,
@@ -563,7 +589,7 @@ pub fn build_l2_static_outbound_entry(
     );
 
     Ok(L2StaticExecutionEntrySol {
-        expectedEntryIndex: U256::ZERO,
+        expectedEntryIndex: U256::from(expected_entry_index),
         proxyEntryHash: proxy_entry_hash,
         incomingCalls: Vec::new(),
         rollingHash: StaticCallRollingHash::new().current(),
@@ -614,18 +640,27 @@ pub fn build_l1_inbound_entry(
 ///
 /// Although represented by the shared batch type, each entry carries the L2
 /// proxy hash, incoming-call descriptor, and rolling hash needed to reconstruct
-/// the canonical L2 system transaction.
+/// the canonical L2 system transaction. A read has no delivery: its static entry
+/// carries the call only so the DA can publish it.
 pub(crate) fn build_inbound_target_entries(
     calls: &[ExecutedAction],
     target_rollup_id: RollupId,
 ) -> ProtocolResult<EvmBatch> {
     let mut entries = Vec::with_capacity(calls.len());
+    let mut static_entries = Vec::new();
     for call in calls {
         let return_data = supported_return_data(call)?;
         if call.target_rollup_id != target_rollup_id || call.source_rollup_id == target_rollup_id {
             return Err(crate::ProtocolError::Unsupported(
                 "inbound sidecars only support top-level calls from another rollup",
             ));
+        }
+        if is_inbound_read(call) {
+            static_entries.push(build_inbound_static_entry(
+                call,
+                vec![l1_call_from_action(call)],
+            )?);
+            continue;
         }
 
         let sidecar = InboundSidecar::new(IncomingEntry {
@@ -641,7 +676,10 @@ pub(crate) fn build_inbound_target_entries(
         entries.push(sidecar.as_abi_entry().clone());
     }
 
-    Ok(batch_with_entries(entries, 0))
+    Ok(EvmBatch {
+        staticEntries: static_entries,
+        ..batch_with_entries(entries, 0)
+    })
 }
 
 /// Build one immediate, call-free L1 settlement entry.
@@ -809,7 +847,7 @@ fn supported_return_data(call: &ExecutedAction) -> ProtocolResult<&[u8]> {
         ));
     }
     if call.call_mode == CallMode::Static {
-        if !call.target_rollup_id.is_mainnet() {
+        if !call.target_rollup_id.is_mainnet() && !call.source_rollup_id.is_mainnet() {
             return Err(crate::ProtocolError::Unsupported(STATIC_CALL));
         }
         if !call.value.is_zero() {
@@ -830,6 +868,28 @@ fn supported_return_data(call: &ExecutedAction) -> ProtocolResult<&[u8]> {
         }
         crate::ExecutionOutcome::Pending => unreachable!("pending outcome rejected above"),
     }
+}
+
+/// Whether `call` is an L1-to-L2 read, which L1 answers from a static entry.
+pub(crate) fn is_inbound_read(call: &ExecutedAction) -> bool {
+    call.call_mode == CallMode::Static && call.source_rollup_id.is_mainnet()
+}
+
+/// The static entry of one L1-to-L2 read. `calls` is empty on L1, which looks
+/// the read up by hash, and holds the call itself in the DA sidecar.
+fn build_inbound_static_entry(
+    call: &ExecutedAction,
+    calls: Vec<L2ToL1CallSol>,
+) -> ProtocolResult<StaticExecutionEntrySol> {
+    Ok(StaticExecutionEntrySol {
+        expectedRoots: Vec::new(),
+        proxyEntryHash: source_side_call_hash(call),
+        l2ToL1Calls: calls,
+        rollingHash: B256::ZERO,
+        destinationRollupId: call.target_rollup_id.0,
+        success: true,
+        returnData: Bytes::copy_from_slice(supported_return_data(call)?),
+    })
 }
 
 fn supported_top_level_return_data(
@@ -993,7 +1053,7 @@ mod tests {
         pending.outcome = ExecutionOutcome::Pending;
         assert!(ensure_materializable_calls(&[pending]).is_err());
 
-        let mut static_call = record(RollupId(1), RollupId::MAINNET);
+        let mut static_call = record(RollupId(1), RollupId(2));
         static_call.call_mode = CallMode::Static;
         assert!(ensure_materializable_calls(&[static_call]).is_err());
 
@@ -1314,9 +1374,9 @@ mod tests {
             return_data: Bytes::from_static(&[3]),
             success: true,
         };
-        let entry = build_l2_static_outbound_entry(outbound.clone()).unwrap();
+        let entry = build_l2_static_outbound_entry(outbound.clone(), 2).unwrap();
 
-        assert_eq!(entry.expectedEntryIndex, U256::ZERO);
+        assert_eq!(entry.expectedEntryIndex, U256::from(2));
         assert_eq!(
             entry.proxyEntryHash,
             l2_outbound_call_hash(
@@ -1346,7 +1406,7 @@ mod tests {
                 ..outbound
             },
         ] {
-            assert!(build_l2_static_outbound_entry(invalid).is_err());
+            assert!(build_l2_static_outbound_entry(invalid, 0).is_err());
         }
     }
 

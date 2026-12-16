@@ -38,15 +38,16 @@ where:
 - the anchor commits the validated L2 state transition before settlement
   effects;
 - each outbound effect represents one L2 transaction's successful L2-to-L1
-  calls, each mutable or a top-level static read, settled as one entry; and
-- each inbound effect represents one successful mutable L1-to-L2 delivery.
+  calls, each mutable or a top-level static read, settled as one entry;
+- each inbound effect represents one successful mutable L1-to-L2 delivery; and
+- each L1 static entry represents one successful top-level L1-to-L2 read, which
+  changes no L2 state and is no effect.
 
 The profile supports exactly one nonzero rollup ID, one nonzero proof-system
-address, and one nonzero proof-system verification key. It does not support L1
-static entries, L1-to-L2 static calls, failed static reads, nested calls,
-explicit call gas, force-revert spans, historical L1 block selectors, sender
-binding, or multiple proof systems. Live batches can bind the intended L1
-parent and inclusion time.
+address, and one nonzero proof-system verification key. It does not support
+failed static reads, nested calls, explicit call gas, force-revert spans,
+historical L1 block selectors, sender binding, or multiple proof systems. Live
+batches can bind the intended L1 parent and inclusion time.
 
 The profile carries DA in `callData` or, through streaming `Finalize` only, in
 physical blobs, using the stock protocol `Rollup.sol`. Calldata settlement is
@@ -239,6 +240,9 @@ Begin checks the configured rollup ID, exact hash/root widths and backend
 anchor policy. Block requires a witness and exact-width hash claims. The
 backend binds the claimed identity to RLP and checks the exact parent; the
 session appends the checked result only if its epoch and parent are unchanged.
+Resubmitting the same validated Sync block with a new witness replaces its
+read witness and quota charge. The block hash alone does not identify the
+reads in a settlement.
 
 The stateful backend may ignore witness contents, but presence and accounting
 rules still apply. Finalize must name a retained range and its exact checked
@@ -379,7 +383,8 @@ The decoded batch MUST satisfy all of these profile rules:
    rollup ID and `proofSystemIndexes == [0]`.
 3. `expectedRootPerRollup` is empty.
 4. Every mutable entry has `destinationRollupId == expected_rollup_id`.
-5. `staticEntries` is empty.
+5. Every static entry has `destinationRollupId == expected_rollup_id` and
+   satisfies section 11.1.
 6. `immediateStaticEntryCount == 0`.
 7. `immediateEntryCount` equals the complete leading run of mutable entries
    whose `proxyEntryHash == 0`.
@@ -563,7 +568,8 @@ All outbound effects MUST precede all inbound effects.
 
 An outbound candidate transaction MUST be immediately preceded by a
 `SYSTEM_ADDRESS` transaction. The load MUST stage at least one entry: one
-mutable entry per mutable call and one static entry per static read. The
+mutable entry per mutable call and one static entry per static read, whose
+`expectedEntryIndex` is the number of mutable calls before it. The
 candidate MUST have exactly one matching current six-field
 `EEZL2.CrossChainCallExecuted` event per mutable `l2ToL1Call`, in call order. A
 static read is served by the view `staticCrossChainCall`, emits no event, and
@@ -637,7 +643,8 @@ For the terminal block, the DA projection omits:
 Outbound user transactions remain. Counts and retained transaction bytes MUST
 match this projection exactly.
 
-There MUST be one decoded action bracket per effect, in effect order:
+There MUST be one decoded action bracket per effect, in effect order, then one
+per static entry (§11.1):
 
 - an outbound bracket holds one sidecar per `l2ToL1Call`, in call order; sidecar
   `i` is the authorized batch entry with `rollupUpdates` cleared, `rollingHash`
@@ -688,6 +695,35 @@ transaction byte MUST equal the validated terminal block.
 With no authorized effects, no transactions are omitted and no Sync sequence
 is reconstructed.
 
+### 11.1 L1-to-L2 reads
+
+The bracket of static entry `i` MUST hold exactly one `StaticCall` from rollup
+`0` to the expected rollup, with zero value, zero gas, and a target other than
+`EEZL2_ADDRESS`. The entry rebuilt from it MUST equal the batch entry in full
+apart from `expectedRoots`: the recomputed static proxy hash, empty
+`l2ToL1Calls`, zero `rollingHash`, the expected destination rollup,
+`success == true`, and the action's return data.
+
+`expectedRoots` MUST hold exactly one item, for the expected rollup, whose root
+is the block hash of a local checkpoint of the terminal block (§6.2).
+
+As the last gate before signing, the backend MUST replay each read on the state
+at that checkpoint and the signer MUST compare the return data with the entry's.
+The replay is one call that:
+
+- is sent by `computeCrossChainProxyAddress(sourceAddress, 0)` of
+  `EEZL2_ADDRESS`, whether or not that proxy is deployed, which is also
+  `tx.origin`;
+- runs in static context with 30,000,000 gas, zero value and zero gas price,
+  without balance, nonce, sender-code, base-fee or gas-cap checks;
+- uses the terminal block's environment; and
+- MUST succeed. None of its state is kept.
+
+Replay state from the terminal block's submitted witness MUST be authenticated
+against the validated parent state root. Witness headers used for `BLOCKHASH`
+MUST form a hash-linked chain ending at the validated parent block hash.
+A backend that cannot replay reads MUST reject the batch.
+
 ## 12. Public-input recomputation
 
 Let `H = keccak256`. Solidity ABI rules are normative.
@@ -701,7 +737,7 @@ entryHash[i] = H(abi.encode(batch.entries[i]))
 For the supported profile:
 
 ```text
-staticEntryHashes = []
+staticEntryHashes = [H(abi.encode(entry)) for entry in batch.staticEntries]
 blobHashes        = versioned hashes the signer derives from the submitted
                     blobs after DA verification; [] for calldata settlement
 customData        = bytes("") for blockNumber == 0
@@ -748,8 +784,8 @@ not participate.
 
 ### 12.1 Fields not bound by the digest
 
-The full mutable entries and DA payload are bound as above. The following batch
-carriers are not directly included in the digest:
+The digest binds the full mutable and static entries and the DA payload as
+described above. It does not directly include the following batch carriers:
 
 - `expectedRootPerRollup`;
 - `immediateEntryCount` and `immediateStaticEntryCount`;

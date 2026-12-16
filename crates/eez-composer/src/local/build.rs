@@ -653,6 +653,16 @@ impl SyncBlockFork {
     pub fn state_and_env(&mut self) -> (&mut SimState, &EvmEnvFor<EezEvmConfig>) {
         (&mut self.state, &self.evm_env)
     }
+
+    /// The EVM rules the fork runs under.
+    pub(super) const fn evm_config(&self) -> &EezEvmConfig {
+        &self.evm_config
+    }
+
+    /// Takes everything the fork read or wrote.
+    pub(super) fn into_cache(self) -> Cache {
+        self.state.into_cache()
+    }
 }
 
 /// The Sync block's candidate commitments: the empty prefix the anchor claims,

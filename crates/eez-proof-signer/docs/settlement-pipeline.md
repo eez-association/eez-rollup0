@@ -38,7 +38,8 @@ flowchart LR
     OUT --> DA
     PI --> HASH[RecomputedPublicInputsHash]
     DA --> HASH
-    HASH --> AUTH[AttestablePublicInputsHash]
+    HASH --> REPLAY[Replay pinned L1-to-L2 reads]
+    REPLAY --> AUTH[AttestablePublicInputsHash]
     AUTH --> SIGN[Attest]
 ```
 
@@ -74,10 +75,10 @@ flowchart LR
    requires byte equality with the validated settling block. It decodes the
    submitted blobs, or `callData` when there are none, and only then returns
    `VerifiedDa` with the blobs' versioned hashes.
-9. Only after every gate passes does `CheckedPublicInputProfile` construct
-   `RecomputedPublicInputsHash` from `VerifiedDa`. The complete job then wraps it as
-   `AttestablePublicInputsHash` and returns it directly to the session runtime
-   for signing.
+9. `CheckedPublicInputProfile` constructs `RecomputedPublicInputsHash` from
+   `VerifiedDa`. The backend replays each L1-to-L2 read at its pinned checkpoint
+   in the settling block. Only after all return bytes match can the session
+   obtain an `AttestablePublicInputsHash` for signing.
 
 ## Why the order matters
 
@@ -118,8 +119,8 @@ outbound shapes, and ambiguous evidence reject before signing. Refer to
 
 ## Attestation boundary
 
-The final signature commits to the complete mutable entries, `callData`, and
-the derived profile terms listed in `SPEC.md` section 12. Other batch carriers,
+The final signature commits to the complete mutable and static entries,
+`callData`, and the derived profile terms in `SPEC.md` section 12. Other carriers,
 including scheduling counts and proof bytes, are constrained only by admission
 and are not direct signature commitments. `RecomputedPublicInputsHash` proves
 local profile-checked computation, while only the complete settlement job can

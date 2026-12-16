@@ -165,6 +165,9 @@ pub struct CompositionBuilder {
     /// Recorded-call indices queued whenever a revert span is recorded. They
     /// are consumed at the start of the next dispatch.
     pub(crate) pending_rollbacks: Vec<usize>,
+    /// A forbidden destination fails before spending any L2 gas.
+    read_gas: Option<u64>,
+    read_budget: u64,
 }
 
 impl std::fmt::Debug for CompositionBuilder {
@@ -198,7 +201,17 @@ impl CompositionBuilder {
             pending_snapshots: HashMap::new(),
             checked_out: std::collections::HashSet::new(),
             pending_rollbacks: Vec::new(),
+            read_gas: None,
+            read_budget: u64::MAX,
         }
+    }
+
+    /// Fail the source transaction once its L1-to-L2 reads use more than
+    /// `budget` L2 gas. Each read still runs with its full gas limit.
+    #[must_use]
+    pub const fn with_read_budget(mut self, budget: u64) -> Self {
+        self.read_budget = budget;
+        self
     }
 
     /// Seed target sessions created by an earlier builder.
@@ -279,17 +292,18 @@ impl CompositionBuilder {
     ///
     /// Steps, in order:
     ///
-    /// 1. Require recorded calls and a non-empty target plan, and verify that
-    ///    every call targets a registered rollup.
+    /// 1. Require a call to a registered rollup. A caught read failure counts
+    ///    as an attempt but produces no entry.
     /// 2. Require every call to be resolved, successful, free of a revert
-    ///    span, and sourced from the entry rollup; a static call must target L1.
+    ///    span, and sourced from the entry rollup; a static call must be a read
+    ///    between L1 and an L2.
     /// 3. Build one `EvmBatch` for each non-empty, non-entry target.
     /// 4. Build the entry-rollup batch.
     /// 5. Package the source and sorted target batches as [`Composition`].
     ///
     /// # Errors
     ///
-    /// Returns [`ProtocolError::EmptyCalls`] when there are no recorded
+    /// Returns [`ProtocolError::EmptyCalls`] when there are no attempted
     /// calls or no registered rollups, [`ProtocolError::UnknownTarget`] for
     /// an unregistered target, [`ProtocolError::InvalidEncoding`] for an
     /// unresolved call, and [`ProtocolError::Unsupported`] for execution
@@ -302,7 +316,7 @@ impl CompositionBuilder {
     pub fn finalize(self) -> CompositionResult<Composition> {
         tracing::debug!(name: "composer.finalize.start", "composition finalize started");
 
-        if self.recorded.is_empty() || self.rollups.is_empty() {
+        if (self.recorded.is_empty() && self.read_gas.is_none()) || self.rollups.is_empty() {
             return Err(ProtocolError::EmptyCalls.into());
         }
 
@@ -408,6 +422,12 @@ impl CompositionBuilder {
         req: ExecutionRequest,
     ) -> ExecutorResult<ExecutionOutcome> {
         let source_rollup_id = req.source_rollup_id;
+        let inbound_read = self.entry_rollup_id.is_mainnet()
+            && source_rollup_id.is_mainnet()
+            && req.call_mode == crate::CallMode::Static;
+        if inbound_read && self.read_gas.unwrap_or_default() >= self.read_budget {
+            return Err(ExecutorError::ReadCapacity);
+        }
         // Drain rollbacks queued by a previous frame before opening another
         // target call.
         self.process_pending_rollbacks()?;
@@ -441,6 +461,23 @@ impl CompositionBuilder {
             .session = Some(session);
 
         let response = response_res?;
+
+        if inbound_read {
+            let spent = self.read_gas.get_or_insert(0);
+            *spent = spent.saturating_add(response.gas_used().unwrap_or_default());
+            if *spent > self.read_budget {
+                return Err(ExecutorError::ReadCapacity);
+            }
+            // A failed static call leaves no writes and no entry. Let the L1
+            // proxy perform its normal lookup, including the actual revert data.
+            if matches!(response, ExecutionOutcome::Resolved { success: false, .. })
+                && self.recorded.len() == idx + 1
+            {
+                self.recorded.pop();
+                self.pending_snapshots.remove(&idx);
+                return Ok(response);
+            }
+        }
 
         // Phase 3 — close: resolve the slot with the real outcome.
         self.close_call(idx, response.clone(), None);
@@ -563,6 +600,39 @@ impl CompositionBuilder {
     #[must_use]
     pub fn recorded_count(&self) -> usize {
         self.recorded.len()
+    }
+
+    /// L2 gas spent including caught failures, or `None` if no read was attempted.
+    #[must_use]
+    pub fn read_gas_used(&self) -> Option<u64> {
+        self.read_gas
+    }
+
+    /// For each recorded L1-to-L2 read, in order, how many of this transaction's
+    /// deliveries run before it. The Composer pins the read to the root they leave.
+    #[must_use]
+    pub fn read_positions(&self) -> Vec<usize> {
+        let mut deliveries = 0;
+        let mut positions = Vec::new();
+        for call in &self.recorded {
+            if entries::is_inbound_read(call) {
+                positions.push(deliveries);
+            } else {
+                deliveries += 1;
+            }
+        }
+        positions
+    }
+
+    /// Whether a static proxy call from `source` to `target` can be answered: a
+    /// read of L1, or a read the L1 source transaction itself makes of a
+    /// registered rollup.
+    #[must_use]
+    pub fn supports_static_call(&self, source: RollupId, target: RollupId) -> bool {
+        target.is_mainnet()
+            || (source.is_mainnet()
+                && self.entry_rollup_id.is_mainnet()
+                && self.rollups.contains_key(&target))
     }
 
     /// Gas the probed target calls used, as a guess at what they cost for real.
@@ -993,31 +1063,49 @@ mod tests {
     }
 
     #[test]
-    fn finalize_rejects_static_calls_before_building_any_dialect() {
+    fn finalize_materializes_l1_to_l2_static_reads_around_a_write() {
         let mut rollups = HashMap::new();
         rollups.insert(RollupId(0), entry_rollup([0u8; 32]));
         rollups.insert(RollupId(1), rollup_with_session([0x11; 32]));
         let mut builder = CompositionBuilder::new(RollupId(0), rollups);
-        let mut request = make_request(1);
-        request.call_mode = crate::CallMode::Static;
-        builder
-            .dispatch_call(RollupId(1), request)
-            .expect("dispatch");
+        assert!(builder.supports_static_call(RollupId(0), RollupId(1)));
+        assert!(!builder.supports_static_call(RollupId(0), RollupId(2)));
+        for call_mode in [
+            crate::CallMode::Static,
+            crate::CallMode::Mutable,
+            crate::CallMode::Static,
+        ] {
+            let mut request = make_request(1);
+            request.call_mode = call_mode;
+            builder
+                .dispatch_call(RollupId(1), request)
+                .expect("dispatch");
+        }
+        assert_eq!(builder.read_positions(), [0, 1]);
 
-        let error = builder
-            .finalize()
-            .expect_err("static entry materialization is not implemented");
+        let composition = builder.finalize().expect("L1-to-L2 reads materialize");
 
-        assert!(matches!(
-            error,
-            crate::error::CompositionError::Protocol(protocol)
-                if matches!(
-                    &protocol,
-                    crate::ProtocolError::Unsupported(
-                        "static cross-chain calls are only supported from L2 to L1"
-                    )
-                )
-        ));
+        let source = &composition.source.batch;
+        let target = &composition.targets[0].batch;
+        assert_eq!((source.entries.len(), source.staticEntries.len()), (1, 2));
+        assert_eq!((target.entries.len(), target.staticEntries.len()), (1, 2));
+        assert!(source.staticEntries[0].l2ToL1Calls.is_empty());
+        assert!(target.staticEntries[0].l2ToL1Calls[0].isStatic);
+        assert_eq!(
+            source.staticEntries[0].returnData,
+            Bytes::from(vec![0x11; 32])
+        );
+    }
+
+    /// A read nested in an outbound call's L1 execution stays with the EVM.
+    #[test]
+    fn an_l1_read_is_supported_only_for_an_l1_source_transaction() {
+        let mut rollups = HashMap::new();
+        rollups.insert(RollupId::MAINNET, rollup_with_session([0x22; 32]));
+        rollups.insert(RollupId(1), entry_rollup([0u8; 32]));
+        let builder = CompositionBuilder::new(RollupId(1), rollups);
+        assert!(builder.supports_static_call(RollupId(1), RollupId::MAINNET));
+        assert!(!builder.supports_static_call(RollupId::MAINNET, RollupId(1)));
     }
 
     #[test]
@@ -1228,6 +1316,60 @@ mod tests {
             client: Arc::new(NoCcmClient),
             session: None,
             config: target_config(),
+        }
+    }
+
+    #[test]
+    fn caught_inbound_read_is_charged_but_never_materialized() {
+        for follow_with_write in [false, true] {
+            let mut rollups = HashMap::new();
+            rollups.insert(RollupId(0), entry_rollup([0u8; 32]));
+            rollups.insert(RollupId(1), rollup_with_reverted_session());
+            let mut builder = CompositionBuilder::new(RollupId(0), rollups);
+            let mut read = make_request(1);
+            read.call_mode = crate::CallMode::Static;
+            assert!(
+                !builder
+                    .dispatch_call(RollupId(1), read)
+                    .unwrap()
+                    .is_success()
+            );
+            assert_eq!(builder.read_gas_used(), Some(1));
+            assert_eq!(builder.recorded_count(), 0);
+            assert!(builder.pending_snapshots.is_empty());
+            if follow_with_write {
+                builder
+                    .rollups
+                    .insert(RollupId(1), rollup_with_session([0x11; 32]));
+                builder.dispatch_call(RollupId(1), make_request(1)).unwrap();
+            }
+            let composition = builder.finalize().unwrap();
+            assert!(composition.source.batch.staticEntries.is_empty());
+            assert_eq!(
+                composition.source.batch.entries.len(),
+                usize::from(follow_with_write)
+            );
+            assert_eq!(composition.targets.len(), usize::from(follow_with_write));
+        }
+    }
+
+    #[test]
+    fn exhausted_read_budget_stops_dispatch_but_charges_a_read_that_crosses_it() {
+        // The failed read uses one gas. The next target costs 21,000.
+        for (budget, spent) in [(1, 1), (2, 21_001)] {
+            let mut rollups = HashMap::new();
+            rollups.insert(RollupId(1), rollup_with_reverted_session());
+            rollups.insert(RollupId(2), rollup_with_session([0x11; 32]));
+            let mut builder =
+                CompositionBuilder::new(RollupId::MAINNET, rollups).with_read_budget(budget);
+            let mut read = make_request(1);
+            read.call_mode = crate::CallMode::Static;
+            builder.dispatch_call(RollupId(1), read.clone()).unwrap();
+            assert!(matches!(
+                builder.dispatch_call(RollupId(2), read),
+                Err(ExecutorError::ReadCapacity)
+            ));
+            assert_eq!(builder.read_gas_used(), Some(spent));
         }
     }
 

@@ -178,6 +178,8 @@ fn inbound_drain_rejects_full_cap_failures_but_defers_capacity_under_load() {
         .unwrap();
     for (name, bad_code, full_success, reduced_success) in [
         ("revert", bytes!("60015f555f5ffd"), false, false),
+        ("manager", bytes!("5f5ffd"), false, false),
+        ("outer revert", bytes!("5f5ffd"), false, false),
         ("invalid", bytes!("60015f55fe"), false, false),
         ("out of gas", bytes!("60015f555b600456"), false, false),
         // At full cap the target hits INVALID; at the reduced budget it writes
@@ -216,8 +218,20 @@ fn inbound_drain_rejects_full_cap_failures_but_defers_capacity_under_load() {
         let registry = Address::repeat_byte(0x40);
         let proxies = [Address::repeat_byte(0x41), Address::repeat_byte(0x42)];
         let wrappers = [Address::repeat_byte(0x51), Address::repeat_byte(0x52)];
+        if matches!(name, "revert" | "outer revert" | "manager") {
+            // Model the L1 lookup failure when no static entry was published.
+            provider.add_account(
+                proxies[0],
+                ExtendedAccount::new(0, U256::ZERO).with_bytecode(bytes!("60425f5360015ffd")),
+            );
+        }
         let mut registrations = Vec::new();
         for ((proxy, target), wrapper) in proxies.into_iter().zip(targets).zip(wrappers) {
+            let target = if name == "manager" && proxy == proxies[0] {
+                eez_primitives::EEZL2_ADDRESS
+            } else {
+                target
+            };
             let mut word = [0u8; 32];
             word[3..11].copy_from_slice(&1u64.to_be_bytes());
             word[11..31].copy_from_slice(target.as_ref());
@@ -229,11 +243,29 @@ fn inbound_drain_rejects_full_cap_failures_but_defers_capacity_under_load() {
                 ),
                 U256::from_be_bytes(word),
             ));
-            // Increment L1 storage before calling the registered proxy, so a
-            // rejected source simulation has observable writes to discard too.
-            let mut code = bytes!("5f546001015f555f5f5f5f5f73").to_vec();
-            code.extend_from_slice(proxy.as_ref());
-            code.extend_from_slice(&bytes!("5af15000"));
+            let mut code = Vec::new();
+            if matches!(name, "revert" | "manager") && wrapper == wrappers[1] {
+                // Catch a failed static read before the successful delivery.
+                // The proxy returns 0x42, while the L2 write in static context
+                // fails with empty data. Only the L1 answer may reach the CALL.
+                code.extend_from_slice(&bytes!("60015f5f5f73"));
+                code.extend_from_slice(proxies[0].as_ref());
+                // STATICCALL, require failure and memory[0] == 0x42.
+                code.extend_from_slice(&bytes!("5afa155f515f1a60421416602957fe5b"));
+            }
+            // Increment L1 storage so a rejected simulation has writes to discard.
+            code.extend_from_slice(&bytes!("5f546001015f55"));
+            if name == "outer revert" && wrapper == wrappers[0] {
+                // Catch the failed STATICCALL, then revert the source. No
+                // recorded calls remain, so only the source outcome rejects it.
+                code.extend_from_slice(&bytes!("5f5f5f5f73"));
+                code.extend_from_slice(proxy.as_ref());
+                code.extend_from_slice(&bytes!("5afa505f5ffd"));
+            } else {
+                code.extend_from_slice(&bytes!("5f5f5f5f5f73"));
+                code.extend_from_slice(proxy.as_ref());
+                code.extend_from_slice(&bytes!("5af15000"));
+            }
             provider.add_account(
                 wrapper,
                 ExtendedAccount::new(0, U256::ZERO).with_bytecode(code.into()),
@@ -336,6 +368,7 @@ fn inbound_drain_rejects_full_cap_failures_but_defers_capacity_under_load() {
             system_txs_appended: 0,
             survivors: Vec::new(),
             survivor_comps: Vec::new(),
+            read_positions: Vec::new(),
             pending_out: Vec::new(),
             pending_in: Vec::new(),
             outbound_entries: Vec::new(),
@@ -348,24 +381,30 @@ fn inbound_drain_rejects_full_cap_failures_but_defers_capacity_under_load() {
             budget: PostBatchGasBudget::new(DEFAULT_MAX_POSTBATCH_GAS, 1),
             end: DrainEnd::Complete,
         };
-        let held: Vec<_> = [&bad_signer, &good_signer]
-            .into_iter()
-            .zip(wrappers)
-            .map(|(signer, wrapper)| {
-                let raw_tx = signed(signer, 0, wrapper, 1_000_000);
-                HeldTx {
-                    hash: alloy_primitives::keccak256(&raw_tx),
-                    raw_tx,
-                    sender: signer.address(),
-                    nonce: 0,
-                    direction: Direction::Inbound,
-                    attempts: 0,
-                    exclusions: 0,
-                    max_fee_per_gas: 1,
-                    priority_fee_per_gas: 1,
-                }
-            })
-            .collect();
+        // The caught read burns the slot's whole read budget, so a second one
+        // waits for the next slot.
+        let deferred = (name == "revert").then_some((&good_signer, 1, wrappers[1]));
+        let held: Vec<_> = [
+            (&bad_signer, 0, wrappers[0]),
+            (&good_signer, 0, wrappers[1]),
+        ]
+        .into_iter()
+        .chain(deferred)
+        .map(|(signer, nonce, wrapper)| {
+            let raw_tx = signed(signer, nonce, wrapper, 1_000_000);
+            HeldTx {
+                hash: alloy_primitives::keccak256(&raw_tx),
+                raw_tx,
+                sender: signer.address(),
+                nonce,
+                direction: Direction::Inbound,
+                attempts: 0,
+                exclusions: 0,
+                max_fee_per_gas: 1,
+                priority_fee_per_gas: 1,
+            }
+        })
+        .collect();
         drain.compose_inbound(
             &cc,
             &SystemTxContext {
@@ -396,10 +435,18 @@ fn inbound_drain_rejects_full_cap_failures_but_defers_capacity_under_load() {
             assert_eq!(drain.sync_txs, prefix);
             [0u64, 0]
         } else {
-            assert!(
-                matches!(drain.end, DrainEnd::Complete),
-                "{name}: drain must not defer the suffix"
-            );
+            match &drain.end {
+                DrainEnd::Complete => assert!(deferred.is_none(), "{name}"),
+                DrainEnd::Cut {
+                    cut: BudgetCut::Reads,
+                    rest,
+                } => assert_eq!(
+                    rest.iter().map(|(_, tx)| tx.hash).collect::<Vec<_>>(),
+                    held[2..].iter().map(|tx| tx.hash).collect::<Vec<_>>(),
+                    "{name}"
+                ),
+                _ => panic!("{name}: drain must not defer the suffix"),
+            }
             assert_eq!(
                 drain.poison.iter().map(|tx| tx.hash).collect::<Vec<_>>(),
                 [held[0].hash],
@@ -635,6 +682,131 @@ fn inbound_probe_under_clamp_commits_only_the_canonical_delivery() {
     }
 }
 
+/// An L1 read runs in static context as the source's L2 proxy, after the
+/// deliveries before it, and leaves nothing behind for the next one.
+#[test]
+fn inbound_read_sees_prior_deliveries_and_commits_nothing() {
+    use eez_protocol::{
+        CallMode, CompositionBuilder, ExecutionRequest, RollupId, TargetExecutionSession,
+    };
+
+    let genesis: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../genesis.json")).unwrap();
+    let code = genesis["alloc"][eez_primitives::EEZL2_ADDRESS.to_string()]["code"]
+        .as_str()
+        .unwrap()
+        .parse::<Bytes>()
+        .unwrap();
+    let (provider, config, parent, ..) = fixture(code);
+    let (counter, whoami) = (Address::repeat_byte(0x23), Address::repeat_byte(0x24));
+    // Without calldata increment storage[0] and return it; with any, only return it.
+    provider.add_account(
+        counter,
+        ExtendedAccount::new(0, U256::ZERO).with_bytecode(bytes!(
+            "366012575f54600101805f555f5260205ff35b5f545f5260205ff3"
+        )),
+    );
+    // Return the caller.
+    provider.add_account(
+        whoami,
+        ExtendedAccount::new(0, U256::ZERO).with_bytecode(bytes!("335f5260205ff3")),
+    );
+    let provider = Arc::new(provider);
+    let mut draft =
+        SyncBlockState::open(provider.clone(), &config, &parent, 1012, Address::ZERO, &[]).unwrap();
+    let mut session = crate::local::InboundL2TargetSession::new(
+        draft.fork().unwrap(),
+        SystemTxContext {
+            eezl2_address: eez_primitives::EEZL2_ADDRESS,
+            l2_chain_id: 1,
+            this_rollup_id: 1,
+        },
+        eez_protocol::native_source::SourceEntry::new(1, B256::repeat_byte(1), 0).unwrap(),
+    );
+    let mut dispatcher = CompositionBuilder::new(RollupId::MAINNET, Default::default());
+    let mut call = |call_mode, target_address, data: &'static [u8]| {
+        session
+            .execute(
+                ExecutionRequest {
+                    call_mode,
+                    target_address,
+                    data: Bytes::from_static(data),
+                    value: U256::ZERO,
+                    source_address: Address::repeat_byte(0x34),
+                    source_rollup_id: RollupId::MAINNET,
+                },
+                &mut dispatcher,
+            )
+            .unwrap()
+    };
+    let word = |n: u64| U256::from(n).to_be_bytes::<32>();
+
+    // The source's proxy is not deployed yet; the read must not deploy it.
+    let reader = call(CallMode::Static, whoami, b"");
+    assert_eq!(
+        reader.return_data(),
+        call(CallMode::Mutable, whoami, b"").return_data(),
+        "a read and a delivery come from the same L2 proxy"
+    );
+    assert_eq!(
+        call(CallMode::Mutable, counter, b"").return_data().unwrap(),
+        word(1)
+    );
+    let get = call(CallMode::Static, counter, b"get");
+    assert_eq!(get.return_data().unwrap(), word(1));
+    assert!(
+        !call(CallMode::Static, counter, b"").is_success(),
+        "a read cannot write"
+    );
+    assert_eq!(
+        call(CallMode::Mutable, counter, b"").return_data().unwrap(),
+        word(2)
+    );
+
+    // The signer replays the read from the block's witness, so what only the
+    // read touches must be in it.
+    let mut header = alloy_consensus::Header {
+        number: 2,
+        gas_limit: get.gas_used().unwrap(),
+        timestamp: 1012,
+        ..Default::default()
+    };
+    header.parent_hash = parent.hash();
+    let block = reth_primitives_traits::RecoveredBlock::new_unhashed(
+        eez_primitives::Block::new(header, Default::default()),
+        Vec::new(),
+    );
+    let read = eez_protocol::abi::L2ToL1CallSol {
+        revertNextNCalls: 0,
+        isStatic: true,
+        sourceAddress: Address::repeat_byte(0x34),
+        sourceRollupId: 0,
+        targetAddress: counter,
+        value: U256::ZERO,
+        data: Bytes::from_static(b"get"),
+        gas: 0,
+    };
+    let accesses = |reads: &[_]| {
+        crate::local::sync_block_read_accesses(provider.clone(), &config, &parent, &block, reads)
+    };
+    let touched = accesses(&[(0, read.clone())]).unwrap();
+    let code_hash = touched.accounts[&counter].as_ref().unwrap().code_hash;
+    assert!(touched.contracts.contains_key(&code_hash));
+    assert!(touched.storage[&counter].slots.contains_key(&U256::ZERO));
+    assert!(!touched.accounts.contains_key(&whoami));
+    assert!(
+        matches!(
+            accesses(&[(0, read.clone()), (0, read.clone())]),
+            Err(eez_protocol::ExecutorError::ReadCapacity)
+        ),
+        "the first read used the entire block budget"
+    );
+    assert!(
+        accesses(&[(1, read)]).is_err(),
+        "the block has no effect to read after"
+    );
+}
+
 #[test]
 fn native_intrinsic_gas_exceeding_clamped_budget_is_capacity_without_commit() {
     use eez_evm::EezEvmTx;
@@ -699,4 +871,144 @@ fn native_intrinsic_gas_exceeding_clamped_budget_is_capacity_without_commit() {
             .unwrap()
             .success
     );
+}
+
+/// The real EEZL2 serves the reads of a tx before and after its write: the same
+/// call read twice has one entry at each cursor.
+#[test]
+fn outbound_reads_around_a_write_execute_on_their_load() {
+    use alloy_sol_types::{SolCall as _, sol};
+    use eez_protocol::ChainDialect;
+    use eez_protocol::abi::{ExecutionEntrySol, L2ToL1CallSol};
+
+    sol! {
+        function executeCrossChainCall(address sourceAddress, bytes callData) external payable returns (bytes);
+        function staticCrossChainCall(address sourceAddress, bytes callData) external view returns (bytes);
+    }
+    let genesis: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../genesis.json")).unwrap();
+    let eezl2 = eez_primitives::EEZL2_ADDRESS;
+    let code = genesis["alloc"][eezl2.to_string()]["code"]
+        .as_str()
+        .unwrap()
+        .parse::<Bytes>()
+        .unwrap();
+    let (provider, config, parent, signer, _) = fixture(code.clone());
+    let (proxy, source, target) = (
+        Address::repeat_byte(0x41),
+        Address::repeat_byte(0x34),
+        Address::repeat_byte(0x24),
+    );
+    // Register `proxy` for `target` on L1, rollup 0.
+    let mut registration = [0u8; 32];
+    registration[11..31].copy_from_slice(target.as_ref());
+    registration[31] = 1;
+    provider.add_account(
+        eezl2,
+        ExtendedAccount::new(0, U256::ZERO)
+            .with_bytecode(code)
+            .extend_storage([(
+                eez_protocol::proxy_mapping_key(
+                    proxy,
+                    ChainDialect::EvmL2Style.proxy_lookup_slot(),
+                ),
+                U256::from_be_bytes(registration),
+            )]),
+    );
+
+    let data = Bytes::from_static(b"call");
+    let reads = [true, false, true];
+    // Make the calls in order as the proxy does, and revert if any fails.
+    let steps = reads.map(|is_static| {
+        let input = if is_static {
+            staticCrossChainCallCall {
+                sourceAddress: source,
+                callData: data.clone(),
+            }
+            .abi_encode()
+        } else {
+            executeCrossChainCallCall {
+                sourceAddress: source,
+                callData: data.clone(),
+            }
+            .abi_encode()
+        };
+        (is_static, input)
+    });
+    // Every step is 43 bytes; STOP and the revert follow them.
+    let fail = (43 * steps.len() + 1) as u16;
+    let mut program = Vec::new();
+    let mut inputs = Vec::new();
+    for (is_static, input) in &steps {
+        let len = (input.len() as u16).to_be_bytes();
+        let offset = (fail + 4 + inputs.len() as u16).to_be_bytes();
+        // CODECOPY(0, offset, len)
+        program.extend([0x61, len[0], len[1], 0x61, offset[0], offset[1], 0x5f, 0x39]);
+        // CALL or STATICCALL(gas, EEZL2, [value,] 0, len, 0, 0)
+        program.extend([0x5f, 0x5f, 0x61, len[0], len[1], 0x5f]);
+        // A JUMPDEST stands in for the value STATICCALL does not take.
+        program.extend([if *is_static { 0x5b } else { 0x5f }, 0x73]);
+        program.extend_from_slice(eezl2.as_ref());
+        program.extend([0x5a, if *is_static { 0xfa } else { 0xf1 }]);
+        // JUMPI(fail, !success)
+        let [high, low] = fail.to_be_bytes();
+        program.extend([0x15, 0x61, high, low, 0x57]);
+        inputs.extend_from_slice(input);
+    }
+    program.push(0x00);
+    assert_eq!(program.len(), usize::from(fail));
+    program.extend([0x5b, 0x5f, 0x5f, 0xfd]);
+    program.extend(inputs);
+    provider.add_account(
+        proxy,
+        ExtendedAccount::new(0, U256::ZERO).with_bytecode(program.into()),
+    );
+
+    let group = reads.map(|is_static| ExecutionEntrySol {
+        rollupUpdates: Vec::new(),
+        proxyEntryHash: B256::ZERO,
+        l2ToL1Calls: vec![L2ToL1CallSol {
+            revertNextNCalls: 0,
+            isStatic: is_static,
+            gas: 0,
+            sourceAddress: source,
+            sourceRollupId: 1,
+            targetAddress: target,
+            value: U256::ZERO,
+            data: data.clone(),
+        }],
+        expectedL1ToL2Calls: Vec::new(),
+        rollingHash: B256::ZERO,
+        destinationRollupId: 1,
+        success: true,
+        returnData: Bytes::new(),
+    });
+    let pairs = eez_protocol::system_tx::build_outbound_pair(
+        &group,
+        &signed(&signer, 0, proxy, 2_000_000),
+        &SystemTxContext {
+            eezl2_address: eezl2,
+            l2_chain_id: 1,
+            this_rollup_id: 1,
+        },
+        eez_protocol::native_source::SourceEntry::new(1, B256::repeat_byte(1), 0).unwrap(),
+    )
+    .unwrap();
+    let mut draft = SyncBlockState::open(
+        Arc::new(provider),
+        &config,
+        &parent,
+        1012,
+        Address::ZERO,
+        &[],
+    )
+    .unwrap();
+    let logs = append_and_execute(
+        &mut draft,
+        &eez_protocol::system_tx::interleave_sync_block_txs(&pairs),
+        &mut Vec::new(),
+    )
+    .expect("every call finds its entry");
+    let observed = eez_protocol::outbound_gate::observations_from_logs(&logs, eezl2);
+    eez_protocol::outbound_gate::verify_outbound_authorized(&group, &observed, 1).unwrap();
 }

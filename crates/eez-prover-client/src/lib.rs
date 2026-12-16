@@ -505,7 +505,12 @@ impl RemoteProver {
                 ctx.rollup_id,
                 ctx.anchor,
                 blocks,
-                Some((ctx.from_block, ctx.to_block, settlement)),
+                Some((
+                    ctx.from_block,
+                    ctx.to_block,
+                    settlement,
+                    !ctx.batch.staticEntries.is_empty(),
+                )),
             )
             .await
         {
@@ -542,7 +547,7 @@ impl RemoteProver {
         rollup_id: u64,
         anchor: ProvingAnchor,
         blocks: Upload<'_>,
-        finalize: Option<(u64, u64, StreamSettlement)>,
+        finalize: Option<(u64, u64, StreamSettlement, bool)>,
     ) -> Result<Option<(Vec<u8>, Vec<u8>)>, ProverError> {
         // One deadline covers lock acquisition, connect, both stream directions and EOF.
         // Dropping the exchange releases its lock; a later Resume recovers accepted work.
@@ -564,16 +569,22 @@ impl RemoteProver {
                     blocks.iter().next_back().map_or(anchor.number, |block| block.number),
                 )
             },
-            |(from, to, _)| (*from, *to),
+            |(from, to, ..)| (*from, *to),
         );
+        // A block hash identifies its transactions, not the reads in this settlement.
+        let mut max_skip = blocks.len();
         let finalize = finalize
-            .map(|(from_block, to_block, settlement)| {
-                let terminal = blocks
+            .map(|(from_block, to_block, settlement, reads)| {
+                let (index, terminal) = blocks
                     .iter()
-                    .find(|block| block.number == to_block)
+                    .enumerate()
+                    .find(|(_, block)| block.number == to_block)
                     .ok_or_else(|| {
                         ProverError::Backend("Finalize terminal block was not supplied".into())
                     })?;
+                if reads {
+                    max_skip = index;
+                }
                 Ok::<_, ProverError>(StreamFinalize {
                     from_block,
                     to_block,
@@ -612,7 +623,8 @@ impl RemoteProver {
                 let mut target = None;
                 let mut early = (Upload::Ready(&[]), None);
                 if let Some((skip, n, h)) = checkpoint.filter(|&(skip, n, h)| {
-                    blocks.get(skip).is_none_or(|b| n.checked_add(1) == Some(b.number) && b.parent_hash == h)
+                    skip <= max_skip + 1
+                        && blocks.get(skip).is_none_or(|b| n.checked_add(1) == Some(b.number) && b.parent_hash == h)
                 }) {
                     if !creating {
                         let cursor = WireCursor { validated_through: n, validated_hash: h.to_vec() };
@@ -621,7 +633,7 @@ impl RemoteProver {
                         expected_cursor = Some((n, h));
                     }
                     early_skip = Some(skip);
-                    early = (blocks.suffix(skip), finalize.as_ref());
+                    early = (blocks.suffix(skip.min(max_skip)), finalize.as_ref());
                 }
                 let initial = if creating {
                     retry_at_anchor = false;
@@ -685,8 +697,11 @@ impl RemoteProver {
                         && block.hash.as_slice() == ready.validated_hash
                 })
                 .map_or(0, |index| index + 1));
-            let remaining = blocks.suffix(skip);
+            let remaining = blocks.suffix(skip.min(max_skip));
+            // Refreshing the acknowledged terminal block is an idempotent
+            // Block submission. Only a different fork needs a Rewind.
             if let Some(first) = remaining.get(0)
+                && !(first.number == ready.validated_through && first.hash.as_slice() == ready.validated_hash)
                 && (ready.validated_through.checked_add(1) != Some(first.number)
                     || ready.validated_hash != first.parent_hash.as_slice())
             {
@@ -1249,7 +1264,7 @@ mod tests {
                     1,
                     test_anchor(),
                     Upload::Ready(std::slice::from_ref(&input)),
-                    Some((11, 11, StreamSettlement::default())),
+                    Some((11, 11, StreamSettlement::default(), false)),
                 )
                 .await
                 .unwrap_err();
@@ -1990,6 +2005,44 @@ mod tests {
             .await
             .expect("client must reconnect to the replacement signer");
         replacement_server.abort();
+    }
+
+    #[tokio::test]
+    async fn read_proofs_refresh_the_prevalidated_terminal_witness() {
+        for early in [false, true] {
+            let key = test_key();
+            let attester = key.address();
+            let mut ctx = test_context();
+            ctx.batch.staticEntries.push(Default::default());
+            let blocks = Arc::new(AtomicUsize::new(0));
+            let url = spawn_streaming_stub(StreamingStub {
+                signer: key,
+                hash: eez_protocol::public_inputs::public_inputs_hashes(
+                    &ctx.batch,
+                    attester.into_word(),
+                )
+                .unwrap()[0],
+                blocks: Arc::clone(&blocks),
+                cursor: Arc::new(Mutex::new((0, B256::ZERO))),
+                cross_wire_block_response: false,
+                baseline_only: false,
+                begins: Arc::default(),
+                stall_first_block: None,
+            })
+            .await;
+            let prover = RemoteProver::with_early_window(url, attester, early);
+            prover
+                .prevalidate(1, ctx.anchor, ctx.blocks[0].clone())
+                .await
+                .unwrap();
+            ctx.blocks[0].witness.codes.push(vec![1].into());
+            prover.prove(ctx.clone()).await.unwrap();
+            assert_eq!(blocks.load(Ordering::SeqCst), 2);
+            // Resume after Finalize, including the early checkpoint upload.
+            ctx.blocks[0].witness.codes.push(vec![2].into());
+            prover.prove(ctx).await.unwrap();
+            assert_eq!(blocks.load(Ordering::SeqCst), 3);
+        }
     }
 
     #[tokio::test]

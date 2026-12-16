@@ -494,6 +494,212 @@ async fn own_partial_batch_still_charges_the_culprit() {
     }
 }
 
+/// An L1 where a postBatch of one anchor entry landed in block 101 and reached
+/// `root`. Returns a submitter on it, the raw postBatch and the server.
+async fn l1_with_settled_post(root: B256) -> (Submitter, Bytes, jsonrpsee::server::ServerHandle) {
+    use alloy_consensus::{SignableTransaction, TxEnvelope, TxLegacy, transaction::Recovered};
+    use alloy_network::TxSignerSync;
+    use alloy_rpc_types_eth::{Log, Transaction, TransactionInfo, TransactionReceipt};
+    use alloy_sol_types::SolEvent;
+    use eez_protocol::abi::{
+        BatchPosted, EntryExecuted, EvmBatch, ExecutionEntrySol, L2ExecutionPerformed,
+        RollupIdWithProofSystemsSol, RollupUpdateSol,
+    };
+
+    let eez = Address::repeat_byte(0xee);
+    let block_hash = B256::repeat_byte(0xb1);
+    let signer = alloy_signer_local::PrivateKeySigner::from_bytes(&B256::repeat_byte(1)).unwrap();
+    let mut batch = EvmBatch {
+        entries: vec![ExecutionEntrySol {
+            rollupUpdates: vec![RollupUpdateSol {
+                rollupId: 1,
+                currentRoot: B256::ZERO,
+                newRoot: root,
+                etherDelta: Default::default(),
+            }],
+            destinationRollupId: 1,
+            success: true,
+            ..Default::default()
+        }],
+        immediateEntryCount: U256::from(1),
+        rollupIdsWithProofSystems: vec![RollupIdWithProofSystemsSol {
+            rollupId: 1,
+            proofSystemIndexes: Vec::new(),
+        }],
+        ..Default::default()
+    };
+    eez_protocol::entries::finalize_l1_rolling_hashes(&mut batch).unwrap();
+    let mut tx = TxLegacy {
+        to: eez.into(),
+        input: eez_protocol::entries::encode_postbatch(&batch).into(),
+        ..Default::default()
+    };
+    let signature = signer.sign_transaction_sync(&mut tx).unwrap();
+    let envelope = TxEnvelope::Legacy(tx.into_signed(signature));
+    let (raw, tx_hash) = (Bytes::from(envelope.encoded_2718()), *envelope.tx_hash());
+
+    let emitted = [
+        L2ExecutionPerformed {
+            rollupId: 1,
+            newRoot: root,
+            etherBalance: U256::ZERO,
+        }
+        .encode_log_data(),
+        EntryExecuted {
+            entryIndex: U256::ZERO,
+            rollingHash: batch.entries[0].rollingHash,
+        }
+        .encode_log_data(),
+        BatchPosted {
+            sharedPublicInput: eez_protocol::public_inputs::batch_shared_public_input_with_context(
+                &batch,
+                signer.address(),
+                None,
+            )
+            .unwrap(),
+            rollupIds: vec![1],
+        }
+        .encode_log_data(),
+    ];
+    let logs: Vec<Log> = (0u64..)
+        .zip(emitted)
+        .map(|(index, data)| Log {
+            inner: alloy_primitives::Log { address: eez, data },
+            block_hash: Some(block_hash),
+            block_number: Some(101),
+            transaction_hash: Some(tx_hash),
+            transaction_index: Some(0),
+            log_index: Some(index),
+            ..Default::default()
+        })
+        .collect();
+    let receipt = TransactionReceipt {
+        inner: alloy_consensus::ReceiptEnvelope::Legacy(alloy_consensus::ReceiptWithBloom {
+            receipt: alloy_consensus::Receipt {
+                status: true.into(),
+                cumulative_gas_used: 0,
+                logs: logs.clone(),
+            },
+            logs_bloom: Default::default(),
+        }),
+        transaction_hash: tx_hash,
+        transaction_index: Some(0),
+        block_hash: Some(block_hash),
+        block_number: Some(101),
+        gas_used: 0,
+        effective_gas_price: 0,
+        blob_gas_used: None,
+        blob_gas_price: None,
+        from: signer.address(),
+        to: Some(eez),
+        contract_address: None,
+    };
+    let transaction = Transaction::from_transaction(
+        Recovered::new_unchecked(envelope, signer.address()),
+        TransactionInfo {
+            hash: Some(tx_hash),
+            index: Some(0),
+            block_hash: Some(block_hash),
+            block_number: Some(101),
+            ..Default::default()
+        },
+    );
+
+    let mut module = jsonrpsee::RpcModule::new(());
+    for (method, answer) in [
+        ("eth_sendBundle", serde_json::Value::Null),
+        (
+            "eth_getTransactionReceipt",
+            serde_json::to_value(receipt).unwrap(),
+        ),
+        ("eth_getLogs", serde_json::to_value(logs).unwrap()),
+        (
+            "eth_getTransactionByBlockHashAndIndex",
+            serde_json::to_value(transaction).unwrap(),
+        ),
+    ] {
+        module
+            .register_method(method, move |_, _, _| answer.clone())
+            .unwrap();
+    }
+    let server = jsonrpsee::server::ServerBuilder::default()
+        .build("127.0.0.1:0")
+        .await
+        .unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let submitter = Submitter::new(SubmitterConfig {
+        builder_rpc_url: url.parse().unwrap(),
+        reader: L1ReaderConfig {
+            rpc_url: url.parse().unwrap(),
+            trace_rpc_url: url.parse().unwrap(),
+            eez,
+            rollup_id: 1,
+            deploy_block: 0,
+            beacon_url: None,
+        },
+        target_rpc_url: None,
+        poster: signer,
+    });
+    (submitter, raw, server.start(module))
+}
+
+/// A dropped tx that only reads leaves the batch at its final root. Behind a tx
+/// that landed it is not charged, and though its block stands, its unspent nonce
+/// makes it usable again.
+#[tokio::test]
+async fn a_dropped_read_only_tx_is_usable_after_its_batch_fully_settled() {
+    for has_reads in [true, false] {
+        let root = B256::repeat_byte(0xaa);
+        let (submitter, post, _server) = l1_with_settled_post(root).await;
+        let rpc = Asserter::new();
+        rpc.push_success(&"0x1"); // tx0 landed; tx1, the read, did not.
+        let fixture = Fixture::new(ProviderBuilder::default().connect_mocked_client(rpc));
+        let txs = fixture.prepare_pending(Direction::Inbound);
+        let rollup = fixture.rollup();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            observe_bundle_outcome(
+                1,
+                10,
+                vec![post],
+                BATCH,
+                root,
+                Arc::clone(&rollup.optimistic),
+                submitter,
+                BundleTarget::ExactBlock { block: 101 },
+                || (),
+                false,
+                has_reads,
+            ),
+        )
+        .await
+        .expect("the post landed");
+        assert!(!rollup.optimistic.is_pending(10, BATCH));
+
+        rollup.l1_head.append(record(101, 10, BATCH));
+        rollup.optimistic.resolve_below_cursor(10);
+        rollup
+            .l2_provider
+            .add_account(SENDER, ExtendedAccount::new(0, U256::ZERO));
+        let partial = rollup.optimistic.partial_to_dispose(10);
+        assert_eq!(partial.is_some(), has_reads, "only reads need the nonces");
+        let Some(partial) = partial else { continue };
+        fixture
+            .batcher
+            .recover_partial_batch(1, rollup, partial)
+            .await;
+
+        fixture.assert_held(&txs);
+
+        fixture
+            .pool
+            .record_reads_only(&[txs[1].hash], header(10).num_hash());
+        let drained = fixture.pool.drain(1, usize::MAX, |_| true, |_, _| Some(1));
+        let usable: Vec<_> = drained.usable.iter().map(|tx| tx.hash).collect();
+        assert_eq!(usable, [txs[1].hash, txs[2].hash]);
+    }
+}
+
 #[tokio::test]
 async fn excluded_failure_before_rival_is_indexed_does_not_evict() {
     for direction in [Direction::Inbound, Direction::Outbound] {

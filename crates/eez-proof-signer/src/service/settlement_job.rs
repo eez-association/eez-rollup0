@@ -3,6 +3,7 @@
 use std::num::NonZeroU64;
 
 use alloy_primitives::{Address, B256};
+use alloy_rpc_types_debug::ExecutionWitness;
 use eez_control_rpc::v1::{InboundFailure, OutboundFailure, ProveFailure, prove_failure};
 use tonic::Status;
 
@@ -11,8 +12,8 @@ use crate::{settlement, validate};
 
 /// A locally recomputed digest authorized by every settlement gate.
 ///
-/// Its private field makes the complete settlement job the only constructor;
-/// the attester therefore cannot accept a profile-only recomputation.
+/// Its private field makes the complete settlement job, read replay included,
+/// the only constructor. The attester cannot accept a profile-only digest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AttestablePublicInputsHash(settlement::RecomputedPublicInputsHash);
 
@@ -20,6 +21,60 @@ impl AttestablePublicInputsHash {
     /// Return the digest bytes after the full request pipeline authorized them.
     pub(crate) const fn into_inner(self) -> B256 {
         self.0.into_inner()
+    }
+}
+
+/// A digest every gate of [`run_settlement`] passed, with the L1-to-L2 reads
+/// whose return data is still the Composer's claim.
+#[derive(Debug)]
+pub(super) struct UnreplayedSettlement {
+    hash: settlement::RecomputedPublicInputsHash,
+    reads: Vec<validate::InboundRead>,
+}
+
+impl UnreplayedSettlement {
+    /// Replay the reads on the window's settling block, the last gate before
+    /// the digest is attestable. `anchor` is the window's starting anchor.
+    pub(super) async fn replay_reads(
+        self,
+        backend: &dyn validate::ValidationBackend,
+        anchor: validate::BlockAnchor,
+        window: &validate::ValidatedWindow,
+        witness: Option<std::sync::Arc<ExecutionWitness>>,
+    ) -> Result<AttestablePublicInputsHash, validate::ValidationError> {
+        if !self.reads.is_empty() {
+            let witness = witness.ok_or_else(|| {
+                validate::ValidationError::Rejected("missing Sync block read witness".to_owned())
+            })?;
+            let parent = window
+                .preceding_blocks()
+                .last()
+                .map_or(anchor, |block| block.as_anchor());
+            let results = backend
+                .execute_reads(
+                    parent,
+                    window.settling_block(),
+                    std::sync::Arc::unwrap_or_clone(witness),
+                    &self.reads,
+                )
+                .await?;
+            if !results
+                .iter()
+                .eq(self.reads.iter().map(|read| &read.return_data))
+            {
+                return Err(validate::ValidationError::Rejected(
+                    "an L1-to-L2 read does not return its claimed data".to_owned(),
+                ));
+            }
+        }
+        Ok(AttestablePublicInputsHash(self.hash))
+    }
+
+    /// The digest of a batch without reads.
+    #[cfg(test)]
+    pub(super) fn into_inner(self) -> B256 {
+        assert!(self.reads.is_empty(), "reads must be replayed first");
+        self.hash.into_inner()
     }
 }
 
@@ -178,6 +233,7 @@ impl SettlementPipelineError {
                 | settlement::DaPayloadError::MissingAction { .. }
                 | settlement::DaPayloadError::ActionMismatch { .. }
                 | settlement::DaPayloadError::RollingHashMismatch { .. }
+                | settlement::DaPayloadError::ReadMismatch { .. }
                 // The composer published a payload that contradicts the blocks
                 // it built: an action for another rollup, or header inputs the
                 // validated header does not carry. Both are the composer's
@@ -214,7 +270,7 @@ impl SettlementPipelineError {
 /// each settlement gate is synchronous and non-interruptible.
 pub(super) fn run_settlement(
     input: SettlementInput<'_>,
-) -> Result<AttestablePublicInputsHash, SettlementPipelineError> {
+) -> Result<UnreplayedSettlement, SettlementPipelineError> {
     let SettlementInput {
         submitted_post_batch_calldata,
         l1_parent_hash,
@@ -320,9 +376,12 @@ pub(super) fn run_settlement(
         expected_rollup_id.get(),
         l1_context,
     )?;
-    let recomputed_public_inputs_hash = checked_public_input_profile
+    let hash = checked_public_input_profile
         .recompute_public_inputs_hash(proof_system_vkey, &verified_da)?;
-    Ok(AttestablePublicInputsHash(recomputed_public_inputs_hash))
+    Ok(UnreplayedSettlement {
+        hash,
+        reads: verified_da.into_reads(),
+    })
 }
 
 fn actionable_block_inspection_failure(

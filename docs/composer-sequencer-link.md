@@ -463,7 +463,8 @@ At a drain the composer looks at each held tx against the ticket's L2 parent and
 parent:
 
 1. While the block the composer built the tx into stands on the chain of the ticket's L2 parent,
-   the tx is **not usable**. A block whose canonical hash cannot be read counts as standing for
+   the tx is **not usable**, unless it is an inbound tx that only reads the L2: it has no entry in
+   the block, which then stands whether or not the tx landed, so step 2 decides. A block whose canonical hash cannot be read counts as standing for
    that drain, with the WARN `eez.composer.drain.block_unread`.
 2. Otherwise the composer reads the sender's nonce on the tx's source chain at the ticket's
    parent: the pinned L1 parent for an inbound tx, the L2 parent for an outbound one. Once the
@@ -479,8 +480,8 @@ sender and direction that is not past and that the drain does not take (its bloc
 drain is full, or that tx changed during the drain) cannot run without it, and stays held as it
 is for a later drain.
 
-A drain runs only while some held tx, a waiting one included, is built into no block that stands
-on the chain of the ticket's L2 parent: otherwise nothing is usable, and the composer answers
+A drain runs only while some held tx, a waiting one included, only reads or is built into no block
+that stands on the chain of the ticket's L2 parent: otherwise nothing is usable, and the composer answers
 "nothing to compose" without pinning the L1 parent. A composer whose L2 chain does not hold the
 ticket's parent when the drain starts answers "not ready", with the WARN
 `eez.composer.drain.parent_not_canonical`; one that cannot read its canonical block at the
@@ -501,7 +502,8 @@ When the composer starts, and then on each move of the L2 finalized head or the 
   past it;
 - **by its block**, when the block the composer built it into stands on its L2 chain at or below
   the L2 finalized block, also when the sender's nonce never passes it (see "A final block can
-  carry a tx whose nonce never passes" in the limits).
+  carry a tx whose nonce never passes" in the limits). A tx that only reads is dropped by its
+  nonce alone.
 
 It logs the DEBUG `eez.composer.held.dropped` for each tx it drops, by its nonce or its block,
 and the INFO `eez.composer.held.swept` with the txs it dropped in each direction, how many of
@@ -535,6 +537,7 @@ held pool, usable or waiting.
 |---|---|
 | block not chosen | another block is at that height: usable at the next drain |
 | batch settled | its block stands: not usable; dropped once that block is final or its nonce is past it at the finalized block |
+| batch settled, a tx that only reads did not land | its nonce is not past it: usable again, though its block stands |
 | batch failed | the empty sibling replaces its block: usable again |
 | partial settlement | the Deriver's block replaces it: the txs L1 spent wait, the others are usable |
 | reverted tx | its nonce is past it: it waits, and is dropped at finality |
