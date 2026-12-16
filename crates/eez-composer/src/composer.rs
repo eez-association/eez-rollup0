@@ -595,7 +595,7 @@ where
                         error = %error,
                         "no landable blob fee; committing Sync block without emission this slot",
                     ),
-                    NoPostReason::DeferredLate => {}
+                    NoPostReason::MissesL1Slot => {}
                 }
                 self.build_empty_slot_block(rollup, &parent_header, timestamp)
             }
@@ -655,6 +655,17 @@ where
         let _ = self
             .recover_batches(rollup_id, rollup, rollup.l1_head.cursor())
             .await;
+    }
+
+    /// A rich batch above the cursor that is not settled: its observer's
+    /// verdict (L1's answer or a local send failure), the Deriver's rebuild
+    /// of a partial settlement or the recovery of a failure is still to
+    /// come, never from L2 progress.
+    fn awaits_l1_verdict(&self, rollup_id: u64) -> bool {
+        self.inner
+            .rollups
+            .get(&rollup_id)
+            .is_some_and(|rollup| rollup.optimistic.awaits_l1_verdict(rollup.l1_head.cursor()))
     }
 }
 

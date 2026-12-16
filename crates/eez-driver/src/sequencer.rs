@@ -1,16 +1,14 @@
-//! Engine-API consumer that advances the chain on a 2s cadence aligned to
-//! wall-clock time, with **greedy backfill** of any timestamp slots that
-//! were missed due to a reorg or downtime.
+//! Engine-API consumer that advances the chain one block per L2 block time,
+//! on the wall clock.
 //!
 //! [`Sequencer::run`] is the long-running loop. Each iteration handles one
 //! of:
 //!
-//! 1. A scheduler tick. `Sequencer::advance` runs in a loop, producing
-//!    blocks at deterministic `parent.timestamp() + BLOCK_TIME_SECS`
-//!    slots until the chain catches up to the tick's wall-clock target.
-//!    Most ticks produce a single block (the chain is on cadence); after
-//!    a reorg or a stall, the same tick may produce several filler
-//!    blocks to backfill the slots that passed during the rewind.
+//! 1. A scheduler event. A Live tick builds at most one block, the head's
+//!    child, once its timestamp arrives; after a reorg or a stall the head
+//!    gains one block per tick until a Sync trigger catches it up. A Sync
+//!    trigger builds the slot's Live, Future and Sync blocks, or a
+//!    catch-up when the head is behind.
 //! 2. A slower FCU-refresh timer, used to keep reth's engine view alive
 //!    during quiet periods.
 //!
@@ -102,7 +100,7 @@ where
     /// compute per-trigger Live/Future/Sync block composition and per-
     /// block timestamps.
     timing: RollupTiming,
-    /// Wall clock for the defer-on-lateness check.
+    /// Wall clock for the Live tick and the defer-on-lateness check.
     clock: SharedClock,
     rollup_id: u64,
     composer: SyncSlotBatcherHandle,
@@ -111,6 +109,9 @@ where
     /// Consecutive Sync blocks skipped for off-grid drift. A skip self-heals
     /// next trigger; a run of them is a stall and must be loud (invariant 7).
     off_grid_skips: u32,
+    /// The Sync height and L1 head of the latest trigger: ticks read the
+    /// Sync grid from it.
+    latest_trigger: Option<(u64, L1BlockRef)>,
 }
 
 impl<T> fmt::Debug for Sequencer<T>
@@ -165,6 +166,7 @@ where
             max_speculative_depth,
             l1_head,
             off_grid_skips: 0,
+            latest_trigger: None,
         }
     }
 
@@ -218,47 +220,73 @@ where
                 self.advance_sync_slot(block_height, timestamp, l1_head)
                     .await
             }
-            SlotEvent::LiveTick {
-                sync_slot_block_height,
-            } => {
-                self.advance_anchored_live_tick(sync_slot_block_height)
-                    .await
-            }
+            SlotEvent::LiveTick => self.advance_live_tick().await,
         }
     }
 
-    /// L1-anchored wall-clock tick handler: commit exactly ONE Live
-    /// block, and only while the head is below the live region of the
-    /// next sync slot (`sync_slot_block_height - future_count - 1`).
-    /// The Future + Sync reserve belongs to the anchor trigger
-    /// ([`Self::advance_sync_slot`]); ticks no-op once the live region
-    /// is full, so they can't outrun the anchor.
-    async fn advance_anchored_live_tick(
-        &mut self,
-        sync_slot_block_height: u64,
-    ) -> DriverResult<()> {
+    /// Live tick handler: commit at most ONE block, the head's child, when
+    /// its timestamp is not after the wall clock. After a Sync block, which
+    /// is timestamped ahead of the clock, ticks do nothing until the clock
+    /// passes it. The child is a Live block, or the empty block when it sits
+    /// on a Sync height no trigger has built: a tx-bearing block there could
+    /// not end a batch chunk. When the Batcher gives no empty block, the tick
+    /// builds nothing. A tick builds nothing while a posted batch that could
+    /// replace a block of the chain awaits its verdict.
+    async fn advance_live_tick(&mut self) -> DriverResult<()> {
         let rollup_id = self.rollup_id;
         let composer = Arc::clone(&self.composer);
         // Before the head read: a mid-slot verdict would otherwise wait K
         // blocks, and recovery can reorg + substitute under us.
         composer.recover_failed(rollup_id).await;
+        if composer.awaits_l1_verdict(rollup_id) {
+            event!(
+                name: "eez.sequencer.live_tick.awaits_l1_verdict",
+                Level::DEBUG,
+                "live tick builds nothing: a posted batch awaits its verdict",
+            );
+            return Ok(());
+        }
         let last_header = self.committer.last_header();
-        let head = last_header.number();
-        // Reserve = Future blocks + the Sync block itself. Mirrors
-        // `live_region_end` in `RollupTiming::per_trigger_composition`.
-        let reserve = u64::from(self.timing.future_count()) + 1;
-        let live_region_end = sync_slot_block_height.saturating_sub(reserve);
-        if head >= live_region_end {
-            // Live region full (steady state between anchor fire and
-            // the next L1 head). Future + Sync come from the anchor.
+        let child_ts = self.child_timestamp(&last_header);
+        if child_ts.saturating_mul(1_000) > self.clock.now_unix_ms() {
             return Ok(());
         }
-        if self.speculative_limit_paused(head) {
+        if self.speculative_limit_paused(last_header.number()) {
             return Ok(());
         }
-        match self.commit_one(SlotKind::Live, &last_header, None).await {
+        let child = last_header.number() + 1;
+        let on_sync_height = self
+            .latest_trigger
+            .filter(|(sync_height, _)| self.timing.on_sync_grid(child, *sync_height));
+        let Some((latest_trigger_sync_height, l1_head)) = on_sync_height else {
+            return match self.commit_one(SlotKind::Live, &last_header, None).await {
+                Ok(()) => Ok(()),
+                Err(err) if ends_trigger(&err, "live_tick") => Ok(()),
+                Err(err) => Err(err),
+            };
+        };
+        event!(
+            name: "eez.sequencer.live_tick.empty_sync_height",
+            Level::INFO,
+            height = child,
+            timestamp = child_ts,
+            latest_trigger_sync_height,
+            "no trigger built the Sync height {{height}} by its timestamp; committing the empty block there",
+        );
+        let parent = crate::slot::ParentContext {
+            header: last_header,
+        };
+        // No block when recovery moved the head or the build failed; the
+        // next tick or trigger tries again.
+        let Some(built) = composer
+            .prepare_sync_slot(rollup_id, parent, child_ts, l1_head, SyncSlotMode::Empty)
+            .await
+        else {
+            return Ok(());
+        };
+        match self.commit_one_prebuilt(SlotKind::Sync, built).await {
             Ok(()) => Ok(()),
-            Err(err) if ends_trigger(&err, "live_tick") => Ok(()),
+            Err(err) if ends_trigger(&err, "live_tick.empty") => Ok(()),
             Err(err) => Err(err),
         }
     }
@@ -294,6 +322,7 @@ where
         sync_slot_timestamp: u64,
         l1_head: L1BlockRef,
     ) -> DriverResult<()> {
+        self.latest_trigger = Some((sync_slot_block_height, l1_head));
         let rollup_id = self.rollup_id;
         let composer = Arc::clone(&self.composer);
         // Before the composition: a pending verdict would seed the whole burst
@@ -600,8 +629,15 @@ where
         Ok(())
     }
 
+    /// The timestamp of `parent`'s child: one L2 block time after it.
+    fn child_timestamp(&self, parent: &SealedHeader<Header>) -> u64 {
+        parent
+            .timestamp()
+            .saturating_add(self.timing.l2_block_time().as_secs())
+    }
+
     /// Build one block of the given kind at
-    /// `parent.timestamp() + L2_block_time` through the [`BlockBuilder`],
+    /// [`child_timestamp`](Self::child_timestamp) through the [`BlockBuilder`],
     /// with `within` as the most time the builder may wait for the block from
     /// others, and commit it through [`Self::commit_one_prebuilt`].
     async fn commit_one(
@@ -610,9 +646,7 @@ where
         parent: &SealedHeader<Header>,
         within: Option<Duration>,
     ) -> DriverResult<()> {
-        let next_ts = parent
-            .timestamp()
-            .saturating_add(self.timing.l2_block_time().as_secs());
+        let next_ts = self.child_timestamp(parent);
         let BuiltBlock { header, payload } = self
             .builder
             .build(kind, parent.clone(), next_ts, within)
@@ -692,10 +726,13 @@ mod tests {
         prebuild: Mutex<Prebuild>,
         /// Resolves when the prebuilt block's bundle is released or withheld.
         release: Mutex<Option<ReleaseTask>>,
+        /// What [`SyncSlotBatcher::awaits_l1_verdict`] answers.
+        awaits_l1_verdict: Mutex<bool>,
     }
 
     impl RecordingComposer {
-        /// A prebuilt child of `parent` whose release is logged in engine order.
+        /// A prebuilt child of `parent`, which the engine can build on, whose
+        /// release is logged in engine order.
         fn prebuilt(&self, parent: &SealedHeader, timestamp: u64) -> SyncSlotBlock {
             let header = SealedHeader::seal_slow(Header {
                 parent_hash: parent.hash(),
@@ -704,6 +741,7 @@ mod tests {
                 gas_limit: parent.gas_limit,
                 ..Default::default()
             });
+            self.engine.add_header(&header);
             let block = reth_primitives_traits::SealedBlock::<
                 reth_ethereum_primitives::Block,
             >::from_sealed_parts(header.clone(), Default::default());
@@ -760,6 +798,10 @@ mod tests {
                     Some(self.prebuilt(&SealedHeader::seal_slow(sibling), timestamp))
                 }
             }
+        }
+
+        fn awaits_l1_verdict(&self, _rollup_id: u64) -> bool {
+            *self.awaits_l1_verdict.lock().unwrap()
         }
     }
 
@@ -831,6 +873,7 @@ mod tests {
                 calls: Mutex::default(),
                 prebuild: Mutex::new(Prebuild::NoBlock),
                 release: Mutex::default(),
+                awaits_l1_verdict: Mutex::default(),
             });
             let chain_spec = Arc::new(ChainSpecBuilder::mainnet().build());
             let builder = Arc::new(RecordingBuilder {
@@ -862,12 +905,7 @@ mod tests {
         }
 
         async fn live_tick(&mut self) {
-            self.sequencer
-                .advance(SlotEvent::LiveTick {
-                    sync_slot_block_height: SYNC_HEIGHT,
-                })
-                .await
-                .unwrap();
+            self.sequencer.advance(SlotEvent::LiveTick).await.unwrap();
         }
 
         /// The parent number and the time limit of every build, in order.
@@ -1129,9 +1167,7 @@ mod tests {
             );
             outcome
         };
-        let tick = Box::pin(f.sequencer.advance(SlotEvent::LiveTick {
-            sync_slot_block_height: SYNC_HEIGHT,
-        }));
+        let tick = Box::pin(f.sequencer.advance(SlotEvent::LiveTick));
         let (ticked, derive) = tokio::time::timeout(Duration::from_secs(60), async {
             tokio::join!(tick, deriver)
         })
@@ -1181,5 +1217,131 @@ mod tests {
         f.live_tick().await;
         assert_eq!(f.head(), 1);
         assert_eq!(f.build_calls(), [(0, None)], "a live tick sets no limit");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_tick_builds_nothing_while_the_child_is_ahead_of_the_clock() {
+        // The genesis child is due at GENESIS_TS + 2.
+        let mut f = Fixture::new(
+            (GENESIS_TS + 2) * 1_000 - 1,
+            DEFAULT_MAX_SPECULATIVE_DEPTH,
+            L1CanonicalHead::default(),
+        );
+        f.live_tick().await;
+        assert_eq!(f.head(), 0, "a millisecond early");
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        f.live_tick().await;
+        f.live_tick().await;
+        assert_eq!(f.head(), 1, "one block once its timestamp arrives");
+        assert_eq!(f.build_calls(), [(0, None)]);
+    }
+
+    /// No L1 head arrives for the slot whose Sync block is at height 12.
+    /// Blocks keep coming on the clock: Live blocks from the pool, and the
+    /// empty block at height 12. The next slot's trigger closes the range
+    /// 7..=18 with one Sync block.
+    #[tokio::test(start_paused = true)]
+    async fn blocks_continue_through_a_missed_l1_slot_empty_at_its_sync_height() {
+        let mut f = Fixture::new(
+            TRIGGER_MS,
+            DEFAULT_MAX_SPECULATIVE_DEPTH,
+            L1CanonicalHead::default(),
+        );
+        *f.composer.prebuild.lock().unwrap() = Prebuild::Child;
+        f.sync_slot(SYNC_TS).await;
+        assert_eq!(f.head(), SYNC_HEIGHT);
+
+        // Ticks at GENESIS_TS + 8 ..= GENESIS_TS + 28: the Sync block at 6 is
+        // ahead of the clock until GENESIS_TS + 14.
+        for _ in 0..11 {
+            tokio::time::advance(Duration::from_secs(2)).await;
+            f.live_tick().await;
+        }
+        assert_eq!(f.head(), 14);
+
+        // The L1 block at GENESIS_TS + 24 arms the trigger at GENESIS_TS + 30
+        // for the Sync block at height 18.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let l1_head = L1BlockRef {
+            number: 502,
+            hash: B256::repeat_byte(0x52),
+            timestamp: GENESIS_TS + 24,
+        };
+        f.sequencer
+            .advance(SlotEvent::SyncSlot {
+                block_height: 18,
+                timestamp: GENESIS_TS + 36,
+                l1_head,
+            })
+            .await
+            .unwrap();
+        assert_eq!(f.head(), 18);
+
+        let composed: Vec<_> = f
+            .compose_calls()
+            .iter()
+            .map(|call| (call.parent, call.timestamp, call.l1_parent, call.mode))
+            .collect();
+        assert_eq!(
+            composed,
+            vec![
+                (5, SYNC_TS, L1_HEAD, SyncSlotMode::Steady),
+                (11, GENESIS_TS + 24, L1_HEAD, SyncSlotMode::Empty),
+                (17, GENESIS_TS + 36, l1_head, SyncSlotMode::Steady),
+            ]
+        );
+        // Every other block comes from the builder, which takes pool txs.
+        let built: Vec<u64> = f.build_calls().iter().map(|(parent, _)| *parent).collect();
+        assert_eq!(built, [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_tick_builds_nothing_while_a_batch_awaits_its_l1_verdict() {
+        let mut f = Fixture::new(
+            (GENESIS_TS + 2) * 1_000,
+            DEFAULT_MAX_SPECULATIVE_DEPTH,
+            L1CanonicalHead::default(),
+        );
+        *f.composer.awaits_l1_verdict.lock().unwrap() = true;
+        f.live_tick().await;
+        assert_eq!(f.head(), 0);
+
+        *f.composer.awaits_l1_verdict.lock().unwrap() = false;
+        f.live_tick().await;
+        assert_eq!(f.head(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sync_trigger_builds_while_a_batch_awaits_its_l1_verdict() {
+        let mut f = Fixture::new(
+            TRIGGER_MS,
+            DEFAULT_MAX_SPECULATIVE_DEPTH,
+            L1CanonicalHead::default(),
+        );
+        *f.composer.awaits_l1_verdict.lock().unwrap() = true;
+        f.sync_slot(SYNC_TS).await;
+        assert_eq!(f.head(), SYNC_HEIGHT);
+    }
+
+    /// The Batcher gives no empty block for the Sync height 12: the tick
+    /// builds nothing there, not a block from the pool.
+    #[tokio::test(start_paused = true)]
+    async fn live_tick_builds_nothing_on_a_sync_height_without_an_empty_block() {
+        let mut f = Fixture::new(
+            TRIGGER_MS,
+            DEFAULT_MAX_SPECULATIVE_DEPTH,
+            L1CanonicalHead::default(),
+        );
+        f.sync_slot(SYNC_TS).await;
+        // At GENESIS_TS + 24 the children 7..=12 are due.
+        tokio::time::advance(Duration::from_secs(18)).await;
+        for _ in 0..6 {
+            f.live_tick().await;
+        }
+        assert_eq!(f.head(), 11);
+        let last = *f.compose_calls().last().unwrap();
+        assert_eq!((last.parent, last.mode), (11, SyncSlotMode::Empty));
+        assert!(f.build_calls().iter().all(|(parent, _)| *parent < 11));
     }
 }

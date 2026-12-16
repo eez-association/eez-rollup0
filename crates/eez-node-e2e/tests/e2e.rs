@@ -179,10 +179,10 @@ async fn two_composers_one_winner_loser_resyncs() {
         send_l2_value_transfer(&composer_b_rpc, ANVIL_KEY_2, ANVIL_ADDR_3, U256::from(2u64)),
     )
     .expect("failed to send distinct transfers to the Composers");
-    // With L1 stopped, a sequencer builds only the blocks that catch it up at
-    // boot, which a transfer sent once the node is ready can miss. One L1
-    // block on the slot grid gives each sequencer its next slot; the
-    // postBatches they sent at boot target a later block.
+    // With L1 stopped, each sequencer keeps building Live blocks on the clock,
+    // up to its speculative depth cap. One L1 block on the slot grid gives
+    // each sequencer its next slot; the postBatches they sent at boot target
+    // a later block.
     chain.mine_slot().await.unwrap();
     tokio::try_join!(
         wait_for_l2_success(&composer_a_rpc, tx_a, DEFAULT_TIMEOUT),
