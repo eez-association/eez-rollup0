@@ -1333,11 +1333,16 @@ async fn happy_case_follower_l1_derived() {
 }
 
 /// Follower B finds the network from the seed's bootnode, receives heads over
-/// gossip, and fetches their ancestors from devp2p peers.
+/// gossip, and fetches their ancestors from devp2p peers. The poster is
+/// unfunded, so no batch lands and B can derive no block from L1: every
+/// ancestor of a head comes from peers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn follower_follows_over_p2p() {
     let harness = Harness::fresh().await.unwrap();
-    let (mut seq_cfg, mut seq_env) = (NodeConfig::default(), harness.env().await.unwrap());
+    let (mut seq_cfg, mut seq_env) = (
+        NodeConfig::default(),
+        harness.env_for(STAGING_USER_KEY, false).await.unwrap(),
+    );
     overlay_seed(&mut seq_cfg, &mut seq_env);
     let seq = NodeHandle::start("seq", &seq_cfg, &seq_env).await.unwrap();
     let a = spawn_follower("follower-a", &harness, Some(&seq))
@@ -1368,6 +1373,11 @@ async fn follower_follows_over_p2p() {
     })
     .await
     .expect("follower B never adopted a gossiped head with peer-fetched ancestors");
+    assert_eq!(
+        harness.chain().batches_posted().await.unwrap(),
+        0,
+        "a landed batch would let B derive the ancestors from L1"
+    );
 
     seq.assert_pair_converged().await;
     for node in [&seq, &a, &b] {
