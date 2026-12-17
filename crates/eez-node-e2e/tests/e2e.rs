@@ -1410,8 +1410,11 @@ async fn happy_case_follower_l1_reorg_recovers() {
     .unwrap();
     seq.run_tx_spammer(ANVIL_KEY_1);
 
+    // The sequencer lands at most one batch per L1 block, all after the block
+    // registering the rollup, so with three on L1 the depth-3 reorg below
+    // keeps the registration.
     let pre_batches = chain
-        .wait_for_batches(2, DEFAULT_TIMEOUT)
+        .wait_for_batches(3, DEFAULT_TIMEOUT)
         .await
         .expect("pre-reorg batches");
     let pre_reorg_states = chain.executed_states().await.unwrap();
