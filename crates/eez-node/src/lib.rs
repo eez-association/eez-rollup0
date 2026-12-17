@@ -487,6 +487,7 @@ async fn launch_stack(builder: L2NodeBuilder, role: Role) -> eyre::Result<()> {
     sequencer::drop_unsettled_tail(
         &shared.provider,
         &block_committer,
+        &sequencer_side.deriver,
         sequencer_side.l1_head.cursor(),
     )
     .await?;

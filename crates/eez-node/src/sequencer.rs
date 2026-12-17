@@ -681,16 +681,26 @@ where
     }
 }
 
-/// Rewinds the head to `settled`, L1's cursor, and returns how many transactions
-/// the dropped blocks held. The optimistic ledger that could post those blocks
-/// did not survive this process's restart.
+/// Moves the head back to `settled`, L1's cursor, through
+/// [`Deriver::drop_above`], and returns how many transactions the dropped
+/// blocks held. The optimistic ledger that could post those blocks did not
+/// survive this process's restart. The drop is a reth reorg: the pool takes
+/// back the blocks' pure L2 txs and the Deriver refuses their cross-chain ones.
 pub(crate) async fn drop_unsettled_tail<P>(
     provider: &P,
     committer: &BlockCommitterHandle<EezEngineTypes>,
+    deriver: &Deriver<P>,
     settled: u64,
 ) -> eyre::Result<usize>
 where
-    P: BlockReader<Block = eez_primitives::Block> + HeaderProvider<Header = Header>,
+    P: BlockReader<Block = eez_primitives::Block, Header = Header>
+        + HeaderProvider<Header = Header>
+        + StateProviderFactory
+        + Send
+        + Sync
+        + 'static,
+    <P as TransactionsProvider>::Transaction: Encodable2718,
+    <P as ReceiptProvider>::Receipt: alloy_consensus::TxReceipt<Log = alloy_primitives::Log>,
 {
     let head = committer.last_header().number();
     if head <= settled {
@@ -706,7 +716,10 @@ where
     let target = provider
         .sealed_header(settled)?
         .ok_or_else(|| eyre::eyre!("no local header at settled L2 height {settled}"))?;
-    committer.reorg_to(target).await?;
+    {
+        let _reconcile = committer.begin_reconcile().await;
+        deriver.drop_above(target).await?;
+    }
     event!(
         name: "eez.node.composer.unsettled_tail.dropped",
         Level::WARN,
@@ -715,7 +728,7 @@ where
         to = head,
         tx_count = tx_hashes.len(),
         ?tx_hashes,
-        "dropped the L2 blocks L1 has not settled; users resubmit their transactions, unless a composer process that leaves these blocks by a reorg returns them to its pool",
+        "dropped the L2 blocks L1 has not settled as a reorg: their pure L2 transactions are back in the pool, their cross-chain ones are refused and users resubmit them",
     );
     Ok(tx_hashes.len())
 }
