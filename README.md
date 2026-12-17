@@ -12,11 +12,15 @@ rebuild the whole L2 chain from L1 alone. The supported L1 is Gnosis **Chiado**
 
 - **Produces L2 blocks** one per L2 block time: ordinary blocks most of
   the time, plus at most one special **Sync block** per L1 block that carries
-  the cross-chain work. Between L1 heads a clock tick builds the next block
-  when its timestamp arrives; Future and Sync blocks are built ahead of
-  their timestamps. A block a tick builds on a Sync height no trigger has
-  built is empty, so it can still end a batch. Ticks build nothing while a Sync
-  block's cross-chain batch awaits its verdict. L1 block timestamps must lie
+  the cross-chain work. Between Sync triggers a clock tick builds every
+  block whose timestamp has arrived; after each block it returns when another
+  event waits, the next tick or a trigger, and the next tick builds on. It stops
+  at the speculative depth, and on a Sync height where no empty block can be
+  built. Future and Sync blocks are built ahead of their timestamps. There
+  is no tick before the first trigger. A block a tick builds on a Sync
+  height no trigger has built is empty, so it can still end a batch. Ticks
+  build nothing while a Sync block's cross-chain batch awaits its verdict;
+  the ticks after it build the blocks that came due meanwhile. L1 block timestamps must lie
   on the L2 block grid, as PoS slots do: off it, settlement stops until the
   speculative depth forces a catch-up.
 - **Routes cross-chain calls.** A transaction aimed at a cross-chain proxy

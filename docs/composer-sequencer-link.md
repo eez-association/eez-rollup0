@@ -137,21 +137,26 @@ once, when it is issued, and one that cannot be sent then is lost.
 
 A **ticket** asks for one block: the child of a given parent at a given timestamp. A **Live**
 ticket asks for a block of the regular L2 cadence (a catch-up block is a Live ticket with a past
-timestamp). Between triggers, a live tick asks for the head's child when its timestamp arrives,
-whether or not the L1 block of its slot has. When that child sits on a Sync height no trigger has
-built, the sequencer builds the empty block there itself, without a ticket, so it can end a batch
-chunk; a trigger's catch-up and fallback blocks can still carry pool txs on a Sync height. A tick
-builds nothing while a rich Sync block's postBatch above the cursor awaits its verdict: L1's answer
-at its target block (for a partial settlement, the Deriver's rebuild) or a local failure to send
-it, never L2 progress. A trigger's own Live and Future blocks do not wait. When the verdict comes
-after a tick's instant, the slot's tick-built blocks run one block behind the clock until the next
-trigger. So through a missed L1 slot blocks keep coming on the clock only when no rich postBatch
-awaits its verdict. When the missed slot is the one a rich Sync block's bundle targets, ticks wait
-until L1's next block shows that slot skipped; recovery then replaces the Sync block with an empty
-one, and the next trigger usually runs a catch-up. L1 block timestamps must lie on the L2 block
-grid, as PoS slots do: off it, every steady Sync block is skipped
-(`eez.sequencer.sync_slot.off_grid_stalled`) and settlement stops until the speculative depth cap
-forces a catch-up. A **Future** ticket asks for a
+timestamp). Between triggers, a live tick asks for every block whose timestamp has arrived, one
+ticket each, whether or not the L1 block of its slot has. After each block it returns when another
+event waits, the next tick or a trigger, and the next tick builds on; it stops at the speculative
+depth, and on a Sync height where no empty block can be built. There is no
+live tick before the first trigger, whose Sync height gives the ticks the Sync grid. When a block
+sits on a Sync height no trigger has built, the sequencer builds the empty block there itself,
+without a ticket, so it can end a batch chunk; a trigger's catch-up and fallback blocks can still
+carry pool txs on a Sync height. A tick builds nothing while a rich Sync block's postBatch above
+the cursor awaits its verdict: L1's answer at its target block (for a partial settlement, the
+Deriver's rebuild) or a local failure to send it, never L2 progress. A trigger's own Live and
+Future blocks do not wait. When the verdict comes after a tick's instant, the ticks after it
+build every block that came due meanwhile. So through a missed L1 slot blocks keep coming on the
+clock only when no rich postBatch awaits its verdict. When the missed slot is the one a rich Sync
+block's bundle targets, ticks wait until L1's next block shows that slot skipped; the first tick
+after the verdict runs the recovery, which replaces the Sync block with an empty one, and the
+ticks after the verdict build the overdue blocks, the skipped slot's empty Sync block included,
+so the next trigger usually runs a plain slot. L1 block
+timestamps must lie on the L2 block grid, as PoS slots do: off it, every steady Sync block is
+skipped (`eez.sequencer.sync_slot.off_grid_stalled`) and settlement stops until the speculative
+depth cap forces a catch-up. A **Future** ticket asks for a
 block between the Sync trigger and the Sync block. A **Sync** block is the last block of a
 postBatch's range, at most one per L1 block: a **plain Sync** ticket asks for one without
 cross-chain effects, a **rich Sync** ticket for one with the cross-chain txs the composer can
@@ -721,9 +726,11 @@ certificate that does not name the URL's host, are all refused at the handshake:
   trigger starts that much later: its shares shrink, and its blocks left under 100 ms are built
   by the sequencer. Live ticks fall on the L2 block grid, the last one before a trigger a whole L2
   block time ahead of it, so a tick's ticket runs into the trigger only when the sequencer takes
-  the tick up late or the ticket, with the import and commit of its block, takes longer than an L2
-  block time. Take such a ticket, issued just before the trigger, that waits its
-  whole timeout. With a trigger-to-cutoff time of `EEZ_TICKET_TIMEOUT_MS` + 200 ms + 100 ms, that
+  the tick up late or the tick's tickets, with the import and commit of their blocks, take longer
+  than an L2 block time. A tick asks for no further ticket once another event waits, so the
+  trigger waits for one ticket at most. Take such a ticket, issued just before the trigger, that
+  waits its whole timeout.
+  With a trigger-to-cutoff time of `EEZ_TICKET_TIMEOUT_MS` + 200 ms + 100 ms, that
   tick leaves the trigger about 100 ms before the compose deadline, less the import and commit of
   the tick's own block, so at that bound the rich Sync ticket can still be missed; with more, the
   trigger has as much more, shared between its own blocks and the rich Sync ticket. Below the
