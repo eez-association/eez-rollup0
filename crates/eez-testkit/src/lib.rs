@@ -8,6 +8,7 @@
 
 mod artifacts;
 pub mod certificates;
+pub mod group;
 mod ports;
 pub mod signals;
 
@@ -35,7 +36,7 @@ use alloy_rpc_types_engine::JwtSecret;
 use alloy_rpc_types_eth::{BlockNumHash, BlockNumberOrTag, TransactionReceipt, TransactionRequest};
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::{SolCall, SolError, SolEvent, SolValue, sol};
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use eez_control_rpc::{
     MAX_MESSAGE_BYTES, encode_prove_failure,
     v1::{
@@ -53,6 +54,7 @@ use tokio::task::JoinHandle;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status, Streaming};
 
+pub use crate::group::MAX_SEQUENCERS;
 pub use crate::signals::NodeSignal;
 use crate::{artifacts::FailureDatadir, ports::PortLease};
 
@@ -1800,6 +1802,11 @@ pub struct NodeHandle {
     p2p_key: String,
     /// The port of the L1 cross-chain front a composer process serves.
     l1_xchain_port: u16,
+    /// For a group of sequencers, the sequencer processes of members 2 and
+    /// on; this process is member 1.
+    members: Vec<NodeHandle>,
+    /// For a group of sequencers, its conductor reads and controls.
+    group: Option<group::Group>,
     /// In pair topology, the composer processes that follow this node's
     /// sequencer: the one started with it, then those
     /// [`Self::start_another_composer`] added, in that order.
@@ -1836,8 +1843,9 @@ struct PairLaunch {
     datadir: PathBuf,
     /// The node's env, as [`NodeHandle::start`] got it.
     env: Vec<(&'static str, String)>,
-    /// Where the sequencer serves `compose.v1`.
-    compose_port: u16,
+    /// Where each sequencer serves `compose.v1`: one, or each member's of a
+    /// group in member order.
+    compose_ports: Vec<u16>,
     genesis_path: Option<PathBuf>,
     /// The `--engine.*` flags of the node's command line ([`engine_args`]).
     engine_args: Vec<String>,
@@ -1848,7 +1856,7 @@ struct PairLaunch {
     /// The devp2p identity of each composer the pair may start, taken when it
     /// starts.
     composer_p2p: Mutex<Vec<Option<P2pIdentity>>>,
-    /// The enodes of the sequencer and of every composer the pair may start:
+    /// The enodes of the sequencers and of every composer the pair may start:
     /// each process names all the others as trusted peers, so any two of them
     /// connect as soon as the second is up, whatever the start order.
     enodes: Vec<String>,
@@ -1904,14 +1912,20 @@ impl PairLaunch {
             .with_context(|| format!("composer {index} has no devp2p identity left"))?;
         let own = p2p.enode();
         let peers: Vec<String> = self.enodes.iter().filter(|e| **e != own).cloned().collect();
-        let link_port = unused_tcp_port();
-        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, link_port))
-            .await
-            .with_context(|| format!("bind the compose link on {link_port}"))?;
-        let (link, relay) = ComposeLink::start(
-            listener,
-            SocketAddr::from((Ipv4Addr::LOCALHOST, self.compose_port)),
-        );
+        let mut routes = Vec::new();
+        let mut urls = Vec::new();
+        for compose_port in &self.compose_ports {
+            let link_port = unused_tcp_port();
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, link_port))
+                .await
+                .with_context(|| format!("bind the compose link on {link_port}"))?;
+            routes.push((
+                listener,
+                SocketAddr::from((Ipv4Addr::LOCALHOST, *compose_port)),
+            ));
+            urls.push(format!("http://127.0.0.1:{link_port}"));
+        }
+        let (link, relays) = ComposeLink::start(routes);
         let (dir, process) = match index {
             0 => ("composer".to_owned(), format!("{}-composer", self.node)),
             _ => (
@@ -1923,7 +1937,7 @@ impl PairLaunch {
         std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
         let name = format!("composer-{}", index + 1);
         let fee_recipient = pair_composer_fee_recipient(index);
-        let mut env = paired_composer_env(&self.env, link_port, fee_recipient, &name)?;
+        let mut env = paired_composer_env(&self.env, &urls.join(","), fee_recipient, &name)?;
         let mut feed = None;
         if index > 0 {
             env.retain(|(var, _)| !FIRST_COMPOSER_ENV.contains(var));
@@ -1964,7 +1978,7 @@ impl PairLaunch {
             .background_tasks
             .get_mut()
             .expect("node background task mutex poisoned");
-        tasks.push(relay);
+        tasks.extend(relays);
         let l1_feed_failure = feed.map(|(source, engine, jwt)| {
             let failure = Arc::new(Mutex::new(None));
             let slot = Arc::clone(&failure);
@@ -1993,6 +2007,8 @@ impl PairLaunch {
 pub enum Stop {
     /// SIGKILL, as a crash: what reth holds only in memory is lost.
     Kill,
+    /// SIGTERM, as an operator's stop: the process shuts down on its own.
+    Term,
 }
 
 /// How long a stopped process may take to exit.
@@ -2041,45 +2057,53 @@ impl Relaunch {
     }
 }
 
-/// A composer's link to its sequencer in a pair: a loopback relay the tests
-/// can cut, as a network partition would, and restore, or slow down.
+/// A composer's link to its sequencer in a pair, or to each member of a group
+/// of sequencers: a loopback relay per sequencer that the tests can cut, as a
+/// network partition would, and restore, or slow down, all at once.
 struct ComposeLink {
-    /// Whether the relay passes connections; cutting closes those it holds.
+    /// Whether the relays pass connections; cutting closes those they hold.
     open: tokio::sync::watch::Sender<bool>,
-    /// How long what the composer sends waits in the relay before it goes on.
+    /// How long what the composer sends waits in a relay before it goes on.
     delay: tokio::sync::watch::Sender<Duration>,
 }
 
 impl ComposeLink {
-    /// Relays connections to `listener` to `target` while the link is open.
-    fn start(listener: tokio::net::TcpListener, target: SocketAddr) -> (Self, JoinHandle<()>) {
+    /// Relays connections to each listener of `routes` to its target while
+    /// the link is open.
+    fn start(routes: Vec<(tokio::net::TcpListener, SocketAddr)>) -> (Self, Vec<JoinHandle<()>>) {
         let (open, watch) = tokio::sync::watch::channel(true);
         let (delay, delays) = tokio::sync::watch::channel(Duration::ZERO);
-        let task = tokio::spawn(async move {
-            let mut connections = tokio::task::JoinSet::new();
-            loop {
-                let Ok((inbound, _)) = listener.accept().await else {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                    continue;
-                };
-                if !*watch.borrow() {
-                    continue;
-                }
-                let mut cut = watch.clone();
-                let delays = delays.clone();
-                connections.spawn(async move {
-                    let Ok(outbound) = tokio::net::TcpStream::connect(target).await else {
-                        return;
-                    };
-                    tokio::select! {
-                        () = relay(inbound, outbound, delays) => {}
-                        _ = cut.wait_for(|open| !*open) => {}
+        let tasks = routes
+            .into_iter()
+            .map(|(listener, target)| {
+                let (watch, delays) = (watch.clone(), delays.clone());
+                tokio::spawn(async move {
+                    let mut connections = tokio::task::JoinSet::new();
+                    loop {
+                        let Ok((inbound, _)) = listener.accept().await else {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            continue;
+                        };
+                        if !*watch.borrow() {
+                            continue;
+                        }
+                        let mut cut = watch.clone();
+                        let delays = delays.clone();
+                        connections.spawn(async move {
+                            let Ok(outbound) = tokio::net::TcpStream::connect(target).await else {
+                                return;
+                            };
+                            tokio::select! {
+                                () = relay(inbound, outbound, delays) => {}
+                                _ = cut.wait_for(|open| !*open) => {}
+                            }
+                        });
+                        while connections.try_join_next().is_some() {}
                     }
-                });
-                while connections.try_join_next().is_some() {}
-            }
-        });
-        (Self { open, delay }, task)
+                })
+            })
+            .collect();
+        (Self { open, delay }, tasks)
     }
 }
 
@@ -2186,6 +2210,15 @@ pub struct NodeConfig<'a> {
     pub discovery: bool,
     /// Appended to the node command line.
     pub extra_args: Vec<String>,
+    /// For a composer node, from 3 to [`MAX_SEQUENCERS`]: its sequencer side
+    /// runs as that many `eez-sequencer` members of one Raft group
+    /// (`docs/conductor.md`), with its composer processes, whatever the
+    /// topology. Any other value runs the node as the topology says.
+    pub sequencers: usize,
+    /// Of a group of sequencers, how many members, the last ones, start
+    /// stopped: each is a voter the group runs without until
+    /// [`NodeHandle::start_again`] starts its process.
+    pub held_back: usize,
 }
 
 /// `--trusted-peers` naming `enodes`; nothing for none. reth dials a trusted
@@ -2324,13 +2357,56 @@ fn paired_sequencer_env(
     env
 }
 
+/// The env of a member of a group of sequencers whose node was started with
+/// `env`: a paired sequencer's env (`paired_sequencer_env`) on its own
+/// datadir `own`, with its conductor config `config`, the `devnet` L1 kind
+/// high availability requires, and a witness store of its own.
+fn group_member_env(
+    env: &[(&'static str, String)],
+    compose_port: u16,
+    datadir: &std::path::Path,
+    own: &std::path::Path,
+    config: &std::path::Path,
+) -> Vec<(&'static str, String)> {
+    let mut env = own_datadir(paired_sequencer_env(env, compose_port), datadir, own);
+    for (var, value) in [
+        (
+            "EEZ_CONDUCTOR_CONFIG",
+            config.to_string_lossy().into_owned(),
+        ),
+        ("EEZ_L1_CHAIN", "devnet".to_owned()),
+        (
+            "EEZ_WITNESS_DB_PATH",
+            own.join("witnesses").to_string_lossy().into_owned(),
+        ),
+    ] {
+        env.retain(|(name, _)| *name != var);
+        env.push((var, value));
+    }
+    env
+}
+
+/// `args` without `flag` and its value.
+fn without_flag(args: &[String], flag: &str) -> Vec<String> {
+    let mut kept = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == flag {
+            args.next();
+        } else {
+            kept.push(arg.clone());
+        }
+    }
+    kept
+}
+
 /// The env of a composer process paired with a sequencer started with `env`:
 /// that env with L1-only sync, none of the sequencer's keys and no p2p
 /// overlay, that pays `fee_recipient`, is named `name` in the sequencer's logs
-/// and follows the sequencer on `compose_port`.
+/// and follows the sequencer, or each member of a group, at `sequencer_url`.
 fn paired_composer_env(
     env: &[(&'static str, String)],
-    compose_port: u16,
+    sequencer_url: &str,
     fee_recipient: Address,
     name: &str,
 ) -> Result<Vec<(&'static str, String)>> {
@@ -2367,10 +2443,7 @@ fn paired_composer_env(
         ("EEZ_L2_FEE_RECIPIENT", format!("{fee_recipient:#x}")),
         ("EEZ_COMPOSER_NAME", name.to_owned()),
         ("RUST_LOG", log),
-        (
-            "EEZ_SEQUENCER_URL",
-            format!("http://127.0.0.1:{compose_port}"),
-        ),
+        ("EEZ_SEQUENCER_URL", sequencer_url.to_owned()),
         ("EEZ_SEQUENCER_ADDRESS", format!("{sequencer:#x}")),
     ]);
     Ok(env)
@@ -2419,11 +2492,13 @@ impl NodeHandle {
         Self::spawn_with_reservations(name, datadir, cfg, env, Vec::new()).await
     }
 
-    /// Spawns the node; in pair topology a composer node is spawned as its
-    /// first composer process ([`PairLaunch::spawn_composer`]), which takes
-    /// `port_leases`, and, once the L1 RPC the sequencer reads answers, an
-    /// `eez-sequencer` under `datadir/sequencer`; the two name each other as
-    /// devp2p peers.
+    /// Spawns the node; in pair topology, or as a group of sequencers
+    /// ([`NodeConfig::sequencers`]), a composer node is spawned as its first
+    /// composer process ([`PairLaunch::spawn_composer`]), which takes
+    /// `port_leases`, and, once the L1 RPC the sequencers read answers, an
+    /// `eez-sequencer` under `datadir/sequencer`, and each other member of a
+    /// group under `datadir/sequencer-<member ID>`; they all name each other
+    /// as devp2p peers.
     async fn spawn_with_reservations(
         name: &str,
         datadir: &std::path::Path,
@@ -2431,46 +2506,56 @@ impl NodeHandle {
         env: &[(&'static str, String)],
         port_leases: Vec<PortLease>,
     ) -> Result<Self> {
-        if !matches!(cfg.binary, NodeBinary::Composer) || Topology::current() == Topology::Single {
+        let grouped = cfg.sequencers >= 3;
+        if !matches!(cfg.binary, NodeBinary::Composer)
+            || (Topology::current() == Topology::Single && !grouped)
+        {
             let p2p = P2pIdentity::for_args(&cfg.extra_args);
             return Self::spawn_process(name, datadir, cfg, env, port_leases, p2p);
         }
-        let sequencer_dir = datadir.join("sequencer");
-        std::fs::create_dir_all(&sequencer_dir)
-            .with_context(|| format!("create {}", sequencer_dir.display()))?;
+        let sequencers = if grouped { cfg.sequencers } else { 1 };
+        if grouped && (cfg.discovery || env.iter().any(|(name, _)| *name == "EEZ_P2P_LISTEN")) {
+            bail!("a group of sequencers runs no p2p overlay");
+        }
+        let dirs: Vec<PathBuf> = (1..=sequencers)
+            .map(|id| match id {
+                1 => datadir.join("sequencer"),
+                _ => datadir.join(format!("sequencer-{id}")),
+            })
+            .collect();
+        for dir in &dirs {
+            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        }
         // The L2 processes of a pair are devp2p peers both ways, so pure L2 txs
         // reach every pool.
-        let sequencer_p2p = P2pIdentity::for_args(&cfg.extra_args);
+        let sequencer_p2p: Vec<P2pIdentity> = (0..sequencers)
+            .map(|index| P2pIdentity::for_args(if index == 0 { &cfg.extra_args } else { &[] }))
+            .collect();
         let composer_p2p: Vec<P2pIdentity> = (0..MAX_PAIR_COMPOSERS)
             .map(|_| P2pIdentity::for_args(&[]))
             .collect();
-        let enodes = std::iter::once(sequencer_p2p.enode())
-            .chain(composer_p2p.iter().map(P2pIdentity::enode))
+        let enodes = sequencer_p2p
+            .iter()
+            .chain(&composer_p2p)
+            .map(P2pIdentity::enode)
             .collect();
         let launch = PairLaunch {
             node: name.to_owned(),
             datadir: datadir.to_path_buf(),
             env: env.to_vec(),
-            compose_port: unused_tcp_port(),
+            compose_ports: (0..sequencers).map(|_| unused_tcp_port()).collect(),
             genesis_path: cfg.genesis_path.map(std::path::Path::to_path_buf),
             engine_args: engine_args(&cfg.extra_args),
             l1_source: l1_in_first_composer(env),
             composer_p2p: Mutex::new(composer_p2p.into_iter().map(Some).collect()),
             enodes,
         };
-        let sequencer_env = own_datadir(
-            paired_sequencer_env(env, launch.compose_port),
-            datadir,
-            &sequencer_dir,
-        );
-        let composer = launch.spawn_composer(0, port_leases).await?;
-        let mut sequencer_cfg = NodeConfig {
-            binary: NodeBinary::Sequencer,
-            ..cfg.clone()
+        let planned = if grouped {
+            Some(group::Group::plan(&dirs, env).await?)
+        } else {
+            None
         };
-        sequencer_cfg
-            .extra_args
-            .extend(trusted_peers(&launch.enodes[1..]));
+        let composer = launch.spawn_composer(0, port_leases).await?;
         let l1_rpc = env
             .iter()
             .find(|(name, _)| *name == "EEZ_L1_RPC_URL")
@@ -2479,15 +2564,57 @@ impl NodeHandle {
         composer
             .wait_for_rpc(&l1_rpc, Duration::from_mins(3), "L1 RPC")
             .await?;
-        let mut node = Self::spawn_process(
-            name,
-            &sequencer_dir,
-            &sequencer_cfg,
-            &sequencer_env,
-            Vec::new(),
-            sequencer_p2p,
-        )?;
+        let mut processes = Vec::new();
+        for (index, (dir, p2p)) in dirs.iter().zip(sequencer_p2p).enumerate() {
+            let compose_port = launch.compose_ports[index];
+            let sequencer_env = match &planned {
+                Some(planned) => {
+                    group_member_env(env, compose_port, datadir, dir, &planned.configs[index])
+                }
+                None => own_datadir(paired_sequencer_env(env, compose_port), datadir, dir),
+            };
+            let mut sequencer_cfg = NodeConfig {
+                binary: NodeBinary::Sequencer,
+                ..cfg.clone()
+            };
+            if index > 0 {
+                sequencer_cfg.extra_args =
+                    without_flag(&sequencer_cfg.extra_args, "--p2p-secret-key-hex");
+            }
+            let own = p2p.enode();
+            let peers: Vec<String> = launch
+                .enodes
+                .iter()
+                .filter(|e| **e != own)
+                .cloned()
+                .collect();
+            sequencer_cfg.extra_args.extend(trusted_peers(&peers));
+            let process = match index {
+                0 => name.to_owned(),
+                _ => format!("{name}-sequencer-{}", index + 1),
+            };
+            let held_back = grouped && index + cfg.held_back >= sequencers;
+            ensure!(!held_back || index > 0, "a group starts with its member 1");
+            processes.push(Self::spawn_or_hold(
+                &process,
+                dir,
+                &sequencer_cfg,
+                &sequencer_env,
+                Vec::new(),
+                p2p,
+                held_back,
+            )?);
+        }
+        let mut node = processes.remove(0);
+        node.members = processes;
         node.composers.push(composer);
+        if let Some(planned) = planned {
+            node.group = Some(planned.group);
+            node.background_tasks
+                .get_mut()
+                .expect("node background task mutex poisoned")
+                .extend(planned.relays);
+        }
         node.pair_launch = Some(launch);
         Ok(node)
     }
@@ -2498,8 +2625,22 @@ impl NodeHandle {
         datadir: &std::path::Path,
         cfg: &NodeConfig<'_>,
         env: &[(&'static str, String)],
+        port_leases: Vec<PortLease>,
+        p2p: P2pIdentity,
+    ) -> Result<Self> {
+        Self::spawn_or_hold(name, datadir, cfg, env, port_leases, p2p, false)
+    }
+
+    /// Spawns one process, or, `held_back`, prepares it stopped, to start at
+    /// [`Self::start_again`].
+    fn spawn_or_hold(
+        name: &str,
+        datadir: &std::path::Path,
+        cfg: &NodeConfig<'_>,
+        env: &[(&'static str, String)],
         mut port_leases: Vec<PortLease>,
         p2p: P2pIdentity,
+        held_back: bool,
     ) -> Result<Self> {
         let (log_path, log_tempdir) = test_log_destination(&format!("eez-node-{name}"))?;
         let f = std::fs::File::create(&log_path).context("create log file")?;
@@ -2559,7 +2700,7 @@ impl NodeHandle {
             .unwrap_or_else(|| std::ffi::OsString::from("dev"));
         let mut cmd = Command::new(cfg.binary.path()?);
         let signal_filter = std::env::var("EEZ_TEST_LOG").unwrap_or_else(|_| {
-            "warn,eez_node=info,eez_l1=info,eez_composer=info,eez_deriver=info,eez_driver=info,eez_prover_client=info,eez_compose_rpc=info".to_string()
+            "warn,eez_node=info,eez_l1=info,eez_composer=info,eez_deriver=info,eez_driver=info,eez_prover_client=info,eez_compose_rpc=info,eez_sequencer=info,eez_conductor=info".to_string()
         });
         // Each role binary loads dotenv files from its working directory. Running from
         // the datadir prevents repository settings from changing the explicit
@@ -2651,7 +2792,19 @@ impl NodeHandle {
         // unavoidable drop/spawn boundary exposed to another process.
         drop(port_leases);
         let relaunch = Relaunch::of(&cmd);
-        let child = cmd.spawn().context("spawn eez node role")?;
+        // A held-back process's stand-in exits at once; `start_again` starts
+        // the process itself.
+        let mut child = if held_back {
+            Command::new("true").spawn()
+        } else {
+            cmd.spawn()
+        }
+        .context("spawn eez node role")?;
+        if held_back {
+            child
+                .wait()
+                .context("wait for a held-back process's stand-in")?;
+        }
         Ok(Self {
             child: Mutex::new(child),
             background_tasks: Mutex::new(Vec::new()),
@@ -2665,9 +2818,11 @@ impl NodeHandle {
             discv5_port,
             p2p_key,
             l1_xchain_port,
+            members: Vec::new(),
+            group: None,
             composers: Vec::new(),
             relaunch,
-            stopped: AtomicBool::new(false),
+            stopped: AtomicBool::new(held_back),
             pair_composer: None,
             pair_launch: None,
         })
@@ -2739,7 +2894,7 @@ impl NodeHandle {
         ready: &str,
     ) -> Result<Self> {
         let handle = Self::spawn_with(name, datadir, cfg, env).await?;
-        for process in handle.processes() {
+        for process in handle.processes().filter(|process| !process.is_stopped()) {
             process
                 .wait_for_rpc(&process.own_rpc_url(), Duration::from_mins(3), "L2 RPC")
                 .await?;
@@ -2750,10 +2905,28 @@ impl NodeHandle {
         Ok(handle)
     }
 
-    /// This handle's processes: itself, then its composer processes in pair
-    /// topology.
+    /// This handle's processes: itself, the other members of its group of
+    /// sequencers, then its composer processes in pair topology.
     fn processes(&self) -> impl Iterator<Item = &Self> {
-        std::iter::once(self).chain(&self.composers)
+        self.sequencers().chain(&self.composers)
+    }
+
+    /// This handle's processes, each with its place in a [`SignalCursor`]:
+    /// the sequencers from 0, the composers from [`MAX_SEQUENCERS`].
+    fn slotted(&self) -> impl Iterator<Item = (usize, &Self)> {
+        self.sequencers().enumerate().chain(
+            self.composers
+                .iter()
+                .enumerate()
+                .map(|(index, composer)| (MAX_SEQUENCERS + index, composer)),
+        )
+    }
+
+    /// The sequencer processes of this node: itself, then, for a group of
+    /// sequencers, the other members in member order. Member `i` from 0 has
+    /// the member ID `i + 1`.
+    pub fn sequencers(&self) -> impl Iterator<Item = &Self> {
+        std::iter::once(self).chain(&self.members)
     }
 
     /// The first of this handle's processes that exited, or whose L1 feed
@@ -2801,9 +2974,9 @@ impl NodeHandle {
             .await
     }
 
-    /// In pair topology, waits until the sequencer's log holds `signal`,
-    /// counting the whole log, as right after a fresh start. Ok at once for a
-    /// single process.
+    /// In pair topology, waits until the sequencer's log holds `signal`, or
+    /// the log of any member of a group of sequencers, counting the whole log,
+    /// as right after a fresh start. Ok at once for a single process.
     async fn wait_for_pair_signal(&self, signal: &str, timeout: Duration) -> Result<()> {
         if self.composers.is_empty() {
             return Ok(());
@@ -2813,8 +2986,10 @@ impl NodeHandle {
             if let Some(status) = self.death() {
                 bail!("{status}");
             }
-            if self.own_count_signals(&[signal])? > 0 {
-                return Ok(());
+            for sequencer in self.sequencers() {
+                if sequencer.own_count_signals(&[signal])? > 0 {
+                    return Ok(());
+                }
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
@@ -2845,13 +3020,18 @@ impl NodeHandle {
     /// block is still above the composer's own safe block: only the
     /// sequencer's stream delivers such a block, L1 derivation never does.
     /// Takes the sequencer's new head whenever its chain moves off the one
-    /// awaited or the composer's safe block reaches it.
+    /// awaited or the composer's safe block reaches it. In a group of
+    /// sequencers, the sequencer is the first member that is not stopped.
     async fn wait_for_composer_convergence(
         &self,
         composer: &Self,
         timeout: Duration,
     ) -> Result<()> {
-        let sequencer_rpc = self.own_rpc_url();
+        let sequencer_rpc = self
+            .sequencers()
+            .find(|sequencer| !sequencer.stopped.load(Ordering::Relaxed))
+            .unwrap_or(self)
+            .own_rpc_url();
         let composer_rpc = composer.own_rpc_url();
         let start = Instant::now();
         let mut head: Option<BlockNumHash> = None;
@@ -3061,6 +3241,27 @@ impl NodeHandle {
         .with_context(|| format!("{} built no block for a ticket", composer.name))
     }
 
+    /// The structured records member `index` of this node's group of
+    /// sequencers emitted after `cursor`, a cursor of this node, in order.
+    ///
+    /// # Errors
+    ///
+    /// The node has no such member, or its log cannot be read.
+    pub fn member_signals_since(
+        &self,
+        index: usize,
+        cursor: SignalCursor,
+    ) -> Result<Vec<NodeSignal>> {
+        let member = self.member(index)?;
+        let contents = std::fs::read_to_string(&member.log_path)
+            .with_context(|| format!("read signal stream {}", member.log_path.display()))?;
+        Ok(contents
+            .lines()
+            .skip(cursor.lines[index])
+            .filter_map(signals::parse)
+            .collect())
+    }
+
     /// The structured records composer `index` emitted after `cursor`, a
     /// cursor of this node, in order.
     ///
@@ -3077,7 +3278,7 @@ impl NodeHandle {
             .with_context(|| format!("read signal stream {}", composer.log_path.display()))?;
         Ok(contents
             .lines()
-            .skip(cursor.lines[1 + index])
+            .skip(cursor.lines[MAX_SEQUENCERS + index])
             .filter_map(signals::parse)
             .collect())
     }
@@ -3196,6 +3397,7 @@ impl NodeHandle {
                 .map_err(|_| anyhow!("{} child mutex poisoned", self.name))?
                 .kill()
                 .with_context(|| format!("kill {}", self.name))?,
+            Stop::Term => send_signal(&self.child, "-TERM", &self.name)?,
         }
         let start = Instant::now();
         while self.own_exit_status().is_none() {
@@ -3210,8 +3412,9 @@ impl NodeHandle {
         Ok(())
     }
 
-    /// Starts this process again, stopped by [`Self::stop`], on its datadir,
-    /// ports and environment. Its output continues in the same log, so signal
+    /// Starts this process again, stopped by [`Self::stop`], or for the first
+    /// time when it was held back ([`NodeConfig::held_back`]), on its
+    /// datadir, ports and environment. Its output continues in the same log, so signal
     /// cursors stay valid: wait for what the new process logs from a cursor
     /// taken before the call, since a wait that counts the whole log, as
     /// [`Self::wait_for_pair_ready`] does, also counts the earlier launch's.
@@ -3232,6 +3435,255 @@ impl NodeHandle {
         *child = self.relaunch.spawn(&self.log_path)?;
         self.stopped.store(false, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Whether this process was stopped by [`Self::stop`] and not started
+    /// again.
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
+
+    /// Member `index` of this node's group of sequencers, from 0, whose
+    /// member ID is `index + 1`: this process for 0.
+    ///
+    /// # Errors
+    ///
+    /// The node has no such member.
+    pub fn member(&self, index: usize) -> Result<&Self> {
+        self.sequencers()
+            .nth(index)
+            .with_context(|| format!("{} has no member {}", self.name, index + 1))
+    }
+
+    fn group(&self) -> Result<&group::Group> {
+        self.group
+            .as_ref()
+            .with_context(|| format!("{} runs no group of sequencers", self.name))
+    }
+
+    /// An authenticated request to member `index`'s conductor listener.
+    async fn conductor(
+        &self,
+        index: usize,
+        method: reqwest::Method,
+        path: &str,
+    ) -> Result<reqwest::Response> {
+        let rpc = self
+            .sequencers()
+            .find(|member| !member.is_stopped())
+            .unwrap_or(self)
+            .own_rpc_url();
+        self.group()?.request(index, method, path, &rpc).await
+    }
+
+    /// Member `index`'s `/status`: its Raft `metrics`, whether it is `ready`
+    /// and `quarantined`, and the committed `state` it applied.
+    ///
+    /// # Errors
+    ///
+    /// The node runs no group, or the member does not answer.
+    pub async fn member_status(&self, index: usize) -> Result<serde_json::Value> {
+        let response = self
+            .conductor(index, reqwest::Method::GET, "/status")
+            .await?;
+        let status = response.status();
+        ensure!(
+            status.is_success(),
+            "/status of member {}: {status}",
+            index + 1
+        );
+        Ok(response.json().await?)
+    }
+
+    /// The member that answers `/ready` now, the activated leader that
+    /// confirms quorum, if any.
+    async fn ready_member(&self) -> Option<usize> {
+        for (index, member) in self.sequencers().enumerate() {
+            if member.is_stopped() {
+                continue;
+            }
+            let ready = self
+                .conductor(index, reqwest::Method::GET, "/ready")
+                .await
+                .is_ok_and(|response| response.status().is_success());
+            if ready {
+                return Some(index);
+            }
+        }
+        None
+    }
+
+    /// Waits until a member of this node's group of sequencers leads, ready
+    /// and with quorum (`/ready`), and returns its index.
+    ///
+    /// # Errors
+    ///
+    /// A process exits, or no member leads within `timeout`.
+    pub async fn wait_for_leader(&self, timeout: Duration) -> Result<usize> {
+        wait_for(timeout, || async {
+            if let Some(death) = self.death() {
+                bail!("{death}");
+            }
+            Ok(self.ready_member().await)
+        })
+        .await
+        .with_context(|| format!("{}: no member of the group leads", self.name))
+    }
+
+    /// Asks member `from` to hand its leadership to member `to`
+    /// (`/admin/transfer`).
+    ///
+    /// # Errors
+    ///
+    /// The member refuses, or does not answer.
+    pub async fn transfer_leadership(&self, from: usize, to: usize) -> Result<()> {
+        let path = format!("/admin/transfer/{}", to + 1);
+        let response = self.conductor(from, reqwest::Method::POST, &path).await?;
+        let status = response.status();
+        ensure!(
+            status == reqwest::StatusCode::ACCEPTED,
+            "member {} refused to hand its leadership to member {}: {status} {}",
+            from + 1,
+            to + 1,
+            response.text().await.unwrap_or_default()
+        );
+        Ok(())
+    }
+
+    /// Cuts member `index`'s Raft traffic to and from its peers, both ways,
+    /// as a partition of the conductor network would, or restores it. Its L1,
+    /// L2 and compose connections stay up. The cut names the member's current
+    /// process.
+    ///
+    /// # Errors
+    ///
+    /// The node runs no group, or has no such member.
+    pub fn set_raft_cut(&self, index: usize, cut: bool) -> Result<()> {
+        let pid = self
+            .member(index)?
+            .child
+            .lock()
+            .map_err(|_| anyhow!("member {} child mutex poisoned", index + 1))?
+            .id();
+        self.group()?.set_cut(index, cut.then_some(pid));
+        Ok(())
+    }
+
+    /// Delays every Raft message a member receives by `delay`, from the next
+    /// byte the relays read, and none of its replies; zero relays at once. A
+    /// cut drops what the relays still hold.
+    ///
+    /// # Errors
+    ///
+    /// The node runs no group.
+    pub fn set_raft_delay(&self, delay: Duration) -> Result<()> {
+        self.group()?.set_delay(delay);
+        Ok(())
+    }
+
+    /// Waits until every member of this node's group of sequencers that is
+    /// not stopped, each composer process that is not stopped and every one
+    /// of `followers` return the same block at every height up to the
+    /// committed head that the leader's `/status` names, no member but the
+    /// leader holds a block above that head, and each follower has reached
+    /// the leader's safe block. Returns the height of that committed head.
+    ///
+    /// # Errors
+    ///
+    /// A process exits, or they do not agree within `timeout`; the error
+    /// names the last difference seen.
+    pub async fn wait_for_agreement(&self, followers: &[&Self], timeout: Duration) -> Result<u64> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(death) = self
+                .death()
+                .or_else(|| followers.iter().find_map(|follower| follower.death()))
+            {
+                bail!("{death}");
+            }
+            let error = match self.agree_once(followers).await {
+                Ok(number) => return Ok(number),
+                Err(error) => error,
+            };
+            if Instant::now() >= deadline {
+                return Err(error.context(format!(
+                    "{}: the group, its composers and followers did not agree within {timeout:?}",
+                    self.name
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    /// One check of [`Self::wait_for_agreement`].
+    async fn agree_once(&self, followers: &[&Self]) -> Result<u64> {
+        let leader = self.ready_member().await.context("no member leads")?;
+        // Read before the committed head, so a standby's head that a later
+        // write passed is not taken for one above it.
+        let mut standbys = Vec::new();
+        for (index, member) in self.sequencers().enumerate() {
+            if index != leader && !member.is_stopped() {
+                let latest = l2_block_by_tag(&member.own_rpc_url(), BlockNumberOrTag::Latest)
+                    .await?
+                    .context("a member serves no latest block")?;
+                standbys.push((member, latest));
+            }
+        }
+        let status = self.member_status(leader).await?;
+        let head = &status["state"]["head"];
+        let number = head["number"]
+            .as_u64()
+            .context("the log names no committed head")?;
+        let hash: B256 = head["hash"]
+            .as_str()
+            .context("the committed head has no hash")?
+            .parse()?;
+        for (member, latest) in standbys {
+            ensure!(
+                latest.number <= number,
+                "{} holds block {} ({}) above the committed head {number} ({hash})",
+                member.name,
+                latest.number,
+                latest.hash
+            );
+        }
+        let leader_rpc = self.member(leader)?.own_rpc_url();
+        let safe = l2_block_by_tag(&leader_rpc, BlockNumberOrTag::Safe)
+            .await?
+            .map_or(0, |block| block.number);
+        let mut chains = Vec::new();
+        for process in self.processes().filter(|process| !process.is_stopped()) {
+            let blocks = group::canonical_blocks(&process.own_rpc_url(), number).await?;
+            let at_head = blocks.get(number as usize).map(|block| block.hash);
+            ensure!(
+                at_head == Some(hash),
+                "{} has {at_head:?} at the committed height {number}, where the log names {hash}",
+                process.name
+            );
+            chains.push((process.name.as_str(), blocks));
+        }
+        for follower in followers {
+            let rpc = follower.own_rpc_url();
+            let latest = l2_block_by_tag(&rpc, BlockNumberOrTag::Latest)
+                .await?
+                .map_or(0, |block| block.number);
+            ensure!(
+                latest >= safe,
+                "{} is at block {latest}, below the leader's safe block {safe}",
+                follower.name
+            );
+            let blocks = group::canonical_blocks(&rpc, latest.min(number)).await?;
+            chains.push((follower.name.as_str(), blocks));
+        }
+        let (first, rest) = chains.split_first().context("no process runs")?;
+        for chain in rest {
+            if let Some(difference) =
+                group::first_difference((first.0, &first.1), (chain.0, &chain.1))
+            {
+                bail!("{difference}");
+            }
+        }
+        Ok(number)
     }
 
     /// Opens or cuts this composer process's link to its sequencer. Cutting
@@ -3407,9 +3859,13 @@ impl NodeHandle {
     }
 
     /// The `signals` this node emitted, each read in pair topology from the
-    /// processes [`signals::read_from_sequencer_only`] names.
+    /// processes [`signals::read_from_sequencer_only`] names; in a group of
+    /// sequencers, every member's count.
     pub fn count_signals(&self, signals: &[&str]) -> Result<usize> {
-        let mut count = self.own_count_signals(signals)?;
+        let mut count = 0;
+        for sequencer in self.sequencers() {
+            count += sequencer.own_count_signals(signals)?;
+        }
         let on_composers: Vec<&str> = signals
             .iter()
             .copied()
@@ -3461,11 +3917,11 @@ impl NodeHandle {
     /// Cursor for a subsequent [`Self::signals_since`] query.
     pub fn signal_cursor(&self) -> Result<SignalCursor> {
         let mut cursor = SignalCursor::START;
-        for (lines, process) in cursor.lines.iter_mut().zip(self.processes()) {
+        for (slot, process) in self.slotted() {
             let contents = std::fs::read_to_string(&process.log_path)
                 .with_context(|| format!("read signal stream {}", process.log_path.display()))?;
             // Do not advance past a record whose write is still in progress.
-            *lines = contents.bytes().filter(|byte| *byte == b'\n').count();
+            cursor.lines[slot] = contents.bytes().filter(|byte| *byte == b'\n').count();
         }
         Ok(cursor)
     }
@@ -3476,14 +3932,14 @@ impl NodeHandle {
     /// tracing event names, while human-readable messages remain irrelevant.
     pub fn signals_since(&self, cursor: SignalCursor) -> Result<Vec<NodeSignal>> {
         let mut records = Vec::new();
-        for (index, process) in self.processes().enumerate() {
-            let on_composer = index > 0;
+        for (slot, process) in self.slotted() {
+            let on_composer = slot >= MAX_SEQUENCERS;
             let contents = std::fs::read_to_string(&process.log_path)
                 .with_context(|| format!("read signal stream {}", process.log_path.display()))?;
             records.extend(
                 contents
                     .lines()
-                    .skip(cursor.lines[index])
+                    .skip(cursor.lines[slot])
                     .filter_map(signals::parse_timed)
                     .filter(|(_, signal)| {
                         !on_composer || !signals::read_from_sequencer_only(&signal.name)
@@ -3496,18 +3952,19 @@ impl NodeHandle {
     }
 }
 
-/// Where a node's logs stood: the line count of its process, and of each of
-/// its composer processes in pair topology. A composer started after the
-/// cursor was taken counts from the start of its log.
+/// Where a node's logs stood: the line count of its process, of each other
+/// member of its group of sequencers, and of each of its composer processes
+/// in pair topology. A composer started after the cursor was taken counts
+/// from the start of its log.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SignalCursor {
-    lines: [usize; 1 + MAX_PAIR_COMPOSERS],
+    lines: [usize; MAX_SEQUENCERS + MAX_PAIR_COMPOSERS],
 }
 
 impl SignalCursor {
     /// The start of every log.
     pub const START: Self = Self {
-        lines: [0; 1 + MAX_PAIR_COMPOSERS],
+        lines: [0; MAX_SEQUENCERS + MAX_PAIR_COMPOSERS],
     };
 }
 
@@ -5675,6 +6132,221 @@ impl CrossChainWorld {
             .set_ack_delay(delay)
             .await
     }
+
+    /// Starts an `eez-follower` named `name` that derives this world's chain
+    /// from L1 alone, and waits for its RPC.
+    ///
+    /// # Errors
+    ///
+    /// The follower does not start.
+    pub async fn start_l1_follower(&self, name: &str) -> Result<NodeHandle> {
+        let cfg = NodeConfig {
+            binary: NodeBinary::Follower,
+            genesis_path: Some(self.cfg.l2_genesis.0.as_path()),
+            ..Default::default()
+        };
+        let follower = NodeHandle::start(name, &cfg, &self.follower_env()).await?;
+        follower
+            .wait_for_rpc(&follower.l2_rpc_url(), SETUP_TIMEOUT, "L2 RPC")
+            .await?;
+        Ok(follower)
+    }
+
+    /// Starts recording [`Traffic`] through this world from the balances its
+    /// deposits and withdrawals pay into now.
+    ///
+    /// # Errors
+    ///
+    /// A balance read fails.
+    pub async fn traffic(&self) -> Result<Traffic> {
+        Ok(Traffic {
+            pure_l2: Vec::new(),
+            outbound: Vec::new(),
+            inbound: Vec::new(),
+            deposited: U256::ZERO,
+            withdrawn: U256::ZERO,
+            recipient_before: l2_balance(&self.l2_rpc(), self.recipient).await?,
+            withdrawal_before: l2_balance(&self.l1_rpc(), self.withdrawal_recipient).await?,
+            inbound_nonce: onchain_nonce(&self.l1_rpc(), INBOUND_USER).await?,
+            outbound_nonce: onchain_nonce(&self.l2_rpc(), OUTBOUND_USER).await?,
+        })
+    }
+}
+
+/// Pure L2 transfers, deposits and withdrawals a test sends through a
+/// [`CrossChainWorld`], and the checks that each landed once: every L2 and
+/// L1 tx in one canonical block, and each deposit and withdrawal paying its
+/// recipient its value once. Every deposit and withdrawal has a value of its
+/// own, a power of two, so a recipient's balance tells which landed; the
+/// withdrawals' are far below the deposits', which fund them on L1.
+pub struct Traffic {
+    pure_l2: Vec<alloy_primitives::TxHash>,
+    outbound: Vec<alloy_primitives::TxHash>,
+    inbound: Vec<alloy_primitives::TxHash>,
+    deposited: U256,
+    withdrawn: U256,
+    recipient_before: U256,
+    withdrawal_before: U256,
+    inbound_nonce: u64,
+    outbound_nonce: u64,
+}
+
+impl Traffic {
+    /// The first deposit; each later one doubles it.
+    const DEPOSIT: u64 = 1_000_000_000_000_000;
+    /// The first withdrawal; each later one doubles it.
+    const WITHDRAWAL: u64 = Self::DEPOSIT >> 8;
+
+    /// Sends a pure L2 transfer of 1 wei from `key` to the L2 RPC `rpc`.
+    ///
+    /// # Errors
+    ///
+    /// The RPC refuses it.
+    pub async fn send_l2(&mut self, rpc: &str, key: &str) -> Result<alloy_primitives::TxHash> {
+        let hash = send_l2_value_transfer(rpc, key, ANVIL_ADDR_3, U256::from(1u64))
+            .await
+            .with_context(|| format!("send a pure L2 tx to {rpc}"))?;
+        self.pure_l2.push(hash);
+        Ok(hash)
+    }
+
+    /// Sends a deposit from [`INBOUND_USER`] to the world's deposit proxy
+    /// through the L1 front at `front`.
+    ///
+    /// # Errors
+    ///
+    /// The front refuses it.
+    pub async fn send_deposit(
+        &mut self,
+        w: &CrossChainWorld,
+        front: &str,
+    ) -> Result<alloy_primitives::TxHash> {
+        let value = U256::from(Self::DEPOSIT) << self.inbound.len();
+        let hash = sign_and_send(
+            front,
+            INBOUND_USER,
+            DEV_CHAIN_ID,
+            self.inbound_nonce,
+            Some(w.deposit_proxy),
+            value,
+            Vec::new(),
+            600_000,
+        )
+        .await
+        .with_context(|| format!("send a deposit to {front}"))?;
+        self.inbound_nonce += 1;
+        self.deposited += value;
+        self.inbound.push(hash);
+        Ok(hash)
+    }
+
+    /// Sends a withdrawal from [`OUTBOUND_USER`] to the world's withdrawal
+    /// proxy through the L2 front at `front`, once the rollup's ether on L1
+    /// covers it: until a deposit settles there, a withdrawal is underfunded.
+    ///
+    /// # Errors
+    ///
+    /// No deposit funds it in time, or the front refuses it.
+    pub async fn send_withdrawal(
+        &mut self,
+        w: &CrossChainWorld,
+        front: &str,
+    ) -> Result<alloy_primitives::TxHash> {
+        let value = U256::from(Self::WITHDRAWAL) << self.outbound.len();
+        let l1_rpc = w.l1_rpc();
+        wait_for(SETTLE_TIMEOUT, || async {
+            let funds = rollup_ether_balance(&l1_rpc, w.cfg.eez_address, w.cfg.rollup_id).await?;
+            Ok((funds >= value).then_some(()))
+        })
+        .await
+        .context("no deposit funded the rollup's ether on L1 for a withdrawal")?;
+        let hash = sign_and_send(
+            front,
+            OUTBOUND_USER,
+            w.l2_chain_id,
+            self.outbound_nonce,
+            Some(w.withdrawal_proxy),
+            value,
+            Vec::new(),
+            900_000,
+        )
+        .await
+        .with_context(|| format!("send a withdrawal to {front}"))?;
+        self.outbound_nonce += 1;
+        self.withdrawn += value;
+        self.outbound.push(hash);
+        Ok(hash)
+    }
+
+    /// Waits until every tx sent succeeded, read at the L2 RPC `l2_rpc`, and
+    /// the deposits' and withdrawals' recipients hold exactly what they
+    /// paid, and L1's commitment is `l2_rpc`'s safe block.
+    ///
+    /// # Errors
+    ///
+    /// A tx reverted, or not all of it settled within `timeout`.
+    pub async fn wait_settled(
+        &self,
+        w: &CrossChainWorld,
+        l2_rpc: &str,
+        timeout: Duration,
+    ) -> Result<()> {
+        let l1_rpc = w.l1_rpc();
+        wait_for(timeout, || async {
+            for (rpc, hashes) in [
+                (l1_rpc.as_str(), &self.inbound),
+                (l2_rpc, &self.outbound),
+                (l2_rpc, &self.pure_l2),
+            ] {
+                for hash in hashes {
+                    match receipt_ok(rpc, *hash).await? {
+                        None => return Ok(None),
+                        Some(true) => {}
+                        Some(false) => bail!("tx {hash} reverted at {rpc}"),
+                    }
+                }
+            }
+            let credited = l2_balance(l2_rpc, w.recipient)
+                .await?
+                .saturating_sub(self.recipient_before);
+            let paid = l2_balance(&l1_rpc, w.withdrawal_recipient)
+                .await?
+                .saturating_sub(self.withdrawal_before);
+            ensure!(
+                credited <= self.deposited && paid <= self.withdrawn,
+                "paid out more than sent: {credited} of {} deposited, {paid} of {} withdrawn",
+                self.deposited,
+                self.withdrawn
+            );
+            let commitment = rollup_commitment(&l1_rpc, w.cfg.eez_address, w.cfg.rollup_id).await?;
+            Ok((credited == self.deposited
+                && paid == self.withdrawn
+                && safe_block_hash(l2_rpc).await? == Some(commitment))
+            .then_some(()))
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "the traffic did not settle: {} deposits of {} wei, {} withdrawals of {} wei",
+                self.inbound.len(),
+                self.deposited,
+                self.outbound.len(),
+                self.withdrawn
+            )
+        })
+    }
+
+    /// Fails unless each L2 tx sent is in exactly one canonical block of the
+    /// L2 RPC `l2_rpc`, and each deposit in exactly one of `w`'s L1.
+    ///
+    /// # Errors
+    ///
+    /// A tx is in no block or in several, or a read fails.
+    pub async fn assert_landed_once(&self, w: &CrossChainWorld, l2_rpc: &str) -> Result<()> {
+        let l2: Vec<B256> = self.pure_l2.iter().chain(&self.outbound).copied().collect();
+        group::assert_landed_once(l2_rpc, &l2).await?;
+        group::assert_landed_once(&w.l1_rpc(), &self.inbound).await
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -6352,21 +7024,33 @@ pub async fn run_scenarios(
 
 /// Start the shared cross-chain fixture.
 pub async fn setup_cross_chain() -> Result<CrossChainWorld> {
-    setup_cross_chain_inner(None, None, &[], false).await
+    setup_cross_chain_inner(None, None, &[], false, (0, 0)).await
 }
 
 /// Start the fixture with the composer's bundles routed through the relay stub,
 /// and the composer as the overlay seed (see [`overlay_seed`]).
 /// The stub forwards only single-transaction bundles, so inbound calls cannot settle here.
 pub async fn setup_cross_chain_with_builder_stub() -> Result<CrossChainWorld> {
-    setup_cross_chain_inner(None, None, &[], true).await
+    setup_cross_chain_inner(None, None, &[], true, (0, 0)).await
 }
 
 /// Start the fixture with additional node environment variables.
 pub async fn setup_cross_chain_with_env(
     extra_env: &[(&'static str, String)],
 ) -> Result<CrossChainWorld> {
-    setup_cross_chain_inner(None, None, extra_env, false).await
+    setup_cross_chain_inner(None, None, extra_env, false, (0, 0)).await
+}
+
+/// Starts the fixture with its composer node run as a group of `sequencers`
+/// sequencers, the last `held_back` of them not started
+/// ([`NodeConfig::held_back`]), and one composer process
+/// ([`NodeConfig::sequencers`]), each member started with `extra_env` too.
+pub async fn setup_cross_chain_group(
+    sequencers: usize,
+    held_back: usize,
+    extra_env: &[(&'static str, String)],
+) -> Result<CrossChainWorld> {
+    setup_cross_chain_inner(None, None, extra_env, false, (sequencers, held_back)).await
 }
 
 /// Starts the fixture with a mutation proxy and expected attester override.
@@ -6374,7 +7058,7 @@ pub async fn setup_cross_chain_proxied(
     mutation: ProverMutation,
     attester: Address,
 ) -> Result<CrossChainWorld> {
-    setup_cross_chain_inner(Some(mutation), Some(attester), &[], false).await
+    setup_cross_chain_inner(Some(mutation), Some(attester), &[], false, (0, 0)).await
 }
 
 pub async fn setup_cross_chain_empty_call() -> Result<CrossChainEmptyCallWorld> {
@@ -6522,6 +7206,7 @@ async fn setup_cross_chain_inner(
     attester_override: Option<Address>,
     extra_env: &[(&'static str, String)],
     builder_stub: bool,
+    (sequencers, held_back): (usize, usize),
 ) -> Result<CrossChainWorld> {
     let mut cfg = CrossChainConfig::new()?;
     let signer_attester = signer_address(cfg.attester_key)?;
@@ -6568,7 +7253,11 @@ async fn setup_cross_chain_inner(
         !env.iter().any(|(name, _)| *name == "EEZ_PROOF_SIGNER_KEY"),
         "remote composer environment must not contain the proof-signer key",
     );
-    let mut node_cfg = NodeConfig::default();
+    let mut node_cfg = NodeConfig {
+        sequencers,
+        held_back,
+        ..Default::default()
+    };
     if builder_stub {
         overlay_seed(&mut node_cfg, &mut env);
     }
