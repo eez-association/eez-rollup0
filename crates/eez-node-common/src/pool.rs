@@ -1,18 +1,21 @@
 //! L2 pool that disables blobs and refuses SYSTEM_ADDRESS txs. Native system
 //! txs ride in Sync blocks over the Engine API; the pool gate also covers reorg
 //! reinjection. Every node's pool also refuses the cross-chain txs of the Sync
-//! blocks it dropped, and a composer's those it holds.
+//! blocks it dropped, and a composer's those it holds. It takes back every
+//! other tx of the blocks a reorg drops, as a local tx.
 //!
 //! Pool setup adapted from reth's `EthereumPoolBuilder` at the pinned revision:
 //! <https://github.com/paradigmxyz/reth/blob/v2.7.0/crates/ethereum/node/src/node.rs>.
 
 use std::{
     any::Any,
+    collections::HashSet,
     fmt,
     sync::{Arc, OnceLock},
 };
 
 use crate::pool_transaction::EezPooledTransaction;
+use alloy_consensus::transaction::TxHashRef as _;
 use alloy_primitives::{Address, TxHash};
 use eez_driver::RefusedTxs;
 use eez_primitives::EezTxEnvelope;
@@ -25,13 +28,15 @@ use reth_node_builder::{
     node::{FullNodeTypes, NodeTypes},
 };
 use reth_primitives_traits::{AlloyBlockHeader as _, SealedBlock};
+use reth_provider::{CanonStateNotifications, CanonStateSubscriptions as _};
 use reth_transaction_pool::{
-    CoinbaseTipOrdering, Pool, PoolTransaction, TransactionOrigin, TransactionPool as _,
+    CoinbaseTipOrdering, Pool, PoolTransaction, TransactionOrigin, TransactionPool,
     TransactionValidationOutcome, TransactionValidationTaskExecutor, TransactionValidator,
     blobstore::NoopBlobStore,
-    error::{InvalidPoolTransactionError, PoolTransactionError},
+    error::{InvalidPoolTransactionError, PoolErrorKind, PoolTransactionError},
     validate::EthTransactionValidator,
 };
+use tokio::sync::broadcast::error::RecvError;
 use tracing::{Level, event};
 
 /// reth's Ethereum pool with [`SystemAddressGate`] around its validator.
@@ -313,6 +318,14 @@ where
             let _ = self.refusals.drop_pooled.set(Box::new(move |hashes| {
                 pool.remove_transactions(hashes);
             }));
+            ctx.task_executor().spawn_critical_task(
+                "eez reorged txs re-add",
+                readd_reorged_txs(
+                    transaction_pool.clone(),
+                    ctx.provider().subscribe_to_canonical_state(),
+                    self.refusals.clone(),
+                ),
+            );
 
             event!(
                 name: "eez.node.pool.ready",
@@ -325,6 +338,84 @@ where
         };
         std::future::ready(build())
     }
+}
+
+/// Takes back into `pool`, as local txs, the txs of the blocks each reorg
+/// drops that its new blocks did not mine. reth's pool maintenance re-adds
+/// them as external txs, which the pool caps per sender
+/// (`--txpool.max-account-slots`); a local tx is exempt, so a sender's txs
+/// past the cap come back too. A tx reth took back is already known; a
+/// refused cross-chain tx stays out, turned away and logged by the gate.
+/// Either task may add first: both validate against the new tip's state,
+/// which reth sets before it notifies.
+async fn readd_reorged_txs<P, N>(
+    pool: P,
+    mut notifications: CanonStateNotifications<N>,
+    refusals: PoolRefusals,
+) where
+    P: TransactionPool<Transaction = EezPooledTransaction>,
+    N: NodePrimitives<SignedTx = EezTxEnvelope>,
+{
+    loop {
+        let notification = match notifications.recv().await {
+            Ok(notification) => notification,
+            Err(RecvError::Lagged(skipped)) => {
+                event!(
+                    name: "eez.node.pool.readd_lagged",
+                    Level::WARN,
+                    event_name = "eez.node.pool.readd_lagged",
+                    skipped,
+                    "missed canonical-state notifications; a reorg among them returned only what reth re-added",
+                );
+                continue;
+            }
+            Err(RecvError::Closed) => return,
+        };
+        let Some(old) = notification.reverted() else {
+            continue;
+        };
+        let new = notification.committed();
+        let mined: HashSet<TxHash> = new.transaction_hashes().copied().collect();
+        let dropped: Vec<_> = old
+            .transactions_recovered_iter()
+            .filter(|tx| !matches!(tx.inner(), EezTxEnvelope::System(_)))
+            .filter(|tx| !mined.contains(tx.tx_hash()) && !refusals.refuses(tx.tx_hash()))
+            .filter_map(|tx| {
+                let tx_hash = *tx.tx_hash();
+                EezPooledTransaction::try_from_consensus(tx.cloned())
+                    .map_err(|error| readd_failed(tx_hash, &error))
+                    .ok()
+            })
+            .collect();
+        if dropped.is_empty() {
+            continue;
+        }
+        let results = pool
+            .add_transactions(TransactionOrigin::Local, dropped)
+            .await;
+        for result in results {
+            let Err(error) = result else { continue };
+            let refused = matches!(
+                &error.kind,
+                PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::Other(inner))
+                    if inner.as_any().is::<Refused>()
+            );
+            if !refused && !matches!(error.kind, PoolErrorKind::AlreadyImported) {
+                readd_failed(error.hash, &error.kind);
+            }
+        }
+    }
+}
+
+fn readd_failed(tx_hash: TxHash, reason: &dyn fmt::Display) {
+    event!(
+        name: "eez.node.pool.readd_failed",
+        Level::WARN,
+        event_name = "eez.node.pool.readd_failed",
+        %tx_hash,
+        %reason,
+        "could not return a tx of a block a reorg dropped to the L2 pool",
+    );
 }
 
 #[cfg(test)]

@@ -4565,6 +4565,7 @@ sol! {
         function proxy() external view returns (address);
         function setViaProxy(uint256 v) external;
         function setSameValueTwice(uint256 v) external;
+        function readSetRead(uint256 expectedBefore, uint256 v) external;
         function completedProxyCalls() external view returns (uint256);
         function lastChanged() external view returns (bool);
         function lastNewValue() external view returns (uint256);
@@ -4589,6 +4590,7 @@ sol! {
     interface IReturnData {
         function echo(bytes calldata value) external returns (bytes memory);
         function emptyBytes() external returns (bytes memory);
+        function currentBlock() external returns (uint256, uint256, uint256);
     }
     #[sol(rpc)]
     interface IReturnDataWrapper {
@@ -4920,24 +4922,26 @@ async fn deploy_value(rpc_url: &str, key: &str, chain_id: u64, initial: U256) ->
     .await
 }
 
-/// Deploy a `ParityGate` forwarding to `target`.
+/// Deploy an `InclusionGate` forwarding to `target`.
 ///
 /// # Errors
 ///
 /// Propagates deployment and receipt failures.
-pub async fn deploy_parity_gate(
+pub async fn deploy_inclusion_gate(
     rpc_url: &str,
     key: &str,
     chain_id: u64,
     target: Address,
+    eez: Address,
+    rollup_id: u64,
 ) -> Result<Address> {
     let out = repo_root().join("contracts/out");
     deploy_raw(
         rpc_url,
         key,
         chain_id,
-        &out.join("ParityGate.sol/ParityGate.json"),
-        target.abi_encode(),
+        &out.join("InclusionGate.sol/InclusionGate.json"),
+        (target, eez, rollup_id).abi_encode_params(),
     )
     .await
 }

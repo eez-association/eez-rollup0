@@ -23,6 +23,7 @@ use alloy_eips::{BlockNumHash, eip2718::Encodable2718 as _};
 use alloy_primitives::{Address, Bytes, U256};
 use alloy_sol_types::SolCall;
 use eez_evm::{EezEvmConfig, EezEvmTypes};
+use eez_l1::BundleTarget;
 use eez_timing::L1BlockRef;
 use evm2::{
     EvmFeatures, Inspector, InspectorConfig, TxResultWithState,
@@ -30,7 +31,7 @@ use evm2::{
     interpreter::{Interpreter, Message, MessageKind, MessageResult},
     registry::HandlerError,
 };
-use reth_evm::{ConfigureEvm, EvmEnvFor};
+use reth_evm::{ConfigureEvm, EvmEnvFor, NextBlockEnvAttributes};
 use reth_primitives_traits::{RecoveredBlock, SealedHeader};
 
 use eez_protocol::abi::{
@@ -185,11 +186,14 @@ impl L1SlotState {
         })
     }
 
-    /// Anchor post-state preloaded with `seed`, plus the anchor's plain EVM
-    /// env. Every fork of this state opens through here.
+    /// Anchor post-state preloaded with `seed`, plus the plain EVM env of the
+    /// block `target` pins, so a call reads the block number and timestamp it
+    /// settles with. The state then also holds the writes that block starts
+    /// with. Every fork of this state opens through here.
     fn open_state(
         &self,
         client: &LocalChainClient,
+        target: BundleTarget,
         seed: Cache,
     ) -> ExecutorResult<(SimState, EvmEnvFor<EezEvmConfig>)> {
         let provider = client.chain_provider();
@@ -197,16 +201,39 @@ impl L1SlotState {
             .provider
             .state_by_block_hash(self.anchor.hash())
             .map_err(provider_err)?;
-        let evm_env = provider
-            .evm_config
-            .evm_env(self.anchor.header())
-            .map_err(evm_err)?;
-        Ok((SimState::new(state_prov, seed), evm_env))
+        let evm_config = &provider.evm_config;
+        let evm_env = match target {
+            BundleTarget::Exact { timestamp, .. } => evm_config.next_evm_env(
+                self.anchor.header(),
+                &NextBlockEnvAttributes {
+                    timestamp,
+                    suggested_fee_recipient: self.anchor.beneficiary,
+                    prev_randao: self.anchor.mix_hash,
+                    gas_limit: self.anchor.gas_limit,
+                    slot_number: None,
+                    parent_beacon_block_root: None,
+                    withdrawals: None,
+                    extra_data: Bytes::new(),
+                },
+            ),
+            // A target without a timestamp inherits the anchor's env.
+            BundleTarget::NextBlock | BundleTarget::ExactBlock { .. } => {
+                evm_config.evm_env(self.anchor.header())
+            }
+        }
+        .map_err(evm_err)?;
+        let mut state = SimState::new(state_prov, seed);
+        if matches!(target, BundleTarget::Exact { .. }) {
+            state
+                .start_block(evm_config, &evm_env, self.anchor.hash())
+                .map_err(transact_err)?;
+        }
+        Ok((state, evm_env))
     }
 
     /// Open a fork of this state for an inbound SOURCE simulation: anchor
-    /// post-state preloaded with the accumulated effect cache, plus the
-    /// anchor's plain EVM env (`simulate_source_tx_on` applies its own
+    /// post-state preloaded with the accumulated effect cache, plus the plain
+    /// EVM env of `target`'s block (`simulate_source_tx_on` applies its own
     /// source-sim cfg tweaks; the manager-frame tweaks stay out of it).
     ///
     /// # Errors
@@ -216,8 +243,9 @@ impl L1SlotState {
     pub fn fork_state(
         &self,
         client: &LocalChainClient,
+        target: BundleTarget,
     ) -> ExecutorResult<(SimState, EvmEnvFor<EezEvmConfig>)> {
-        self.open_state(client, self.cache.clone())
+        self.open_state(client, target, self.cache.clone())
     }
 }
 
@@ -253,7 +281,7 @@ impl std::fmt::Debug for L1TargetSession {
 
 impl L1TargetSession {
     /// Fork the L1 state: open the anchor's post-state seeded with the state's
-    /// accumulated cache, under the manager-frame EVM env.
+    /// accumulated cache, under the manager-frame EVM env of `target`'s block.
     ///
     /// The balance check stays ON — escrowed value must really be payable from
     /// the manager's balance, exactly as on-chain.
@@ -262,8 +290,12 @@ impl L1TargetSession {
     ///
     /// Returns [`ExecutorError::Provider`] when the anchor state cannot be
     /// opened, [`ExecutorError::Evm`] when env construction fails.
-    pub fn new(state: &L1SlotState, client: Arc<LocalChainClient>) -> ExecutorResult<Self> {
-        let (state, mut evm_env) = state.open_state(&client, state.cache.clone())?;
+    pub fn new(
+        state: &L1SlotState,
+        client: Arc<LocalChainClient>,
+        target: BundleTarget,
+    ) -> ExecutorResult<Self> {
+        let (state, mut evm_env) = state.open_state(&client, target, state.cache.clone())?;
         let chain_id = evm_env.version.chain_id;
         // Synthetic frames carry no fee market and no EOA sender; the balance
         // check is deliberately left on so escrow value is real.
@@ -969,6 +1001,88 @@ impl Inspector<EezEvmTypes> for ProbeInspector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_primitives::B256;
+
+    #[test]
+    fn a_pinned_target_sets_the_simulated_block() {
+        use alloy_eips::{eip2935, eip4788};
+        use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
+
+        let spec = crate::composer::tests::chain_spec();
+        let provider = MockEthProvider::<eez_primitives::EezPrimitives>::new();
+        for (contract, code) in [
+            (
+                eip4788::BEACON_ROOTS_ADDRESS,
+                eip4788::BEACON_ROOTS_CODE.clone(),
+            ),
+            (
+                eip2935::HISTORY_STORAGE_ADDRESS,
+                eip2935::HISTORY_STORAGE_CODE.clone(),
+            ),
+        ] {
+            provider.add_account(
+                contract,
+                ExtendedAccount::new(1, U256::ZERO).with_bytecode(code),
+            );
+        }
+        let client = LocalChainClient::new_entry(
+            provider,
+            EezEvmConfig::new(Arc::new(spec)).unwrap(),
+            RollupId::MAINNET,
+            Address::repeat_byte(0x11),
+            eez_protocol::ChainDialect::EvmL1Style,
+        );
+        // A full parent, so the next block's base fee is one eighth higher.
+        let state = L1SlotState {
+            anchor: SealedHeader::seal_slow(Header {
+                number: 7,
+                timestamp: 1000,
+                gas_limit: 20_000_000,
+                gas_used: 20_000_000,
+                base_fee_per_gas: Some(800),
+                excess_blob_gas: Some(0),
+                blob_gas_used: Some(0),
+                ..Default::default()
+            }),
+            cache: Cache::default(),
+        };
+        let exact = BundleTarget::Exact {
+            block: 8,
+            timestamp: 1005,
+        };
+        for (target, expected) in [
+            (exact, [8, 1005, 900, 20_000_000]),
+            (BundleTarget::NextBlock, [7, 1000, 800, 20_000_000]),
+        ] {
+            let (_, env) = state.fork_state(&client, target).unwrap();
+            let block = &env.block;
+            assert_eq!(
+                [
+                    block.number,
+                    block.timestamp,
+                    block.basefee,
+                    block.gas_limit
+                ],
+                expected.map(U256::from),
+                "{target:?}"
+            );
+        }
+
+        // The beacon root is a placeholder; the parent's hash is exact.
+        let (mut fork, mut env) = state.fork_state(&client, exact).unwrap();
+        crate::local::sim::disable_checks(&mut env);
+        let evm_config = &client.chain_provider().evm_config;
+        for (contract, key, expected) in [
+            (eip4788::BEACON_ROOTS_ADDRESS, 1005, B256::ZERO),
+            (eip2935::HISTORY_STORAGE_ADDRESS, 7, state.anchor.hash()),
+        ] {
+            let input = U256::from(key).to_be_bytes::<32>().into();
+            let call = synthetic_call(1, Address::ZERO, contract, input, U256::ZERO, 100_000);
+            let result = fork.transact(evm_config, &env, &call, None).unwrap().result;
+            assert!(result.is_success(), "{contract} has no entry for {key}");
+            assert_eq!(result.output[..], expected[..], "{contract}");
+        }
+    }
 
     #[test]
     fn a_call_targeting_its_manager_is_poison() {
