@@ -1,5 +1,5 @@
 use super::*;
-use state::{Branch, Head};
+use state::{Base, Branch};
 use std::{
     fs,
     path::Path,
@@ -12,7 +12,7 @@ async fn legacy_checkpoint_storage_is_rejected_before_joining() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("raft.db");
     drop(
-        storage::Store::open(path.clone(), "v3:previous:1".into())
+        storage::Store::open(path.clone(), "v4:previous:1".into())
             .await
             .unwrap(),
     );
@@ -26,9 +26,44 @@ async fn legacy_checkpoint_storage_is_rejected_before_joining() {
     assert!(
         error
             .to_string()
-            .contains("format v3; this build requires v4"),
+            .contains("format v4; this build requires v5"),
         "{error}"
     );
+}
+
+/// Quarantining a member that is not ready, and releasing it, each change
+/// what `candidate` returns, so each wakes the member's leadership watch.
+#[tokio::test]
+async fn quarantine_and_release_wake_the_leadership_watch() {
+    let dir = tempfile::tempdir().unwrap();
+    let config: Config = serde_json::from_value(serde_json::json!({
+        "id": 1, "cluster": "quarantine-wakes", "listen": "127.0.0.1:0",
+        "peers": {"1": "http://127.0.0.1:1", "2": "http://127.0.0.1:2", "3": "http://127.0.0.1:3"},
+        "storage": dir.path().join("raft.db"), "token": "trusted-test-cluster-secret-token",
+        "rpc_timeout_ms": 50, "health_timeout_ms": 100,
+        "election_min_ms": 60000, "election_max_ms": 120000
+    }))
+    .unwrap();
+    let conductor = Conductor::start(config).await.unwrap();
+    let mut leadership = conductor.subscribe_leadership();
+    leadership.mark_seen();
+    conductor.quarantine();
+    tokio::time::timeout(Duration::from_millis(500), leadership.changed())
+        .await
+        .expect("a quarantine wakes the watch")
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    leadership.mark_seen();
+    assert!(
+        conductor
+            .resume_campaigning(conductor.state().revision)
+            .await
+    );
+    tokio::time::timeout(Duration::from_millis(500), leadership.changed())
+        .await
+        .expect("a release wakes the watch")
+        .unwrap();
+    conductor.shutdown().await.unwrap();
 }
 
 struct Builder;
@@ -115,45 +150,98 @@ async fn openraft_storage_suite() {
         .unwrap();
 }
 
+/// The state machine in memory: the small record and the stored rows.
+#[derive(Debug, Default, Clone)]
+struct Machine {
+    state: State,
+    rows: BTreeMap<String, state::Row>,
+}
+
+impl state::Rows for BTreeMap<String, state::Row> {
+    fn get(&self, hash: &str) -> std::io::Result<Option<Vec<u8>>> {
+        Ok(BTreeMap::get(self, hash).map(|row| row.bytes.clone()))
+    }
+    fn parent(&self, number: u64, hash: &str) -> std::io::Result<Option<String>> {
+        let row = BTreeMap::get(self, hash).filter(|row| row.number == number);
+        Ok(row.map(|row| row.parent.clone()))
+    }
+    fn below(&self, number: u64) -> std::io::Result<Vec<(u64, String)>> {
+        Ok(self
+            .iter()
+            .filter(|(_, row)| row.number < number)
+            .map(|(hash, row)| (row.number, hash.clone()))
+            .collect())
+    }
+}
+
+impl Machine {
+    /// Apply a command and write its rows, as the store does in one transaction.
+    fn apply(
+        &mut self,
+        session: Session,
+        change: Change,
+        term: u64,
+        node: u64,
+    ) -> Result<(), String> {
+        let command = Command { session, change };
+        let changes = self.state.apply(command, term, node, &self.rows).unwrap()?;
+        self.rows.extend(changes.put);
+        for (_, hash) in changes.delete {
+            self.rows.remove(&hash);
+        }
+        Ok(())
+    }
+    fn block(&self, hash: &str) -> Head {
+        serde_json::from_slice(&self.rows[hash].bytes).unwrap()
+    }
+    /// Everything a refused command must leave unchanged.
+    fn image(&self) -> (serde_json::Value, BTreeMap<String, state::Row>) {
+        (
+            serde_json::to_value(&self.state).unwrap(),
+            self.rows.clone(),
+        )
+    }
+}
+
 fn at(
-    state: &mut State,
+    machine: &mut Machine,
     session: Session,
     change: Change,
     term: u64,
     node: u64,
 ) -> Result<(), String> {
-    state.apply(Command { session, change }, term, node)
+    machine.apply(session, change, term, node)
 }
 
 /// Apply a command in a log entry from the proposing session's own term.
-fn run(state: &mut State, session: Session, change: Change) -> Result<(), String> {
-    at(state, session, change, session.term, session.node)
+fn run(machine: &mut Machine, session: Session, change: Change) -> Result<(), String> {
+    at(machine, session, change, session.term, session.node)
 }
 
-fn activation(epoch_ms: u64, expected_revision: u64) -> Change {
+fn activation(clock_ms: u64, expected_revision: u64) -> Change {
     Change::Activate {
-        epoch_ms,
+        clock_ms,
         expected_revision,
     }
 }
 
-fn activate(state: &mut State, session: Session, epoch_ms: u64) -> Result<(), String> {
-    let revision = state.revision;
-    run(state, session, activation(epoch_ms, revision))
+fn activate(machine: &mut Machine, session: Session, clock_ms: u64) -> Result<(), String> {
+    let revision = machine.state.revision;
+    run(machine, session, activation(clock_ms, revision))
 }
 
 #[test]
 fn state_fences_terms_and_preserves_replacements() {
-    let mut state = State::default();
+    let mut machine = Machine::default();
     let session = Session { term: 2, node: 1 };
-    activate(&mut state, session, 9).unwrap();
+    activate(&mut machine, session, 9).unwrap();
     let original = head("a", "parent", 5);
     let change = Change::Head {
         expected: None,
         branch: branch(original.clone()),
         checkpoint: vec![1],
     };
-    run(&mut state, session, change).unwrap();
+    run(&mut machine, session, change).unwrap();
     let change = Change::Delivery {
         id: "bundle".into(),
         data: vec![2],
@@ -161,11 +249,11 @@ fn state_fences_terms_and_preserves_replacements() {
         branch: Some(branch(head("b", "parent", 5))),
         expected: Some("a".into()),
     };
-    run(&mut state, session, change).unwrap();
-    assert_eq!(state.blocks["a"], original);
-    assert_eq!(state.head.as_ref().unwrap().hash, "b");
-    assert_eq!(state.checkpoint, vec![3]);
-    let before = serde_json::to_value(&state).unwrap();
+    run(&mut machine, session, change).unwrap();
+    assert_eq!(machine.block("a"), original);
+    assert_eq!(machine.state.head.as_ref().unwrap().hash, "b");
+    assert_eq!(machine.state.checkpoint, vec![3]);
+    let before = machine.image();
     let successor = Session { term: 3, node: 2 };
     for (session, change, term, node) in [
         (session, activation(99, 0), 2, 1),
@@ -194,83 +282,103 @@ fn state_fences_terms_and_preserves_replacements() {
             1,
         ),
     ] {
-        assert!(at(&mut state, session, change, term, node).is_err());
-        assert_eq!(serde_json::to_value(&state).unwrap(), before);
+        assert!(at(&mut machine, session, change, term, node).is_err());
+        assert_eq!(machine.image(), before);
     }
-    activate(&mut state, successor, 1).unwrap();
-    assert_eq!(state.epoch_ms, 10);
+    // A successor whose clock runs an hour ahead still takes the previous
+    // epoch plus 1.
+    activate(&mut machine, successor, 9 + 3_600_000).unwrap();
+    assert_eq!(machine.state.epoch, 10);
+}
+
+/// A base at `l2_number`, confirmed by the post in L1 block `l1`.
+fn base(l2_number: u64, l2_hash: &str, l1: u64) -> Base {
+    Base {
+        l2_number,
+        l2_hash: l2_hash.into(),
+        l1_number: l1,
+        l1_hash: format!("l1-{l1}"),
+        l1_log_index: 0,
+    }
+}
+
+/// `head` alone on its parent as the base.
+fn branch(head: Head) -> Branch {
+    Branch {
+        base: base(head.number - 1, &head.parent, head.number - 1),
+        blocks: vec![head],
+    }
+}
+
+/// A head write of `blocks` on `base`.
+fn write(expected: Option<&str>, base: Base, blocks: Vec<Head>) -> Change {
+    Change::Head {
+        expected: expected.map(Into::into),
+        branch: Branch { base, blocks },
+        checkpoint: vec![],
+    }
 }
 
 #[test]
-fn full_state_can_activate_and_prune_without_admitting_more_payload() {
-    let mut state = State::default();
-    let old = Session { term: 9, node: 1 };
-    activate(&mut state, old, 9).unwrap();
-    let limit = 16 * 1024 * 1024;
-    let size = |state: &State| serde_json::to_vec(state).unwrap().len();
-    // Fill to exactly the cap: base64 grows in 4-char steps; a delivery id pads the rest.
-    let mut projected = state.clone();
-    projected.revision += 2;
-    projected.deliveries.insert("d".into(), vec![]);
-    let room = limit - size(&projected);
-    let id = "d".repeat(1 + room % 4);
-    let data = vec![0; room / 4 * 3];
+fn head_write_moves_the_base_and_deletes_the_rows_at_or_below_it() {
+    let session = Session { term: 1, node: 1 };
+    let mut machine = Machine::default();
+    activate(&mut machine, session, 1).unwrap();
+    let blocks = vec![head("a", "g", 1), head("b", "a", 2), head("c", "b", 3)];
+    run(&mut machine, session, write(None, base(0, "g", 9), blocks)).unwrap();
+    assert_eq!(machine.rows.len(), 3);
+    // L1 confirms b: a and b go, c stays.
+    run(
+        &mut machine,
+        session,
+        write(Some("c"), base(2, "b", 10), vec![head("d", "c", 4)]),
+    )
+    .unwrap();
+    assert_eq!(machine.rows.keys().collect::<Vec<_>>(), ["c", "d"]);
+    assert_eq!(machine.state.base, Some(base(2, "b", 10)));
+    // A head at its own base keeps its row.
+    run(
+        &mut machine,
+        session,
+        write(Some("d"), base(4, "d", 11), vec![head("d", "c", 4)]),
+    )
+    .unwrap();
+    assert_eq!(machine.rows.keys().collect::<Vec<_>>(), ["d"]);
+    assert_eq!(machine.state.head.as_ref().unwrap().hash, "d");
+    // A delivery without blocks and a checkpoint keep the base.
     let delivery = Change::Delivery {
-        id,
-        data: vec![],
-        checkpoint: vec![],
+        id: "bundle".into(),
+        data: vec![1],
+        checkpoint: vec![2],
         branch: None,
-        expected: None,
+        expected: Some("d".into()),
     };
-    run(&mut state, old, delivery).unwrap();
-    run(&mut state, old, Change::Checkpoint { data }).unwrap();
-    assert_eq!(size(&state), limit);
-    for (term, node, epoch_ms, finalized) in
-        [(10, 2, 10, 10), (u64::MAX, u64::MAX, u64::MAX, u64::MAX)]
-    {
-        let session = Session { term, node };
-        activate(&mut state, session, epoch_ms).unwrap();
-        run(&mut state, session, Change::Prune { finalized }).unwrap();
-        assert!(serde_json::to_vec(&state).unwrap().len() <= limit + 128);
-        let before = state.clone();
-        let data = state.checkpoint.clone();
-        assert!(run(&mut state, session, Change::Checkpoint { data }).is_err());
-        assert_eq!(
-            serde_json::to_vec(&state).unwrap(),
-            serde_json::to_vec(&before).unwrap(),
-            "a payload proposal must still respect the cap"
-        );
-    }
-}
-
-fn branch(head: Head) -> Branch {
-    Branch {
-        settled: (head.number - 1, head.parent.clone()),
-        blocks: vec![head],
-    }
+    run(&mut machine, session, delivery).unwrap();
+    run(&mut machine, session, Change::Checkpoint { data: vec![3] }).unwrap();
+    assert_eq!(machine.state.base, Some(base(4, "d", 11)));
 }
 
 #[test]
 fn reorg_child_requires_replacement_parent_in_the_same_atomic_write() {
     let session = Session { term: 1, node: 1 };
-    let mut state = State::default();
-    activate(&mut state, session, 1).unwrap();
+    let mut machine = Machine::default();
+    activate(&mut machine, session, 1).unwrap();
     let change = Change::Head {
         expected: None,
         branch: branch(head("old", "safe", 5)),
         checkpoint: vec![1],
     };
-    run(&mut state, session, change).unwrap();
-    let before = serde_json::to_value(&state).unwrap();
+    run(&mut machine, session, change).unwrap();
+    let before = machine.image();
     for delivery in [false, true] {
         for complete in [false, true] {
-            let mut proposed = state.clone();
+            let mut proposed = machine.clone();
             let mut blocks = vec![head("child", "replacement", 6)];
             if complete {
                 blocks.insert(0, head("replacement", "safe", 5));
             }
             let branch = Branch {
-                settled: (4, "safe".into()),
+                base: base(4, "safe", 4),
                 blocks,
             };
             let change = if delivery {
@@ -291,16 +399,91 @@ fn reorg_child_requires_replacement_parent_in_the_same_atomic_write() {
             let result = run(&mut proposed, session, change);
             if complete {
                 result.unwrap();
-                assert_eq!(proposed.head.as_ref().unwrap().hash, "child");
+                assert_eq!(proposed.state.head.as_ref().unwrap().hash, "child");
                 assert_eq!(
-                    proposed.blocks["child"].parent,
-                    proposed.blocks["replacement"].hash
+                    proposed.block("child").parent,
+                    proposed.block("replacement").hash
                 );
-                assert_eq!(proposed.checkpoint, vec![2]);
+                assert_eq!(proposed.state.checkpoint, vec![2]);
             } else {
-                assert!(result.unwrap_err().contains("ancestry unavailable"));
-                assert_eq!(serde_json::to_value(proposed).unwrap(), before);
+                assert_eq!(result.unwrap_err(), state::DESCENT_REFUSED);
+                assert_eq!(proposed.image(), before);
             }
+        }
+    }
+}
+
+/// The descent rule: a head write descends from the committed head or from
+/// its base, a base moves back only on another L1 block, and to another block
+/// at its height on the same L1 block only by a later post.
+#[test]
+fn head_write_descends_from_the_committed_head_or_its_base() {
+    let session = Session { term: 1, node: 1 };
+    let mut machine = Machine::default();
+    activate(&mut machine, session, 1).unwrap();
+    let chain = vec![head("a", "g", 1), head("b", "a", 2), head("c", "b", 3)];
+    run(&mut machine, session, write(None, base(0, "g", 9), chain)).unwrap();
+    // Committed head d at 4; L1 block 10 confirms b at 2; rows c and d.
+    run(
+        &mut machine,
+        session,
+        write(Some("c"), base(2, "b", 10), vec![head("d", "c", 4)]),
+    )
+    .unwrap();
+    for (case, base, blocks, accepted) in [
+        ("extension", base(2, "b", 10), vec![head("e", "d", 5)], true),
+        (
+            "fork above the base",
+            base(2, "b", 10),
+            vec![head("f", "c", 4)],
+            true,
+        ),
+        (
+            "a later post in the same L1 block",
+            base(3, "c", 10),
+            vec![head("e", "d", 5)],
+            true,
+        ),
+        (
+            "base moved back on the same L1 block",
+            base(1, "a", 10),
+            vec![head("x", "a", 2)],
+            false,
+        ),
+        (
+            "base moved back on another L1 block",
+            base(1, "a", 11),
+            vec![head("x", "a", 2)],
+            true,
+        ),
+        (
+            "two L2 blocks at one height by one post",
+            base(2, "b2", 10),
+            vec![head("y", "b2", 3)],
+            false,
+        ),
+        (
+            "a later post in the same L1 block resumed the batch at the base's height",
+            Base {
+                l1_log_index: 1,
+                ..base(2, "b2", 10)
+            },
+            vec![head("y", "b2", 3)],
+            true,
+        ),
+        (
+            "no path to the committed head or the base",
+            base(2, "b", 10),
+            vec![head("z", "lost", 6)],
+            false,
+        ),
+    ] {
+        let mut proposed = machine.clone();
+        let result = run(&mut proposed, session, write(Some("d"), base, blocks));
+        if accepted {
+            result.unwrap_or_else(|e| panic!("{case}: {e}"));
+        } else {
+            assert_eq!(result.unwrap_err(), state::DESCENT_REFUSED, "{case}");
         }
     }
 }
@@ -310,7 +493,6 @@ fn head(hash: &str, parent: &str, number: u64) -> Head {
         hash: hash.into(),
         parent: parent.into(),
         number,
-        anchor: None,
         payload: vec![1, 2, 3],
         header: vec![4, 5],
     }
@@ -323,7 +505,12 @@ struct Request {
     snapshot: bool,
     quarantine: bool,
     resume_campaigning: Option<u64>,
+    /// Blocks the member must hold, byte for byte.
+    expect_blocks: Vec<Head>,
 }
+
+/// Test children send snapshots in pieces this small.
+const TEST_PIECE_BYTES: usize = 16 * 1024;
 
 /// Child process used by the integration test; no test-only HTTP commands are
 /// exposed by the production server. Commands arrive through a private file.
@@ -368,6 +555,11 @@ async fn worker() {
                         m.purged.is_some_and(|p| p.index >= index)
                     };
                     wait().metrics(purged, "purge").await?;
+                }
+                for expected in &request.expect_blocks {
+                    if conductor.block(&expected.hash).await?.as_ref() != Some(expected) {
+                        bail!("block {} is missing or differs", expected.hash);
+                    }
                 }
                 if let Some(change) = request.change {
                     let session = match request.session {
@@ -462,6 +654,10 @@ impl Cluster {
             Process::new(std::env::current_exe().unwrap())
                 .args(["--ignored", "--exact", "tests::worker", "--nocapture"])
                 .env("EEZ_CONDUCTOR_TEST_CONFIG", path)
+                .env(
+                    "EEZ_CONDUCTOR_TEST_PIECE_BYTES",
+                    TEST_PIECE_BYTES.to_string(),
+                )
                 .stdout(Stdio::from(log.try_clone().unwrap()))
                 .stderr(Stdio::from(log))
                 .spawn()
@@ -496,11 +692,13 @@ impl Cluster {
     async fn session(&self, i: usize) -> Session {
         serde_json::from_value(self.status(i).await.unwrap()["state"]["session"].clone()).unwrap()
     }
-    /// Ask member `from` to transfer leadership to member `to`.
-    async fn transfer(&self, from: usize, to: usize) -> reqwest::StatusCode {
+    /// Ask member `from` to transfer leadership to member `to`: the reply's
+    /// status and text.
+    async fn transfer(&self, from: usize, to: usize) -> (reqwest::StatusCode, String) {
         let path = format!("/admin/transfer/{}", to + 1);
         let request = self.api(from, reqwest::Method::POST, &path);
-        request.send().await.unwrap().status()
+        let response = request.send().await.unwrap();
+        (response.status(), response.text().await.unwrap())
     }
     /// Poll member `i` until its status satisfies `done`.
     async fn until(&self, i: usize, secs: u64, done: impl Fn(&serde_json::Value) -> bool) {
@@ -625,7 +823,7 @@ async fn quarantined_leader_yields_with_next_member_down() {
 
     // Leadership-transfer elections bypass OpenRaft's election timer switch.
     // Even an explicit operator transfer must not activate the quarantined node.
-    let accepted = cluster.transfer(survivor, leader).await;
+    let (accepted, _) = cluster.transfer(survivor, leader).await;
     assert_eq!(accepted, reqwest::StatusCode::ACCEPTED);
     for _ in 0..100 {
         let status = cluster.status(leader).await.unwrap();
@@ -696,6 +894,69 @@ async fn process_restart_replays_large_checkpoints() {
         .await;
 }
 
+/// Member `i`'s snapshot files beside its database.
+fn snapshot_files(dir: &Path, i: usize) -> Vec<String> {
+    let prefix = format!("{i}.db.");
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with(&prefix))
+        .collect()
+}
+
+#[tokio::test]
+async fn member_installs_a_snapshot_in_pieces_and_keeps_its_rows() {
+    let mut cluster = Cluster::new();
+    let leader = cluster.leader(None).await;
+    let lagger = (leader + 1) % 3;
+    cluster.stop(lagger);
+    // Six blocks of 20 KiB: the snapshot spans several pieces.
+    let mut blocks: Vec<Head> = Vec::new();
+    for number in 1..=6u64 {
+        let parent = blocks.last().map_or("h0".into(), |b| b.hash.clone());
+        let fill = "x".repeat(20 * 1024);
+        let block = Head {
+            payload: format!(r#"{{"block":{number},"fill":"{fill}"}}"#).into_bytes(),
+            ..head(&format!("h{number}"), &parent, number)
+        };
+        // No L1 post: the base stays at genesis, and every block stays.
+        let expected = blocks.last().map(|b| b.hash.as_str());
+        let change = write(expected, base(0, "h0", 0), vec![block.clone()]);
+        cluster.write(leader, change).await.unwrap();
+        blocks.push(block);
+    }
+    let snapshot = Request {
+        snapshot: true,
+        ..Request::default()
+    };
+    cluster.request(leader, snapshot).await.unwrap();
+    cluster.start(lagger);
+    cluster
+        .until(lagger, 20, |s| {
+            s["state"]["head"]["hash"] == "h6" && !s["metrics"]["snapshot"].is_null()
+        })
+        .await;
+    let holds_blocks = || Request {
+        expect_blocks: blocks.clone(),
+        ..Request::default()
+    };
+    cluster.request(lagger, holds_blocks()).await.unwrap();
+    // Only its own copy of the snapshot remains, and it took several pieces.
+    let files = snapshot_files(cluster.dir.path(), lagger);
+    assert_eq!(files.len(), 1, "{files:?}");
+    let size = fs::metadata(cluster.dir.path().join(&files[0]))
+        .unwrap()
+        .len();
+    assert!(size > 3 * TEST_PIECE_BYTES as u64, "{size}");
+    // Its rows survive a restart.
+    cluster.stop(lagger);
+    cluster.start(lagger);
+    cluster
+        .until(lagger, 10, |s| s["state"]["head"]["hash"] == "h6")
+        .await;
+    cluster.request(lagger, holds_blocks()).await.unwrap();
+}
+
 async fn unauthorized(request: reqwest::RequestBuilder) {
     assert_eq!(request.send().await.unwrap().status(), 401);
 }
@@ -705,10 +966,14 @@ async fn process_failover() {
     let mut cluster = Cluster::new();
     let first = cluster.leader(None).await;
     let lagger = (first + 1) % 3;
+    let (refused, reason) = cluster.transfer(lagger, first).await;
     assert_eq!(
-        cluster.transfer(lagger, first).await,
-        400,
+        refused, 400,
         "a standby must not acknowledge a transfer it cannot perform"
+    );
+    assert_eq!(
+        reason,
+        "only the current Raft leader can transfer leadership"
     );
     cluster.stop(lagger);
     let delivery = Change::Delivery {
@@ -839,6 +1104,17 @@ async fn json_checkpoints_replicate_byte_for_byte_through_log_and_snapshot() {
         )
         .into_bytes()
     };
+    // A stored block's JSON payload travels as its own row.
+    let block = Head {
+        payload: checkpoint(7),
+        ..head("h5", "h4", 5)
+    };
+    let change = Change::Head {
+        expected: None,
+        branch: branch(block.clone()),
+        checkpoint: vec![],
+    };
+    leader.write(session, change).await.unwrap();
     for n in 0..300 {
         leader
             .write(
@@ -900,6 +1176,8 @@ async fn json_checkpoints_replicate_byte_for_byte_through_log_and_snapshot() {
     })
     .await
     .expect("every member holds the exact checkpoint bytes");
+    assert_eq!(late.block("h5").await.unwrap(), Some(block));
+    assert!(!late.has_block("h4").await.unwrap());
     for member in members.into_iter().chain([late]) {
         member.shutdown().await.unwrap();
     }

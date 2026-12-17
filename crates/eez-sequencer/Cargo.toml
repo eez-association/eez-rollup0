@@ -15,6 +15,7 @@ eez-compose-rpc.workspace = true
 eez-l1.workspace = true
 eez-engine.workspace = true
 eez-primitives.workspace = true
+eez-timing.workspace = true
 alloy-consensus.workspace = true
 alloy-primitives.workspace = true
 alloy-rpc-types-engine.workspace = true
