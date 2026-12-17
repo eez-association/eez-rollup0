@@ -1554,6 +1554,50 @@ async fn outbound_static_read_returns_l1_data_and_settles() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outbound_call_reads_the_l1_block_it_settles_in() {
+    let w = setup_cross_chain_outbound_return_data().await.unwrap();
+    let l1_rpc = w.l1_rpc();
+    let l2_rpc = w.sequencer_rpc();
+    let nonce = onchain_nonce(&l2_rpc, OUTBOUND_USER).await.unwrap();
+    let hash = sign_and_send(
+        &w.l2_xchain(),
+        OUTBOUND_USER,
+        w.l2_chain_id,
+        nonce,
+        Some(w.return_data_wrapper),
+        U256::ZERO,
+        IReturnDataWrapper::callAndRecordCall {
+            data: IReturnData::currentBlockCall {}.abi_encode().into(),
+        }
+        .abi_encode(),
+        1_200_000,
+    )
+    .await
+    .unwrap();
+
+    // L1 applies the entry only if the call returns what L2 recorded.
+    let l2 = ProviderBuilder::new().connect_http(l2_rpc.parse().unwrap());
+    wait_for(SETTLE_TIMEOUT, || async {
+        let Some(receipt) = l2.get_transaction_receipt(hash).await? else {
+            return Ok(None);
+        };
+        let safe = block_number_and_hash_at(&l2_rpc, BlockNumberOrTag::Safe).await?;
+        Ok((safe.map(|(number, _)| number) >= receipt.block_number).then_some(()))
+    })
+    .await
+    .expect("a call returning its L1 block's values did not settle");
+    let skipped = count_events(
+        &l1_rpc,
+        w.cfg.eez_address,
+        eez_testkit::IEEZ::L2TxSkipped::SIGNATURE_HASH,
+        0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(skipped, 0, "L1 skipped an entry");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn outbound_destination_events_are_retained_in_the_l1_block() {
     let w = setup_cross_chain().await.unwrap();
     let l1_rpc = w.l1_rpc();

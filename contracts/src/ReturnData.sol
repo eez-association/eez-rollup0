@@ -10,4 +10,8 @@ contract ReturnData {
     function emptyBytes() external pure returns (bytes memory) {
         return bytes("");
     }
+
+    function currentBlock() external view returns (uint256, uint256, uint256) {
+        return (block.number, block.timestamp, block.basefee);
+    }
 }

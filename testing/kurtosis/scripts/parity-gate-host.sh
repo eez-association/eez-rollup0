@@ -2,11 +2,11 @@
 # Drive a genuine partial consumption against the Kurtosis rig.
 #
 # Prefix mode queues a direct inbound call followed by a call through
-# ParityGate; anchor-only mode queues only the gated call. The composer simulates
-# against the anchor block and the bundle lands later, so the gated call can
-# pass simulation and revert at inclusion. The submitter whitelists user
-# transactions in `revertingTxHashes`, allowing the postBatch and its surviving
-# prefix to settle.
+# InclusionGate; anchor-only mode queues only the gated call. The composer
+# simulates without the postBatch and the bundle lands in the block with it,
+# so the gated call passes simulation and reverts at inclusion. The
+# submitter whitelists user transactions in `revertingTxHashes`, allowing the
+# postBatch and its surviving prefix to settle.
 #
 # This exercises the production-style rbuilder path; the embedded E2E covers
 # the same settlement behavior through its dev-L1 bundle endpoint.
@@ -40,19 +40,19 @@ GAS=$(gas_price_for "$L1")
 
 refresh_log() { docker logs eez-node-kurtosis >"$NODE_LOG" 2>&1 || true; }
 count() { refresh_log; grep -c "$1" "$NODE_LOG" 2>/dev/null || true; }
-wait_for_even_l1_head() {
+wait_for_fresh_l1_head() {
     local initial head deadline
     initial=$(cast block-number --rpc-url "$L1")
     deadline=$((SECONDS + ${EEZ_PARITY_WAIT_SECS:-40}))
     while (( SECONDS < deadline )); do
         head=$(cast block-number --rpc-url "$L1")
-        if (( head > initial && head % 2 == 0 )); then
-            echo "==> fresh even L1 anchor=$head; expected target=$((head + 1))"
+        if (( head > initial )); then
+            echo "==> fresh L1 anchor=$head; expected target=$((head + 1))"
             return 0
         fi
         sleep 1
     done
-    echo "L1 did not produce a fresh even block within the parity wait" >&2
+    echo "L1 did not produce a fresh block within the wait" >&2
     return 1
 }
 anchor_count() {
@@ -69,7 +69,6 @@ anchor_count() {
             | select(any($events[];
                 .event_name == "eez.deriver.safe.advanced"
                 and .tx_hash == $partial.tx_hash
-                and ((.l1_block_number | tonumber) % 2) == 1
             ))
         ] | length
     ' "$NODE_LOG"
@@ -102,7 +101,6 @@ prefix_count() {
             | select(any($events[];
                 .event_name == "eez.deriver.safe.advanced"
                 and .tx_hash == $partial.tx_hash
-                and ((.l1_block_number | tonumber) % 2) == 1
             ))
         ] | length
     ' "$NODE_LOG"
@@ -134,10 +132,8 @@ rm -f "$BIN" "$BIN.syms"
 }
 echo "==> image carries the partial-consumption code"
 
-# Two persistent senders, one per call. A gated call composed on an odd anchor
-# is evicted at compose time along with its nonce chain, so the on-chain nonce
-# does not move and the next round reuses it — no permanent gap. Separate
-# senders keep a gated eviction from taking the direct call down with it.
+# Two persistent senders, one per call, so evicting a gated call with its nonce
+# chain cannot take the direct call down with it.
 DKEY="0x$(openssl rand -hex 32)"; DADDR=$(cast wallet address --private-key "$DKEY")
 GKEY="0x$(openssl rand -hex 32)"; GADDR=$(cast wallet address --private-key "$GKEY")
 # Fund through the builder's own RPC: el-1 holds txs that never reach el-2, and
@@ -164,13 +160,13 @@ PROXY=$(cd "$REPO/contracts" && forge script script/CreateValueProxy.s.sol:Creat
 [[ -n "$PROXY" ]] || { echo "inbound proxy creation failed"; exit 1; }
 echo "==> L2 Value=$L2_VALUE  inbound proxy=$PROXY"
 
-# ParityGate(target=proxy) on L1, straight from the forge artifact.
-GATE_BIN=$(jq -r '.bytecode.object' "$REPO/contracts/out/ParityGate.sol/ParityGate.json")
+# InclusionGate(target=proxy, eez, rollupId) on L1, straight from the forge artifact.
+GATE_BIN=$(jq -r '.bytecode.object' "$REPO/contracts/out/InclusionGate.sol/InclusionGate.json")
 GATE=$(cast send --rpc-url "$L1_FUND_RPC" --private-key "$FUND_KEY" --gas-price "$GAS" --json \
-    --create "${GATE_BIN}$(cast abi-encode 'c(address)' "$PROXY" | sed 's/^0x//')" \
+    --create "${GATE_BIN}$(cast abi-encode 'c(address,address,uint64)' "$PROXY" "$EEZ_REGISTRY_ADDRESS" "$EEZ_ROLLUP_ID" | sed 's/^0x//')" \
     | jq -r '.contractAddress')
-[[ "$GATE" =~ ^0x[0-9a-fA-F]{40}$ ]] || { echo "ParityGate deploy failed: $GATE"; exit 1; }
-echo "==> ParityGate=$GATE (reverts on odd L1 blocks, forwards to $PROXY)"
+[[ "$GATE" =~ ^0x[0-9a-fA-F]{40}$ ]] || { echo "InclusionGate deploy failed: $GATE"; exit 1; }
+echo "==> InclusionGate=$GATE (reverts in mined L1 blocks, forwards to $PROXY)"
 
 BASE_SETTLED=$(count 'eez.composer.recovery.settled_partial')
 BASE_PARTIAL=$(prefix_count)
@@ -181,10 +177,9 @@ echo "==> baselines settled=$BASE_SETTLED partial=$BASE_PARTIAL anchor=$BASE_ANC
 echo
 
 for r in $(seq 1 "$ROUNDS"); do
-    # ParityGate must pass source simulation against an even anchor and revert
-    # only when the exact-next-block bundle lands in the following odd block.
-    wait_for_even_l1_head
-    # Direct first: it survives every parity, so the surviving prefix is
+    # A fresh head gives the round's transactions one slot to share.
+    wait_for_fresh_l1_head
+    # Direct first: it survives inclusion, so the surviving prefix is
     # non-empty — a gated-first order strands the direct entry too and yields an
     # anchor-only settlement, which is the reorg path rather than the prefix one.
     if [[ "$MODE" == "prefix" ]]; then
@@ -231,7 +226,7 @@ else
 fi
 (( WAITING > 0 )) && echo "  ✓ $WAITING gated tx(s) that L1 ran wait, held, for their spent nonce to finalize, not composed again" || echo "  ℹ no gated tx waited for a spent nonce"
 (( DIVERGED == 0 )) && echo "  ✓ zero state divergence" || { echo "  ✗ $DIVERGED divergence event(s)"; ok=0; }
-echo "  ℹ ParityGate Forwarded events (even-block passes): $FORWARDED"
+echo "  ℹ InclusionGate Forwarded events (expected none): $FORWARDED"
 
 # The decisive reconcile: L1's retained commitment must name a real L2 block and
 # that block must be L2's safe head.
