@@ -355,7 +355,7 @@ async fn control<P>(
             }
             if let Some(session) = candidate {
                 // The checkpoint can predate an L1 reorg this node already consumed.
-                // Re-queued settlements leave a restored block L1 no longer backs:
+                // Removed settlements leave a restored block L1 no longer backs:
                 // retreat to the cursor as the Deriver did, then journal that head.
                 let rolled_out = batcher
                     .reconcile_restored_settlements(conductor.timeout())

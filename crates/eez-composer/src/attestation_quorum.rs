@@ -123,8 +123,8 @@ pub enum QuorumConfigError {
 }
 
 /// Why the manager's attestation settings for the next batch are unusable.
-/// None of these is a candidate's fault, so the composer requeues the window
-/// rather than charging its transactions.
+/// None of these is a candidate's fault, so the window's transactions stay
+/// held, uncharged.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum RegistrationError {
     /// A read the batch cannot do without failed.

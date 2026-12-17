@@ -10,17 +10,16 @@ use std::{
 
 use alloy_primitives::{Address, B256};
 use eez_control_rpc::compose::v1::{
-    Acknowledgement, Answer, BlocksReply, BlocksRequest, Frame, SubmitReply, SubscribeRequest,
-    Unit, Welcome,
+    Answer, BlocksReply, BlocksRequest, Frame, SubmitReply, SubscribeRequest, Welcome,
     compose_server::{Compose, ComposeServer as ComposeService},
     frame,
 };
-use eez_control_rpc::presence::{self, WireError, hash, required};
+use eez_control_rpc::presence::{WireError, hash, required};
 use eez_seq_sig::Envelope;
 use reth_storage_api::BlockReader;
 use tokio::{
     net::TcpListener,
-    sync::{Semaphore, mpsc, oneshot, watch},
+    sync::{Semaphore, mpsc, mpsc::error::TryRecvError, oneshot, watch},
 };
 use tokio_stream::{Stream, wrappers::ReceiverStream};
 use tonic::{Request, Response, Status, transport::server::TcpIncoming};
@@ -31,8 +30,8 @@ use crate::secret::Secret;
 use crate::selection::TicketOut;
 use crate::sessions::MAX_COMPOSERS;
 use crate::{
-    COMPOSE_VERSION, ComposeConfig, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, MAX_BLOCKS_PER_REPLY,
-    MAX_MESSAGE_BYTES, RemoteComposers,
+    COMPOSE_VERSION, ComposeConfig, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, LinkSecurity,
+    MAX_BLOCKS_PER_REPLY, MAX_MESSAGE_BYTES, RemoteComposers, ServerTls,
 };
 
 /// Frames queued for one subscriber.
@@ -52,11 +51,11 @@ type Frames = mpsc::Sender<Result<Frame, Status>>;
 
 /// Serves `compose.v1`. A subscriber whose config matches gets a welcome, the
 /// current signed head and then the newest head each time its writer finds
-/// a newer one, and its session's tickets and frames, each subscription from
-/// its own writer task and queue. `heads` keeps only the newest head, which
-/// the writer reads once its queue has room: a head replaced before then is
-/// skipped, and a subscriber that misses one fetches the blocks under the
-/// next with `Blocks`, which reads `chain`.
+/// a newer one, and its session's tickets and outcome and dispose frames,
+/// each subscription from its own writer task and queue. `heads` keeps only
+/// the newest head, which the writer reads once its queue has room: a head
+/// replaced before then is skipped, and a subscriber that misses one fetches
+/// the blocks under the next with `Blocks`, which reads `chain`.
 #[derive(Debug, Clone)]
 pub struct ComposeServer<P> {
     config: ComposeConfig,
@@ -90,12 +89,17 @@ where
         }
     }
 
-    /// Serves on `listener` until the listener fails.
+    /// Serves on `listener`, with mutual TLS when `tls` is set, until the
+    /// listener fails.
     ///
     /// # Errors
     ///
     /// The transport fails to accept connections.
-    pub async fn serve(self, listener: TcpListener) -> Result<(), tonic::transport::Error> {
+    pub async fn serve(
+        self,
+        listener: TcpListener,
+        tls: Option<ServerTls>,
+    ) -> Result<(), tonic::transport::Error> {
         let service = ComposeService::new(self)
             .max_decoding_message_size(MAX_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_MESSAGE_BYTES);
@@ -104,19 +108,20 @@ where
             .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
             .add_service(service);
         let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
-        router.serve_with_incoming(incoming).await
+        match tls {
+            None => router.serve_with_incoming(incoming).await,
+            Some(tls) => router.serve_with_incoming(tls.handshakes(incoming)).await,
+        }
     }
 
-    fn welcome(&self, numbering: u64) -> Frame {
+    fn welcome(&self) -> Frame {
         Frame {
             rollup_id: Some(self.config.rollup_id),
             kind: Some(frame::Kind::Welcome(Welcome {
                 version: Some(COMPOSE_VERSION),
                 sequencer: self.sequencer.to_vec(),
                 instance: self.composers.instance().to_vec(),
-                numbering: Some(numbering),
             })),
-            seq: None,
         }
     }
 }
@@ -168,6 +173,11 @@ where
         request: Request<SubscribeRequest>,
     ) -> Result<Response<Self::SubscribeStream>, Status> {
         let remote = request.remote_addr();
+        let link = if request.peer_certs().is_some() {
+            LinkSecurity::MutualTls
+        } else {
+            LinkSecurity::Plaintext
+        };
         let refuse = |status: Status| {
             event!(
                 name: "eez.sequencer.composer.refused",
@@ -201,25 +211,25 @@ where
             remote = ?remote,
             %instance,
             name,
-            numbering = subscribed.numbering,
-            "composer {{name}} subscribed to the signed heads",
+            session = subscribed.session,
+            %link,
+            "composer {{name}} subscribed to the signed heads over {{link}}",
         );
         let subscription = subscribed.id;
         let writer = Writer {
             frames,
             heads: self.heads.clone(),
             tickets: subscribed.tickets,
-            pushed: self.composers.pushed(),
+            charges: subscribed.frames,
             composers: self.composers.clone(),
             subscription,
             rollup_id: self.config.rollup_id,
             remote,
             last_head: None,
             waiting: None,
-            sent_through: 0,
         };
         let composers = self.composers.clone();
-        let welcome = self.welcome(subscribed.numbering);
+        let welcome = self.welcome();
         tokio::spawn(async move {
             writer.run(welcome).await;
             composers.unsubscribe(subscription);
@@ -234,23 +244,6 @@ where
     async fn submit(&self, request: Request<Answer>) -> Result<Response<SubmitReply>, Status> {
         let reply = self.composers.answer(request.into_inner()).await?;
         Ok(Response::new(reply))
-    }
-
-    async fn acknowledge(
-        &self,
-        request: Request<Acknowledgement>,
-    ) -> Result<Response<Unit>, Status> {
-        let request = request.into_inner();
-        let invalid = |e: WireError| Status::invalid_argument(e.to_string());
-        let secret = Secret::from_wire(&request.secret, "secret").map_err(invalid)?;
-        let sequencer = presence::instance(&request.sequencer_instance, "sequencer_instance")
-            .map_err(invalid)?;
-        let numbering = required(request.numbering, "numbering").map_err(invalid)?;
-        let through = required(request.through, "through").map_err(invalid)?;
-        self.composers
-            .acknowledge(secret, sequencer, numbering, through)
-            .map_err(Status::failed_precondition)?;
-        Ok(Response::new(Unit {}))
     }
 
     async fn blocks(
@@ -333,19 +326,20 @@ impl Stream for FrameStream {
 }
 
 /// One subscription's writer: the welcome, then the newest signed head each
-/// time it changes, the outcome and dispose frames, and each ticket after the
-/// head of its parent and the frames pushed before it. It reads the head, or
-/// the time a ticket has left, once the queue has room for the frame: a head
-/// replaced before then is skipped, and a ticket that then waits unread in
-/// the queue still states the time left when it was queued. A ticket whose
-/// parent's head has not gone out, or that finds no room in the queue, by its
-/// deadline is dropped, logged. A queue full for [`SEND_WAIT`] ends it.
+/// time it changes, each outcome and dispose frame as soon as it is queued,
+/// also while a ticket waits, and each ticket after the head of its parent
+/// and the frames queued before it. It reads the head, or the time a ticket
+/// has left, once the queue has room for the frame: a head replaced before
+/// then is skipped, and a ticket that then waits unread in the queue still
+/// states the time left when it was queued. A ticket whose parent's head has
+/// not gone out, or that finds no room in the queue, by its deadline is
+/// dropped, logged. A queue full for [`SEND_WAIT`] ends it.
 struct Writer {
     frames: Frames,
     heads: watch::Receiver<Option<Envelope>>,
     tickets: mpsc::Receiver<TicketOut>,
-    /// See [`RemoteComposers::pushed`].
-    pushed: watch::Receiver<()>,
+    /// The session's outcome and dispose frames, apart from its tickets.
+    charges: mpsc::Receiver<Frame>,
     composers: RemoteComposers,
     subscription: u64,
     rollup_id: u64,
@@ -354,8 +348,6 @@ struct Writer {
     last_head: Option<B256>,
     /// A ticket whose parent's head has not been sent yet.
     waiting: Option<TicketOut>,
-    /// The last outcome or dispose frame sent.
-    sent_through: u64,
 }
 
 impl Writer {
@@ -406,7 +398,11 @@ impl Writer {
                         self.withheld(&out);
                     }
                 }
-                Ok(()) = self.pushed.changed() => {},
+                Some(frame) = self.charges.recv() => {
+                    if !self.send(frame).await {
+                        return;
+                    }
+                }
                 () = self.frames.closed() => {
                     self.disconnected();
                     return;
@@ -429,7 +425,6 @@ impl Writer {
                 slot.send(Ok(Frame {
                     rollup_id: Some(self.rollup_id),
                     kind: Some(frame::Kind::Head(bytes)),
-                    seq: None,
                 }));
                 self.last_head = Some(envelope.head.block_hash);
             }
@@ -446,25 +441,21 @@ impl Writer {
         true
     }
 
-    /// Sends the outcome and dispose frames not sent yet; false once the
+    /// Sends the outcome and dispose frames queued; false once the
     /// subscription is over or replaced.
     async fn send_frames(&mut self) -> bool {
-        self.pushed.borrow_and_update();
-        let Some(frames) = self
-            .composers
-            .frames_after(self.subscription, self.sent_through)
-        else {
-            // Ended by a newer subscription or a refusal, which logged it.
-            return false;
-        };
-        for frame in frames {
-            let seq = frame.seq;
-            if !self.send(frame).await {
-                return false;
+        loop {
+            match self.charges.try_recv() {
+                Ok(frame) => {
+                    if !self.send(frame).await {
+                        return false;
+                    }
+                }
+                Err(TryRecvError::Empty) => return true,
+                // Ended by a newer subscription, which logged it.
+                Err(TryRecvError::Disconnected) => return false,
             }
-            self.sent_through = seq.unwrap_or(self.sent_through);
         }
-        true
     }
 
     /// Sends `out`'s ticket once the queue has room for it, with the time
@@ -484,7 +475,6 @@ impl Writer {
         slot.send(Ok(Frame {
             rollup_id: Some(self.rollup_id),
             kind: Some(frame::Kind::Ticket(out.ticket.to_wire(time_left))),
-            seq: None,
         }));
         true
     }

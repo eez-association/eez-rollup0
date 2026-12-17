@@ -128,7 +128,7 @@ impl VerifiedDa {
 /// payload to the validated blocks and never trusts what it decoded.
 struct DaPayload {
     span: DecodedSpan,
-    actions: Vec<Action>,
+    actions: Vec<Vec<Action>>,
     next_transaction: usize,
 }
 
@@ -479,48 +479,68 @@ fn verify_settling_block_transactions<'a>(
 /// same projection derivation uses and the result must equal the entry the
 /// authorized effect derives. That binds the action's own fields — target,
 /// value, calldata, outcome — because the rebuilt entry's `proxyEntryHash` and
-/// `rollingHash` are computed from them, not carried. An outbound action's
-/// return data must also complete the claimed L1 rolling hash; the completed
-/// outbound entries are returned for Sync-block reconstruction.
+/// `rollingHash` are computed from them, not carried. An outbound bracket's
+/// return data, one per call in call order, must also complete the claimed L1
+/// rolling hash; the completed outbound groups are returned for Sync-block
+/// reconstruction.
 fn verify_effect_sidecars(
     payload: &DaPayload,
     outbound_effects: &AuthorizedOutboundEffects,
     inbound_effects: &AuthorizedInboundEffects<'_>,
     expected_sidecar_count: usize,
     expected_rollup_id: u64,
-) -> Result<Vec<ExecutionEntrySol>, DaPayloadError> {
+) -> Result<Vec<Vec<ExecutionEntrySol>>, DaPayloadError> {
     let rebuild = |entry_index: usize,
                    transaction_index: usize|
-     -> Result<ExecutionEntrySol, DaPayloadError> {
-        let action = payload
+     -> Result<Vec<ExecutionEntrySol>, DaPayloadError> {
+        let bracket = payload
             .actions
             .get(entry_index)
             .ok_or(DaPayloadError::MissingAction {
                 entry_index,
                 transaction_index,
             })?;
-        entry_from_action(action, RollupId(expected_rollup_id)).map_err(|error| {
-            DaPayloadError::UnrebuildableAction {
-                entry_index,
-                rollup_id: expected_rollup_id,
-                reason: error.to_string(),
-            }
-        })
+        bracket
+            .iter()
+            .map(|action| {
+                entry_from_action(action, RollupId(expected_rollup_id)).map_err(|error| {
+                    DaPayloadError::UnrebuildableAction {
+                        entry_index,
+                        rollup_id: expected_rollup_id,
+                        reason: error.to_string(),
+                    }
+                })
+            })
+            .collect()
     };
 
     let mut outbound_da_entries = Vec::with_capacity(outbound_effects.len());
     for (entry_index, outbound) in outbound_effects.iter().enumerate() {
         let transaction_index = outbound.transaction_index();
         let rebuilt = rebuild(entry_index, transaction_index)?;
-        let expected = outbound.derived_da_entry(&rebuilt.returnData);
-        if rebuilt.abi_encode() != expected.abi_encode() {
-            return Err(DaPayloadError::ActionMismatch {
-                entry_index,
-                transaction_index,
-            });
+        let mismatch = || DaPayloadError::ActionMismatch {
+            entry_index,
+            transaction_index,
+        };
+        if rebuilt.len() != outbound.call_count() {
+            return Err(mismatch());
         }
+        let mut expected = Vec::with_capacity(rebuilt.len());
+        for (call_index, rebuilt) in rebuilt.iter().enumerate() {
+            let derived = outbound
+                .derived_da_entry(call_index, &rebuilt.returnData)
+                .ok_or_else(mismatch)?;
+            if rebuilt.abi_encode() != derived.abi_encode() {
+                return Err(mismatch());
+            }
+            expected.push(derived);
+        }
+        let return_data = rebuilt
+            .iter()
+            .map(|entry| entry.returnData.clone())
+            .collect::<Vec<_>>();
         outbound
-            .bind_return_data(&rebuilt.returnData)
+            .bind_return_data(&return_data)
             .map_err(|recomputed| DaPayloadError::RollingHashMismatch {
                 entry_index,
                 transaction_index,
@@ -532,6 +552,12 @@ fn verify_effect_sidecars(
         let entry_index = outbound_da_entries.len() + offset;
         let transaction_index = inbound.transaction_index();
         let rebuilt = rebuild(entry_index, transaction_index)?;
+        let [rebuilt] = rebuilt.as_slice() else {
+            return Err(DaPayloadError::ActionMismatch {
+                entry_index,
+                transaction_index,
+            });
+        };
         if rebuilt.abi_encode() != inbound.observation().derived_da_entry.encoded() {
             return Err(DaPayloadError::ActionMismatch {
                 entry_index,
@@ -608,7 +634,7 @@ fn verify_reconstructed_sync_block(
     block: &EthereumBlock,
     validated_transactions: &[Bytes],
     outbound_effects: &AuthorizedOutboundEffects,
-    outbound_da_entries: &[ExecutionEntrySol],
+    outbound_da_entries: &[Vec<ExecutionEntrySol>],
     inbound_effects: &AuthorizedInboundEffects<'_>,
     reconstructor: &SystemTransactionReconstructor,
     context: eez_protocol::l1_context::LiveSettlementContext,
@@ -690,6 +716,21 @@ pub(crate) fn encode_da_payload(
     encode_da_payload_for(1, blocks, entries)
 }
 
+/// As [`encode_da_payload`], with each bracket's entries carried as sibling
+/// calls of one bracket.
+#[cfg(test)]
+pub(crate) fn encode_da_brackets(
+    blocks: &[Vec<Vec<u8>>],
+    brackets: &[Vec<eez_protocol::abi::ExecutionEntrySol>],
+) -> Vec<u8> {
+    let (span, _) = test_span_and_actions(1, blocks, &[]);
+    let actions = brackets
+        .iter()
+        .map(|bracket| test_span_and_actions(1, &[], bracket).1.concat())
+        .collect::<Vec<_>>();
+    eez_payload_codec::encode_container(1, &span, &actions).expect("test payload encodes")
+}
+
 /// As [`encode_da_payload`], for a fixture attesting a non-default rollup.
 #[cfg(test)]
 pub(crate) fn encode_da_payload_for(
@@ -716,7 +757,7 @@ fn test_span_and_actions(
     rollup_id: u64,
     blocks: &[Vec<Vec<u8>>],
     entries: &[eez_protocol::abi::ExecutionEntrySol],
-) -> (Vec<eez_payload_codec::SpanBlock>, Vec<Action>) {
+) -> (Vec<eez_payload_codec::SpanBlock>, Vec<Vec<Action>>) {
     let span = blocks
         .iter()
         .map(|transactions| eez_payload_codec::SpanBlock {
@@ -724,11 +765,13 @@ fn test_span_and_actions(
             ..Default::default()
         })
         .collect();
-    let actions: Vec<Action> = entries
+    let actions: Vec<Vec<Action>> = entries
         .iter()
         .map(|entry| {
-            eez_protocol::entries::manifest::action_from_entry(entry, RollupId(rollup_id))
-                .expect("test entry projects to an action")
+            vec![
+                eez_protocol::entries::manifest::action_from_entry(entry, RollupId(rollup_id))
+                    .expect("test entry projects to an action"),
+            ]
         })
         .collect();
     (span, actions)

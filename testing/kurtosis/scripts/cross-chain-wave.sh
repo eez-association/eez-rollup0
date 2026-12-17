@@ -208,12 +208,14 @@ FILLER_PER_GAP="${EEZ_FILLER_PER_GAP:-2}"
 INCLUDE_REVERTS="${EEZ_INCLUDE_REVERTS:-0}"
 PURE_RECIPIENT=0x2222222222222222222222222222222222222222
 
-# Kurtosis names containers eez-node--<hash>; compose names them eez-node-kurtosis.
-# `|| true`: no match is the normal pre-launch state, and grep exiting 1
-# would take the whole run down under `set -euo pipefail`.
+# Kurtosis names containers <service>--<hash>; compose names the signer
+# eez-proof-signer-kurtosis. `|| true`: no match is the normal pre-launch
+# state, and grep exiting 1 would take the whole run down under `set -euo pipefail`.
 _container() { docker ps --format "{{.Names}}" | grep -m1 -E "^$1(--|-)" || true; }
-refresh_node_log() { local c; c=$(_container eez-node); [[ -n "$c" ]] && docker logs "$c" >"$NODE_LOG" 2>&1 || true; }
+refresh_node_log() { node_log_into "$NODE_LOG"; }
 refresh_signer_log() { local c; c=$(_container eez-proof-signer); [[ -n "$c" ]] && docker logs "$c" >"$SIGNER_LOG" 2>&1 || true; }
+# settled_count reads the node log in a subshell, which keeps no topology.
+node_log_topology
 
 # The relay needs a few L1 slots before it includes anything. Firing into that
 # window burns MAX_BUNDLE_ATTEMPTS and evicts the ops as poison — a harness

@@ -6,17 +6,15 @@
 //! reth accepts. The composer's [`SequencerClient`] feeds the heads to the
 //! unsafe-head follower, and its [`BlockProducer`] answers the tickets once
 //! the follower has adopted their parents; it skips a ticket when a later one
-//! arrives before it starts on that ticket's block.
+//! arrives before it starts on that ticket's block. The link runs in plaintext
+//! or with mutual TLS ([`ServerTls`], [`ClientTls`]).
 
 mod block_producer;
 mod client;
 mod config;
 #[cfg(test)]
-mod frame_tests;
-#[cfg(test)]
 mod link_tests;
 mod newest_ticket;
-mod outbox;
 #[cfg(test)]
 mod producer_tests;
 mod remote_composers;
@@ -34,6 +32,9 @@ mod sync_tests;
 mod ticket;
 #[cfg(test)]
 mod ticket_tests;
+mod tls;
+#[cfg(test)]
+mod tls_tests;
 mod wire;
 #[cfg(test)]
 mod wire_tests;
@@ -41,15 +42,14 @@ mod wire_tests;
 use std::time::Duration;
 
 pub use block_producer::{BlockProducer, HeldPoolComposer};
-pub use client::{
-    EndpointError, FrameNumber, Refused, Request, SequencerClient, SequencerEndpoint,
-};
+pub use client::{EndpointError, Refused, Request, SequencerClient, SequencerEndpoint};
 pub use config::{ComposeConfig, Mismatch, chain_spec_digest};
 pub use newest_ticket::NewestTicket;
 pub use remote_composers::RemoteComposers;
 pub use remote_sync::{check_sync_compose_time, sync_compose_time};
 pub use server::ComposeServer;
 pub use ticket::{Ticket, TicketKind};
+pub use tls::{ClientTls, LinkSecurity, ServerTls, TlsError, TlsFiles};
 pub use wire::RichSyncTerms;
 
 /// The `compose.v1` protocol version both sides must speak.

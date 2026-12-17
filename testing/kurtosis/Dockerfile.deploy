@@ -9,7 +9,7 @@ FROM ubuntu:24.04
 ARG FOUNDRY_VERSION=v1.7.1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        bash git jq python3 curl ca-certificates \
+        bash git jq python3 curl ca-certificates openssl \
     && rm -rf /var/lib/apt/lists/*
 
 ENV PATH="/root/.foundry/bin:${PATH}"

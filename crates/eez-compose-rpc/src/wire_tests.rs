@@ -4,14 +4,12 @@ use std::time::Duration;
 
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, B128, B256, TxHash};
-use eez_composer::{
-    BatchBudget, BatchDisposition, BlobBytes, CandidateOutcome, RichSyncBlock, TxDisposition,
-};
+use eez_composer::{BatchBudget, BatchDisposition, BlobBytes, RichSyncBlock, TxDisposition};
 use eez_control_rpc::compose::v1 as wire;
 use eez_l1::BundleTarget;
 
 use crate::support::{key, l1_parent, rich_block};
-use crate::wire::{NO_BUDGET, RichSyncTerms, TicketOutcome, Wire};
+use crate::wire::{OutcomeCharge, RichSyncTerms, TicketOutcome, Wire};
 use crate::{Ticket, TicketKind};
 
 /// The fields of two rich Sync blocks agree, compared through their
@@ -100,31 +98,23 @@ fn every_sync_path_value_round_trips() {
         "the user tx's sender is recovered from its signature"
     );
 
-    for outcome in [
-        CandidateOutcome::Staged {
-            batch_id: B256::repeat_byte(0xba),
-        },
-        CandidateOutcome::NotPosted,
-        CandidateOutcome::BlockRefused,
-        CandidateOutcome::ProverFailed {
+    for charge in [
+        OutcomeCharge::BlockRefused,
+        OutcomeCharge::ProverFailed {
             charge_attempt: true,
         },
-        CandidateOutcome::ProverFailed {
+        OutcomeCharge::ProverFailed {
             charge_attempt: false,
         },
-        CandidateOutcome::Rejected {
+        OutcomeCharge::Rejected {
             culprit: Some(TxHash::repeat_byte(0xcc)),
-            budget: NO_BUDGET,
         },
-        CandidateOutcome::Rejected {
-            culprit: None,
-            budget: NO_BUDGET,
-        },
+        OutcomeCharge::Rejected { culprit: None },
     ] {
         let outcome = TicketOutcome {
             ticket_id: 9,
             block: BlockNumHash::new(81, B256::repeat_byte(0x81)),
-            outcome,
+            charge,
         };
         assert_eq!(
             TicketOutcome::from_wire(&outcome.to_wire()).unwrap(),
@@ -135,22 +125,16 @@ fn every_sync_path_value_round_trips() {
     let dispositions = vec![
         BatchDisposition {
             batch_id: B256::repeat_byte(0xb1),
-            refuse_at: Some(81),
+            block: BlockNumHash::new(81, B256::repeat_byte(0x81)),
             txs: vec![
-                (TxHash::repeat_byte(1), TxDisposition::Release),
-                (TxHash::repeat_byte(2), TxDisposition::Requeue),
                 (TxHash::repeat_byte(3), TxDisposition::Charge),
-                (TxHash::repeat_byte(4), TxDisposition::Forget),
                 (TxHash::repeat_byte(5), TxDisposition::Exclude),
             ],
-            keep_released: true,
         },
-        BatchDisposition {
-            batch_id: B256::repeat_byte(0xb2),
-            refuse_at: None,
-            txs: Vec::new(),
-            keep_released: false,
-        },
+        BatchDisposition::uncharged(
+            B256::repeat_byte(0xb2),
+            BlockNumHash::new(82, B256::repeat_byte(0x82)),
+        ),
     ];
     assert_eq!(
         Vec::<BatchDisposition>::from_wire(&dispositions.to_wire()).unwrap(),

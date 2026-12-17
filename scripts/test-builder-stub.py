@@ -57,7 +57,6 @@ class BuilderDispatchTests(unittest.TestCase):
             "eth_sendBundle",
             "eez_setBuilderMode",
             "eez_setMining",
-            "eez_mine",
             "eez_getRejectedTransactions",
             "eez_futureControl",
         ]

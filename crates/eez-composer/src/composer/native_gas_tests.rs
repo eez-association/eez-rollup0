@@ -327,6 +327,7 @@ fn inbound_drain_rejects_full_cap_failures_but_defers_capacity_under_load() {
             rollup_id: 1,
             live_source: eez_protocol::native_source::SourceEntry::new(1, B256::repeat_byte(1), 0)
                 .unwrap(),
+            target: BundleTarget::NextBlock,
             l1_state: L1SlotState {
                 anchor: parent.clone(),
                 cache: Default::default(),
@@ -425,7 +426,10 @@ fn inbound_drain_rejects_full_cap_failures_but_defers_capacity_under_load() {
             canonical.gas_used(),
             "{name}: rejected gas cannot leak"
         );
-        let (mut source, _) = drain.l1_state.fork_state(&cc.local.l1_entry).unwrap();
+        let (mut source, _) = drain
+            .l1_state
+            .fork_state(&cc.local.l1_entry, drain.target)
+            .unwrap();
         for (index, expected) in expected_writes.into_iter().enumerate() {
             let expected = Word::from(expected);
             assert_eq!(
@@ -526,7 +530,7 @@ fn user_fits_before_load_but_not_after() {
         l2_chain_id: 1,
         this_rollup_id: 1,
     };
-    let load = eez_protocol::system_tx::build_outbound_load_table_txs(
+    let load = eez_protocol::system_tx::build_outbound_group_load(
         &[eez_protocol::abi::L2ExecutionEntrySol::default()],
         &cfg,
         eez_protocol::native_source::SourceEntry::new(1, B256::repeat_byte(1), 0).unwrap(),

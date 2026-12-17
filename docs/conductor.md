@@ -79,8 +79,8 @@ The same authenticated listener serves the following endpoints.
 Route compose.v1 to the member passing `/ready`. A standby ends subscriptions,
 rejects new ones with a retryable response and discards old tickets and answers.
 The client opens a fresh HTTP/2 connection on retry so a TCP proxy can select
-the new leader. Use the same backend for the subscription, answers, acknowledgments
-and block requests. Transaction admission and the transaction bodies stay with
+the new leader. Use the same backend for the subscription, answers and block
+requests. Transaction admission and the transaction bodies stay with
 the composers. Ordinary Reth RPC reads remain available on replicas.
 
 ## Commit and takeover behavior

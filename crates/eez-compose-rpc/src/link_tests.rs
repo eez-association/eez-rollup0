@@ -121,7 +121,7 @@ async fn old_disconnect_cannot_remove_reactivated_subscription() {
     );
     remote.resume();
     let new = remote.subscribe(instance, "next").unwrap();
-    assert_ne!(old.numbering, new.numbering);
+    assert_ne!(old.session, new.session);
     remote.unsubscribe(old.id);
     assert!(remote.is_current(new.id));
 }

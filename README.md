@@ -10,9 +10,19 @@ rebuild the whole L2 chain from L1 alone. The supported L1 is Gnosis **Chiado**
 
 ## What it does
 
-- **Produces L2 blocks** on a schedule tied to L1: ordinary blocks most of
-  the time, plus one special **Sync block** per L1 block that carries the
-  cross-chain work.
+- **Produces L2 blocks** one per L2 block time: ordinary blocks most of
+  the time, plus at most one special **Sync block** per L1 block that carries
+  the cross-chain work. Between Sync triggers a clock tick builds every
+  block whose timestamp has arrived; after each block it returns when another
+  event waits, the next tick or a trigger, and the next tick builds on. It stops
+  at the speculative depth, and on a Sync height where no empty block can be
+  built. Future and Sync blocks are built ahead of their timestamps. There
+  is no tick before the first trigger. A block a tick builds on a Sync
+  height no trigger has built is empty, so it can still end a batch. Ticks
+  build nothing while a Sync block's cross-chain batch awaits its verdict;
+  the ticks after it build the blocks that came due meanwhile. L1 block timestamps must lie
+  on the L2 block grid, as PoS slots do: off it, settlement stops until the
+  speculative depth forces a catch-up.
 - **Routes cross-chain calls.** A transaction aimed at a cross-chain proxy
   (or sent from L1) is held aside, simulated, and packed into the next Sync
   block. The matching L1 `postAndVerifyBatch` call and the user's L1 transactions
@@ -193,6 +203,18 @@ cargo run -p eez-node -- node \
   --chain "$EEZ_L2_GENESIS_PATH" \
   --datadir "$EEZ_L2_DATADIR"
 ```
+
+`eez-sequencer`, from the same package and in the same node image, runs only the
+sequencer side, for `eez-composer` processes started with `EEZ_SEQUENCER_URL`
+([the composer-sequencer link](docs/composer-sequencer-link.md)). The Dockerfile
+also builds an image with one node binary: `docker build --target sequencer`,
+`--target composer` or `--target follower`.
+
+`MIMALLOC_ALLOW_THP=0` stops mimalloc, the nodes' allocator, from marking its
+memory for transparent huge pages, which makes each reth engine about 2 GB
+larger (a composer runs two) and does not make blocks execute faster. The node
+images and the stateful prover's image set it; set it too for a node you run
+outside Docker, as in `MIMALLOC_ALLOW_THP=0 cargo run -p eez-node -- node …`.
 
 Select the non-default follower role explicitly. `EEZ_L1_CHAIN_ID` must match
 the numeric chain ID served by `EEZ_L1_RPC_URL`. A follower requires only public

@@ -3392,9 +3392,9 @@ dependencies = [
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der 0.8.3",
  "digest 0.11.3",
@@ -3475,6 +3475,7 @@ dependencies = [
  "eez-primitives",
  "eez-protocol",
  "eez-seq-sig",
+ "eez-testkit",
  "eez-timing",
  "prost",
  "reth-chainspec",
@@ -3484,8 +3485,10 @@ dependencies = [
  "reth-primitives-traits",
  "reth-provider",
  "reth-storage-api",
+ "tempfile",
  "thiserror 2.0.20",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tonic",
  "tracing",
@@ -3800,6 +3803,7 @@ dependencies = [
  "eez-prover",
  "eez-prover-client",
  "eez-seq-sig",
+ "eez-timing",
  "eyre",
  "http-body-util",
  "hyper",
@@ -3807,6 +3811,7 @@ dependencies = [
  "jsonrpsee",
  "postcard",
  "reqwest 0.12.28",
+ "reth-chain-state",
  "reth-chainspec",
  "reth-cli",
  "reth-db",
@@ -4143,6 +4148,7 @@ dependencies = [
  "eez-primitives",
  "eez-protocol",
  "jsonrpsee",
+ "rcgen",
  "reqwest 0.12.28",
  "reth-chainspec",
  "reth-ethereum-primitives",
@@ -6362,7 +6368,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93f50113171a713f4a4231ef82eb26703607139b35dcb56241f0ceab2ae1f7d8"
 dependencies = [
  "cpubits",
- "ecdsa 0.17.0",
+ "ecdsa 0.17.1",
  "elliptic-curve 0.14.3",
  "primeorder 0.14.0",
  "serdect 0.4.3",
@@ -7813,7 +7819,7 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2c9239b2dbc807adbbe147e8cf72ea7450c3a0aabe62cb8e75ff4ec22e1f72a"
 dependencies = [
- "ecdsa 0.17.0",
+ "ecdsa 0.17.1",
  "elliptic-curve 0.14.3",
  "primefield",
  "primeorder 0.14.0",
@@ -13752,6 +13758,7 @@ dependencies = [
  "socket2",
  "sync_wrapper",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tower",
  "tower-layer",

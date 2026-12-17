@@ -1,5 +1,8 @@
 //! Cross-chain integration and nonce-gap regression tests.
 
+#[path = "cross_chain/restarts.rs"]
+mod restarts;
+
 use std::time::Duration;
 
 use alloy_primitives::{Address, Bytes, TxHash, U256, keccak256};
@@ -945,7 +948,9 @@ async fn both_directions_return_value_and_wrapper_success_repeated_waves() {
     );
     assert!(
         w.node
-            .log_count_matching(&["temporarily underfunded outbound tx re-queued for a later slot"])
+            .log_count_matching(&[
+                "temporarily underfunded outbound tx stays held for a later slot"
+            ])
             .unwrap()
             >= WAVE_SETTERS.len(),
         "every deposit-funded withdrawal wave must exercise the bounded funding retry",
@@ -1519,114 +1524,47 @@ async fn outbound_dynamic_and_empty_bytes_returns_are_preserved_distinctly() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn outbound_multiple_proxy_calls_in_one_transaction_are_evicted() {
-    let w = setup_cross_chain().await.unwrap();
+async fn outbound_call_reads_the_l1_block_it_settles_in() {
+    let w = setup_cross_chain_outbound_return_data().await.unwrap();
     let l1_rpc = w.l1_rpc();
-    let l2_rpc = w.l2_rpc();
-    let value = U256::from(79u64);
-    let source_nonce = onchain_nonce(&l2_rpc, OUTBOUND_USER).await.unwrap();
-    let destination_before = l2_value(&l1_rpc, w.outbound_value).await.unwrap();
-    let signal_cursor = w.node.signal_cursor().unwrap();
-
-    let tx = sign_and_send(
+    let l2_rpc = w.sequencer_rpc();
+    let nonce = onchain_nonce(&l2_rpc, OUTBOUND_USER).await.unwrap();
+    let hash = sign_and_send(
         &w.l2_xchain(),
         OUTBOUND_USER,
         w.l2_chain_id,
-        source_nonce,
-        Some(w.outbound_wrapper),
+        nonce,
+        Some(w.return_data_wrapper),
         U256::ZERO,
-        ISetterWrapper::setSameValueTwiceCall { v: value }.abi_encode(),
-        1_200_000,
-    )
-    .await
-    .expect("duplicate outbound proxy-call transaction must be admitted");
-
-    let tx_hash = tx.to_string();
-    let rejected_as_multicall = wait_for(SETTLE_TIMEOUT, || async {
-        let records = w.node.signals_since(signal_cursor)?;
-        let rejected_as_multicall = records.iter().any(|signal| {
-            signal.name == signals::COMPOSER_OUTBOUND_MULTICALL_UNSUPPORTED
-                && signal
-                    .fields
-                    .get("tx_hash")
-                    .and_then(serde_json::Value::as_str)
-                    == Some(tx_hash.as_str())
-                && signal.u64("rollup_id").ok() == Some(w.cfg.rollup_id)
-                && signal.u64("entries").ok() == Some(2)
-        });
-        if rejected_as_multicall {
-            return Ok(Some(true));
+        IReturnDataWrapper::callAndRecordCall {
+            data: IReturnData::currentBlockCall {}.abi_encode().into(),
         }
-        // A generic poison eviction is terminal too. Surface it immediately as
-        // the wrong classification instead of waiting 90 seconds for a signal
-        // that can no longer arrive.
-        let generically_evicted = records.iter().any(|signal| {
-            signal.name == signals::COMPOSER_POISON_EVICTION_COMPLETED
-                && signal
-                    .fields
-                    .get("tx_hash")
-                    .and_then(serde_json::Value::as_str)
-                    == Some(tx_hash.as_str())
-        });
-        Ok(generically_evicted.then_some(false))
-    })
-    .await
-    .expect("composer did not report the unsupported outbound multicall");
-    assert!(
-        rejected_as_multicall,
-        "composer poison-evicted the outbound transaction before classifying its two proxy calls as an unsupported multicall",
-    );
-
-    wait_for_poison_eviction(
-        &w,
-        signal_cursor,
-        tx,
-        "Outbound",
-        "unsupported outbound multicall",
-    )
-    .await;
-
-    let replacement = sign_and_send(
-        &w.l2_xchain(),
-        OUTBOUND_USER,
-        w.l2_chain_id,
-        source_nonce,
-        Some(w.outbound_wrapper),
-        U256::ZERO,
-        ISetterWrapper::setViaProxyCall { v: value }.abi_encode(),
+        .abi_encode(),
         1_200_000,
     )
     .await
-    .expect("a replacement at the released nonce must be admitted");
-    assert_all_transactions_succeeded(&w, &l2_rpc, &[replacement], "eviction replacement").await;
+    .unwrap();
 
-    assert_eq!(
-        receipt_ok(&l2_rpc, tx).await.unwrap(),
-        None,
-        "an evicted outbound multicall must never land on its source chain",
-    );
-    assert_eq!(
-        completed_proxy_calls(&l2_rpc, w.outbound_wrapper)
-            .await
-            .unwrap(),
-        U256::from(1u64),
-        "only the replacement, never the rejected multicall, may execute the wrapper",
-    );
-    // The replacement writes the same value the rejected multicall would have,
-    // so a changed destination here means the replacement did it — and the
-    // wrapper counter above bounds it to exactly one call.
-    wait_for(SETTLE_TIMEOUT, || {
-        let l1_rpc = l1_rpc.clone();
-        async move { Ok((l2_value(&l1_rpc, w.outbound_value).await? == value).then_some(())) }
+    // L1 applies the entry only if the call returns what L2 recorded.
+    let l2 = ProviderBuilder::new().connect_http(l2_rpc.parse().unwrap());
+    wait_for(SETTLE_TIMEOUT, || async {
+        let Some(receipt) = l2.get_transaction_receipt(hash).await? else {
+            return Ok(None);
+        };
+        let safe = block_number_and_hash_at(&l2_rpc, BlockNumberOrTag::Safe).await?;
+        Ok((safe.map(|(number, _)| number) >= receipt.block_number).then_some(()))
     })
     .await
-    .expect("the replacement outbound call did not reach its destination");
-    assert_ne!(
-        destination_before, value,
-        "the replacement must change destination state for that assertion to bind",
-    );
-    w.node.assert_pair_converged().await;
-    w.node.assert_no_process_death();
+    .expect("a call returning its L1 block's values did not settle");
+    let skipped = count_events(
+        &l1_rpc,
+        w.cfg.eez_address,
+        eez_testkit::IEEZ::L2TxSkipped::SIGNATURE_HASH,
+        0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(skipped, 0, "L1 skipped an entry");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2506,7 +2444,7 @@ async fn inbound_capacity_in_empty_sync_block_is_evicted_and_nonce_released() {
         1_200_000,
     )
     .await
-    .expect("eviction must release the held nonce reservation");
+    .expect("eviction must free the evicted tx's nonce for a replacement");
     assert_all_transactions_succeeded(&w, &l1_rpc, &[replacement], "capacity replacement").await;
     wait_for(SETTLE_TIMEOUT, || async {
         Ok((l2.get_storage_at(target, U256::ZERO).await? == U256::from(1)).then_some(()))

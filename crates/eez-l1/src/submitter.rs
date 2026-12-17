@@ -361,8 +361,8 @@ impl Submitter {
 
     /// `true` iff L1 already has a receipt for `tx_hash` (included,
     /// regardless of status). Used by the composer's bundle-failure
-    /// path to avoid re-queueing user_txs whose nonce was burned by a
-    /// reverted-but-included execution.
+    /// path to charge no attempt to a user_tx whose nonce a
+    /// reverted-but-included execution burned.
     ///
     /// # Errors
     ///
@@ -379,8 +379,8 @@ impl Submitter {
     pub async fn receipt_status(&self, tx_hash: TxHash) -> L1Result<Option<bool>> {
         // Target-tip RPC, not the embedded L1 — the embedded node can
         // lag the canonical tip by 2-3 blocks, and a missed receipt
-        // here re-queues a burned-nonce tx that poisons the next
-        // bundle's simulation.
+        // here charges an attempt to a tx whose nonce is already
+        // burned.
         let provider = self.inner.build_target_provider();
         Ok(provider
             .get_transaction_receipt(tx_hash)

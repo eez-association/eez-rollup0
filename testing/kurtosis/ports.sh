@@ -32,11 +32,26 @@ eez_devnet_ports_main() {
 
     local l1_rpc l1_beacon l2_rpc l1_front l2_front proof_signer_grpc
     local l1_explorer l2_explorer l1_explorer_api l2_explorer_api
+    local node="eez-node" sequencer_rpc=""
     l1_rpc="$(eez_devnet_port el-1-reth-lighthouse rpc)" || return 1
     l1_beacon="$(eez_devnet_port cl-1-lighthouse-reth http)" || return 1
-    l2_rpc="$(eez_devnet_port eez-node l2-rpc)" || return 1
-    l1_front="$(eez_devnet_port eez-node l1-xchain)" || return 1
-    l2_front="$(eez_devnet_port eez-node l2-xchain)" || return 1
+    # The single-process eez-node, else the composer EEZ_DEVNET_COMPOSER
+    # selects, whose fronts only it holds, and the sequencer.
+    if l2_rpc="$(eez_devnet_port eez-node l2-rpc 2>/dev/null)"; then
+        if [[ -n "${EEZ_DEVNET_COMPOSER:-}" ]]; then
+            echo "EEZ_DEVNET_COMPOSER is set, but enclave '$enclave' runs the single-process eez-node" >&2
+            return 1
+        fi
+    else
+        sequencer_rpc="$(eez_devnet_port eez-sequencer l2-rpc 2>/dev/null)" || {
+            echo "could not resolve eez-node/l2-rpc or eez-sequencer/l2-rpc in enclave '$enclave'" >&2
+            return 1
+        }
+        node="eez-composer-${EEZ_DEVNET_COMPOSER:-1}"
+        l2_rpc="$(eez_devnet_port "$node" l2-rpc)" || return 1
+    fi
+    l1_front="$(eez_devnet_port "$node" l1-xchain)" || return 1
+    l2_front="$(eez_devnet_port "$node" l2-xchain)" || return 1
     proof_signer_grpc="$(eez_devnet_port eez-proof-signer grpc 2>/dev/null || \
         eez_devnet_port eez-stateful-prover grpc)" || return 1
     l1_explorer="$(eez_devnet_port l1-blockscout-frontend http 2>/dev/null || true)"
@@ -50,6 +65,11 @@ eez_devnet_ports_main() {
     export EEZ_DEVNET_L1_FRONT="$(eez_devnet_http_url "$l1_front")"
     export EEZ_DEVNET_L2_FRONT="$(eez_devnet_http_url "$l2_front")"
     export EEZ_DEVNET_PROOF_SIGNER_GRPC="$proof_signer_grpc"
+    unset EEZ_DEVNET_SEQUENCER_RPC
+    if [[ -n "$sequencer_rpc" ]]; then
+        EEZ_DEVNET_SEQUENCER_RPC="$(eez_devnet_http_url "$sequencer_rpc")"
+        export EEZ_DEVNET_SEQUENCER_RPC
+    fi
     unset EEZ_DEVNET_L1_EXPLORER EEZ_DEVNET_L2_EXPLORER
     unset EEZ_DEVNET_L1_EXPLORER_API EEZ_DEVNET_L2_EXPLORER_API
     if [[ -n "$l1_explorer" ]]; then
@@ -71,6 +91,10 @@ eez_devnet_ports_main() {
     printf '  %-22s %s\n' 'L2 RPC:' "$EEZ_DEVNET_L2_RPC"
     printf '  %-22s %s\n' 'L1 cross-chain front:' "$EEZ_DEVNET_L1_FRONT"
     printf '  %-22s %s\n' 'L2 cross-chain front:' "$EEZ_DEVNET_L2_FRONT"
+    if [[ -n "${EEZ_DEVNET_SEQUENCER_RPC:-}" ]]; then
+        printf '  %-22s %s\n' 'RPC and fronts of:' "$node"
+        printf '  %-22s %s\n' 'Sequencer L2 RPC:' "$EEZ_DEVNET_SEQUENCER_RPC"
+    fi
     printf '  %-22s %s\n' 'Proof signer gRPC:' "$EEZ_DEVNET_PROOF_SIGNER_GRPC"
     if [[ -n "${EEZ_DEVNET_L1_EXPLORER:-}" ]]; then
         printf '  %-22s %s\n' 'L1 explorer:' "$EEZ_DEVNET_L1_EXPLORER"

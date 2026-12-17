@@ -24,9 +24,10 @@ use alloy_consensus::Header;
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, B256};
 use alloy_rpc_types_engine::PayloadAttributes;
-use eez_composer::{GnosisL1Adapter, LocalChainClient};
+use eez_composer::{FinalizedMoves, GnosisL1Adapter, LocalChainClient, finalized_moves};
 use eez_protocol::rollup_id::RollupId;
 use eyre::Result;
+use reth_chain_state::ForkChoiceSubscriptions;
 use reth_chainspec::{ChainSpec, EthChainSpec as _, EthereumHardforks};
 use reth_ethereum_cli::chainspec::EthereumChainSpecParser;
 use reth_gnosis::spec::{chains::CHIADO_GENESIS, gnosis_spec::GnosisChainSpec};
@@ -37,9 +38,9 @@ use reth_node_core::{
     node_config::NodeConfig,
 };
 use reth_node_ethereum::EthereumNode;
-use reth_primitives_traits::SealedHeader;
+use reth_primitives_traits::{BlockHeader, SealedHeader};
 use reth_rpc_server_types::{RethRpcModule, RpcModuleSelection};
-use reth_storage_api::{BlockNumReader, HeaderProvider, StateProviderFactory};
+use reth_storage_api::{BlockIdReader, BlockNumReader, HeaderProvider, StateProviderFactory};
 use reth_tasks::{Runtime, TaskExecutor};
 use tracing::{Level, event};
 
@@ -411,6 +412,9 @@ impl L1Node {
     }
 }
 
+/// Subscribes to the moves of a chain's finalized block.
+pub(crate) type SubscribeFinalized = Arc<dyn Fn() -> FinalizedMoves + Send + Sync>;
+
 /// The embedded L1 reth.
 pub(crate) struct EmbeddedL1 {
     /// The running node.
@@ -419,13 +423,16 @@ pub(crate) struct EmbeddedL1 {
     pub(crate) chain_spec: Arc<ChainSpec>,
     /// The L1 entry client that simulates source txs on this node's state.
     pub(crate) entry_client: Arc<LocalChainClient>,
+    /// Subscribes to the moves of this node's finalized block.
+    pub(crate) finalized_moves: SubscribeFinalized,
 }
 
 impl EmbeddedL1 {
     /// The launched `node` of `kind`, its entry client on `provider`
-    /// simulating source txs as rollup `l1_rollup_id` against `eez_registry`.
-    /// Source simulation uses `EezEvmConfig`'s transaction EVM, not its L2
-    /// block executor; L1 consensus stays with the upstream node.
+    /// simulating source txs as rollup `l1_rollup_id` against `eez_registry`,
+    /// and the moves of its finalized block. Source simulation uses
+    /// `EezEvmConfig`'s transaction EVM, not its L2 block executor; L1
+    /// consensus stays with the upstream node.
     fn new<P>(
         kind: &'static str,
         runtime: Runtime,
@@ -438,13 +445,16 @@ impl EmbeddedL1 {
     where
         P: StateProviderFactory
             + HeaderProvider<Header = Header>
-            + BlockNumReader
+            + BlockIdReader
+            + ForkChoiceSubscriptions<Header: BlockHeader>
             + Clone
             + Send
             + Sync
             + 'static,
     {
         let node = L1Node::new(runtime, provider.clone(), handle);
+        let chain = provider.clone();
+        let finalized_moves: SubscribeFinalized = Arc::new(move || finalized_moves(&chain));
         let head = node.head();
         event!(
             name: "eez.node.l1_embedded.ready",
@@ -466,6 +476,7 @@ impl EmbeddedL1 {
             node,
             chain_spec,
             entry_client,
+            finalized_moves,
         })
     }
 }

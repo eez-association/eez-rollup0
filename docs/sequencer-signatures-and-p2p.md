@@ -43,12 +43,16 @@ Startup rules:
   is a startup error.
 
 `node_cli` (`eez-node-common/src/lib.rs`) adds flags to every L2 node:
-- `--disable-tx-gossip`: a transaction enters only through the receiving
-  node's RPC, and cross-chain transactions only through the composer's fronts.
 - `--debug.startup-sync-state-idle`: makes reth's sync state exact, so boot can
   wait for an idle engine.
 - It refuses to start with discovery on and no `--bootnodes`. Otherwise reth
   would dial Ethereum mainnet's bootnodes for a custom chain.
+
+L2 nodes gossip pure L2 transactions to their devp2p peers unless the operator
+passes `--disable-tx-gossip`. A transaction is cross-chain when it is sent to a
+composer's fronts, the only way into its held pool; a call to a cross-chain
+proxy sent to a plain L2 RPC enters as a plain transaction. An L2 pool turns
+away a transaction its node's held pool holds or its node has refused.
 
 ## Composer
 
@@ -150,9 +154,12 @@ Peers mode follows the spec's joining procedure. Code is in
   when L1 no longer serves a block it needs.
 - **Composers then drop their unsettled tail** (`drop_unsettled_tail`):
   - The composer rewinds to L1 safe before the sequencer starts.
-  - Transactions in the dropped blocks are lost and logged by hash. The held
-    pool doesn't survive a restart, and reth doesn't re-add rewound
-    transactions.
+  - Transactions in the dropped blocks are logged by hash. The held pool
+    doesn't survive a restart, and reth doesn't re-add rewound transactions,
+    so this node loses them. A composer process following an `eez-sequencer`
+    still holds the dropped blocks: when it leaves them by a reorg onto the
+    new chain, not by a rewind, its reth returns their pure L2 transactions
+    to its pool, and they can land again.
   - A postBatch in flight from before the restart may still land. The Deriver
     then replays L1's version.
 - **Then the gate opens**, in this order:

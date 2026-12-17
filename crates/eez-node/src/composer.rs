@@ -16,17 +16,20 @@ use alloy_consensus::Header;
 use alloy_eips::Encodable2718;
 use alloy_primitives::Address;
 use eez_composer::composer::CrossChainWiring;
-use eez_composer::{Composer, HeldPool, LocalChainClient, LocalComposer, RollupPool};
+use eez_composer::{
+    Composer, FinalitySweep, HeldPool, LocalChainClient, LocalComposer, RollupPool, finalized_moves,
+};
 use eez_driver::{BlockBuilder, BlockCommitterHandle, EthAttributesBuilder, LocalBlockBuilder};
 use eez_engine::EezEngineTypes;
 use eez_node_common::PoolRefusals;
 use eez_protocol::rollup_id::RollupId;
+use reth_chain_state::ForkChoiceSubscriptions;
 use reth_storage_api::{
-    BlockNumReader, BlockReader, HeaderProvider, StateProviderFactory, TransactionsProvider,
+    BlockIdReader, BlockReader, HeaderProvider, StateProviderFactory, TransactionsProvider,
 };
 use tracing::{Level, event};
 
-use crate::l1_embedded::{self, EmbeddedL1, L1Node};
+use crate::l1_embedded::{self, EmbeddedL1, L1Node, SubscribeFinalized};
 use crate::{Shared, composer_rpc, ingress};
 
 /// What `eez_composerInfo` serves: this composer's contracts and networks.
@@ -62,12 +65,13 @@ fn optional_address_from_env(name: &str) -> eyre::Result<Option<Address>> {
 }
 
 /// What the composer side has before the L2 node launches: the embedded L1's
-/// entry client its simulations run on, the held pool the L2 pool's filter
-/// reads, and what `eez_composerInfo` serves.
+/// entry client its simulations run on and its finalized block, the held pool
+/// the L2 pool's filter reads, and what `eez_composerInfo` serves.
 pub(crate) struct ComposerStart {
     /// The embedded L1's chain id.
     pub(crate) l1_chain_id: u64,
     l1_entry_client: Arc<LocalChainClient>,
+    l1_finalized_moves: SubscribeFinalized,
     pub(crate) held_pool: Arc<HeldPool>,
     pub(crate) info: composer_rpc::ComposerInfo,
     l1_rollup_id: RollupId,
@@ -91,12 +95,14 @@ impl ComposerStart {
             node,
             chain_spec,
             entry_client,
+            finalized_moves,
         } = l1_embedded::launch(l1_rollup_id, eez_registry).await?;
         let l1_chain_id = chain_spec.chain().id();
         let info = composer_info(eez_registry, eezl2_address, l1_chain_id, l2_chain_id)?;
         let start = Self {
             l1_chain_id,
             l1_entry_client: entry_client,
+            l1_finalized_moves: finalized_moves,
             held_pool: Arc::new(HeldPool::new()),
             info,
             l1_rollup_id,
@@ -104,8 +110,8 @@ impl ComposerStart {
         Ok((node, start))
     }
 
-    /// What the L2 pool turns away: the cross-chain txs the held pool holds
-    /// queued or in flight, or refused.
+    /// What the L2 pool turns away: the cross-chain txs the held pool holds,
+    /// in any state, or refused.
     pub(crate) fn pool_refusals(&self) -> PoolRefusals {
         let held = Arc::clone(&self.held_pool);
         PoolRefusals::new(self.held_pool.refused()).with_held(move |hash| held.contains(hash))
@@ -114,19 +120,20 @@ impl ComposerStart {
 
 /// What the composer side gives the sequencer side.
 pub(crate) struct ComposerHandles {
-    /// Composes rich Sync blocks and carries out recovery's pool decisions.
+    /// Composes rich Sync blocks and carries out recovery's charges.
     pub(crate) composer: Arc<dyn Composer>,
     /// Builds the Live, Future and plain Sync blocks.
     pub(crate) block_builder: Arc<dyn BlockBuilder<EezEngineTypes>>,
 }
 
 /// The composer side: its simulation clients and its cross-chain fronts,
-/// bound before the sync and L1 waits; [`Self::build`] adds the composer and
-/// the block builder once the committer is up.
+/// bound before the sync and L1 waits; [`Self::build`] adds the composer, the
+/// block builder and the finality sweep once the committer is up.
 pub(crate) struct ComposerSide {
     held_pool: Arc<HeldPool>,
     l1_rollup_id: RollupId,
     l1_entry_client: Arc<LocalChainClient>,
+    l1_finalized_moves: SubscribeFinalized,
     l2_entry_client: Arc<LocalChainClient>,
     /// Each front's upstream, with the chain id it must serve.
     xchain_checks: Vec<(u64, alloy_provider::RootProvider)>,
@@ -150,7 +157,7 @@ impl ComposerSide {
     where
         P: StateProviderFactory
             + HeaderProvider<Header = Header>
-            + BlockNumReader
+            + BlockIdReader
             + Clone
             + Send
             + Sync
@@ -169,6 +176,7 @@ impl ComposerSide {
 
         let ComposerStart {
             l1_entry_client,
+            l1_finalized_moves,
             held_pool,
             info,
             l1_rollup_id,
@@ -214,6 +222,7 @@ impl ComposerSide {
             held_pool: Arc::clone(held_pool),
             l1_rollup_id: *l1_rollup_id,
             l1_entry_client: Arc::clone(l1_entry_client),
+            l1_finalized_moves: Arc::clone(l1_finalized_moves),
             l2_entry_client,
             xchain_checks,
             xchain_ready,
@@ -221,7 +230,9 @@ impl ComposerSide {
     }
 
     /// Builds the [`LocalComposer`] over the held pool and the embedded L1,
-    /// and the [`LocalBlockBuilder`] on `block_committer`.
+    /// and the [`LocalBlockBuilder`] on `block_committer`; the held pool reads
+    /// the canonical L2 chain from now on, and the [`FinalitySweep`] drops
+    /// its txs as the finalized blocks of the embedded L1 and the L2 move.
     ///
     /// # Errors
     ///
@@ -237,7 +248,8 @@ impl ComposerSide {
         P: BlockReader<Header = Header>
             + StateProviderFactory
             + HeaderProvider<Header = Header>
-            + BlockNumReader
+            + BlockIdReader
+            + ForkChoiceSubscriptions<Header = Header>
             + Clone
             + Send
             + Sync
@@ -250,11 +262,23 @@ impl ComposerSide {
         let eez_registry = shared.eez_registry;
         let eezl2_address = shared.eezl2_address;
 
+        let canonical = shared.provider.clone();
+        self.held_pool.read_canonical_chain(Box::new(move |number| {
+            canonical.block_hash(number).map_err(|error| {
+                event!(
+                    name: "eez.composer.held.canonical_read_failed",
+                    Level::WARN,
+                    event_name = "eez.composer.held.canonical_read_failed",
+                    number,
+                    %error,
+                    "cannot read the canonical L2 block at #{{number}}: {{error}}",
+                );
+            })
+        }));
         let rollup_pool = RollupPool {
             config: shared.rollup_config.clone(),
             l2_provider: Arc::new(shared.provider.clone()),
             held_pool: Arc::clone(&self.held_pool),
-            in_flight: Arc::new(eez_composer::InFlightBatches::new()),
         };
         let mut pools = HashMap::with_capacity(1);
         pools.insert(rollup_id, rollup_pool);
@@ -357,6 +381,19 @@ impl ComposerSide {
                 eez_primitives::SYSTEM_TX_GAS_CAP,
             ));
         }
+
+        // One sweep per rollup, over its held pool and its L2.
+        let sweep = FinalitySweep::new(
+            rollup_id,
+            Arc::clone(&self.held_pool),
+            self.l1_entry_client.chain_provider(),
+            self.l2_entry_client.chain_provider(),
+        );
+        let l1_moves = (self.l1_finalized_moves)();
+        let l2_moves = finalized_moves(&shared.provider);
+        shared
+            .task_executor
+            .spawn_critical_task("eez-held-sweep", sweep.run(l1_moves, l2_moves));
 
         Ok((composer, block_builder))
     }

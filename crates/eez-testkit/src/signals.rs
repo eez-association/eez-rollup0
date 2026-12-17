@@ -32,8 +32,6 @@ pub const COMPOSER_SYNC_SLOT_INVOKED: &str = "eez.composer.sync_slot.invoked";
 pub const COMPOSER_SYNC_SLOT_DRAIN: &str = "eez.composer.sync_slot.drain";
 pub const COMPOSER_PHASE1_BUNDLE_DISPATCHED: &str = "eez.composer.phase1.bundle.dispatched";
 pub const COMPOSER_HISTORICAL_CHUNK: &str = "eez.composer.emission.historical_chunk";
-pub const COMPOSER_OUTBOUND_MULTICALL_UNSUPPORTED: &str =
-    "eez.composer.cc_compose.outbound_multicall_unsupported";
 pub const COMPOSER_POISON_EVICTION_COMPLETED: &str =
     "eez.composer.cc_compose.poison_eviction_completed";
 pub const POOL_TX_REJECTED: &str = "eez.node.pool.tx_rejected";
@@ -48,8 +46,6 @@ pub const L1_WATCHER_STARTED: &str = "eez.l1_watcher.started";
 pub const TX_NONCE_CHAIN_EVICTED: &str = "eez.composer.recovery.nonce_chain_evicted";
 /// L1 kept only some of a batch's entries — the composer's partial verdict.
 pub const COMPOSER_SETTLED_PARTIAL: &str = "eez.composer.recovery.settled_partial";
-/// A user_tx whose nonce is spent is not re-queued; if it reverted, its user resubmits.
-pub const COMPOSER_NONCE_BURNED: &str = "eez.composer.recovery.nonce_burned";
 /// The deriver rebuilt only the entries L1 ran.
 pub const DERIVER_PARTIAL_CONSUMPTION: &str = "eez.deriver.reconcile.partial_consumption";
 pub const TX_POISON_EVICTED: &str = "eez.composer.recovery.poison_evicted";
@@ -57,12 +53,31 @@ pub const TX_POISON_EVICTED: &str = "eez.composer.recovery.poison_evicted";
 pub const COMPOSER_EXCLUSION_CHARGED: &str = "eez.composer.recovery.exclusion_charged";
 pub const TX_EXCLUSION_EVICTED: &str = "eez.composer.recovery.exclusion_evicted";
 pub const COMPOSER_RECOVERY_SUBSTITUTED: &str = "eez.composer.recovery.substituted";
-/// A composer process subscribed to the sequencer in a new session.
-pub const SEQUENCER_COMPOSER_JOINED: &str = "eez.sequencer.composer.joined";
+/// The composer built a block for one of its sequencer's tickets.
+pub const COMPOSER_BLOCK_BUILT: &str = "eez.composer.block.built";
 /// The sequencer got a block for one of its tickets.
 pub const SEQUENCER_TICKET_ANSWERED: &str = "eez.sequencer.ticket.answered";
 /// No composer gave a block for a ticket; the sequencer built it itself.
 pub const SEQUENCER_BLOCK_FALLBACK: &str = "eez.sequencer.block.fallback";
+/// A Sync trigger left a block too little time for a ticket; the sequencer built it.
+pub const SEQUENCER_BLOCK_BUILT_WITHOUT_TICKET: &str = "eez.sequencer.block.built_without_ticket";
+/// A composer process the sequencer had no session for subscribed and got
+/// one.
+pub const SEQUENCER_COMPOSER_JOINED: &str = "eez.sequencer.composer.joined";
+/// A drain found a held tx's nonce passed at the ticket's parent: the tx
+/// waits, held, until that nonce is final. If it reverted, its user
+/// resubmits.
+pub const COMPOSER_HELD_WAITING: &str = "eez.composer.held.waiting";
+/// A drain found the block a held tx was built into off the ticket's chain,
+/// and the tx usable again.
+pub const COMPOSER_HELD_RETURNED: &str = "eez.composer.held.returned";
+/// The finality sweep ran, once at startup and then at each move of the
+/// embedded L1's or the L2's finalized block; it names both finalized blocks.
+pub const COMPOSER_HELD_SWEPT: &str = "eez.composer.held.swept";
+/// A composer missed a ticket's deadline or was not ready. Its pace is kept
+/// per kind of ticket: until it answers one of that kind in time, a ticket of
+/// that kind waits for it only while no block has arrived.
+pub const SEQUENCER_COMPOSER_SLOW: &str = "eez.sequencer.composer.slow";
 
 pub const FATAL: &[&str] = &[
     NODE_BOOT_CATCH_UP_FAILED,
@@ -111,6 +126,16 @@ impl NodeSignal {
             .as_u64()
             .or_else(|| value.as_str().and_then(|value| value.parse().ok()))
             .ok_or_else(|| anyhow!("signal {} field {field} is not a u64: {value}", self.name))
+    }
+
+    pub fn bool(&self, field: &str) -> Result<bool> {
+        let value = self
+            .fields
+            .get(field)
+            .ok_or_else(|| anyhow!("signal {} has no {field} field", self.name))?;
+        value
+            .as_bool()
+            .ok_or_else(|| anyhow!("signal {} field {field} is not a bool: {value}", self.name))
     }
 
     pub fn b256(&self, field: &str) -> Result<B256> {
@@ -185,12 +210,13 @@ mod tests {
     #[test]
     fn parses_stable_event_name_and_typed_fields() {
         let signal = parse(
-            r#"{"fields":{"event_name":"eez.test.ready","rollup_id":7,"root":"0x000000000000000000000000000000000000000000000000000000000000002a"}}"#,
+            r#"{"fields":{"event_name":"eez.test.ready","rollup_id":7,"done":true,"root":"0x000000000000000000000000000000000000000000000000000000000000002a"}}"#,
         )
         .expect("structured signal");
 
         assert_eq!(signal.name, "eez.test.ready");
         assert_eq!(signal.u64("rollup_id").unwrap(), 7);
+        assert!(signal.bool("done").unwrap());
         let mut expected_root = [0; 32];
         expected_root[31] = 42;
         assert_eq!(signal.b256("root").unwrap(), B256::from(expected_root));

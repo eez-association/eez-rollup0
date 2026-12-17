@@ -25,13 +25,13 @@ use super::post_batch::{
     apply_attestations, attestation_error, batch_range, build_da_payload, build_settlement_batch,
     encode_da, postbatch_gas_with_floor,
 };
-use super::recovery::{observe_bundle_outcome, whole_batch};
+use super::recovery::observe_bundle_outcome;
 use super::{
     Batcher, CandidateOutcome, ComposerConfigError, L1Posting, RichSyncBlock, SlotTarget,
     SyncDrain, SyncTicket,
 };
 use crate::attestation_quorum::assign_proof_systems;
-use crate::disposition::{BatchTx, TxDisposition};
+use crate::disposition::BatchTx;
 use crate::local::{SyncCandidates, build_sync_block};
 use crate::optimistic::{AttemptCharge, OptimisticallyIncluded};
 use crate::prover_retry::{
@@ -42,8 +42,8 @@ use crate::rollup::{CommittedRange, RollupState};
 /// The L1 targets of a slot's postBatch and of a cap-triggered historical
 /// chunk. Steady bundles pin both block and timestamp. Catch-up markers take
 /// the next available block so an L1 reorg cannot strand them, while their
-/// historical chunks name the child of `l1_parent` without a timestamp pin. A
-/// deferred-late slot has missed that child, so it pins nothing.
+/// historical chunks name the child of `l1_parent` without a timestamp pin. An
+/// empty-mode block has missed that child, so it pins nothing.
 pub(super) fn bundle_targets_for_slot(
     l1_parent: L1BlockRef,
     timestamp: u64,
@@ -68,7 +68,7 @@ pub(super) struct SlotInputs {
     /// The ledger holds a postBatch above the cursor that is not yet resolved.
     pub(super) batch_in_flight: bool,
     /// Why no blob post can land now. `None` when one can, when posting
-    /// calldata, or when a batch in flight decides the slot first.
+    /// calldata, or when the slot cannot post ([`slot_can_post`]).
     pub(super) blob_fee_error: Option<String>,
     /// The L1-confirmed cursor.
     pub(super) cursor: u64,
@@ -100,8 +100,9 @@ pub(super) enum NoPostReason {
     BatchInFlight,
     /// No blob post can land; holds why.
     BlobFeeUnavailable(String),
-    /// The trigger was too late for its L1 slot ([`SyncSlotMode::Empty`]).
-    DeferredLate,
+    /// The block cannot carry a batch in its L1 slot ([`SyncSlotMode::Empty`]):
+    /// its trigger came too late, or none came by its timestamp.
+    MissesL1Slot,
 }
 
 /// What a Sync slot emits. The checks run in order; the first that holds decides.
@@ -143,17 +144,26 @@ pub(super) fn slot_emission(inputs: SlotInputs) -> SlotEmission {
     }
 
     match mode {
-        // Deferred-late: the bundle missed its L1 slot, so suppress PINNED
-        // emission only. Ordered after bounded emission on purpose — this path
+        // Empty: the block missed its L1 slot, so suppress PINNED emission
+        // only. Ordered after bounded emission on purpose — this path
         // supplies NextBlock, so its historical chunk carries no pin and
         // remains valid; checking first would starve a chronically late node
         // (slow prover, relay latency) of settlement entirely.
-        SyncSlotMode::Empty => SlotEmission::EmptyBlock(NoPostReason::DeferredLate),
+        SyncSlotMode::Empty => SlotEmission::EmptyBlock(NoPostReason::MissesL1Slot),
         // Catchup: structural-only — skip the drain, emit a minimal postBatch
         // (cross-chain stays pooled for the next Steady slot).
         SyncSlotMode::Catchup => SlotEmission::MinimalBatch,
         SyncSlotMode::Steady => SlotEmission::Ticket,
     }
+}
+
+/// Whether [`slot_emission`] can emit a post if the blob fee allows: not with
+/// a batch in flight, nor on a [`SyncSlotMode::Empty`] slot whose range is at
+/// or under the cap. Only a slot that can post reads the fee.
+pub(super) fn slot_can_post(inputs: &SlotInputs) -> bool {
+    !inputs.batch_in_flight
+        && (inputs.mode != SyncSlotMode::Empty
+            || inputs.sync_height.saturating_sub(inputs.cursor) > inputs.max_blocks)
 }
 
 /// Emission bounds, resolved once at construction. `timing` is here for its
@@ -344,7 +354,7 @@ where
             }
             Ok((_, None)) => None,
             Err(err) => {
-                // No rich Sync block, its txs re-queued or charged by the
+                // No rich Sync block, its txs held, or charged, by the
                 // composer that drained them; a minimal postBatch does not fail.
                 event!(
                     name: "eez.composer.cc_compose.failed",
@@ -481,7 +491,7 @@ where
                         Level::WARN,
                         rollup_id,
                         error,
-                        "postBatch construction failed; re-queueing survivors without charging a settlement attempt and degrading to minimal postBatch",
+                        "postBatch construction failed; its txs stay held, uncharged, and the slot degrades to a minimal postBatch",
                     );
                     CandidateOutcome::NotPosted
                 }
@@ -493,7 +503,7 @@ where
                         Level::WARN,
                         rollup_id,
                         error = %missed,
-                        "the rich Sync block reached the prover after the proof-start cutoff; re-queueing survivors without charging a settlement attempt and degrading to minimal postBatch",
+                        "the rich Sync block reached the prover after the proof-start cutoff; its txs stay held, uncharged, and the slot degrades to a minimal postBatch",
                     );
                     CandidateOutcome::NotPosted
                 }
@@ -510,7 +520,7 @@ where
                 // composer's answer is one of at most a few, taken only before
                 // its ticket's deadline. Either way the loop is bounded.
                 Ok(Some(recomposed)) => rich = recomposed,
-                // The composer re-queued the rest of the candidate.
+                // The rest of the candidate stays held with the composer.
                 Err(_) if recompose => {
                     let fallback = self
                         .dispatch_minimal_postbatch(ctx, rollup_id, rollup, slot)
@@ -586,7 +596,6 @@ where
             tx_count = bundle.len(),
             entry_count = total_entries,
             evicted_poison = rich.evicted_poison,
-            evicted_stale = rich.evicted_stale,
             "rich bundle staged; sent when the Sync block commits",
         );
         self.begin_batch(
@@ -613,7 +622,6 @@ where
                 dispatched: Dispatched::Rich {
                     entry_count: total_entries,
                     evicted_poison: rich.evicted_poison,
-                    evicted_stale: rich.evicted_stale,
                 },
             }),
             Some((&rich.payload, &rich.header)),
@@ -626,8 +634,9 @@ where
         }))
     }
 
-    /// The cadence block for every no-emission path (gate-blocked, deferred-
-    /// late, historical chunk) — one shape, the one a deriver rebuilds from L1.
+    /// The cadence block for every no-emission path (gate-blocked, a late
+    /// trigger, a Live tick on a Sync height no trigger built, historical
+    /// chunk) — one shape, the one a deriver rebuilds from L1.
     pub(super) fn build_empty_slot_block(
         &self,
         rollup: &RollupState<L2>,
@@ -986,8 +995,7 @@ where
     }
 
     /// Record a staged batch in the ledger. A different batch it replaces at
-    /// the same height leaves the ledger, so the composer drops that batch's
-    /// bodies.
+    /// the same height leaves the ledger uncharged.
     pub(super) fn begin_batch(
         &self,
         rollup_id: u64,
@@ -1001,9 +1009,9 @@ where
         let replaced = rollup
             .optimistic
             .begin(sync_height, batch_id, parent, block, txs);
-        // The same batch begun again keeps its bodies under the same id.
-        let Some((replaced, replaced_txs)) =
-            replaced.filter(|(replaced, txs)| *replaced != batch_id && !txs.is_empty())
+        // The same batch begun again is the same entry.
+        let Some(replaced) =
+            replaced.filter(|replaced| replaced.batch_id != batch_id && replaced.txs > 0)
         else {
             return;
         };
@@ -1013,13 +1021,12 @@ where
             event_name = "eez.composer.optimistic.batch_replaced",
             rollup_id,
             sync_height,
-            replaced_batch_id = %replaced,
+            replaced_batch_id = %replaced.batch_id,
             batch_id = %batch_id,
-            txs = replaced_txs.len(),
-            "a batch with txs was replaced at its height, which the one-in-flight gate should prevent; its tx bodies are dropped, and a tx of it that still holds a nonce reservation keeps it until restart, which blocks its sender",
+            txs = replaced.txs,
+            "a batch with txs was replaced at its height, which the one-in-flight gate should prevent; recovery charges none of its txs",
         );
-        let forget = whole_batch(replaced, &replaced_txs, TxDisposition::Forget, false);
-        self.inner.composer.dispose(rollup_id, vec![forget]);
+        self.inner.removed(rollup_id, vec![replaced]);
     }
 
     /// Spawn the background bundle-observer task. It owns the submission inputs
@@ -1363,7 +1370,7 @@ where
         terminal_header: &reth_primitives_traits::SealedHeader<alloy_consensus::Header>,
         sync_block: Option<&reth_primitives_traits::RecoveredBlock<eez_primitives::Block>>,
         candidates: &SyncCandidates,
-        outbound_entries: &[eez_protocol::abi::ExecutionEntrySol],
+        outbound_entries: &[Vec<eez_protocol::abi::ExecutionEntrySol>],
         outbound_user_txs: &[Bytes],
         outbound_target_gas: u64,
         bundle_target: BundleTarget,
@@ -1706,7 +1713,6 @@ pub(super) enum Dispatched {
     Rich {
         entry_count: usize,
         evicted_poison: usize,
-        evicted_stale: usize,
     },
     /// `eez.composer.phase1.bundle.dispatched`: a minimal postBatch.
     Minimal,
@@ -1856,7 +1862,6 @@ fn log_dispatched(
         Dispatched::Rich {
             entry_count,
             evicted_poison,
-            evicted_stale,
         } => event!(
             name: "eez.composer.bundle.dispatched",
             Level::INFO,
@@ -1867,7 +1872,6 @@ fn log_dispatched(
             tx_count,
             entry_count,
             evicted_poison,
-            evicted_stale,
             commit_wait_ms,
             "Sync block committed; sending its rich bundle",
         ),
@@ -2184,7 +2188,7 @@ mod tests {
     }
 
     /// A bundle whose Sync block never commits is never sent, and recovery
-    /// re-queues it without a charge unless reth rejected the block.
+    /// charges nothing unless reth rejected the block.
     #[tokio::test]
     async fn withheld_bundle_is_never_sent() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2251,7 +2255,7 @@ mod tests {
     }
 
     /// A bundle whose Sync block commits after its target L1 slot started is
-    /// never sent, and recovery re-queues it without a charge.
+    /// never sent, and recovery charges nothing.
     #[tokio::test]
     async fn bundle_after_its_slot_started_is_never_sent() {
         // Nothing listens here: an L1 read or a send would leave the observer waiting.
@@ -2558,7 +2562,7 @@ mod tests {
     /// Every row of the Sync-slot decision; the first check that holds decides.
     #[test]
     fn slot_emission_follows_the_decision_table() {
-        use NoPostReason::{BatchInFlight, BlobFeeUnavailable, DeferredLate};
+        use NoPostReason::{BatchInFlight, BlobFeeUnavailable, MissesL1Slot};
         use SlotEmission::{EmptyBlock, HistoricalChunk, MinimalBatch, Ticket};
         use SyncSlotMode::{Catchup, Empty, Steady};
         const CURSOR: u64 = 1_000;
@@ -2577,12 +2581,14 @@ mod tests {
             (Steady, false, fee(), past_cap, EmptyBlock(no_fee())),
             (Catchup, false, fee(), CURSOR + 1, EmptyBlock(no_fee())),
             (Empty, false, fee(), CURSOR + 1, EmptyBlock(no_fee())),
+            (Empty, false, fee(), at_cap, EmptyBlock(no_fee())),
+            (Empty, false, fee(), past_cap, EmptyBlock(no_fee())),
             // Past the cap a historical chunk, in every mode.
             (Steady, false, None, past_cap, HistoricalChunk),
             (Catchup, false, None, past_cap, HistoricalChunk),
             (Empty, false, None, past_cap, HistoricalChunk),
             // At or under the cap the mode decides.
-            (Empty, false, None, at_cap, EmptyBlock(DeferredLate)),
+            (Empty, false, None, at_cap, EmptyBlock(MissesL1Slot)),
             (Catchup, false, None, at_cap, MinimalBatch),
             (Steady, false, None, at_cap, Ticket),
             (Steady, false, None, CURSOR + 1, Ticket),
@@ -2599,6 +2605,17 @@ mod tests {
                 max_blocks: MAX_BLOCKS,
             };
             assert_eq!(slot_emission(inputs.clone()), emission, "{inputs:?}");
+            // A fee error always gives an empty block, so the fee read is
+            // skipped exactly where the block is empty without one.
+            let no_fee_error = SlotInputs {
+                blob_fee_error: None,
+                ..inputs.clone()
+            };
+            assert_eq!(
+                slot_can_post(&inputs),
+                !matches!(slot_emission(no_fee_error), EmptyBlock(_)),
+                "{inputs:?}"
+            );
         }
     }
 

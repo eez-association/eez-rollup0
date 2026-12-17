@@ -14,7 +14,7 @@ use eez_testkit::{
     ANVIL_ADDR, ANVIL_ADDR_3, ANVIL_ATTESTER_KEY, ANVIL_KEY, ANVIL_KEY_1, ANVIL_KEY_2, ANVIL_KEY_3,
     ANVIL_KEY_4, ANVIL_KEY_6, BuilderStubMode, Harness, INVALID_PROOF_SELECTOR,
     INVALID_PROOF_SYSTEM_CONFIG_SELECTOR, NodeBinary, NodeConfig, NodeHandle,
-    PAIR_COMPOSER_FEE_RECIPIENT, QuorumSigner, SEED_KEY, STAGING_USER_KEY, Topology,
+    PAIR_COMPOSER_FEE_RECIPIENT, QuorumSigner, SEED_KEY, STAGING_USER_KEY, Stop, Topology,
     block_number_and_hash_at, enode, overlay_follower, overlay_seed, override_env, peers_mode,
     posted_batches, rollup_root_at, safe_block_hash, send_l2_value_transfer,
     send_l2_value_transfer_confirmed, verify_batch_proofs, wait_for, wait_for_l2_success,
@@ -179,10 +179,10 @@ async fn two_composers_one_winner_loser_resyncs() {
         send_l2_value_transfer(&composer_b_rpc, ANVIL_KEY_2, ANVIL_ADDR_3, U256::from(2u64)),
     )
     .expect("failed to send distinct transfers to the Composers");
-    // With L1 stopped, a sequencer builds only the blocks that catch it up at
-    // boot, which a transfer sent once the node is ready can miss. One L1
-    // block on the slot grid gives each sequencer its next slot; the
-    // postBatches they sent at boot target a later block.
+    // With L1 stopped, each sequencer keeps building Live blocks on the clock,
+    // up to its speculative depth cap. One L1 block on the slot grid gives
+    // each sequencer its next slot; the postBatches they sent at boot target
+    // a later block.
     chain.mine_slot().await.unwrap();
     tokio::try_join!(
         wait_for_l2_success(&composer_a_rpc, tx_a, DEFAULT_TIMEOUT),
@@ -1248,7 +1248,8 @@ async fn based_mode_logs_peer_batch_as_expected_external() {
     peer.assert_no_process_death();
 }
 
-/// An L1-derived follower; with `seed`, it also follows the seed's signed heads.
+/// An L1-derived follower; with `seed`, it also follows the seed's signed heads
+/// and is a devp2p peer of each of its processes.
 async fn spawn_follower(
     name: &str,
     harness: &Harness,
@@ -1261,6 +1262,7 @@ async fn spawn_follower(
     };
     if let Some(seed) = seed {
         overlay_follower(seed, &mut cfg, &mut env);
+        cfg.extra_args.extend(seed.peer_args());
         env = override_env(env, "RUST_LOG", "warn,eez_follower::unsafe_head=info");
     }
     NodeHandle::start(name, &cfg, &env).await
@@ -1331,16 +1333,16 @@ async fn happy_case_follower_l1_derived() {
 }
 
 /// Follower B finds the network from the seed's bootnode, receives heads over
-/// gossip, and fetches their ancestors from devp2p peers.
+/// gossip, and fetches their ancestors from devp2p peers. The poster is
+/// unfunded, so no batch lands and B can derive no block from L1: every
+/// ancestor of a head comes from peers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn follower_follows_over_p2p() {
     let harness = Harness::fresh().await.unwrap();
-    // Keep L1 backfill from winning the race with the peer path under test.
-    harness
-        .set_builder_mode(BuilderStubMode::Drop)
-        .await
-        .unwrap();
-    let (mut seq_cfg, mut seq_env) = (NodeConfig::default(), harness.env().await.unwrap());
+    let (mut seq_cfg, mut seq_env) = (
+        NodeConfig::default(),
+        harness.env_for(STAGING_USER_KEY, false).await.unwrap(),
+    );
     overlay_seed(&mut seq_cfg, &mut seq_env);
     let seq = NodeHandle::start("seq", &seq_cfg, &seq_env).await.unwrap();
     let a = spawn_follower("follower-a", &harness, Some(&seq))
@@ -1371,15 +1373,11 @@ async fn follower_follows_over_p2p() {
     })
     .await
     .expect("follower B never adopted a gossiped head with peer-fetched ancestors");
-    harness
-        .set_builder_mode(BuilderStubMode::Forward)
-        .await
-        .unwrap();
-    harness
-        .chain()
-        .wait_for_batches(1, DEFAULT_TIMEOUT)
-        .await
-        .expect("settlement did not resume");
+    assert_eq!(
+        harness.chain().batches_posted().await.unwrap(),
+        0,
+        "a landed batch would let B derive the ancestors from L1"
+    );
 
     seq.assert_pair_converged().await;
     for node in [&seq, &a, &b] {
@@ -1412,28 +1410,38 @@ async fn happy_case_follower_l1_reorg_recovers() {
     .unwrap();
     seq.run_tx_spammer(ANVIL_KEY_1);
 
+    // The sequencer lands at most one batch per L1 block, all after the block
+    // registering the rollup, so with three on L1 the depth-3 reorg below
+    // keeps the registration.
     let pre_batches = chain
-        .wait_for_batches(2, DEFAULT_TIMEOUT)
+        .wait_for_batches(3, DEFAULT_TIMEOUT)
         .await
         .expect("pre-reorg batches");
     let pre_reorg_states = chain.executed_states().await.unwrap();
-    // Mined above the cursor the reorg retreats to, so the retreat drops it.
-    let dropped = send_l2_value_transfer_confirmed(
-        &seq.l2_rpc_url(),
-        ANVIL_KEY_2,
-        ANVIL_ADDR_3,
-        U256::from(1u64),
-        DEFAULT_TIMEOUT,
-    )
-    .await
-    .expect("pre-reorg L2 tx did not land on sequencer");
-    let l2 = ProviderBuilder::new().connect_http(seq.l2_rpc_url().parse().unwrap());
-    let mined_in = l2
-        .get_transaction_receipt(dropped)
+    // Mined above the cursor the reorg retreats to, so the retreat drops them:
+    // more txs of one sender than reth's per-sender pool slots (16).
+    let mut dropped = Vec::new();
+    for _ in 0..20 {
+        let hash = send_l2_value_transfer(
+            &seq.l2_rpc_url(),
+            ANVIL_KEY_2,
+            ANVIL_ADDR_3,
+            U256::from(1u64),
+        )
         .await
-        .unwrap()
-        .unwrap()
-        .block_hash;
+        .expect("pre-reorg L2 tx was not accepted");
+        dropped.push(hash);
+    }
+    let last = *dropped.last().unwrap();
+    wait_for_l2_success(&seq.l2_rpc_url(), last, DEFAULT_TIMEOUT)
+        .await
+        .expect("pre-reorg L2 txs did not land on sequencer");
+    let l2 = ProviderBuilder::new().connect_http(seq.l2_rpc_url().parse().unwrap());
+    let mut mined_in = Vec::new();
+    for hash in &dropped {
+        let receipt = l2.get_transaction_receipt(*hash).await.unwrap().unwrap();
+        mined_in.push(receipt.block_hash);
+    }
     harness.anvil.reorg(3).await.unwrap();
     send_l2_value_transfer_confirmed(
         &seq.l2_rpc_url(),
@@ -1457,21 +1465,35 @@ async fn happy_case_follower_l1_reorg_recovers() {
         .expect("follower did not converge on the composer's replacement safe suffix");
 
     follower.wait_for_reorg_seen(DEFAULT_TIMEOUT).await.unwrap();
-    // The retreat hands the dropped tx back to the pool, so it is mined again.
+    // The retreat hands the dropped txs back to the pool, so all are mined again.
     wait_for(DEFAULT_TIMEOUT, || async {
-        let Some(receipt) = l2.get_transaction_receipt(dropped).await? else {
-            return Ok(None);
-        };
-        let number = receipt
-            .block_number
-            .expect("mined receipt has a block number");
-        let canonical =
-            block_number_and_hash_at(&seq.l2_rpc_url(), BlockNumberOrTag::Number(number)).await?;
-        let moved = receipt.block_hash != mined_in;
-        Ok((moved && canonical.map(|(_, hash)| hash) == receipt.block_hash).then_some(()))
+        let mut not_again = 0;
+        for (hash, mined_in) in dropped.iter().zip(&mined_in) {
+            let Some(receipt) = l2.get_transaction_receipt(*hash).await? else {
+                not_again += 1;
+                continue;
+            };
+            let number = receipt
+                .block_number
+                .expect("mined receipt has a block number");
+            let canonical =
+                block_number_and_hash_at(&seq.l2_rpc_url(), BlockNumberOrTag::Number(number))
+                    .await?;
+            let moved = receipt.block_hash != *mined_in;
+            if !moved || canonical.map(|(_, hash)| hash) != receipt.block_hash {
+                not_again += 1;
+            }
+        }
+        if not_again > 0 {
+            anyhow::bail!(
+                "{not_again} of {} dropped txs not mined again",
+                dropped.len()
+            );
+        }
+        Ok(Some(()))
     })
     .await
-    .expect("the L2 tx the L1 reorg dropped was not mined again");
+    .expect("the L2 txs the L1 reorg dropped were not all mined again");
     seq.assert_pair_converged().await;
     follower.assert_no_process_death();
     seq.assert_no_process_death();
@@ -1756,6 +1778,20 @@ async fn fresh_follower_syncs_history_from_peers() {
     })
     .await
     .expect("L1 never finalized a root above L2 block 32");
+    // A move of the composer's L2 finalized block ran a sweep of its held
+    // txs: the startup sweep finds no block above genesis finalized.
+    wait_for(DEFAULT_TIMEOUT, || async {
+        let swept = composer
+            .signals_since(eez_testkit::SignalCursor::START)?
+            .iter()
+            .any(|signal| {
+                signal.name == signals::COMPOSER_HELD_SWEPT
+                    && signal.u64("l2_finalized").is_ok_and(|number| number > 0)
+            });
+        Ok(swept.then_some(()))
+    })
+    .await
+    .expect("no move of the L2 finalized block ran a sweep of the held txs");
 
     let mut follower_env = harness.follower_env().await.unwrap();
     peers_mode(&mut follower_env);
@@ -1930,9 +1966,12 @@ async fn follower_restart_below_finalized_resyncs_from_peers() {
     composer.assert_no_process_death();
 }
 
-/// While its composer process is paused, the sequencer builds the blocks
-/// itself: L2 keeps its cadence, a minimal batch settles the blocks on L1 and
-/// the L1-derived follower derives them. Its L1 is Anvil, so the sequencer
+/// While its composer process is paused, and again once it is killed, the
+/// sequencer builds the blocks itself: a tx sent to a follower meanwhile,
+/// which gossip carries to the sequencer, lands in one of them, L2 keeps its
+/// cadence, a minimal batch settles the blocks on L1 and the L1-derived
+/// follower derives them. The killed composer, started again, is served in a
+/// new session without operator action. Its L1 is Anvil, so the sequencer
 /// keeps its slots while the composer is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pair_the_sequencer_builds_the_blocks_while_its_composer_is_down() {
@@ -1949,6 +1988,13 @@ async fn pair_the_sequencer_builds_the_blocks_while_its_composer_is_down() {
     node.run_tx_spammer(ANVIL_KEY_1);
     let sequencer_rpc = node.sequencer_rpc_url();
     let l2 = ProviderBuilder::new().connect_http(sequencer_rpc.parse().unwrap());
+    // Peered both ways, the two connect as soon as the second is up.
+    wait_for(Duration::from_secs(10), || async {
+        let peers: alloy_primitives::U64 = l2.raw_request("net_peerCount".into(), ()).await?;
+        Ok((peers.to::<u64>() >= 1).then_some(()))
+    })
+    .await
+    .expect("the sequencer and its composer are not devp2p peers");
     wait_for(DEFAULT_TIMEOUT, || async {
         Ok((node.count_signal(signals::SEQUENCER_TICKET_ANSWERED)? >= 3).then_some(()))
     })
@@ -1956,6 +2002,7 @@ async fn pair_the_sequencer_builds_the_blocks_while_its_composer_is_down() {
     .expect("the composer never built the sequencer's blocks");
     let follower_cfg = NodeConfig {
         binary: NodeBinary::Follower,
+        extra_args: node.peer_args(),
         ..Default::default()
     };
     let follower = NodeHandle::start(
@@ -1974,6 +2021,17 @@ async fn pair_the_sequencer_builds_the_blocks_while_its_composer_is_down() {
                 .find(|signal| signal.name == name))
         })
     };
+    // A ticket answered with a block; a rich Sync ticket answered "nothing"
+    // carries none.
+    let took_a_block = |cursor| {
+        let node = &node;
+        wait_for(DEFAULT_TIMEOUT, move || async move {
+            Ok(node.signals_since(cursor)?.into_iter().find(|signal| {
+                signal.name == signals::SEQUENCER_TICKET_ANSWERED
+                    && signal.u64("block.number").is_ok()
+            }))
+        })
+    };
 
     let cursor = node.signal_cursor().unwrap();
     node.composer(0).unwrap().pause().unwrap();
@@ -1981,6 +2039,15 @@ async fn pair_the_sequencer_builds_the_blocks_while_its_composer_is_down() {
         .await
         .expect("the sequencer never built a block itself");
     let from = first.u64("block.number").unwrap();
+    // The composer is paused, so only the sequencer can mine this tx.
+    let sent = send_l2_value_transfer(
+        &follower.l2_rpc_url(),
+        ANVIL_KEY_2,
+        ANVIL_ADDR_3,
+        U256::from(1u64),
+    )
+    .await
+    .unwrap();
     // Each L1 block is a Sync slot: the chain keeps its cadence through them.
     chain.wait_for_l1_blocks(3, DEFAULT_TIMEOUT).await.unwrap();
     let to = l2.get_block_number().await.unwrap();
@@ -2008,19 +2075,50 @@ async fn pair_the_sequencer_builds_the_blocks_while_its_composer_is_down() {
         );
         previous = block;
     }
+    let landed = l2
+        .get_transaction_receipt(sent)
+        .await
+        .unwrap()
+        .filter(alloy_rpc_types_eth::TransactionReceipt::status)
+        .and_then(|receipt| receipt.block_number)
+        .expect("the tx sent to the follower did not land while the composer was paused");
+    assert_eq!(
+        node.composer_that_built(landed).await.unwrap(),
+        None,
+        "block {landed}, built during the pause, pays a composer"
+    );
     let (settled, root) = wait_for(DEFAULT_TIMEOUT, || async {
         let root = chain.commitment().await?;
         let block = l2.get_block_by_hash(root).await?;
         Ok(block
-            .filter(|block| block.header.number >= from)
+            .filter(|block| block.header.number >= landed)
             .map(|block| (block.header.number, root)))
     })
     .await
     .expect("L1 never settled the blocks the sequencer built itself");
+    let resumed = node.signal_cursor().unwrap();
     node.composer(0).unwrap().resume().unwrap();
     wait_for_safe_chain_contains(&follower, settled, root, DEFAULT_TIMEOUT)
         .await
         .expect("the follower did not derive the blocks the sequencer built itself");
+    // Killed once it is served again, so the next fallback is the kill's.
+    took_a_block(resumed)
+        .await
+        .expect("the sequencer never took a block of the resumed composer");
+
+    let stopped = node.signal_cursor().unwrap();
+    node.composer(0).unwrap().stop(Stop::Kill).await.unwrap();
+    after(stopped, signals::SEQUENCER_BLOCK_FALLBACK)
+        .await
+        .expect("the sequencer never built a block itself");
+    let restarted = node.signal_cursor().unwrap();
+    node.composer(0).unwrap().start_again().unwrap();
+    after(restarted, signals::SEQUENCER_COMPOSER_JOINED)
+        .await
+        .expect("the sequencer never took the new composer process for another one");
+    took_a_block(restarted)
+        .await
+        .expect("the sequencer never took a block of the new composer process");
     follower.assert_no_process_death();
     node.assert_pair_converged().await;
     node.assert_no_process_death();

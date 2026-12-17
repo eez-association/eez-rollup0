@@ -33,30 +33,15 @@ use tracing::{Level, event};
 use crate::remote_composers::{BatchBuilder, RemoteComposers, State, unavailable};
 use crate::selection::{Collected, Received, Verdict, describe, log_strike, verdict_on};
 use crate::ticket::{Ticket, TicketKind};
-use crate::wire::{RichSyncTerms, TicketOutcome, Wire};
+use crate::wire::{OutcomeCharge, RichSyncTerms, TicketOutcome, Wire};
 
 /// The time from the Sync trigger to the Sync block's compose deadline under
-/// `timing`: the trigger fires `ceil((proof + slack) / L2) × L2` before the
-/// Sync block, the proof-start cutoff is `proof + slack` before it, and the
-/// compose deadline [`SYNC_PREPARE_MARGIN`] before the cutoff. Zero when the
-/// margin takes all of it.
+/// `timing`: [`RollupTiming::compose_window`], the time from the trigger to
+/// the proof-start cutoff, less [`SYNC_PREPARE_MARGIN`]. Zero when the margin
+/// takes all of it.
 #[must_use]
 pub fn sync_compose_time(timing: RollupTiming) -> Duration {
-    trigger_to_cutoff(timing).saturating_sub(SYNC_PREPARE_MARGIN)
-}
-
-/// The time from the Sync trigger to the slot's proof-start cutoff.
-fn trigger_to_cutoff(timing: RollupTiming) -> Duration {
-    trigger_to_sync(timing).saturating_sub(timing.proof_time() + timing.submission_slack())
-}
-
-/// The time from the Sync trigger to the Sync block: the trigger fires
-/// [`RollupTiming::proof_window_open`] after the L1 block it is anchored on,
-/// and the Sync block is the next L1 block's.
-fn trigger_to_sync(timing: RollupTiming) -> Duration {
-    timing
-        .l1_block_time()
-        .saturating_sub(timing.proof_window_open())
+    timing.compose_window().saturating_sub(SYNC_PREPARE_MARGIN)
 }
 
 /// [`sync_compose_time`], unless it is under [`MIN_TICKET_TIME`]: with less,
@@ -65,25 +50,23 @@ fn trigger_to_sync(timing: RollupTiming) -> Duration {
 ///
 /// # Errors
 ///
-/// The time is under [`MIN_TICKET_TIME`]; the error states the times and
-/// what to change.
+/// The time is under [`MIN_TICKET_TIME`]; the error states the timing and the
+/// times it gives, and the caller how to clear it.
 pub fn check_sync_compose_time(timing: RollupTiming) -> Result<Duration, TimingError> {
     let left = sync_compose_time(timing);
     if left >= MIN_TICKET_TIME {
         return Ok(left);
     }
-    let needed = SYNC_PREPARE_MARGIN + MIN_TICKET_TIME;
     Err(TimingError(format!(
-        "EEZ_PROOF_TIME_MS={} and EEZ_SUBMISSION_SLACK_MS={} on {} ms L2 blocks fire the Sync trigger {} ms before the proof-start cutoff, which leaves {} ms to the Sync block's compose deadline, {} ms before the cutoff, under the {} ms a rich Sync ticket needs, so no composer can compose a cross-chain block; change EEZ_PROOF_TIME_MS or EEZ_SUBMISSION_SLACK_MS so that their sum is at least {} ms below a whole multiple of the L2 block time, such as {} ms",
+        "EEZ_PROOF_TIME_MS={}, EEZ_SUBMISSION_SLACK_MS={} and EEZ_COMPOSE_TIME_MS={} on {} ms L2 blocks fire the Sync trigger {} ms before the proof-start cutoff, which leaves {} ms to the Sync block's compose deadline, {} ms before the cutoff, under the {} ms a rich Sync ticket needs, so no composer can compose a cross-chain block",
         millis(timing.proof_time()),
         millis(timing.submission_slack()),
+        millis(timing.compose_time()),
         millis(timing.l2_block_time()),
-        millis(trigger_to_cutoff(timing)),
+        millis(timing.compose_window()),
         millis(left),
         millis(SYNC_PREPARE_MARGIN),
         millis(MIN_TICKET_TIME),
-        millis(needed),
-        millis(trigger_to_sync(timing).saturating_sub(needed)),
     )))
 }
 
@@ -101,8 +84,8 @@ pub(crate) struct SyncAnswers {
     /// [`verdict_on`].
     judged: HashMap<B256, Verdict>,
     builder: B128,
-    /// The numbering of the builder's session when it answered.
-    numbering: u64,
+    /// The id of the session the builder answered in.
+    session: u64,
     builder_name: String,
     block: BlockNumHash,
     /// The digest of the held answer.
@@ -119,54 +102,33 @@ impl RemoteComposers {
         Duration::from_millis(deadline_ms.saturating_sub(self.inner.clock.now_unix_ms()))
     }
 
-    /// Sends `composer` in its session of `numbering` what became of `block`,
-    /// its answer to `ticket`.
+    /// Sends `composer`, in its session `session`, what became of `block`, its
+    /// answer to `ticket`, when that charges the block's txs: a `Staged` or
+    /// `NotPosted` block hears nothing.
     pub(crate) fn send_outcome(
         &self,
         composer: B128,
-        numbering: u64,
+        session: u64,
         ticket: u64,
         block: BlockNumHash,
         outcome: &CandidateOutcome,
     ) {
+        let Some(charge) = OutcomeCharge::of(outcome) else {
+            return;
+        };
         let outcome = TicketOutcome {
             ticket_id: ticket,
             block,
-            outcome: outcome.clone(),
+            charge,
         };
-        let frame = frame::Kind::Outcome(outcome.to_wire());
-        self.push_frame(composer, numbering, frame);
+        self.send_frame(composer, session, frame::Kind::Outcome(outcome.to_wire()));
     }
 
-    /// Tells `composer`, in its session of `numbering`, the sequencer did not
-    /// take `block`, its answer to `ticket`, so it re-queues the block's txs.
-    pub(crate) fn give_up(
-        &self,
-        composer: B128,
-        numbering: u64,
-        ticket: u64,
-        block: BlockNumHash,
-        reason: &str,
-    ) {
-        event!(
-            name: "eez.sequencer.ticket.given_up",
-            Level::WARN,
-            event_name = "eez.sequencer.ticket.given_up",
-            %composer,
-            ticket,
-            block.number = block.number,
-            block.hash = %block.hash,
-            %reason,
-            "did not take the rich Sync block {{block.number}} of composer {{composer}}; it re-queues its txs: {{reason}}",
-        );
-        let outcome = CandidateOutcome::NotPosted;
-        self.send_outcome(composer, numbering, ticket, block, &outcome);
-    }
-
-    /// Releases `answers` to the rich Sync `ticket`, which the sequencer did
-    /// not take: one with a [`verdict_on`] it in `judged` gets that verdict
-    /// and a strike, every other `NotPosted`. Answers to any other ticket hold
-    /// nothing to release.
+    /// Ends the sequencer's hold of `answers` to the rich Sync `ticket`,
+    /// which it did not take: one with a [`verdict_on`] it in `judged` gets
+    /// that verdict and a strike; every other composer reads from the chain
+    /// that its block was not taken. Answers to any other ticket hold
+    /// nothing.
     pub(crate) fn release(
         &self,
         ticket: &Ticket,
@@ -185,7 +147,7 @@ impl RemoteComposers {
                 self.judge(
                     ticket,
                     answer.composer,
-                    answer.numbering,
+                    answer.session,
                     &answer.name,
                     block,
                     verdict,
@@ -201,22 +163,15 @@ impl RemoteComposers {
                 ticket = ticket.id,
                 block.number = block.number,
                 block.hash = %block.hash,
-                "the rich Sync block {{block.number}} of composer {{name}} was not chosen; it re-queues its txs",
-            );
-            self.send_outcome(
-                answer.composer,
-                answer.numbering,
-                ticket.id,
-                block,
-                &CandidateOutcome::NotPosted,
+                "the rich Sync block {{block.number}} of composer {{name}} was not chosen",
             );
         }
     }
 
-    /// Releases the rich Sync answers the batcher left undecided, logged: the
-    /// held block's composer hears `NotPosted`, every other answer as
-    /// [`Self::release`] says. Done before the next Sync ticket goes out, so
-    /// each composer hears it while it still holds the block.
+    /// Releases the rich Sync answers the batcher left undecided, logged, as
+    /// [`Self::release`] says; the held block's composer hears nothing. Done
+    /// before the next Sync ticket goes out, so each verdict goes out before
+    /// that ticket.
     fn release_unanswered(&self) {
         let Some(answers) = self.lock().sync_answers.take() else {
             return;
@@ -230,13 +185,6 @@ impl RemoteComposers {
             block.hash = %answers.block.hash,
             composer = answers.builder_name,
             "the rich Sync block {{block.number}} of composer {{composer}} got no outcome before the next Sync ticket; released it and the other answers to ticket {{ticket}}",
-        );
-        self.send_outcome(
-            answers.builder,
-            answers.numbering,
-            answers.ticket.id,
-            answers.block,
-            &CandidateOutcome::NotPosted,
         );
         self.release(&answers.ticket, answers.rest, &answers.judged);
     }
@@ -261,7 +209,7 @@ impl RemoteComposers {
             ran_to_deadline,
             judged,
             builder: taken.composer,
-            numbering: taken.numbering,
+            session: taken.session,
             builder_name: taken.name,
             block: rich.header.num_hash(),
             digest,
@@ -409,11 +357,11 @@ impl Composer for RemoteComposers {
     /// whom the batch's dispositions strike if it fails on L1 or is not
     /// included ([`Composer::dispose`]). A prover that could not finish, or a
     /// postBatch that could not be built, would fail any block: the slot ends,
-    /// the latter striking the held block's composer; the outcome reaches it
-    /// as the batcher gave it. A rejection or a refused block strikes its
-    /// composer, and the next answer takes its place before the ticket's
-    /// deadline. A rejection turns down an identical answer too, and a
-    /// refused block every answer carrying it.
+    /// the latter striking the held block's composer; a prover failure
+    /// reaches it as the batcher gave it. A rejection or a refused block
+    /// strikes its composer, and the next answer takes its place before the
+    /// ticket's deadline. A rejection turns down an identical answer too, and
+    /// a refused block every answer carrying it.
     async fn candidate_outcome(
         &self,
         rollup_id: u64,
@@ -439,7 +387,7 @@ impl Composer for RemoteComposers {
             ran_to_deadline,
             mut judged,
             builder,
-            numbering,
+            session,
             builder_name,
             block,
             digest,
@@ -449,9 +397,8 @@ impl Composer for RemoteComposers {
             CandidateOutcome::Staged { batch_id } => {
                 let built = BatchBuilder {
                     composer: builder,
-                    numbering,
+                    session,
                     block,
-                    struck: false,
                 };
                 self.lock().batch_builder.insert(*batch_id, built);
                 true
@@ -468,9 +415,9 @@ impl Composer for RemoteComposers {
                     outcome,
                     reason: "the batcher could not build its postBatch".to_owned(),
                 };
-                self.judge(&ticket, builder, numbering, &builder_name, block, &verdict);
+                self.judge(&ticket, builder, session, &builder_name, block, &verdict);
             } else {
-                self.send_outcome(builder, numbering, ticket.id, block, &outcome);
+                self.send_outcome(builder, session, ticket.id, block, &outcome);
             }
             self.release(&ticket, rest, &judged);
             return Ok(None);
@@ -479,7 +426,7 @@ impl Composer for RemoteComposers {
             outcome,
             reason: "the batcher could not stage it".to_owned(),
         };
-        self.judge(&ticket, builder, numbering, &builder_name, block, &verdict);
+        self.judge(&ticket, builder, session, &builder_name, block, &verdict);
         let judged_as = match verdict.outcome {
             CandidateOutcome::Rejected { .. } => digest,
             _ => block.hash,
@@ -507,11 +454,11 @@ impl Composer for RemoteComposers {
         )))
     }
 
-    /// Each disposition that names a tx goes to the composer that built its
-    /// batch, in the session it answered in, and the builder is forgotten
-    /// with the batch's last disposition. A disposition that charges or
-    /// excludes a tx says the batch failed on L1 or was not included: it
-    /// strikes the batch's builder, once per batch, unless the session the
+    /// Each disposition that charges a tx goes to the composer that built
+    /// its batch, in the session it answered in, and the builder is forgotten
+    /// with the batch's disposition, which comes once. A disposition that
+    /// charges or excludes a tx says the batch failed on L1 or was not
+    /// included: it strikes the batch's builder, unless the session the
     /// builder answered in is gone.
     fn dispose(&self, rollup_id: u64, dispositions: Vec<BatchDisposition>) {
         if self.serves(rollup_id).is_err() {
@@ -522,29 +469,21 @@ impl Composer for RemoteComposers {
         let mut struck = Vec::new();
         {
             let mut state = self.lock();
-            for disposition in &dispositions {
-                struck.extend(strike_builder(&mut state, disposition));
-            }
-            let builders: Vec<Option<(B128, u64)>> = dispositions
-                .iter()
-                .map(|disposition| {
-                    let builder = state.batch_builder.get(&disposition.batch_id);
-                    builder.map(|builder| (builder.composer, builder.numbering))
-                })
-                .collect();
-            for disposition in dispositions.iter().filter(|d| !d.keep_released) {
-                state.batch_builder.remove(&disposition.batch_id);
-            }
-            for (disposition, builder) in dispositions.into_iter().zip(builders) {
+            for disposition in dispositions {
+                let Some(builder) = state.batch_builder.remove(&disposition.batch_id) else {
+                    if !disposition.txs.is_empty() {
+                        unknown.push(disposition.batch_id);
+                    }
+                    continue;
+                };
+                struck.extend(strike_builder(&mut state, builder, &disposition));
                 if disposition.txs.is_empty() {
                     continue;
                 }
-                match builder {
-                    None => unknown.push(disposition.batch_id),
-                    Some(builder) => match frames.iter_mut().find(|(to, _)| *to == builder) {
-                        Some((_, frame)) => frame.push(disposition),
-                        None => frames.push((builder, vec![disposition])),
-                    },
+                let to = (builder.composer, builder.session);
+                match frames.iter_mut().find(|(builder, _)| *builder == to) {
+                    Some((_, frame)) => frame.push(disposition),
+                    None => frames.push((to, vec![disposition])),
                 }
             }
         }
@@ -567,9 +506,9 @@ impl Composer for RemoteComposers {
                 "dropped the dispositions of {{batches}}: no composer is recorded as their builder",
             );
         }
-        for ((builder, numbering), dispositions) in frames {
+        for ((builder, session), dispositions) in frames {
             let frame = frame::Kind::Dispose(dispositions.to_wire());
-            self.push_frame(builder, numbering, frame);
+            self.send_frame(builder, session, frame);
         }
     }
 
@@ -590,25 +529,21 @@ impl RemoteComposers {
     }
 }
 
-/// Strikes the builder of `disposition`'s batch at the last ticket issued
-/// when the disposition charges or excludes a tx, unless a disposition of the
-/// batch struck it already or the session it answered in is gone. Returns the
-/// builder, its name, the ticket and what to log.
+/// Strikes `builder`, the builder of `disposition`'s batch, at the last
+/// ticket issued when the disposition charges or excludes a tx, unless the
+/// session it answered in is gone. Returns the builder, its name, the ticket
+/// and what to log.
 fn strike_builder(
     state: &mut State,
+    builder: BatchBuilder,
     disposition: &BatchDisposition,
 ) -> Option<(BatchBuilder, String, u64, (&'static str, String))> {
     let failure = failure_on_l1(disposition)?;
     let ticket = state.last_ticket;
-    let builder = state.batch_builder.get_mut(&disposition.batch_id)?;
-    if std::mem::replace(&mut builder.struck, true) {
-        return None;
-    }
-    let builder = *builder;
     let name = state
         .sessions
         .get(builder.composer)
-        .filter(|session| session.outbox.numbering() == builder.numbering)?
+        .filter(|session| session.id == builder.session)?
         .name
         .clone();
     state.sessions.strike(builder.composer, ticket);

@@ -160,6 +160,9 @@ The local topology contains:
   embedded L1 execution client.
 - An `eez-follower` Lighthouse beacon node that follows the canonical L1 and
   drives the embedded execution client through the Engine API.
+- With `eez.composers` above 0, an `eez-sequencer` and that many `eez-composer`
+  processes, each with its own Lighthouse, instead of the two above (see
+  [Sequencer and composers](#sequencer-and-composers)).
 - An `eez-proof-signer` that validates L2 windows and returns attestations to
   the node.
 - Optional L1 and L2 Blockscout instances, each with its own backend, contract
@@ -615,6 +618,9 @@ Kurtosis assigns different host ports automatically. Remember that
 - `scripts/verify-fault-recovery.sh`: proof-signer outage, node restart, and exact safe-prefix replay.
 - `scripts/verify-ingress-admission.sh`: live L1 front nonce-gap rejection and contiguous recovery.
 - `scripts/verify-bridge-round-trip.sh`: reference ETH bridge round-trip and independent follower checks.
+- `composers.star`, `composers-args.yaml`, `run-composers.sh` and
+  `scripts/verify-composers.sh`: the sequencer-and-composers topology, its
+  profile, its driver and its checks (below).
 
 ### Reorging L1
 
@@ -652,3 +658,67 @@ suites, then checks that every `BatchPosted` settlement is a successful type-3
 blob transaction. A peerless `eez-l2-follower` must then derive the composer's
 safe block hash from L1 alone, which pins the decoded blocks, state root, and
 ancestry. Logs land in `artifacts/kurtosis-blob-e2e`.
+
+### Sequencer and composers
+
+The `eez.composers` argument selects the L2 topology. At `0`, the default, the
+package starts the single-process `eez-node` and its `eez-follower` Lighthouse.
+From `1` to `8` it starts instead one `eez-sequencer` and that many
+`eez-composer` processes that follow it over `compose.v1`
+([the composer-sequencer link](../../docs/composer-sequencer-link.md)); such an
+args file must also set `eez.sequencer_key` and `eez.compose_time_ms`.
+`composers-args.yaml` is `blob-args.yaml` with `composers: 2`, a
+`sequencer_key`, `compose_time_ms: 1000`, and the node, proof-signer and deploy
+images tagged `composers` instead of `blob-ci`:
+
+```bash
+export KURTOSIS_ENCLAVE=eez-composers
+bash testing/kurtosis/run-composers.sh
+```
+
+| Service | Runs | Ports |
+| --- | --- | --- |
+| `eez-sequencer` | `eez-sequencer`: tickets, the choice among the composers' blocks, the commit, signed heads, batching, proving, posting and recovery. It runs no L1 node: it reads `el-1` and sends bundles to the rbuilder. | `l2-rpc`, `compose` (50051) |
+| `eez-composer-<n>` | `eez-composer` with `EEZ_SEQUENCER_URL`: its embedded L1, its pools and fronts, and the blocks the sequencer asks it for, paid to `0x000…c00<n>`. | `l1-engine`, `l2-rpc`, `l1-xchain`, `l2-xchain` |
+| `eez-composer-<n>-lighthouse` | The Lighthouse that drives that composer's embedded L1, configured as `eez-follower` is. | `http` |
+
+The proof signer and, on the blob profile, the peerless `eez-l2-follower` are
+the same as in the single-process topology. The sequencer and the composers
+boot with `EEZ_SYNC_L1_ONLY=1`, and the sequencer pays its own blocks to the
+fee collector in `deployments.env`. The L2 Blockscout, when enabled, reads the
+sequencer.
+
+**Identities and keys.** Before the deployment, a task in the deploy image
+writes a files artifact for the sequencer and for each composer,
+`<service>-identity`, mounted at `/identity`: its devp2p key, the enodes of the
+others for `--trusted-peers`, a TLS certificate and key under a CA made for the
+enclave (the sequencer's names `eez-sequencer`; the CA key never leaves the
+task) and, on a composer, the sequencer's address. The poster key and
+`eez.sequencer_key` reach only `eez-sequencer` and the deploy and identity
+tasks; a composer refuses to start with either. The proof-signer key reaches
+only the proof signer and the deploy task. `kurtosis run` prints the args
+file's keys in its plan output, as it does the poster key, and anyone with
+access to the Kurtosis engine can download the identity artifacts, so use only
+disposable devnet keys.
+
+**Timing.** With `compose_time_ms: 1000` the sequencer's Sync trigger fires
+2500 ms before the proof-start cutoff, which leaves 2300 ms to the Sync block's
+compose deadline, and each slot has 2 Live and 3 Future blocks (the link doc
+gives the arithmetic). In a single-process args file `compose_time_ms` sets
+that node's layout the same way.
+
+**Endpoints.** `ports.sh` exports the L2 RPC and both fronts of
+`eez-composer-${EEZ_DEVNET_COMPOSER:-1}` as `EEZ_DEVNET_L2_RPC`,
+`EEZ_DEVNET_L1_FRONT` and `EEZ_DEVNET_L2_FRONT`, and the sequencer's RPC, the
+canonical head, as `EEZ_DEVNET_SEQUENCER_RPC`. The workload scripts send
+cross-chain transactions through the selected composer's fronts, read its RPC,
+and take the sequencer's and that composer's logs as the node log.
+
+**The driver.** `run-composers.sh` starts the enclave as `start.sh` does and
+waits until every composer has joined. It checks the deployment against the
+sequencer, runs the shared wave suite and ingress admission through composer 1
+and a `mixed-pure` wave with reverting calls through each other composer, then
+`scripts/verify-composers.sh` (its header lists its checks), the blob-carrier
+check and the L1-derived follower against the sequencer. `EEZ_KEEP_ENCLAVE=1`
+leaves the enclave running. `verify-fault-recovery.sh` restarts `eez-node` and
+runs only on the single process. No CI job runs this topology.
