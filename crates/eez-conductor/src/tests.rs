@@ -393,6 +393,8 @@ struct Cluster {
     dir: tempfile::TempDir,
     configs: Vec<Config>,
     children: Vec<Option<Child>>,
+    /// Holds each member's port while its process is down or starting.
+    _ports: Vec<tokio::net::TcpSocket>,
 }
 impl Drop for Cluster {
     fn drop(&mut self) {
@@ -409,7 +411,7 @@ impl Cluster {
     fn with_heartbeat(heartbeat_ms: u64) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let sockets: Vec<_> = (0..3)
-            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .map(|_| Conductor::loopback_socket().unwrap())
             .collect();
         let peers: BTreeMap<_, _> = sockets
             .iter()
@@ -434,11 +436,11 @@ impl Cluster {
                 election_max_ms: 1000,
             })
             .collect();
-        drop(sockets);
         let mut cluster = Self {
             dir,
             configs,
             children: vec![None, None, None],
+            _ports: sockets,
         };
         for i in 0..3 {
             cluster.start(i);
@@ -793,23 +795,26 @@ async fn paused_old_leader_cannot_publish_after_takeover() {
 #[tokio::test]
 async fn json_checkpoints_replicate_byte_for_byte_through_log_and_snapshot() {
     let storage = tempfile::tempdir().unwrap();
-    let sockets: Vec<_> = (0..3)
-        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+    let mut sockets: Vec<_> = (0..3)
+        .map(|_| Some(Conductor::loopback_socket().unwrap()))
         .collect();
-    let addresses: Vec<_> = sockets.iter().map(|s| s.local_addr().unwrap()).collect();
+    let addresses: Vec<_> = sockets
+        .iter()
+        .map(|s| s.as_ref().unwrap().local_addr().unwrap())
+        .collect();
     let peers: std::collections::BTreeMap<_, _> = addresses
         .iter()
         .enumerate()
         .map(|(i, a)| ((i + 1) as u64, format!("http://{a}")))
         .collect();
-    drop(sockets);
-    let start = |i: usize| {
+    let mut start = |i: usize| {
         let config = serde_json::json!({
             "id": i + 1, "cluster": "verbatim", "listen": addresses[i], "peers": peers,
             "storage": storage.path().join(format!("{i}.db")),
             "token": "trusted-test-cluster-secret-token", "bootstrap": i == 0
         });
-        Conductor::start(serde_json::from_value(config).unwrap())
+        let socket = sockets[i].take().unwrap();
+        Conductor::start_on(serde_json::from_value(config).unwrap(), socket)
     };
     // The third member joins only after the log is compacted into a snapshot.
     let members = vec![start(0).await.unwrap(), start(1).await.unwrap()];

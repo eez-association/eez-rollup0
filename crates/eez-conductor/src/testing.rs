@@ -36,7 +36,7 @@ impl LeaderCluster {
 pub async fn leader_cluster(name: &str) -> LeaderCluster {
     let storage = tempfile::tempdir().unwrap();
     let sockets: Vec<_> = (0..3)
-        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+        .map(|_| Conductor::loopback_socket().unwrap())
         .collect();
     let addresses: Vec<_> = sockets.iter().map(|s| s.local_addr().unwrap()).collect();
     let peers: std::collections::BTreeMap<_, _> = addresses
@@ -44,15 +44,14 @@ pub async fn leader_cluster(name: &str) -> LeaderCluster {
         .enumerate()
         .map(|(i, a)| ((i + 1) as u64, format!("http://{a}")))
         .collect();
-    drop(sockets);
     let mut members = Vec::new();
-    for (i, address) in addresses.iter().enumerate() {
+    for (i, socket) in sockets.into_iter().enumerate() {
         let config = serde_json::json!({
-            "id": i + 1, "cluster": name, "listen": address, "peers": peers,
+            "id": i + 1, "cluster": name, "listen": addresses[i], "peers": peers,
             "storage": storage.path().join(format!("{i}.db")), "token": TOKEN, "bootstrap": i == 0
         });
         members.push(
-            Conductor::start(serde_json::from_value(config).unwrap())
+            Conductor::start_on(serde_json::from_value(config).unwrap(), socket)
                 .await
                 .unwrap(),
         );

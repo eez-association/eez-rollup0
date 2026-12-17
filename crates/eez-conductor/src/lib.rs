@@ -158,6 +158,29 @@ impl Conductor {
     pub async fn start(config: Config) -> Result<Self> {
         config.validate()?;
         let listener = tokio::net::TcpListener::bind(config.listen).await?;
+        Self::serve_on(config, listener).await
+    }
+
+    /// Starts on a socket the caller already bound to `config.listen`, so a
+    /// test's port stays taken from its choice to the server's start.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn start_on(config: Config, socket: tokio::net::TcpSocket) -> Result<Self> {
+        config.validate()?;
+        Self::serve_on(config, socket.listen(1024)?).await
+    }
+
+    /// A loopback socket bound to a free port and not listening. It holds the
+    /// port for `start_on`, or beside a member process whose own listener
+    /// binds the port too (both set SO_REUSEADDR).
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn loopback_socket() -> std::io::Result<tokio::net::TcpSocket> {
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.set_reuseaddr(true)?;
+        socket.bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+        Ok(socket)
+    }
+
+    async fn serve_on(config: Config, listener: tokio::net::TcpListener) -> Result<Self> {
         let store = storage::Store::open(
             config.storage.clone(),
             format!("v4:{}:{}", config.cluster, config.id),
