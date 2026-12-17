@@ -43,8 +43,9 @@ The heartbeat and election timeouts are sized for members on different continent
 members, its second-nearest peer): OpenRaft bounds each heartbeat ack by it, and the
 quorum reads that gate readiness need those acks. Keep the election
 timeout at 5-10x the heartbeat.
-`rpc_timeout_ms` also bounds each replicated entry and snapshot transfer; at the 2 s
-default a near-cap entry (~15 MiB) fails outright below roughly 60 Mbps, so leave headroom.
+`rpc_timeout_ms` also bounds each replicated entry and each snapshot piece; at the
+2 s default an entry near the 16 MiB limit (~15 MiB) fails outright below roughly
+60 Mbps, so leave headroom.
 
 Change `id`, `listen`, and `storage` for each member. Keep the peer map identical;
 set `bootstrap: false` on members 2 and 3. Bootstrap exactly one member of a new
@@ -89,7 +90,15 @@ the composers. Ordinary Reth RPC reads remain available on replicas.
    replica cannot displace a working leader. The candidate confirms quorum,
    restores the optimistic batch ledger and pool refusal windows, imports
    committed payloads and checks L1 ancestry. Activation checks the revision and
-   commits a monotonically increasing signed-head epoch.
+   commits the signed-head epoch: the wall clock in milliseconds at the
+   cluster's first activation, and the previous epoch plus 1 at every later
+   one, so a member whose clock runs ahead cannot push the epoch ahead of the
+   others' clocks. A cluster that starts after another sequencer has signed
+   heads for the rollup, such as a single sequencer that ran in between, starts
+   on empty conductor storage, so that its first activation takes the clock. On
+   storage that keeps an older epoch, its epoch stays below the other
+   sequencer's, and followers keep that sequencer's last head until L1's safe
+   block passes it.
 2. Each production operation captures `(term, member ID)` before starting.
    The block committer first requires engine validation, then commits the complete
    execution payload and header through Raft before canonicalizing the block.
@@ -102,10 +111,9 @@ the composers. Ordinary Reth RPC reads remain available on replicas.
    committed branch. A replicated sequencer also withholds a Live tick less
    than half an L2 interval before the armed trigger to leave time for Sync.
    A head update also includes any missing parents adopted locally by the Deriver.
-   The state machine checks a contiguous path to the L1-settled L2 base before
-   accepting the head or its delivery. This also covers a produced child racing
-   the controller's publication of a reorg replacement. The state machine rejects
-   commands belonging to another term or member.
+   The state machine accepts a head, or a delivery that carries blocks, only
+   under the descent rule (see "The log"), and rejects commands belonging to
+   another term or member.
 3. Sync composition commits the exact signed L1 bundle, fixed target, recovery
    checkpoint, and proposed Sync payload atomically before starting submission.
    The sender waits for the Sync block to commit before sending its bundle.
@@ -134,18 +142,116 @@ the composers. Ordinary Reth RPC reads remain available on replicas.
    Already-authorized bundles may finish delivery after demotion.
 
 Heads are indexed by hash and may move backward or change at the same height.
-The L1 Deriver remains authoritative: replay cannot replace an L1-settled block,
-and a committed branch whose recorded settlement origin was reorged is discarded
-in favor of the local L1-confirmed head. Missing L1 evidence prevents promotion.
+The L1 Deriver remains authoritative: replay never replaces a block the
+member's own L1 view confirms, and a committed branch whose base L1 reorged is
+discarded in favor of the local L1-confirmed head (see "Restore" in "The log").
+Missing L1 evidence prevents promotion.
 Existing optimistic recovery handles the retained transaction obligations.
 
-Raft logs, votes, applied state, and snapshots use redb transactions. An RPC/write
-acknowledgment follows durable storage. Snapshots are generated every 128 entries;
-finalized payload history is pruned as L1 finality advances. This first version
-uses bounded JSON records: proposals and application state are limited to 16 MiB,
-and HTTP bodies to 64 MiB. Exceeding the state limit fails closed. These limits
-and the full-state checkpoint cost must be sized and load-tested before using
-this implementation for a busy chain.
+## The log
+
+The log's **base** is the L1-confirmed L2 block (the highest L2 block L1 has
+confirmed, as the leader reads it), together with the latest post that
+confirmed it: the L1 block holding the post and its log index there. A post
+that resumes a batch confirms the same height again, after the Deriver rebuilt
+the block there from what L1 applied, so the base then names that later post
+and the rebuilt block. Every head write (a head, or a delivery that carries
+blocks) names the base the leader read. The leader reads the L1-confirmed L2
+number and that post in one read (`L1CanonicalHead::confirmed`), under the
+reconcile lock, then the L2 header at that number; its Deriver indexes a post
+only after committing the post's blocks under the same lock, so the header is
+the block that post confirmed. Until a post confirms any L2 block, the leader
+names the L2 genesis block as the base, at L1 block 0 with a zero hash and log
+index 0. A base at L2 block 0 needs
+no L1 check: the rollup's registration names the genesis block. A head write
+carries the blocks between its base and the head that the log does not hold:
+when the base moved down, as after an L1 reorg, they include the blocks the log
+deleted.
+
+Applying a head write checks the descent rule (below), stores the write's base
+and deletes the stored blocks at or below the base's L2 number, except the
+committed head. So the base moves inside the head write. The state machine
+does not check that the committed head descends from the new base: a walk that
+reaches the committed head ends there. The leader takes its write's base and blocks from
+its own canonical chain under the reconcile lock (`Journal::branch`), so a
+committed head its walk reaches lies on the same chain as that base.
+
+**The descent rule.** Walking parents from the proposed head, through the
+write's own blocks and then the stored ones, must reach the committed head
+above the base's height, or the write's base; a walk that arrives at the base's
+height on another block fails. A base moves to a lower L2 number only on
+another L1 block than the stored base's, which means L1 reorged. Later posts in
+the same L1 block can move it forward, and only a later post there, one that
+resumed the batch at the base's height, can name another block at that height:
+the rule compares the two posts' log indexes. The state machine refuses any other head
+write with
+"head descends from neither the committed head nor its L1-confirmed base". The
+leader runs the same check before it proposes, so it names the refusal
+locally, and pauses on it as on any refused write. The rule accepts a fork above the base on
+purpose, since every known fork comes from L1 or from the batch ledger: a
+failed batch's empty sibling, the Deriver's rebuild after a partial
+settlement, and a demotion of the head to the safe block when L1 moved safe
+off the head's chain. A leader whose L1 view is behind the stored base cannot
+write: it waits, and if that lasts past `health_timeout_ms` the watchdog
+quarantines it and another member leads.
+
+**Restore.** On each pass, a standby, and a candidate before it activates,
+compares the base with its own L1 view, reading the canonical L1 hash at the
+base's L1 block:
+
+| Its own L1 view | What it does |
+| --- | --- |
+| has no block at the base's L1 height yet, or holds the base's L1 block but has not indexed the post there (its own L1-confirmed block is below the base, or is another block at the base's height confirmed by an earlier post) | waits: its L1 view is behind |
+| holds the base's L1 block and has indexed the post there, or holds the base's block as its own L1-confirmed block, whichever post confirmed it | replays the committed blocks above its own L1-confirmed block or the base, whichever is higher (blocks at or below its own L1-confirmed block are its own L1-derived ones); it moves to the committed head when that head descends from its own L1-confirmed block, and otherwise to its own L1-confirmed block |
+| holds another L1 block at that height | retreats to its own L1-confirmed block: L1 reorged the base, whether or not its Deriver has reached that height |
+
+A member that cannot read L1 waits, logs why, and cannot activate. A member
+that waits because its L1 view is behind logs it at most once every 10 seconds,
+and cannot activate either.
+
+**Storage.** Raft logs, votes, applied state, and snapshots use redb
+transactions. An RPC/write acknowledgment follows durable storage. Each stored
+block is a row of a `blocks` table, keyed by its hash. One small record holds
+the session, epoch, revision, committed head, base, checkpoint, deliveries,
+last applied log ID and membership. A log entry is applied in one write
+transaction: its added rows, its deleted rows and the small record. The state
+in memory holds no blocks, and `/status` sends none.
+
+**Snapshots** are taken every 128 entries. A member builds one by streaming the
+small record and the rows into a file in its storage directory, and sends it
+to a peer in pieces of 4 MiB (`POST /rpc/snapshot-piece`, with the snapshot's
+ID, the piece's offset and whether it is the last). Each piece gets its own
+`rpc_timeout_ms`. The receiver appends the pieces to a temporary file and, at
+the last one, installs the snapshot, replacing all its rows in one
+transaction. Each piece carries the sender's vote: a piece whose vote is below
+the receiver's is refused with the receiver's vote, which ends the sender's
+leadership. It receives one snapshot at a time: a piece at offset 0 starts a
+new transfer and deletes an unfinished one whose vote is not above its own, and
+it refuses a piece out of order, a piece of another snapshot, a piece at offset
+0 below the unfinished transfer's vote, and a snapshot larger than 4 GiB. A
+transfer that gets no piece for three times `rpc_timeout_ms` is deleted at the
+next check, which runs every three times `rpc_timeout_ms`: three to six times
+`rpc_timeout_ms` after its last piece. A
+restart deletes partial files.
+
+| Limit | Value | Notes |
+| --- | --- | --- |
+| Log entry | 16 MiB (`MAX_ENTRY_BYTES`) | the conductor's only rule on a log entry's size; a larger proposal is refused |
+| Snapshot piece | 4 MiB (`SNAPSHOT_PIECE_BYTES`) | each within one `rpc_timeout_ms` |
+| Received snapshot | 4 GiB (`MAX_SNAPSHOT_BYTES`) | a larger transfer is refused and its file deleted |
+| HTTP body | 64 MiB after inflation | |
+
+**Sizing.** The rows hold every block above the base, so they grow until the
+next L1 post confirms them. The log is sized for 15 to 20 minutes between L1
+posts. With 2 s L2 blocks that is 450 to 600 blocks above the base, plus up to
+300 from one catch-up. An almost empty block encodes to about 2 KB, so the rows
+hold about 1.2 MB; at 40 KB per block they hold about 24 MB, six snapshot
+pieces. With a write per block, a snapshot comes about every 4 minutes. These
+numbers are estimates for load tests to confirm, as is the cost of the whole
+recovery checkpoint that every head write carries. Nothing bounds the rows
+while no post lands: they grow by about 72 MB per hour at 40 KB per block, and
+production never stops for it. Each member logs a WARN once its rows hold more
+blocks than one hour of L2 blocks.
 
 ## L1 submission requirement
 
@@ -174,9 +280,10 @@ CARGO_INCREMENTAL=0 cargo test --locked -p eez-conductor --lib -- --nocapture
 
 These run OpenRaft's storage conformance suite and launch real OS processes with
 HTTP peer RPCs and temporary redb databases. They cover leader death, snapshot
-installation after log compaction, restart, prepared-data survival, rewinds,
-quorum loss, and a suspended former leader resuming after takeover. Test children
-are killed/reaped and their temporary databases removed, including on failure.
+installation in several pieces after log compaction, restart, prepared-data
+survival, rewinds, quorum loss, and a suspended former leader resuming after
+takeover. Test children are killed/reaped and their temporary databases
+removed, including on failure.
 Driver tests use a mock engine to check validation and authorization order,
 bounded burst writes and early termination. A loopback RPC test pins one
 connection to a standby and redirects the next to the leader. A signer test
@@ -202,13 +309,10 @@ Changing leader can reset a composer session. A body already released by its
 composer cannot be reconstructed from a ledger entry on the successor.
 An admission response gives no quorum durability guarantee.
 
-The database records its storage format (currently `v4`) with the cluster identity,
-and a member refuses a database written in another format. All voters must run the
-same build; rolling upgrades from earlier draft formats are unsupported.
-
-
-Format `v4` embeds valid JSON payloads directly and keeps base64 for
-other byte strings. Old readers may fail on the embedded representation.
-Do not reuse a v3 database. Begin with a coordinated cutover and fresh storage
-after outstanding work has settled. Peer requests above 1 KiB use zstd.
+The database records its storage format, `v5`, with the cluster identity and
+the member ID, and a member refuses a database in any other format. Format
+`v5` stores each block as its own row, embeds valid JSON payloads directly and
+keeps base64 for other byte strings. All voters run the same build. To move to
+another format, start every member on fresh storage after outstanding work has
+settled. Peer requests above 1 KiB use zstd.
 The receiver limits inflated bodies to 64 MiB.
