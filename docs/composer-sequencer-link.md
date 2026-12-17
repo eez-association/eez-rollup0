@@ -47,7 +47,7 @@ sequencer. The link adds or changes these:
 
 | Variable | Process | Default | Meaning |
 |---|---|---|---|
-| `EEZ_SEQUENCER_URL` | composer | unset | `http://host:port`, or `https://host:port` for TLS |
+| `EEZ_SEQUENCER_URL` | composer | unset | `http://host:port`, or `https://host:port` for TLS; for [replicated sequencers](conductor.md), every member's address, separated by commas |
 | `EEZ_SEQUENCER_ADDRESS` | composer | required | the signer of the heads it follows |
 | `EEZ_COMPOSER_NAME` | composer | instance's first 4 bytes, hex | its name in the sequencer's log |
 | `EEZ_L1_CHAIN_ID` | composer | required | the L1 chain id its L1 RPC must serve |
@@ -90,8 +90,9 @@ sequencer. The link adds or changes these:
 - A composer's `EEZ_L2_RPC_URL` is the upstream of its L2 front and must be the composer's own
   L2 RPC. The front checks only that it serves the L2 chain, so the sequencer's RPC is taken too:
   the front's checks then read the sequencer's state, and what it forwards, a contract creation
-  among them, enters the sequencer's pool, which only fallback blocks draw on; such a tx lands
-  once gossip carries it to a composer or a fallback block takes it.
+  among them, enters the sequencer's pool, which only the blocks the sequencer builds itself
+  draw on, its fallback and catch-up blocks among them; such a tx lands once gossip carries it
+  to a composer or one of those blocks takes it.
 
 At subscription the sequencer compares the composer's `compose.v1` version, rollup id, L2 chain
 id, genesis hash, EEZ registry, `EEZL2` address, `EEZ_L1_BLOCK_TIME_MS`, `EEZ_L2_BLOCK_TIME_MS`, a
@@ -105,17 +106,42 @@ it. The composer checks the welcome in turn, and stops when it names another `co
 rollup id or head signer (`EEZ_SEQUENCER_ADDRESS`) than its own. Only these stop it: this refusal
 with `FAILED_PRECONDITION` and such a welcome. A subscription refused with another code,
 `INVALID_ARGUMENT` for a request the sequencer cannot read among them, or a malformed welcome,
-counts as a lost link, and the composer tries again (250 ms, doubling to 5 s between tries).
+counts as a lost link, and the composer tries again (250 ms, doubling to 5 s between tries; with
+several addresses, see below).
 
 `testing/kurtosis/composers-args.yaml` runs one sequencer and two composers over mutual TLS on a
 local Kurtosis devnet.
 
-For [replicated sequencers](conductor.md), direct this link to the ready
-leader. Each subscription retry dials a new connection. Demotion ends the
-session, and reactivation starts a new session even on the same process.
-A provisional parent on this link uses the `EEZ Composer Head` signing
-domain. Only the committed head can carry a public overlay signature.
-Upgrade the composers to support this domain before enabling replication.
+For [replicated sequencers](conductor.md), `EEZ_SEQUENCER_URL` lists every member's address,
+separated by commas, and the composer keeps one session, with the leader. It dials the members
+directly; no proxy routes the link through one address. A standby refuses a subscription with
+`UNAVAILABLE` ("sequencer on standby"). The composer tries the addresses in their order, starting
+with the first:
+
+- a try that ends before the welcome (a standby's refusal, a failed connection or any other lost
+  link) moves it to the next address at once;
+- after a whole round of the list with no welcome, it waits before the next round, 250 ms
+  doubling to 5 s;
+- when a welcomed subscription ends, it waits 250 ms and starts a round with the next address;
+- `FAILED_PRECONDITION` from a member, or a welcome naming another version, rollup id or head
+  signer, is logged at ERROR (`eez.composer.sequencer.refused`, naming the member and the
+  mismatch) and moves it to the next address like a try that ends before the welcome; it stops
+  once a whole round of the list meets such a refusal and no welcome. A standby's `UNAVAILABLE`
+  and a lost link neither count as a refusal nor clear one. So during a rolling upgrade that
+  changes the `compose.v1` version or the block-rules version, a composer of the old version
+  exits once one upgraded member refuses it and no member welcomes it within a round, and the
+  operator restarts it on the new version.
+
+With one address this is the retry of a single sequencer. The composer logs the INFO
+`eez.composer.sequencer.member_changed` each time it moves to another address, and sends `Submit`
+and `Blocks` to the member it follows. A leader that has lost its leadership without knowing it
+keeps its composers' sessions until it stands by, at the latest when one of its writes fails or
+its watchdog quarantines it. Demotion ends and drops every session, so after a change of leader,
+or a reactivation on the same process, each composer subscribes again into a fresh session, and
+a batch staged before the demotion is charged nothing.
+
+Replicated sequencers stream only heads their log has committed, with the signature the overlay
+carries.
 
 ## Sessions and identity
 
@@ -143,12 +169,11 @@ once, when it is issued, and one that cannot be sent then is lost.
 ## A ticket's life
 
 A **ticket** asks for one block: the child of a given parent at a given timestamp. A **Live**
-ticket asks for a block of the regular L2 cadence (a catch-up block is a Live ticket with a past
-timestamp). Between triggers, a live tick asks for every block whose timestamp has arrived, one
-ticket each, whether or not the L1 block of its slot has. After each block it returns when another
-event waits, the next tick or a trigger, and the next tick builds on; it stops at the speculative
-depth, and on a Sync height where no empty block can be built. There is no
-live tick before the first trigger, whose Sync height gives the ticks the Sync grid. When a block
+ticket asks for a block of the regular L2 cadence. Between triggers, a live tick asks for every
+block whose timestamp has arrived, one ticket each, whether or not the L1 block of its slot has.
+After each block it returns when another event waits, the next tick or a trigger, and the next
+tick builds on; it stops at the speculative depth, and on a Sync height where no empty block can
+be built. There is no live tick before the first trigger, whose Sync height gives the ticks the Sync grid. When a block
 sits on a Sync height no trigger has built, the sequencer builds the empty block there itself,
 without a ticket, so it can end a batch chunk; a trigger's catch-up and fallback blocks can still
 carry pool txs on a Sync height. A tick builds nothing while a rich Sync block's postBatch above
@@ -167,8 +192,20 @@ depth cap forces a catch-up. A **Future** ticket asks for a
 block between the Sync trigger and the Sync block. A **Sync** block is the last block of a
 postBatch's range, at most one per L1 block: a **plain Sync** ticket asks for one without
 cross-chain effects, a **rich Sync** ticket for one with the cross-chain txs the composer can
-settle (next section). The sequencer asks for every block except its empty Sync blocks and the
-blocks a Sync trigger leaves too little time for a ticket (below), which it builds itself.
+settle (next section). The sequencer asks for every block except its empty Sync blocks, its
+catch-up blocks, the blocks a Sync trigger leaves too little time for a ticket (below) and, under
+replicated sequencers, a Sync trigger's Future blocks, which the leader builds itself.
+
+**Catch-up blocks.** When closing an L1 slot needs more blocks than one slot holds, as after a
+stall or a restart, a Sync trigger makes a **catch-up**: up to 300 Live blocks with past
+timestamps, then the Sync block that ends it. The sequencer builds every block of a catch-up
+itself, issues no ticket for any of them and waits for no composer, with or without
+[replicated sequencers](conductor.md). It builds each Live block from its own L2 pool, or as the
+empty block when that build fails. The Sync block is never rich, since a catch-up drains no
+cross-chain txs: it is the sequencer's empty Sync block, with a minimal batch, a historical
+chunk or no batch, or, when the batcher gives no block (as when its minimal batch fails), a
+plain Sync block the sequencer builds from its pool, or empty. It logs one INFO
+`eez.sequencer.catchup.built` per catch-up, and none of these blocks counts as a fallback.
 
 **Who gets it.** Every connected composer gets every ticket, right after the signed head of the
 ticket's parent. A composer answers at most once per ticket. `Accepted` means the sequencer
@@ -304,10 +341,10 @@ builds the block itself, and logs the WARN `eez.sequencer.block.fallback` with t
 number of fallbacks in a row. A late answer to that ticket is refused `LATE`; the composer follows
 the committed block like any other. That number counts the fallbacks in a row among the blocks
 the sequencer asks composers for (Live, Future and plain Sync): a composer's block of those kinds
-resets it, a rich Sync block does not, and a block built without a ticket neither counts nor
-resets it. From as many fallbacks in a row as an L1 slot has blocks, the event is logged at
-ERROR, once a composer has joined this sequencer process and counting from the first fallback
-after that join: the blocks a starting sequencer builds while its composers connect are WARNs
+resets it, a rich Sync block does not, and a block built without a ticket, a catch-up block
+among them, neither counts nor resets it. From as many fallbacks in a row as an L1 slot has
+blocks, the event is logged at ERROR, once a composer has joined this sequencer process and
+counting from the first fallback after that join: the blocks a starting sequencer builds while its composers connect are WARNs
 that do not count toward it, and so are all the fallbacks of a sequencer no composer ever joins.
 So a composer slower than a trigger's share that serves the other blocks it is asked for costs
 WARNs, not ERRORs (but see the limits for a layout with one Live block per slot).
@@ -428,8 +465,8 @@ Each process builds its blocks to its own `EEZ_L2_FEE_RECIPIENT`. The header rul
 beneficiary and the extra data to the builder and the subscription does not compare them. It does
 compare the fee collector of the L2 genesis config, which execution credits the base fees to: a
 composer with another one would build blocks whose state root the sequencer's reth refuses. The
-sequencer's fallback blocks, empty Sync blocks and empty blocks pay the sequencer's. Every builder
-in this repository writes empty extra data. The DA payload records each block's beneficiary and
+sequencer's fallback and catch-up blocks, empty Sync blocks and empty blocks pay the sequencer's.
+Every builder in this repository writes empty extra data. The DA payload records each block's beneficiary and
 extra data, and the Deriver rebuilds every block with them. The blob budget sizes a Sync block as
 if its beneficiary differs from its parent's and it carries 32 bytes of extra data that differ
 from its parent's, so a composer's choices never push a batch over the budget.
@@ -608,22 +645,24 @@ capped" in the limits).
 
 - Each side's three TLS variables are set together, or none of them for plaintext. An empty value
   counts as unset; a partial set is a startup error naming the missing variables. On the
-  composer, an `https` URL needs the three, and the three need an `https` URL.
+  composer, an `https` address in `EEZ_SEQUENCER_URL` needs the three, and the three need every
+  address to be `https`; one TLS configuration serves all of them.
 - The files are read and checked at startup: a file that cannot be read, holds no certificate or
   no key, or a key that is not its certificate's, is a startup error naming the file.
 - Each side logs at INFO which the link is (`eez.node.compose_listen.bound` on the sequencer,
   `eez.node.sequencer_link` on the composer, with `link = "mutual TLS"` or `"plaintext"`). Key
   material and file contents are never logged. A plaintext sequencer bound beyond loopback logs
   the WARN `eez.node.compose_listen.not_loopback`.
-- The sequencer's certificate names the host of `EEZ_SEQUENCER_URL` (a DNS name or an IPv4
-  address; an `https` URL whose host is an IPv6 literal, such as `https://[::1]:50051`, is
-  refused at startup) and chains to `EEZ_SEQUENCER_TLS_CA`. A composer's chains to
+- Each sequencer's certificate names the host of its address in `EEZ_SEQUENCER_URL` (a DNS name
+  or an IPv4 address; an `https` address whose host is an IPv6 literal, such as
+  `https://[::1]:50051`, is refused at startup) and chains to `EEZ_SEQUENCER_TLS_CA`; with
+  replicated sequencers, each member's certificate names its own host. A composer's chains to
   `EEZ_COMPOSE_TLS_CLIENT_CA`; anyone holding one may be a composer. A certificate that lists
   extended key usages must include `serverAuth` (the sequencer) or `clientAuth` (a composer).
   Both use rustls, TLS 1.2 or 1.3, the sequencer with the ring provider.
 
 A composer without a certificate, with one from another CA or an expired one, and a sequencer
-certificate that does not name the URL's host, are all refused at the handshake:
+certificate that does not name its address's host, are all refused at the handshake:
 
 - The composer logs WARN `eez.composer.sequencer.disconnected` with the error and the errors
   under it, rustls's reason among them, and tries again with its usual backoff, so a fixed
@@ -634,7 +673,8 @@ certificate that does not name the URL's host, are all refused at the handshake:
 - A plaintext composer against a TLS sequencer gets an HTTP/2 error and logs the same WARN on
   every try.
 - A TLS failure never stops the composer; a subscription refused with `FAILED_PRECONDITION`, or a
-  welcome naming another version, rollup id or head signer, does.
+  welcome naming another version, rollup id or head signer, does, once a whole round of the list
+  meets one and no welcome.
 
 ## Limits and known gaps
 
@@ -650,12 +690,16 @@ certificate that does not name the URL's host, are all refused at the handshake:
   so a dead peer is noticed in about 3 s. The sequencer's logs show at most 64 characters of a
   composer's name and 512 of the reason of its "not ready" or "failed" answer, control characters
   replaced.
-- **Clocks.** A composer ignores a signed head whose epoch, the sequencer's start by its wall
-  clock, is more than 10 s (`MAX_FUTURE_MS`) ahead of its own wall clock, and logs the WARN
-  `eez.composer.sequencer.head_ignored` (`Future`). So a composer's clock must not run more than
-  10 s behind the sequencer's: one further behind adopts no head until the sequencer has run for
-  the difference less 10 s, and meanwhile answers "not ready" to tickets on the heads it ignored,
-  so the sequencer builds those blocks through its fallback.
+- **Clocks.** A composer ignores a signed head whose epoch is more than 10 s (`MAX_FUTURE_MS`)
+  ahead of its own wall clock, and logs the WARN `eez.composer.sequencer.head_ignored`
+  (`Future`). A single sequencer's epoch is its start, by its wall clock, in milliseconds.
+  [Replicated sequencers](conductor.md) take the wall clock of the member that activates first,
+  then the previous epoch plus 1 at each later activation, so their epoch stays at that first
+  activation, whatever the members' clocks say. So a composer's clock must not run more than 10 s
+  behind the clock that set the epoch: one further behind adopts no head until the sequencer, or
+  the replicated sequencers since their first activation, have run for the difference less 10 s,
+  and meanwhile answers "not ready" to tickets on the heads it ignored, so the sequencer builds
+  those blocks through its fallback.
 - **A composer that keeps losing.** Its pure L2 txs still land through gossip in other blocks.
   Its cross-chain txs are only in its own held pool, so they land only in a rich Sync block it
   builds; each time it loses they are usable again at its next drain, uncharged, and they can wait
@@ -681,7 +725,7 @@ certificate that does not name the URL's host, are all refused at the handshake:
 - **The first import is not bounded.** The first block of a ticket is imported even after the
   deadline, so one block's execution can take the sequencer past it.
 - **A lone composer that is stuck but connected** is waited for until the deadline on every
-  ticket, so a catch-up burst behind it costs one timeout per block.
+  ticket. A catch-up does not wait for it: the sequencer builds catch-up blocks itself.
 - **Shared pools give the block to the fastest composer.** Gossip gives every composer the same
   pure L2 txs, so their blocks use the same gas and, among composers of the same standing (both
   established or both newly joined, neither struck), the earlier answer wins. Tips follow answer

@@ -204,8 +204,8 @@ cargo run -p eez-node -- node \
   --datadir "$EEZ_L2_DATADIR"
 ```
 
-`eez-sequencer`, from the same package and in the same node image, runs only the
-sequencer side, for `eez-composer` processes started with `EEZ_SEQUENCER_URL`
+`eez-sequencer`, from the `eez-sequencer` package and in the same node image, runs
+only the sequencer side, for `eez-composer` processes started with `EEZ_SEQUENCER_URL`
 ([the composer-sequencer link](docs/composer-sequencer-link.md)). The Dockerfile
 also builds an image with one node binary: `docker build --target sequencer`,
 `--target composer` or `--target follower`.
