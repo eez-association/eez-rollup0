@@ -319,10 +319,19 @@ impl Inspector<EezEvmTypes> for SessionInspector<'_> {
 
         // A proxy in a static frame routes to `staticCrossChainCall`. Only an
         // L2-to-L1 read is supported; other static proxy calls stay with the
-        // EVM, whose lookup misses exactly as it does on chain.
+        // EVM, whose lookup misses exactly as it does on chain. A callback from
+        // a target is rejected: its lookup can miss with a different error here
+        // than at settlement.
         let call_mode = CallMode::from_is_static(message.is_static());
         if call_mode == CallMode::Static && !info.original_rollup_id.is_mainnet() {
-            return None;
+            if self.caller_rollup_id == self.dispatcher.entry_rollup_id() {
+                return None;
+            }
+            self.record_error(ExecutorError::Encoding(format!(
+                "static callback from {} to {} is not supported",
+                self.caller_rollup_id, info.original_rollup_id
+            )));
+            return Some(self.answer(message, InstrStop::Revert, Bytes::new()));
         }
 
         let req = eez_protocol::ExecutionRequest {
@@ -409,7 +418,7 @@ mod tests {
     use crate::local::sim::{disable_checks, synthetic_call};
     use crate::new_overlay_channel;
     use alloy_consensus::Header;
-    use alloy_primitives::{B256, U256, address};
+    use alloy_primitives::{B256, U256, address, bytes};
     use eez_evm::EezEvmConfig;
     use eez_protocol::{EEZ_AUTHORIZED_PROXIES_SLOT, EEZL2_AUTHORIZED_PROXIES_SLOT};
     use evm2::bytecode::Bytecode;
@@ -517,6 +526,70 @@ mod tests {
             inspector.take_error(),
             Some(ExecutorError::Provider(_))
         ));
+    }
+
+    /// A target's static callback is rejected even if the target ignores its
+    /// failure; on the source chain the same call stays with the EVM.
+    #[test]
+    fn static_callback_from_a_target_is_rejected() {
+        let config = EezEvmConfig::new(Arc::new(
+            ChainSpecBuilder::mainnet().cancun_activated().build(),
+        ))
+        .expect("config");
+        let mut env = config
+            .evm_env(&Header {
+                excess_blob_gas: Some(0),
+                ..Default::default()
+            })
+            .expect("env");
+        disable_checks(&mut env);
+        // STATICCALLs the proxy and drops the result.
+        let mut code = bytes!("5f5f5f5f73").to_vec();
+        code.extend_from_slice(PROXY_ADDR.as_ref());
+        code.extend_from_slice(&bytes!("5afa5000"));
+        let code = Bytecode::new_legacy(code.into());
+
+        for (entry_rollup_id, rejected) in [(RollupId(1), true), (RollupId::MAINNET, false)] {
+            let mut db = InMemoryDB::default();
+            db.insert_account_info(
+                &DESTINATION_ADDR,
+                AccountInfo::default().with_code(code.clone()),
+            );
+            db.insert_account_storage(
+                &CONTRACT,
+                &proxy_mapping_key(PROXY_ADDR, EEZ_AUTHORIZED_PROXIES_SLOT).into(),
+                &packed_proxy_value(),
+            );
+            let tx = synthetic_call(
+                1,
+                CALLER,
+                DESTINATION_ADDR,
+                Bytes::new(),
+                U256::ZERO,
+                100_000,
+            );
+            let mut builder = CompositionBuilder::new(entry_rollup_id, HashMap::new());
+            let mut inspector = SessionInspectorFactory::new(
+                lookup(EEZ_AUTHORIZED_PROXIES_SLOT),
+                RollupId::MAINNET,
+                new_overlay_channel(),
+            )
+            .build(&mut builder);
+            let _ = config
+                .block_executor_factory()
+                .evm_with_env(db, env.clone())
+                .transact_with_inspector(&tx, &mut inspector)
+                .expect("executes")
+                .discard();
+
+            let error = inspector.take_error();
+            assert_eq!(
+                matches!(error, Some(ExecutorError::Encoding(_))),
+                rejected,
+                "{entry_rollup_id}: {error:?}"
+            );
+            assert!(rejected || error.is_none(), "{error:?}");
+        }
     }
 
     #[test]

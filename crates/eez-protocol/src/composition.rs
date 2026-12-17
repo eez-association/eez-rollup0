@@ -553,6 +553,12 @@ impl CompositionBuilder {
         // dropped with the builder.
     }
 
+    /// Rollup the composed transaction runs on.
+    #[must_use]
+    pub const fn entry_rollup_id(&self) -> RollupId {
+        self.entry_rollup_id
+    }
+
     /// Number of [`ExecutedAction`]s captured so far in this composition.
     ///
     /// Used by the EVM inspector to bracket a CALL frame: snapshot
