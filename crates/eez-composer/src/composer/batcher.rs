@@ -68,7 +68,7 @@ pub(super) struct SlotInputs {
     /// The ledger holds a postBatch above the cursor that is not yet resolved.
     pub(super) batch_in_flight: bool,
     /// Why no blob post can land now. `None` when one can, when posting
-    /// calldata, or when a batch in flight decides the slot first.
+    /// calldata, or when the slot cannot post ([`slot_can_post`]).
     pub(super) blob_fee_error: Option<String>,
     /// The L1-confirmed cursor.
     pub(super) cursor: u64,
@@ -155,6 +155,15 @@ pub(super) fn slot_emission(inputs: SlotInputs) -> SlotEmission {
         SyncSlotMode::Catchup => SlotEmission::MinimalBatch,
         SyncSlotMode::Steady => SlotEmission::Ticket,
     }
+}
+
+/// Whether [`slot_emission`] can emit a post if the blob fee allows: not with
+/// a batch in flight, nor on a [`SyncSlotMode::Empty`] slot whose range is at
+/// or under the cap. Only a slot that can post reads the fee.
+pub(super) fn slot_can_post(inputs: &SlotInputs) -> bool {
+    !inputs.batch_in_flight
+        && (inputs.mode != SyncSlotMode::Empty
+            || inputs.sync_height.saturating_sub(inputs.cursor) > inputs.max_blocks)
 }
 
 /// Emission bounds, resolved once at construction. `timing` is here for its
@@ -2424,6 +2433,8 @@ mod tests {
             (Steady, false, fee(), past_cap, EmptyBlock(no_fee())),
             (Catchup, false, fee(), CURSOR + 1, EmptyBlock(no_fee())),
             (Empty, false, fee(), CURSOR + 1, EmptyBlock(no_fee())),
+            (Empty, false, fee(), at_cap, EmptyBlock(no_fee())),
+            (Empty, false, fee(), past_cap, EmptyBlock(no_fee())),
             // Past the cap a historical chunk, in every mode.
             (Steady, false, None, past_cap, HistoricalChunk),
             (Catchup, false, None, past_cap, HistoricalChunk),
@@ -2446,6 +2457,17 @@ mod tests {
                 max_blocks: MAX_BLOCKS,
             };
             assert_eq!(slot_emission(inputs.clone()), emission, "{inputs:?}");
+            // A fee error always gives an empty block, so the fee read is
+            // skipped exactly where the block is empty without one.
+            let no_fee_error = SlotInputs {
+                blob_fee_error: None,
+                ..inputs.clone()
+            };
+            assert_eq!(
+                slot_can_post(&inputs),
+                !matches!(slot_emission(no_fee_error), EmptyBlock(_)),
+                "{inputs:?}"
+            );
         }
     }
 
