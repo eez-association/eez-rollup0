@@ -9,7 +9,7 @@ use eez_l1::{
     BundleTarget, DropReason, L1Error, L1Event, RelayReply, SendOutcome, SentBundle, Submitter,
 };
 use reth_primitives_traits::AlloyBlockHeader;
-use reth_storage_api::{BlockReader, StateProviderFactory, TransactionsProvider};
+use reth_storage_api::{BlockHashReader, BlockReader, StateProviderFactory, TransactionsProvider};
 use tokio::sync::broadcast;
 use tracing::{Level, event};
 
@@ -212,13 +212,17 @@ where
     <L2 as TransactionsProvider>::Transaction: Encodable2718,
 {
     /// Remove the settled batches the cursor has confirmed from the ledger,
-    /// then run [`Self::recover_batches`].
+    /// those whose Sync block is still canonical included, then run
+    /// [`Self::recover_batches`].
     pub(super) async fn reconcile_slot_batches(
         &self,
         rollup_id: u64,
         rollup: &RollupState<L2>,
         cursor: u64,
     ) -> Option<RecoveryOutcome> {
+        rollup.optimistic.settle_canonical(cursor, |height| {
+            rollup.l2_provider.block_hash(height).ok().flatten()
+        });
         let settled = rollup.optimistic.resolve_below_cursor(cursor);
         self.inner.removed(rollup_id, settled);
         self.recover_batches(rollup_id, rollup, cursor).await
@@ -739,9 +743,10 @@ pub(super) enum BundleVerdict {
 }
 
 /// The verdict L1's outcome gives. The relay's answer never decides it: only a
-/// bundle the relay accepted is charged, and a skipped pinned slot or
-/// `waive_charge` (the target block's timestamp differs from the pin, or the
-/// node sent the bundle late) waives that. L1 picks the budget: a drop costs
+/// bundle the relay accepted is charged, and a skipped pinned slot, a target
+/// block that stayed unreadable or `waive_charge` (the target block's
+/// timestamp differs from the pin, or the node sent the bundle late) waives
+/// that. L1 picks the budget: a drop costs
 /// an exclusion, a landed post that applied nothing an attempt.
 pub(super) fn bundle_verdict(
     sent: &SentBundle,
@@ -765,7 +770,7 @@ pub(super) fn bundle_verdict(
             charge: charge_if(AttemptCharge::Settlement),
         },
         SendOutcome::Dropped {
-            reason: DropReason::PinnedSlotSkipped,
+            reason: DropReason::PinnedSlotSkipped | DropReason::TargetUnreadable,
             ..
         } => BundleVerdict::Failed {
             charge: AttemptCharge::None,
@@ -1192,6 +1197,7 @@ mod tests {
             ("slot skipped", dropped(DropReason::PinnedSlotSkipped)),
             ("slot excluded", dropped(DropReason::PinnedSlotExcluded)),
             ("target passed", dropped(DropReason::TargetPassed)),
+            ("target unreadable", dropped(DropReason::TargetUnreadable)),
             (
                 "unread",
                 SendOutcome::IncludedUnread {
