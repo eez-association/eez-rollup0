@@ -40,14 +40,19 @@ pub fn action_from_entry(entry: &ExecutionEntrySol, local: RollupId) -> Protocol
             "a DA action cannot carry nested expected calls".to_string(),
         ));
     }
-    if call.isStatic || call.revertNextNCalls != 0 {
+    if call.revertNextNCalls != 0 {
         return Err(crate::ProtocolError::InvalidEncoding(
-            "a DA action needs a flat, mutable call: no static call, no revert span".to_string(),
+            "a DA action needs a flat call: no revert span".to_string(),
         ));
     }
     // An entry whose call originates here is our outbound settlement, so its
     // target is the settlement L1; anything else is an inbound delivery to us.
     let source_rollup_id = RollupId(call.sourceRollupId);
+    if call.isStatic && source_rollup_id != local {
+        return Err(crate::ProtocolError::InvalidEncoding(
+            "a DA action carries a static call only for an outbound read".to_string(),
+        ));
+    }
     let target_rollup_id = if source_rollup_id == local {
         RollupId::MAINNET
     } else {
@@ -67,6 +72,7 @@ pub fn action_from_entry(entry: &ExecutionEntrySol, local: RollupId) -> Protocol
         source_address: call.sourceAddress.into(),
         target_address: call.targetAddress.into(),
         value: call.value.to_be_bytes(),
+        is_static: call.isStatic,
         gas: call.gas,
         data: call.data.to_vec(),
         success: entry.success,
@@ -90,13 +96,18 @@ pub fn entry_from_action(action: &Action, local: RollupId) -> ProtocolResult<Exe
             "a DA action must have this rollup as its source or its target".to_string(),
         ));
     }
+    if action.is_static && !outbound {
+        return Err(crate::ProtocolError::InvalidEncoding(
+            "a DA action carries a static call only for an outbound read".to_string(),
+        ));
+    }
 
     let value = U256::from_be_bytes(action.value);
     let data = Bytes::copy_from_slice(&action.data);
     let return_data = Bytes::copy_from_slice(&action.return_data);
     let call = L2ToL1CallSol {
         revertNextNCalls: 0,
-        isStatic: false,
+        isStatic: action.is_static,
         gas: action.gas,
         sourceAddress: Address::from(action.source_address),
         sourceRollupId: source_rollup_id.0,
@@ -182,8 +193,10 @@ mod tests {
         )
         .expect("inbound sidecar builds");
 
+        let mut read = call(LOCAL, RollupId::MAINNET, U256::ZERO, &[0x44]);
+        read.call_mode = CallMode::Static;
         let outbound = build_l1_postbatch(
-            &[call(LOCAL, RollupId::MAINNET, U256::from(7), &[0x33])],
+            &[call(LOCAL, RollupId::MAINNET, U256::from(7), &[0x33]), read],
             LOCAL,
         )
         .expect("outbound settlement builds");
@@ -220,6 +233,17 @@ mod tests {
         let rebuilt = entry_from_action(&tampered, LOCAL).unwrap();
         assert_ne!(rebuilt.proxyEntryHash, batch.entries[0].proxyEntryHash);
         assert_ne!(rebuilt.rollingHash, batch.entries[0].rollingHash);
+    }
+
+    #[test]
+    fn an_inbound_static_action_is_rejected() {
+        let action = Action {
+            source_rollup_id: 0,
+            target_rollup_id: LOCAL.0,
+            is_static: true,
+            ..Default::default()
+        };
+        assert!(entry_from_action(&action, LOCAL).is_err());
     }
 
     #[test]

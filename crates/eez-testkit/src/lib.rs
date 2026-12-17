@@ -4565,6 +4565,7 @@ sol! {
         function proxy() external view returns (address);
         function setViaProxy(uint256 v) external;
         function setSameValueTwice(uint256 v) external;
+        function readSetRead(uint256 expectedBefore, uint256 v) external;
         function completedProxyCalls() external view returns (uint256);
         function lastChanged() external view returns (bool);
         function lastNewValue() external view returns (uint256);
@@ -4594,6 +4595,7 @@ sol! {
     #[sol(rpc)]
     interface IReturnDataWrapper {
         function callAndRecord(bytes calldata data) external;
+        function staticCallAndRecord(bytes calldata data) external;
         function lastReturnDataLength() external view returns (uint256);
         function lastReturnDataHash() external view returns (bytes32);
     }

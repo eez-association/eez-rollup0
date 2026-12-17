@@ -19,4 +19,11 @@ contract ReturnDataWrapper {
         lastReturnDataLength = ret.length;
         lastReturnDataHash = keccak256(ret);
     }
+
+    function staticCallAndRecord(bytes calldata data) external {
+        (bool ok, bytes memory ret) = proxy.staticcall(data);
+        require(ok, "cross-chain read reverted");
+        lastReturnDataLength = ret.length;
+        lastReturnDataHash = keccak256(ret);
+    }
 }
