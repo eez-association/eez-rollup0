@@ -59,7 +59,7 @@ mod recovery;
 pub use crate::charges::{MAX_BUNDLE_ATTEMPTS, MAX_EXCLUSIONS};
 use batcher::{
     EmissionLimits, NoPostReason, SlotEmission, SlotInputs, bundle_targets_for_slot,
-    ensure_submission_identity, slot_emission,
+    ensure_submission_identity, slot_can_post, slot_emission,
 };
 pub use blob::BlobPostingConfig;
 use blob::blob_fee;
@@ -555,20 +555,22 @@ where
         let batch_in_flight = rollup.optimistic.blocking_height(cursor).is_some();
         let sync_height = parent_number + 1;
         self.log_settlement_backlog(rollup_id, cursor, sync_height, batch_in_flight);
-        // An L1 read, so it is made only when the decision uses it: a batch in
-        // flight decides the slot before the blob fee does.
-        let blob_fee_error = match &ctx.blob_posting {
-            Some(config) if !batch_in_flight => blob_fee(&ctx.l1_provider, config).await.err(),
-            _ => None,
-        };
-        let emission = slot_emission(SlotInputs {
+        let mut inputs = SlotInputs {
             mode,
             batch_in_flight,
-            blob_fee_error,
+            blob_fee_error: None,
             cursor,
             sync_height,
             max_blocks: self.inner.emission.max_blocks,
-        });
+        };
+        // An L1 read, so it is made only when the decision uses it: on a slot
+        // that cannot post, the block is empty whatever the fee.
+        if let Some(config) = &ctx.blob_posting
+            && slot_can_post(&inputs)
+        {
+            inputs.blob_fee_error = blob_fee(&ctx.l1_provider, config).await.err();
+        }
+        let emission = slot_emission(inputs);
 
         // ── Carry it out ─────────────────────────────────────────────
         let slot = SlotTarget {
@@ -595,7 +597,7 @@ where
                         error = %error,
                         "no landable blob fee; committing Sync block without emission this slot",
                     ),
-                    NoPostReason::DeferredLate => {}
+                    NoPostReason::MissesL1Slot => {}
                 }
                 self.build_empty_slot_block(rollup, &parent_header, timestamp)
             }
@@ -655,6 +657,17 @@ where
         let _ = self
             .recover_batches(rollup_id, rollup, rollup.l1_head.cursor())
             .await;
+    }
+
+    /// A rich batch above the cursor that is not settled: its observer's
+    /// verdict (L1's answer or a local send failure), the Deriver's rebuild
+    /// of a partial settlement or the recovery of a failure is still to
+    /// come, never from L2 progress.
+    fn awaits_l1_verdict(&self, rollup_id: u64) -> bool {
+        self.inner
+            .rollups
+            .get(&rollup_id)
+            .is_some_and(|rollup| rollup.optimistic.awaits_l1_verdict(rollup.l1_head.cursor()))
     }
 }
 

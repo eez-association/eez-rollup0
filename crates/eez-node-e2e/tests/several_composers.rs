@@ -760,14 +760,14 @@ async fn pair_a_composer_on_a_slow_link_does_not_take_the_time_of_the_sync_block
     // A Sync trigger's share cut a block's time. Neither sign of it below can
     // appear without the shares: every block ticket would have the 500 ms
     // timeout and close on the slowed composer's answer, some 410 ms after it
-    // was asked, and no block would be built without a ticket. Which sign
-    // appears depends on the phase of the live ticks against the trigger.
-    // While the trigger leaves its blocks 100 ms or more, each gets a ticket
-    // of at most a third of its 700 ms, which runs to its deadline before the
-    // slowed composer answers. When a live tick due just before the trigger
-    // waits for that answer, the trigger starts some 400 ms late, its Future
-    // block's share falls under 100 ms, and the sequencer builds that block
-    // without a ticket, at every slot while the phase holds.
+    // was asked, and no block would be built without a ticket. The last live
+    // tick before a trigger falls a whole L2 block time ahead of it, so the
+    // trigger leaves its blocks 100 ms or more, and each gets a ticket of at
+    // most a third of its 700 ms, which runs to its deadline before the
+    // slowed composer answers. When the sequencer takes a tick up late and
+    // its ticket still waits for that answer at the trigger, the trigger
+    // starts that much later, its Future block's share can fall under
+    // 100 ms, and the sequencer builds that block without a ticket.
     wait_for(TIMEOUT, || async {
         let cut_short = block_answers(node, slowed, 0).iter().any(|answer| {
             answer.bool("ran_to_deadline").unwrap()
