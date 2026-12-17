@@ -60,6 +60,9 @@ use crate::composer::{ComposerHandles, ComposerSide, ComposerStart};
 /// proof-start cutoff.
 pub fn run_composer() -> eyre::Result<()> {
     node_cli::<NoRoleArgs>()?.run(|builder, _| async move {
+        if env::var_os("EEZ_CONDUCTOR_CONFIG").is_some() {
+            eyre::bail!("high availability runs only in eez-sequencer");
+        }
         match optional_env("EEZ_SEQUENCER_URL")? {
             None => Box::pin(launch_stack(builder, Role::Single)).await,
             Some(url) => composer_role::launch(builder, url).await,
@@ -71,27 +74,68 @@ pub fn run_composer() -> eyre::Result<()> {
 /// `EEZ_COMPOSE_LISTEN` to the composers that follow it, which build its Live,
 /// Future and plain Sync blocks. It refuses to start with a timing whose Sync
 /// trigger leaves a rich Sync ticket under 100 ms ([`check_sync_compose_time`]).
-pub fn run_sequencer() -> eyre::Result<()> {
-    node_cli::<NoRoleArgs>()?
-        .run(|builder, _| async move { Box::pin(launch_stack(builder, Role::Sequencer)).await })
+pub fn run_sequencer(
+    configure: fn(&str) -> eyre::Result<Box<dyn Replication>>,
+) -> eyre::Result<()> {
+    node_cli::<NoRoleArgs>()?.run(move |builder, _| async move {
+        let replication = if let Some(path) = optional_env("EEZ_CONDUCTOR_CONFIG")? {
+            if matches!(
+                l1_embedded::L1ChainKind::from_env(),
+                l1_embedded::L1ChainKind::Testing
+            ) {
+                eyre::bail!("high availability needs a shared L1");
+            }
+            Some(configure(&path)?)
+        } else {
+            None
+        };
+        Box::pin(launch_stack(builder, Role::Sequencer(replication))).await
+    })
 }
 
-/// What a whole-stack launch runs as.
-#[derive(Clone, Copy, Debug)]
+type Provider = <reth_node_builder::RethFullAdapter<reth_db::DatabaseEnv, EezNode> as reth_node_api::FullNodeTypes>::Provider;
+
+/// Constructed only by the standalone role, after L1 boot, before production.
+#[allow(missing_debug_implementations)]
+pub struct SequencerContext {
+    pub chain_id: u64,
+    pub registry: Address,
+    pub rollup_id: u64,
+    pub genesis_hash: alloy_primitives::B256,
+    pub provider: Provider,
+    pub executor: reth_tasks::TaskExecutor,
+    pub committer: BlockCommitterHandle<eez_engine::EezEngineTypes>,
+    pub batcher: eez_composer::Batcher<Provider>,
+    pub ledger: Arc<eez_composer::OptimisticallyIncluded>,
+    pub l1_head: Arc<eez_l1::L1CanonicalHead>,
+    pub reader: eez_l1::L1Reader,
+    pub composers: eez_compose_rpc::RemoteComposers,
+    pub refused: eez_driver::RefusedTxs,
+}
+
+/// Stop replication after the node exits.
+pub type Shutdown = std::pin::Pin<Box<dyn Future<Output = eyre::Result<()>> + Send>>;
+
+/// The sequencer binary supplies the replication backend.
+#[async_trait::async_trait]
+pub trait Replication: Send {
+    async fn start(self: Box<Self>, ctx: SequencerContext) -> eyre::Result<Shutdown>;
+}
+
 enum Role {
     /// Composer and sequencer in one process.
     Single,
     /// The sequencer side alone, serving `compose.v1` to the composers that
     /// follow its chain and asking them for every block but its empty Sync
     /// blocks.
-    Sequencer,
+    Sequencer(Option<Box<dyn Replication>>),
 }
 
 impl Role {
-    const fn name(self) -> &'static str {
+    const fn name(&self) -> &'static str {
         match self {
             Self::Single => "single",
-            Self::Sequencer => "sequencer",
+            Self::Sequencer(_) => "sequencer",
         }
     }
 }
@@ -269,7 +313,7 @@ async fn launch_stack(builder: L2NodeBuilder, role: Role) -> eyre::Result<()> {
     // A single process launches its embedded L1 first: its state backs the
     // source-tx simulation, and it runs until this node shuts down. The held
     // pool exists before the L2 launch, whose pool filter reads it.
-    let side: Side<ComposerStart, ComposeListener> = match role {
+    let side: Side<ComposerStart, ComposeListener> = match &role {
         Role::Single => {
             check_compose_window(timing)?;
             let (l1, start) =
@@ -277,7 +321,7 @@ async fn launch_stack(builder: L2NodeBuilder, role: Role) -> eyre::Result<()> {
             l1.stop_with(builder.task_executor());
             Side::Local(start)
         }
-        Role::Sequencer => {
+        Role::Sequencer(_) => {
             // A Sync trigger that leaves a rich Sync ticket too little time
             // would have no composer compose a cross-chain block.
             check_sync_compose_time(timing).map_err(|error| {
@@ -340,6 +384,7 @@ async fn launch_stack(builder: L2NodeBuilder, role: Role) -> eyre::Result<()> {
 
     // Env reads come first so a bad L1 env fails at startup, not after a backfill.
     let settings = sequencer::Settings {
+        replicated: matches!(&role, Role::Sequencer(Some(_))),
         sequencer_key,
         proving,
         blob_da,
@@ -446,6 +491,31 @@ async fn launch_stack(builder: L2NodeBuilder, role: Role) -> eyre::Result<()> {
     )
     .await?;
 
+    let shutdown = if let (Role::Sequencer(Some(replication)), Side::Remote((listener, remote))) =
+        (role, &side)
+    {
+        Some(
+            replication
+                .start(SequencerContext {
+                    chain_id: shared.chain_spec.chain().id(),
+                    registry: shared.eez_registry,
+                    rollup_id: shared.rollup_config.rollup_id,
+                    genesis_hash: shared.chain_spec.genesis_hash(),
+                    provider: shared.provider.clone(),
+                    executor: shared.task_executor.clone(),
+                    committer: block_committer.clone(),
+                    batcher: sequencer_side.batcher.clone(),
+                    ledger: sequencer_side.ledger.clone(),
+                    l1_head: sequencer_side.l1_head.clone(),
+                    reader: l1_reader.clone(),
+                    composers: remote.clone(),
+                    refused: listener.refused.clone(),
+                })
+                .await?,
+        )
+    } else {
+        None
+    };
     let signed_heads = sequencer_side.spawn(&shared, &block_committer, network, l1_seed)?;
     match side {
         Side::Local(local) => local.open_fronts(),
@@ -455,7 +525,11 @@ async fn launch_stack(builder: L2NodeBuilder, role: Role) -> eyre::Result<()> {
         }
     }
 
-    handle.wait_for_node_exit().await
+    let result = handle.wait_for_node_exit().await;
+    if let Some(shutdown) = shutdown {
+        shutdown.await?;
+    }
+    result
 }
 
 /// The value of the environment variable `name`; `None` when it is unset.

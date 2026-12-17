@@ -34,11 +34,30 @@ impl Validator {
     }
 
     pub fn check(&mut self, data: &[u8], now_ms: u64) -> Verdict {
+        self.validate(data, now_ms, eez_seq_sig::Envelope::verify)
+    }
+
+    /// For the private compose.v1 stream only. Also accepts a provisional
+    /// head, whose signature the public overlay rejects.
+    pub fn check_composer(&mut self, data: &[u8], now_ms: u64) -> Verdict {
+        self.validate(data, now_ms, eez_seq_sig::Envelope::verify_for_composer)
+    }
+
+    fn validate(
+        &mut self,
+        data: &[u8],
+        now_ms: u64,
+        verify: impl FnOnce(
+            eez_seq_sig::Envelope,
+            &HeadDomain,
+            Address,
+        ) -> Result<eez_seq_sig::VerifiedHead, eez_seq_sig::VerifyError>,
+    ) -> Verdict {
         let envelope = match wire::decode(data) {
             Ok(e) => e,
             Err(e) => return Verdict::Reject(e.to_string()),
         };
-        let verified = match envelope.verify(&self.domain, self.authorized) {
+        let verified = match verify(envelope, &self.domain, self.authorized) {
             Ok(v) => v,
             Err(e) => return Verdict::Reject(e.to_string()),
         };

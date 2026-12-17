@@ -129,8 +129,9 @@ impl SequencerEndpoint {
 #[derive(Clone, Debug)]
 pub struct SequencerClient {
     url: String,
+    endpoint: Endpoint,
     security: LinkSecurity,
-    rpc: ComposeClient<Channel>,
+    rpc: Arc<std::sync::RwLock<ComposeClient<Channel>>>,
     config: ComposeConfig,
     sequencer: Address,
     /// Chosen at random when this process starts; it proves this process's
@@ -165,17 +166,28 @@ enum Ended {
 }
 
 impl SequencerClient {
+    fn connect(endpoint: &Endpoint) -> ComposeClient<Channel> {
+        ComposeClient::new(endpoint.connect_lazy())
+            .max_decoding_message_size(MAX_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_MESSAGE_BYTES)
+    }
+
+    fn rpc(&self) -> ComposeClient<Channel> {
+        self.rpc
+            .read()
+            .expect("compose client lock poisoned")
+            .clone()
+    }
+
     /// A client of the sequencer at `endpoint`, whose heads `sequencer`
     /// signs. It connects on first use. Its name in the sequencer's logs is
     /// the first four bytes of its instance, in hex.
     pub fn new(endpoint: &SequencerEndpoint, sequencer: Address, config: ComposeConfig) -> Self {
-        let rpc = ComposeClient::new(endpoint.endpoint.connect_lazy())
-            .max_decoding_message_size(MAX_MESSAGE_BYTES)
-            .max_encoding_message_size(MAX_MESSAGE_BYTES);
         Self {
             url: endpoint.url.clone(),
+            endpoint: endpoint.endpoint.clone(),
             security: endpoint.security,
-            rpc,
+            rpc: Arc::new(std::sync::RwLock::new(Self::connect(&endpoint.endpoint))),
             config,
             sequencer,
             secret: Secret::random(),
@@ -271,7 +283,7 @@ impl SequencerClient {
     /// The call fails or gets no reply within two seconds.
     pub async fn submit(&self, mut answer: Answer) -> Result<SubmitReply, Status> {
         answer.secret = self.secret.to_vec();
-        tokio::time::timeout(SUBMIT_TIMEOUT, self.rpc.clone().submit(answer))
+        tokio::time::timeout(SUBMIT_TIMEOUT, self.rpc().submit(answer))
             .await
             .map_err(|_| {
                 Status::deadline_exceeded(format!("Submit gave no reply within {SUBMIT_TIMEOUT:?}"))
@@ -291,9 +303,11 @@ impl SequencerClient {
             error: with_sources(&status),
             welcomed,
         };
-        let mut stream = match self
-            .rpc
-            .clone()
+        // A TCP proxy can leave an HTTP/2 channel pinned to the old leader.
+        // Move submit and backfill onto each new subscription's channel.
+        let mut rpc = Self::connect(&self.endpoint);
+        *self.rpc.write().expect("compose client lock poisoned") = rpc.clone();
+        let mut stream = match rpc
             .subscribe(SubscribeRequest {
                 name: self.name.clone(),
                 ..self.config.subscribe_request(self.secret)
@@ -384,7 +398,10 @@ impl SequencerClient {
                     };
                 }
             };
-            if !self.forward(validator.check(&bytes, SystemClock.now_unix_ms()), heads) {
+            if !self.forward(
+                validator.check_composer(&bytes, SystemClock.now_unix_ms()),
+                heads,
+            ) {
                 return Ended::Closed;
             }
         }
@@ -545,7 +562,7 @@ impl BlockSource for SequencerClient {
             from_hash: from.to_vec(),
             count: Some(count),
         };
-        let reply = tokio::time::timeout(BLOCKS_TIMEOUT, self.rpc.clone().blocks(request))
+        let reply = tokio::time::timeout(BLOCKS_TIMEOUT, self.rpc().blocks(request))
             .await
             .map_err(|_| source(format!("Blocks gave no answer within {BLOCKS_TIMEOUT:?}")))?
             .map_err(|status| source(format!("Blocks: {status}")))?

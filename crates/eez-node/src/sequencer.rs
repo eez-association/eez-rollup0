@@ -284,6 +284,7 @@ pub(crate) fn p2p_config_from_env(
 
 /// What the sequencer side reads from the environment before it is built.
 pub(crate) struct Settings {
+    pub(crate) replicated: bool,
     pub(crate) sequencer_key: Option<PrivateKeySigner>,
     pub(crate) proving: Proving,
     pub(crate) blob_da: bool,
@@ -303,7 +304,8 @@ impl Settings {
 /// The sequencer side, built and waiting to be spawned once boot is done.
 pub(crate) struct SequencerSide<P: BlockReader> {
     sequencer: Sequencer<EezEngineTypes>,
-    batcher: Batcher<P>,
+    pub(crate) batcher: Batcher<P>,
+    pub(crate) ledger: Arc<eez_composer::OptimisticallyIncluded>,
     pub(crate) deriver: Deriver<P>,
     pub(crate) submitter: Submitter,
     l1_watcher: L1Watcher,
@@ -344,6 +346,7 @@ where
         sync_mode: SyncMode,
     ) -> eyre::Result<Self> {
         let Settings {
+            replicated,
             sequencer_key,
             proving:
                 Proving {
@@ -402,6 +405,7 @@ where
             committed_da: Default::default(),
         };
         let mut rollups = HashMap::with_capacity(1);
+        let ledger = rollup_state.optimistic.clone();
         rollups.insert(rollup_id, rollup_state);
 
         // Submission RPC for postBatch. This can differ from the embedded L1
@@ -518,6 +522,7 @@ where
             timing,
             l2_genesis_timestamp,
             Arc::clone(&clock),
+            replicated,
         );
         let sequencer = Sequencer::composer(
             block_builder,
@@ -553,6 +558,7 @@ where
         Ok(Self {
             sequencer,
             batcher,
+            ledger,
             deriver,
             submitter,
             l1_watcher,
@@ -580,6 +586,7 @@ where
         let Self {
             sequencer,
             batcher,
+            ledger: _,
             deriver,
             submitter: _,
             l1_watcher,
@@ -613,7 +620,6 @@ where
                 rollup_id: shared.rollup_config.rollup_id,
             };
             let head_store = head_signer::SignedHeadStore::default();
-            signed_heads = Some(head_store.subscribe());
             if let Some(cfg) = p2p_config {
                 let overlay = eez_p2p::Overlay::new(
                     cfg,
@@ -626,16 +632,34 @@ where
                     overlay.run(Some(head_store.subscribe()), None),
                 );
             }
-            let now_ms = SystemClock.now_unix_ms();
-            task_executor.spawn_critical_task(
-                "eez-head-signer",
-                head_signer::run_head_signer(
-                    block_committer.subscribe_head(),
-                    shared.provider.clone(),
-                    eez_seq_sig::HeadSigner::new(key, domain, now_ms),
-                    head_store,
-                ),
-            );
+            if let Some(journal) = block_committer.journal() {
+                let (private, rx) = watch::channel(None);
+                signed_heads = Some(rx);
+                task_executor.spawn_critical_task(
+                    "eez-head-signer",
+                    head_signer::run_replicated_signer(
+                        block_committer.subscribe_head(),
+                        shared.provider.clone(),
+                        key,
+                        domain,
+                        journal.authority(),
+                        head_store,
+                        private,
+                    ),
+                );
+            } else {
+                signed_heads = Some(head_store.subscribe());
+                let now_ms = SystemClock.now_unix_ms();
+                task_executor.spawn_critical_task(
+                    "eez-head-signer",
+                    head_signer::run_head_signer(
+                        block_committer.subscribe_head(),
+                        shared.provider.clone(),
+                        eez_seq_sig::HeadSigner::new(key, domain, now_ms),
+                        head_store,
+                    ),
+                );
+            }
         }
 
         event!(name: "eez.node.sequencer.spawned", Level::INFO, mode = "composer", "spawning eez sequencer (L1-anchored)");
