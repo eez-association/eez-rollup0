@@ -553,105 +553,6 @@ where
         outcome
     }
 
-    /// Drop the local blocks above `safe` the way the Deriver retreats from an
-    /// L1 reorg: commit an empty block in their place while they are still
-    /// canonical. That is a reth reorg, so the L2 pool takes back their pure L2
-    /// txs; a rewind would lose them. User txs of dropped Sync blocks are
-    /// cross-chain, so they are refused rather than mined again as L2 calls.
-    /// Rewinds only when nothing above `safe` can be replaced.
-    pub async fn retreat_to(
-        &self,
-        safe: reth_primitives_traits::SealedHeader<alloy_consensus::Header>,
-    ) -> Result<(), String> {
-        let committer = &self.inner.committer;
-        let head = committer.last_header();
-        let [(&rollup_id, rollup)] = self.inner.rollups.iter().collect::<Vec<_>>()[..] else {
-            return Err("a retreat drives exactly one rollup".into());
-        };
-        if head.number() > safe.number() {
-            match self
-                .replace_above(rollup_id, rollup, &safe, head.number())
-                .await
-            {
-                Ok(()) => return Ok(()),
-                Err(error) => event!(
-                    name: "eez.composer.retreat.replace_failed",
-                    Level::WARN,
-                    rollup_id,
-                    safe = safe.number(),
-                    error = %error,
-                    "empty-block retreat failed; rewinding instead",
-                ),
-            }
-        }
-        if committer.last_header().hash() != safe.hash() {
-            committer.reorg_to(safe).await.map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    }
-
-    /// The Deriver's `replace_above`: an existing empty child stays, since
-    /// committing it again would unwind to it silently instead of reorging.
-    async fn replace_above(
-        &self,
-        rollup_id: u64,
-        rollup: &RollupState<L2>,
-        safe: &reth_primitives_traits::SealedHeader<alloy_consensus::Header>,
-        head: u64,
-    ) -> Result<(), String> {
-        let l2 = rollup.l2_provider.as_ref();
-        let block_time = self.inner.emission.timing.l2_block_time().as_secs();
-        for number in safe.number()..head {
-            let parent = if number == safe.number() {
-                safe.clone()
-            } else {
-                l2.sealed_header(number)
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("no local L2 header {number}"))?
-            };
-            let built = build_sync_block(
-                l2,
-                &self.inner.evm_config,
-                &parent,
-                parent.timestamp().saturating_add(block_time),
-                safe.beneficiary(),
-                &[],
-            )
-            .map_err(|e| e.to_string())?;
-            if l2.block_hash(number + 1).map_err(|e| e.to_string())? == Some(built.header.hash()) {
-                continue;
-            }
-            let mut refused = Vec::new();
-            for dropped in number + 1..=head {
-                let txs = l2
-                    .transactions_by_block(dropped.into())
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("no local L2 block {dropped}"))?;
-                let encoded: Vec<_> = txs.iter().map(Encodable2718::encoded_2718).collect();
-                if encoded
-                    .iter()
-                    .any(|tx| tx.first() == Some(&eez_primitives::SYSTEM_TX_TYPE))
-                {
-                    refused.extend(
-                        encoded
-                            .iter()
-                            .filter(|tx| tx.first() != Some(&eez_primitives::SYSTEM_TX_TYPE))
-                            .map(alloy_primitives::keccak256),
-                    );
-                }
-            }
-            self.inner.composer.refuse(rollup_id, refused, head);
-            // feed_witness=true: a produced block, posted with the next batch.
-            self.inner
-                .committer
-                .commit_derived(built.payload, built.header, true)
-                .await
-                .map_err(|e| e.to_string())?;
-            return Ok(());
-        }
-        Ok(())
-    }
-
     /// Commit an empty sibling in place of the failed Sync block.
     async fn replace_failed_sync_block(
         &self,
@@ -855,10 +756,31 @@ pub(super) async fn observe_bundle_outcome(
 ) {
     let tip_deadline =
         tokio::time::Instant::now() + tip_budget.min(std::time::Duration::from_millis(100));
-    if let Some(a) = &authority
-        && (!a.is_current() || a.authority.confirm(a.session).await.is_err())
-    {
-        return;
+    if let Some(a) = &authority {
+        let stopped = if a.is_current() {
+            a.authority
+                .confirm(a.session)
+                .await
+                .err()
+                .map(|error| format!("quorum check failed: {error:#}"))
+        } else {
+            Some("this member's leadership is not current".to_owned())
+        };
+        if let Some(reason) = stopped {
+            event!(
+                name: "eez.composer.bundle.observer_stopped",
+                Level::DEBUG,
+                rollup_id,
+                sync_height,
+                post_batch_hash = %post_batch_hash,
+                delivery = %a.id,
+                term = a.session.term,
+                node = a.session.node,
+                reason = %reason,
+                "bundle observer stopped before sending: {{reason}}",
+            );
+            return;
+        }
     }
     let outcome = if authority.is_some() {
         submitter
@@ -1091,10 +1013,18 @@ pub(super) async fn record_verdict(
     } else {
         None
     };
-    if let Some(a) = authority
-        && (!a.is_current() || !a.authority.has_delivery(&a.id))
-    {
-        return;
+    if let Some(a) = authority {
+        let stale = if !a.is_current() {
+            Some("this member's leadership is not current")
+        } else if !a.authority.has_delivery(&a.id) {
+            Some("the log no longer holds the delivery")
+        } else {
+            None
+        };
+        if let Some(reason) = stale {
+            verdict_not_recorded(height, post, verdict, authority, reason);
+            return;
+        }
     }
     // RPC settlement reads are hints, not canonical application state. A reorg
     // can replace their block (even re-include the same post with another result)
@@ -1109,6 +1039,13 @@ pub(super) async fn record_verdict(
             Some(BundleVerdict::Settled | BundleVerdict::SettledPartial)
         ) {
         if optimistic.is_pending(height, post) {
+            verdict_not_recorded(
+                height,
+                post,
+                verdict,
+                authority,
+                "the batch is pending: a settlement read waits for the cursor",
+            );
             return;
         }
         None
@@ -1118,6 +1055,13 @@ pub(super) async fn record_verdict(
     // A watcher can finish before a restore/reorg makes the delivery Pending
     // again. An empty verdict is not authority to discard that recovery work.
     if verdict.is_none() && optimistic.is_pending(height, post) {
+        verdict_not_recorded(
+            height,
+            post,
+            verdict,
+            authority,
+            "the batch is pending again: an empty verdict keeps its recovery",
+        );
         return;
     }
     match verdict {
@@ -1135,6 +1079,26 @@ pub(super) async fn record_verdict(
         a.authority.pause();
         tracing::warn!(%error, "could not commit delivery outcome");
     }
+}
+
+/// Logs a verdict [`record_verdict`] leaves unrecorded, and why.
+fn verdict_not_recorded(
+    height: u64,
+    post: B256,
+    verdict: Option<BundleVerdict>,
+    authority: Option<&DeliveryAuthority>,
+    reason: &str,
+) {
+    event!(
+        name: "eez.composer.bundle.verdict_not_recorded",
+        Level::DEBUG,
+        sync_height = height,
+        post_batch_hash = %post,
+        ?verdict,
+        delivery = authority.map(|a| a.id.as_str()),
+        reason,
+        "bundle verdict not recorded: {{reason}}",
+    );
 }
 
 /// Contains completed proofs inside the signed transactions. Replaying this

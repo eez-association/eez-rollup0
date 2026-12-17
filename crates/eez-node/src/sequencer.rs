@@ -284,7 +284,6 @@ pub(crate) fn p2p_config_from_env(
 
 /// What the sequencer side reads from the environment before it is built.
 pub(crate) struct Settings {
-    pub(crate) replicated: bool,
     pub(crate) sequencer_key: Option<PrivateKeySigner>,
     pub(crate) proving: Proving,
     pub(crate) blob_da: bool,
@@ -305,7 +304,6 @@ impl Settings {
 pub(crate) struct SequencerSide<P: BlockReader> {
     sequencer: Sequencer<EezEngineTypes>,
     pub(crate) batcher: Batcher<P>,
-    pub(crate) ledger: Arc<eez_composer::OptimisticallyIncluded>,
     pub(crate) deriver: Deriver<P>,
     pub(crate) submitter: Submitter,
     l1_watcher: L1Watcher,
@@ -346,7 +344,6 @@ where
         sync_mode: SyncMode,
     ) -> eyre::Result<Self> {
         let Settings {
-            replicated,
             sequencer_key,
             proving:
                 Proving {
@@ -405,7 +402,6 @@ where
             committed_da: Default::default(),
         };
         let mut rollups = HashMap::with_capacity(1);
-        let ledger = rollup_state.optimistic.clone();
         rollups.insert(rollup_id, rollup_state);
 
         // Submission RPC for postBatch. This can differ from the embedded L1
@@ -522,7 +518,6 @@ where
             timing,
             l2_genesis_timestamp,
             Arc::clone(&clock),
-            replicated,
         );
         let sequencer = Sequencer::composer(
             block_builder,
@@ -558,7 +553,6 @@ where
         Ok(Self {
             sequencer,
             batcher,
-            ledger,
             deriver,
             submitter,
             l1_watcher,
@@ -586,7 +580,6 @@ where
         let Self {
             sequencer,
             batcher,
-            ledger: _,
             deriver,
             submitter: _,
             l1_watcher,

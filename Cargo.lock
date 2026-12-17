@@ -4111,6 +4111,7 @@ dependencies = [
  "eez-compose-rpc",
  "eez-composer",
  "eez-conductor",
+ "eez-deriver",
  "eez-driver",
  "eez-engine",
  "eez-l1",

@@ -38,8 +38,9 @@ fn falls_to_the_empty_block(error: &DriverError) -> bool {
 /// the txs in this node's pool. When that fails too, builds the empty block on
 /// `l2`'s state, as the Batcher builds an empty Sync block, so the chain keeps
 /// its cadence. Every other result passes through. A block given less than
-/// [`MIN_TICKET_TIME`] is built the sequencer's way at once, and is no
-/// fallback.
+/// [`MIN_TICKET_TIME`], or asked for through
+/// [`BlockBuilder::build_locally`], is built the sequencer's way at once, and
+/// is no fallback.
 pub struct FallbackBuilder<B, F, L2> {
     composers: B,
     local: F,
@@ -207,6 +208,20 @@ where
         } else {
             fallback!(Level::WARN);
         }
+        Ok(built)
+    }
+
+    /// The sequencer's own block, from its pool, else the empty block. No
+    /// composer is asked, so it is no fallback and leaves the count alone.
+    async fn build_locally(
+        &self,
+        kind: SlotKind,
+        parent: SealedHeader<Header>,
+        timestamp: u64,
+    ) -> DriverResult<BuiltBlock<EezEngineTypes>> {
+        let (built, _source) = self
+            .own_block(kind, &parent, timestamp, "none is asked for it")
+            .await?;
         Ok(built)
     }
 }
@@ -527,5 +542,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(built.header.hash(), block(composers).header.hash());
+    }
+
+    /// A block built locally never asks the composers ([`never`] panics if
+    /// asked) and leaves the fallback count alone.
+    #[tokio::test]
+    async fn a_block_built_locally_asks_no_composer() {
+        let own = Address::repeat_byte(0x5e);
+        let builder = fallback(never(), once(Ok(block(own))), 3);
+        builder.fallbacks_in_a_row.store(2, Ordering::Relaxed);
+        let built = builder
+            .build_locally(SlotKind::Live, parent(), TIMESTAMP)
+            .await
+            .unwrap();
+        assert_eq!(built.header.hash(), block(own).header.hash());
+        assert_eq!(builder.fallbacks_in_a_row.load(Ordering::Relaxed), 2);
     }
 }

@@ -16,7 +16,7 @@
 //! follower's launch, fed by that sequencer's `compose.v1` stream, building
 //! and composing the blocks it asks for. [`run_sequencer`] runs the sequencer
 //! side and serves `compose.v1` to the composers that follow it; it asks them
-//! for every block but its empty Sync blocks, through
+//! for every block but its empty Sync blocks and its catch-up blocks, through
 //! `eez_compose_rpc::RemoteComposers`, and builds the block itself, from its
 //! own pool, when none gives one it accepts.
 mod bundle_rpc;
@@ -83,7 +83,14 @@ pub fn run_sequencer(
                 l1_embedded::L1ChainKind::from_env(),
                 l1_embedded::L1ChainKind::Testing
             ) {
-                eyre::bail!("high availability needs a shared L1");
+                let set = match env::var("EEZ_L1_CHAIN") {
+                    Err(env::VarError::NotPresent) => "unset".to_owned(),
+                    Err(env::VarError::NotUnicode(_)) => "not valid unicode".to_owned(),
+                    Ok(value) => format!("{value:?}"),
+                };
+                eyre::bail!(
+                    "high availability (EEZ_CONDUCTOR_CONFIG) needs EEZ_L1_CHAIN=devnet or EEZ_L1_CHAIN=chiado and an L1 relay that enforces bundle targets; EEZ_L1_CHAIN is {set}, which runs the embedded testing chain, whose bundle shim ignores targets"
+                );
             }
             Some(configure(&path)?)
         } else {
@@ -106,7 +113,8 @@ pub struct SequencerContext {
     pub executor: reth_tasks::TaskExecutor,
     pub committer: BlockCommitterHandle<eez_engine::EezEngineTypes>,
     pub batcher: eez_composer::Batcher<Provider>,
-    pub ledger: Arc<eez_composer::OptimisticallyIncluded>,
+    /// Moves the head down as a reth reorg.
+    pub deriver: eez_deriver::Deriver<Provider>,
     pub l1_head: Arc<eez_l1::L1CanonicalHead>,
     pub reader: eez_l1::L1Reader,
     pub composers: eez_compose_rpc::RemoteComposers,
@@ -127,7 +135,7 @@ enum Role {
     Single,
     /// The sequencer side alone, serving `compose.v1` to the composers that
     /// follow its chain and asking them for every block but its empty Sync
-    /// blocks.
+    /// blocks and its catch-up blocks.
     Sequencer(Option<Box<dyn Replication>>),
 }
 
@@ -384,7 +392,6 @@ async fn launch_stack(builder: L2NodeBuilder, role: Role) -> eyre::Result<()> {
 
     // Env reads come first so a bad L1 env fails at startup, not after a backfill.
     let settings = sequencer::Settings {
-        replicated: matches!(&role, Role::Sequencer(Some(_))),
         sequencer_key,
         proving,
         blob_da,
@@ -506,7 +513,7 @@ async fn launch_stack(builder: L2NodeBuilder, role: Role) -> eyre::Result<()> {
                     executor: shared.task_executor.clone(),
                     committer: block_committer.clone(),
                     batcher: sequencer_side.batcher.clone(),
-                    ledger: sequencer_side.ledger.clone(),
+                    deriver: sequencer_side.deriver.clone(),
                     l1_head: sequencer_side.l1_head.clone(),
                     reader: l1_reader.clone(),
                     composers: remote.clone(),

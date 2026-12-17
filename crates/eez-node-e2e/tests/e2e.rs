@@ -165,8 +165,8 @@ async fn two_composers_one_winner_loser_resyncs() {
     let env_b = harness.env_for(ANVIL_KEY_4, true).await.unwrap();
     chain.set_interval_mining(0).await.unwrap();
     let (composer_a, composer_b) = tokio::try_join!(
-        NodeHandle::start("race-a", &cfg, &env_a),
-        NodeHandle::start("race-b", &cfg, &env_b),
+        NodeHandle::start_while_l1_stopped("race-a", &cfg, &env_a),
+        NodeHandle::start_while_l1_stopped("race-b", &cfg, &env_b),
     )
     .unwrap();
 
