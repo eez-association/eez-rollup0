@@ -8,12 +8,12 @@
 use std::mem;
 
 use alloy_consensus::{TxLegacy, transaction::Recovered};
-use alloy_primitives::{Address, Bytes, TxKind, U256};
+use alloy_primitives::{Address, B256, Bytes, TxKind, U256};
 use eez_evm::{EezEvmConfig, EezEvmTx, EezEvmTypes};
 use evm2::{
     EvmFeatures, ExecutedTx, Inspector, PendingState, TxResultWithState,
     ethereum::TxEnvelope,
-    evm::{Cache, CacheDB, Db},
+    evm::{BEACON_ROOTS_ADDRESS, Cache, CacheDB, Db, HISTORY_STORAGE_ADDRESS, SystemTx},
     registry::HandlerResult,
 };
 use reth_evm::{BlockExecutorFactory, ConfigureEvm, EvmEnvFor, database::StateProviderDatabase};
@@ -94,6 +94,33 @@ impl SimState {
         .map(ExecutedTx::detach);
         mem::swap(&mut evm.overlay_db_mut().cache, &mut self.db.cache);
         result
+    }
+
+    /// Accepts the writes `env`'s block starts with: the parent's hash
+    /// (EIP-2935) and beacon root (EIP-4788). The root is not known before the
+    /// block exists, so it reads as zero.
+    pub(crate) fn start_block(
+        &mut self,
+        evm_config: &EezEvmConfig,
+        env: &EvmEnvFor<EezEvmConfig>,
+        parent_hash: B256,
+    ) -> HandlerResult<()> {
+        for (contract, word) in [
+            (HISTORY_STORAGE_ADDRESS, parent_hash),
+            (BEACON_ROOTS_ADDRESS, B256::ZERO),
+        ] {
+            let mut evm = evm_config
+                .block_executor_factory()
+                .evm_with_env(&mut self.db.db, env.clone());
+            mem::swap(&mut evm.overlay_db_mut().cache, &mut self.db.cache);
+            let result = evm
+                .system_call(SystemTx::new(contract, word.into()))
+                .map(ExecutedTx::detach);
+            mem::swap(&mut evm.overlay_db_mut().cache, &mut self.db.cache);
+            drop(evm);
+            self.commit(&result?.pending_state);
+        }
+        Ok(())
     }
 
     /// Accepts a transaction's writes.

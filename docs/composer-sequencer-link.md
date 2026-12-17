@@ -444,6 +444,16 @@ from its parent's, so a composer's choices never push a batch over the budget.
   creation, or bytes that do not decode as a tx, are forwarded like a read. It refuses every
   other submission method, an `eth_sendRawTransaction` inside a JSON-RPC batch, and any method
   outside `eth_*`. A composer's L2 pool turns away every tx its held pool holds.
+- **A dropped block's pure L2 txs return to the pool.** When a reorg drops blocks, that is when
+  other blocks take their place (a failed bundle's rollback, the Deriver's replacements, the head
+  follower's moves), every node's L2 pool takes back each of their txs the new blocks did not
+  mine, as a local tx: reth's per-sender limit (`--txpool.max-account-slots`, 16) does not apply
+  to it unless the operator passes `--txpool.nolocals`. Native system txs and the refused
+  cross-chain txs (next entry) stay out; any other tx the pool turns away is logged with the
+  WARN `eez.node.pool.readd_failed`. A node that falls behind on canonical-state notifications
+  skips the ones it missed and logs the WARN `eez.node.pool.readd_lagged`; a reorg among them
+  returns only the txs reth re-adds itself, within the per-sender limit. A rewind with nothing
+  in the dropped blocks' place returns no tx.
 - **A dropped Sync block's cross-chain txs are refused.** When a node drops Sync blocks it held
   (a failed bundle's rollback, the Deriver's replacements and retreats, the head follower's
   moves), it first refuses their cross-chain user txs: each user tx that directly follows a table
