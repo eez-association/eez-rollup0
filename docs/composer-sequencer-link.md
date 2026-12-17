@@ -430,9 +430,11 @@ from its parent's, so a composer's choices never push a batch over the budget.
   follower's moves), every node's L2 pool takes back each of their txs the new blocks did not
   mine, as a local tx: reth's per-sender limit (`--txpool.max-account-slots`, 16) does not apply
   to it unless the operator passes `--txpool.nolocals`. Native system txs and the refused
-  cross-chain txs (next entry) stay out; any other tx the pool does not take back is logged
-  with the WARN `eez.node.pool.readd_failed`. A rewind with nothing in the dropped blocks' place
-  returns no tx.
+  cross-chain txs (next entry) stay out; any other tx the pool turns away is logged with the
+  WARN `eez.node.pool.readd_failed`. A node that falls behind on canonical-state notifications
+  skips the ones it missed and logs the WARN `eez.node.pool.readd_lagged`; a reorg among them
+  returns only the txs reth re-adds itself, within the per-sender limit. A rewind with nothing
+  in the dropped blocks' place returns no tx.
 - **A dropped Sync block's cross-chain txs are refused.** When a node drops Sync blocks it held
   (a failed bundle's rollback, the Deriver's replacements and retreats, the head follower's
   moves), it first refuses their cross-chain user txs: each user tx that directly follows a table
