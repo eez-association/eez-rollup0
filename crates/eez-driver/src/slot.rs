@@ -11,9 +11,9 @@
 //!   so the postBatch bundle reaches the relay before the next L1 block.
 //! - [`SlotEvent::LiveTick`] — wall-clock tick on the L2 block grid,
 //!   produced by [`spawn_l1_anchored`] at each grid instant no trigger is
-//!   due at. The Sequencer commits at most ONE block per tick, and only
-//!   when its timestamp is not after the wall clock: a block is built when
-//!   its timestamp arrives, whether or not its slot's L1 head has. It is a
+//!   due at, from the first trigger on. The Sequencer commits every block
+//!   whose timestamp is not after the wall clock: a block is built when its
+//!   timestamp arrives, whether or not its slot's L1 head has. Each is a
 //!   Live block, or the empty block on a Sync height no trigger made.
 //!
 //! The Sequencer is source-agnostic — it just consumes `SlotEvent`s.
@@ -174,11 +174,11 @@ pub type SyncSlotBatcherHandle = Arc<dyn SyncSlotBatcher>;
 /// on every pass, and a late wake-up sends one tick and goes on to the next
 /// grid instant after now, so ticks never drift or pile up. A grid instant
 /// by which the armed trigger is due gets no tick: the trigger makes that
-/// Live block. Ticks are suppressed until the first L1 head and
+/// Live block. Ticks are suppressed until the first trigger has fired and
 /// sent with `try_send`: a full channel means the Sequencer is busy and the
 /// tick is dropped, which beats blocking the armed trigger behind queued
-/// ticks. Each tick builds one block, so the next trigger makes a dropped
-/// tick's block.
+/// ticks. A tick builds every block that has come due, so the next tick
+/// makes a dropped tick's block.
 ///
 /// Every wall-clock read goes through `clock`.
 ///
@@ -256,8 +256,8 @@ pub fn spawn_l1_anchored(
                     }
                 }
                 () = tokio::time::sleep(tick_wait) => {
-                    // No tick when none is due yet, before the first L1
-                    // head, or when the due trigger makes this instant's
+                    // No tick when none is due yet, before the first
+                    // trigger, or when the due trigger makes this instant's
                     // Live block.
                     if !scheduler.take_live_tick(clock.now_unix_ms()) {
                         continue;
@@ -265,9 +265,8 @@ pub fn spawn_l1_anchored(
                     match tx.try_send(SlotEvent::LiveTick) {
                         Ok(()) => {}
                         Err(mpsc::error::TrySendError::Full(_)) => {
-                            // Sequencer is mid-burst; the head stays a block
-                            // behind the clock until the next trigger makes
-                            // the missing Live block.
+                            // Sequencer is mid-burst; the next tick builds
+                            // the block this one would have.
                             event!(
                                 name: "eez.slot.l1_anchored.live_tick_skipped",
                                 Level::DEBUG,
@@ -312,8 +311,8 @@ mod tests {
             },
         };
         let tick = SlotEvent::LiveTick;
-        // Started half a second after the head, the Live ticks still fall on
-        // the 2 s grid, and the trigger's instant has no tick.
+        // Started half a second after the head: no Live tick before the
+        // trigger, then ticks on the 2 s grid.
         let clock = Arc::new(TokioClock::starting_at(head_ms + 500));
         let (l1_tx, l1_rx) = broadcast::channel(4);
         let mut rx = spawn_l1_anchored(
@@ -331,19 +330,10 @@ mod tests {
             .unwrap();
 
         let mut seen = Vec::new();
-        for _ in 0..5 {
+        for _ in 0..3 {
             let event = rx.recv().await.unwrap();
             seen.push((clock.now_unix_ms() - head_ms, event));
         }
-        assert_eq!(
-            seen,
-            vec![
-                (2_000, tick),
-                (4_000, tick),
-                (6_000, sync),
-                (8_000, tick),
-                (10_000, tick),
-            ]
-        );
+        assert_eq!(seen, [(6_000, sync), (8_000, tick), (10_000, tick)]);
     }
 }

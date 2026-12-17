@@ -112,15 +112,15 @@ impl SyncSlotTrigger {
 /// proof_window_open`, for the Sync block at `L1.timestamp + L1_block_time`.
 /// A newer head supersedes a trigger that has not fired. Live ticks fall on
 /// the L2 block grid, every whole L2 block time from the L2 genesis
-/// timestamp, and are withheld until the first head. A grid instant by
-/// which the armed trigger is due gets no tick: the trigger makes that Live
-/// block.
+/// timestamp, and are withheld until the first trigger fires. A grid
+/// instant by which the armed trigger is due gets no tick: the trigger makes
+/// that Live block.
 #[derive(Debug, Clone)]
 pub struct SlotScheduler {
     timing: RollupTiming,
     l2_genesis_timestamp: u64,
-    /// Whether an L1 head has been seen; no Live tick before the first.
-    seen_l1_head: bool,
+    /// Whether a trigger has fired; no Live tick before the first.
+    trigger_fired: bool,
     /// Armed trigger; `None` between a fire and the next head.
     pending: Option<SyncSlotTrigger>,
     /// Unix millisecond of the next Live tick, a grid instant.
@@ -128,14 +128,13 @@ pub struct SlotScheduler {
 }
 
 impl SlotScheduler {
-    /// A scheduler with no head seen and nothing armed, whose first Live
-    /// tick is the first grid instant after unix `now_ms`.
+    /// A scheduler with nothing armed and no trigger fired.
     #[must_use]
     pub fn new(timing: RollupTiming, l2_genesis_timestamp: u64, now_ms: u64) -> Self {
         let mut scheduler = Self {
             timing,
             l2_genesis_timestamp,
-            seen_l1_head: false,
+            trigger_fired: false,
             pending: None,
             next_live_tick_ms: 0,
         };
@@ -156,7 +155,6 @@ impl SlotScheduler {
         let sync_slot_timestamp = timestamp.saturating_add(self.timing.l1_block_time().as_secs());
         let block_height = sync_slot_timestamp.saturating_sub(self.l2_genesis_timestamp)
             / self.timing.l2_block_time().as_secs();
-        self.seen_l1_head = true;
         self.pending.replace(SyncSlotTrigger {
             trigger_at_ms,
             block_height,
@@ -184,6 +182,7 @@ impl SlotScheduler {
     /// own instant, so the next Live tick is the first grid instant after it.
     pub fn fire(&mut self) -> Option<SyncSlotTrigger> {
         let fired = self.pending.take()?;
+        self.trigger_fired = true;
         self.next_live_tick_ms = self
             .next_live_tick_ms
             .max(self.grid_instant_after(fired.trigger_at_ms));
@@ -201,8 +200,8 @@ impl SlotScheduler {
     /// tick is taken for the latest grid instant at or before `now_ms`, so a
     /// late call takes one tick, not one per missed instant, and the next
     /// tick is the first grid instant after `now_ms`. False when no tick is
-    /// due, before the first head, or when the armed trigger is due at or
-    /// before that grid instant: the trigger makes its Live block.
+    /// due, before the first trigger fires, or when the armed trigger is due
+    /// at or before that grid instant: the trigger makes its Live block.
     pub fn take_live_tick(&mut self, now_ms: u64) -> bool {
         if now_ms < self.next_live_tick_ms {
             return false;
@@ -210,7 +209,7 @@ impl SlotScheduler {
         self.next_live_tick_ms = self.grid_instant_after(now_ms);
         let tick_ms = self.next_live_tick_ms.saturating_sub(self.l2_block_ms());
         let trigger_due = self.pending.is_some_and(|p| p.trigger_at_ms <= tick_ms);
-        self.seen_l1_head && !trigger_due
+        self.trigger_fired && !trigger_due
     }
 
     /// The first grid instant after unix `after_ms`: a whole number of L2
@@ -292,17 +291,29 @@ mod tests {
         (GENESIS + 120 + secs) * 1_000
     }
 
+    /// A scheduler started at unix `start` that has fired the trigger of the
+    /// L1 head one L1 block before `at(0)`, so Live ticks run.
+    fn ticking_from(start: u64) -> SlotScheduler {
+        let mut s = SlotScheduler::new(mainnet(), GENESIS, start);
+        s.on_l1_head(head(8, GENESIS + 108));
+        assert!(s.fire().is_some());
+        s
+    }
+
     #[test]
-    fn live_ticks_wait_for_first_head() {
+    fn live_ticks_wait_for_first_trigger() {
         let mut s = SlotScheduler::new(mainnet(), GENESIS, at(0) + 300);
         assert_eq!(s.wait(0), None);
         assert_eq!(s.fire(), None);
-        // A grid instant before the first head has no tick, and it is spent.
+        // A grid instant before the first trigger has no tick, and it is
+        // spent, also once a head has armed one.
         assert!(!s.take_live_tick(at(2)));
         assert_eq!(s.live_tick_wait(at(2)), Duration::from_secs(2));
-
         s.on_l1_head(head(7, GENESIS + 120));
-        assert!(s.take_live_tick(at(4)));
+        assert!(!s.take_live_tick(at(4)));
+
+        assert!(s.fire().is_some());
+        assert!(s.take_live_tick(at(8)));
     }
 
     #[test]
@@ -316,7 +327,7 @@ mod tests {
             (at(1) + 999, true),
             (at(2) - 1, false),
         ] {
-            let mut s = SlotScheduler::new(mainnet(), GENESIS, start);
+            let mut s = ticking_from(start);
             s.on_l1_head(head(9, GENESIS + 120));
             assert_eq!(
                 s.live_tick_wait(start),
@@ -340,7 +351,7 @@ mod tests {
 
     #[test]
     fn a_late_call_takes_one_tick_then_the_next_grid_instant() {
-        let mut s = SlotScheduler::new(mainnet(), GENESIS, at(0));
+        let mut s = ticking_from(at(0));
         s.on_l1_head(head(9, GENESIS + 120));
         // The instants at +2 s and +4 s passed unhandled: one tick for both.
         assert!(s.take_live_tick(at(5) + 500));

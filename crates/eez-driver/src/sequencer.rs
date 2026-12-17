@@ -224,14 +224,15 @@ where
         }
     }
 
-    /// Live tick handler: commit at most ONE block, the head's child, when
-    /// its timestamp is not after the wall clock. After a Sync block, which
-    /// is timestamped ahead of the clock, ticks do nothing until the clock
-    /// passes it. The child is a Live block, or the empty block when it sits
-    /// on a Sync height no trigger has built: a tx-bearing block there could
-    /// not end a batch chunk. When the Batcher gives no empty block, the tick
-    /// builds nothing. A tick builds nothing while a posted batch that could
-    /// replace a block of the chain awaits its verdict.
+    /// Live tick handler: commit the head's child while its timestamp is not
+    /// after the wall clock, so ticks build every block that came due while
+    /// they were held back. A tick returns after a block when another event
+    /// waits, so a trigger waits one build at most; the next tick builds on.
+    /// After a Sync block, which is timestamped ahead of the
+    /// clock, ticks do nothing until the clock passes it. A tick builds
+    /// nothing while a posted batch that could replace a block of the chain
+    /// awaits its verdict, nor before the first trigger, whose Sync height
+    /// gives it the Sync grid (the scheduler sends no tick before then).
     async fn advance_live_tick(&mut self) -> DriverResult<()> {
         let rollup_id = self.rollup_id;
         let composer = Arc::clone(&self.composer);
@@ -246,25 +247,53 @@ where
             );
             return Ok(());
         }
+        let Some((latest_trigger_sync_height, l1_head)) = self.latest_trigger else {
+            return Ok(());
+        };
+        while self
+            .commit_due_child(latest_trigger_sync_height, l1_head)
+            .await?
+        {
+            if !self.schedule_rx.is_empty() {
+                event!(
+                    name: "eez.sequencer.live_tick.yielded",
+                    Level::DEBUG,
+                    head = self.committer.last_header().number(),
+                    "live tick yields to a waiting event; the next tick builds on",
+                );
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Commit the head's child if its timestamp is not after the wall clock
+    /// and the speculative depth allows it: a Live block, or the empty block
+    /// when the child sits on a Sync height no trigger has built, since a
+    /// tx-bearing block there could not end a batch chunk. False when it
+    /// commits nothing: the child is not due, the depth is at its cap, the
+    /// Batcher gives no empty block, or the commit only ends the trigger.
+    async fn commit_due_child(
+        &mut self,
+        latest_trigger_sync_height: u64,
+        l1_head: L1BlockRef,
+    ) -> DriverResult<bool> {
         let last_header = self.committer.last_header();
         let child_ts = self.child_timestamp(&last_header);
         if child_ts.saturating_mul(1_000) > self.clock.now_unix_ms() {
-            return Ok(());
+            return Ok(false);
         }
         if self.speculative_limit_paused(last_header.number()) {
-            return Ok(());
+            return Ok(false);
         }
         let child = last_header.number() + 1;
-        let on_sync_height = self
-            .latest_trigger
-            .filter(|(sync_height, _)| self.timing.on_sync_grid(child, *sync_height));
-        let Some((latest_trigger_sync_height, l1_head)) = on_sync_height else {
+        if !self.timing.on_sync_grid(child, latest_trigger_sync_height) {
             return match self.commit_one(SlotKind::Live, &last_header, None).await {
-                Ok(()) => Ok(()),
-                Err(err) if ends_trigger(&err, "live_tick") => Ok(()),
+                Ok(()) => Ok(true),
+                Err(err) if ends_trigger(&err, "live_tick") => Ok(false),
                 Err(err) => Err(err),
             };
-        };
+        }
         event!(
             name: "eez.sequencer.live_tick.empty_sync_height",
             Level::INFO,
@@ -278,15 +307,22 @@ where
         };
         // No block when recovery moved the head or the build failed; the
         // next tick or trigger tries again.
-        let Some(built) = composer
-            .prepare_sync_slot(rollup_id, parent, child_ts, l1_head, SyncSlotMode::Empty)
+        let Some(built) = self
+            .composer
+            .prepare_sync_slot(
+                self.rollup_id,
+                parent,
+                child_ts,
+                l1_head,
+                SyncSlotMode::Empty,
+            )
             .await
         else {
-            return Ok(());
+            return Ok(false);
         };
         match self.commit_one_prebuilt(SlotKind::Sync, built).await {
-            Ok(()) => Ok(()),
-            Err(err) if ends_trigger(&err, "live_tick.empty") => Ok(()),
+            Ok(()) => Ok(true),
+            Err(err) if ends_trigger(&err, "live_tick.empty") => Ok(false),
             Err(err) => Err(err),
         }
     }
@@ -858,6 +894,8 @@ mod tests {
         composer: Arc<RecordingComposer>,
         builder: Arc<RecordingBuilder>,
         sequencer: Sequencer<EthEngineTypes>,
+        /// The scheduler's end of the Sequencer's event channel.
+        schedule_tx: mpsc::Sender<SlotEvent>,
     }
 
     impl Fixture {
@@ -884,7 +922,7 @@ mod tests {
                 calls: Mutex::default(),
                 unavailable: Mutex::default(),
             });
-            let (_schedule_tx, schedule_rx) = mpsc::channel(1);
+            let (schedule_tx, schedule_rx) = mpsc::channel(1);
             let sequencer = Sequencer::composer(
                 builder.clone(),
                 committer,
@@ -901,6 +939,7 @@ mod tests {
                 composer,
                 builder,
                 sequencer,
+                schedule_tx,
             }
         }
 
@@ -1052,8 +1091,8 @@ mod tests {
         assert_eq!(f.head(), 5);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn speculative_cap_holds_future_and_sync() {
+    /// An L1 head whose cursor is `cursor`.
+    fn l1_head_at(cursor: u64) -> L1CanonicalHead {
         let l1_head = L1CanonicalHead::default();
         l1_head.seed(
             BatchRecord {
@@ -1063,11 +1102,16 @@ mod tests {
                     log_index: 0,
                 },
                 tx_hash: B256::repeat_byte(2),
-                last_l2_block: 1,
+                last_l2_block: cursor,
             },
-            1,
+            cursor,
         );
-        let mut f = Fixture::new(TRIGGER_MS, 3, l1_head);
+        l1_head
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn speculative_cap_holds_future_and_sync() {
+        let mut f = Fixture::new(TRIGGER_MS, 3, l1_head_at(1));
         f.sync_slot(SYNC_TS).await;
 
         // Cursor 1, depth 3: 3 Live and 1 Future commit, then the cap holds
@@ -1141,7 +1185,8 @@ mod tests {
     /// The Deriver moves the head while a Live block is being built. The
     /// build does not hold the lock while its payload builds, so the Deriver
     /// takes it at once, and the built block, now on a stale parent, is
-    /// neither imported nor adopted.
+    /// neither imported nor adopted. The tick ends there, though later
+    /// blocks are due.
     #[tokio::test(start_paused = true)]
     async fn head_moved_after_the_build_refuses_the_block() {
         let mut f = Fixture::new(
@@ -1149,6 +1194,8 @@ mod tests {
             DEFAULT_MAX_SPECULATIVE_DEPTH,
             L1CanonicalHead::default(),
         );
+        // As after the first trigger, which ticks wait for.
+        f.sequencer.latest_trigger = Some((SYNC_HEIGHT, L1_HEAD));
         let committer = f.sequencer.committer.clone();
         let genesis = committer.last_header();
         let (derived, payload) = derived_child(&genesis);
@@ -1208,33 +1255,45 @@ mod tests {
             L1CanonicalHead::default(),
         );
         *f.builder.unavailable.lock().unwrap() = true;
-        f.live_tick().await;
         f.sync_slot(SYNC_TS).await;
+        f.live_tick().await;
         assert_eq!(f.head(), 0, "nothing is committed without a block");
         assert!(f.engine.calls().is_empty(), "and the engine sees no call");
 
+        // The blocks up to the trigger's instant are due.
         *f.builder.unavailable.lock().unwrap() = false;
         f.live_tick().await;
-        assert_eq!(f.head(), 1);
-        assert_eq!(f.build_calls(), [(0, None)], "a live tick sets no limit");
+        assert_eq!(f.head(), 3);
+        assert_eq!(
+            f.build_calls(),
+            [(0, None), (1, None), (2, None)],
+            "a live tick sets no limit"
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn live_tick_builds_nothing_while_the_child_is_ahead_of_the_clock() {
-        // The genesis child is due at GENESIS_TS + 2.
         let mut f = Fixture::new(
-            (GENESIS_TS + 2) * 1_000 - 1,
+            TRIGGER_MS,
             DEFAULT_MAX_SPECULATIVE_DEPTH,
             L1CanonicalHead::default(),
         );
+        f.sync_slot(SYNC_TS).await;
+        // The Sync block's child is due at SYNC_TS + 2.
+        let due_ms = (SYNC_TS + 2) * 1_000;
+        tokio::time::advance(Duration::from_millis(due_ms - 1 - TRIGGER_MS)).await;
         f.live_tick().await;
-        assert_eq!(f.head(), 0, "a millisecond early");
+        assert_eq!(f.head(), SYNC_HEIGHT, "a millisecond early");
 
         tokio::time::advance(Duration::from_millis(1)).await;
         f.live_tick().await;
         f.live_tick().await;
-        assert_eq!(f.head(), 1, "one block once its timestamp arrives");
-        assert_eq!(f.build_calls(), [(0, None)]);
+        assert_eq!(
+            f.head(),
+            SYNC_HEIGHT + 1,
+            "one block once its timestamp arrives"
+        );
+        assert_eq!(f.build_calls().last(), Some(&(SYNC_HEIGHT, None)));
     }
 
     /// No L1 head arrives for the slot whose Sync block is at height 12.
@@ -1296,20 +1355,75 @@ mod tests {
         assert_eq!(built, [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16]);
     }
 
+    /// Ticks build nothing while a batch awaits its verdict. The first tick
+    /// after it builds every block that came due, the empty block on the
+    /// Sync height 12 among them, and none ahead of the clock.
     #[tokio::test(start_paused = true)]
-    async fn live_tick_builds_nothing_while_a_batch_awaits_its_l1_verdict() {
+    async fn live_tick_after_the_verdict_builds_every_overdue_block() {
         let mut f = Fixture::new(
-            (GENESIS_TS + 2) * 1_000,
+            TRIGGER_MS,
             DEFAULT_MAX_SPECULATIVE_DEPTH,
             L1CanonicalHead::default(),
         );
+        *f.composer.prebuild.lock().unwrap() = Prebuild::Child;
+        f.sync_slot(SYNC_TS).await;
         *f.composer.awaits_l1_verdict.lock().unwrap() = true;
+        // At GENESIS_TS + 25 the children 7..=12 are due, 13 is not.
+        tokio::time::advance(Duration::from_secs(19)).await;
         f.live_tick().await;
-        assert_eq!(f.head(), 0);
+        assert_eq!(f.head(), SYNC_HEIGHT);
 
         *f.composer.awaits_l1_verdict.lock().unwrap() = false;
         f.live_tick().await;
-        assert_eq!(f.head(), 1);
+        assert_eq!(f.head(), 12);
+        let last = *f.compose_calls().last().unwrap();
+        assert_eq!(
+            (last.parent, last.timestamp, last.mode),
+            (11, GENESIS_TS + 24, SyncSlotMode::Empty)
+        );
+        let built: Vec<u64> = f.build_calls().iter().map(|(parent, _)| *parent).collect();
+        assert_eq!(built, [0, 1, 2, 3, 4, 6, 7, 8, 9, 10]);
+    }
+
+    /// A tick returns after a block when another event waits. With a tick
+    /// queued behind it, the tick at GENESIS_TS + 25 builds height 7 alone;
+    /// with the queue empty, the next tick builds the rest of 7..=12.
+    #[tokio::test(start_paused = true)]
+    async fn live_tick_yields_to_a_waiting_event_and_the_next_tick_builds_on() {
+        let mut f = Fixture::new(
+            TRIGGER_MS,
+            DEFAULT_MAX_SPECULATIVE_DEPTH,
+            L1CanonicalHead::default(),
+        );
+        *f.composer.prebuild.lock().unwrap() = Prebuild::Child;
+        f.sync_slot(SYNC_TS).await;
+        tokio::time::advance(Duration::from_secs(19)).await;
+        f.schedule_tx.try_send(SlotEvent::LiveTick).unwrap();
+        f.live_tick().await;
+        assert_eq!(
+            f.head(),
+            SYNC_HEIGHT + 1,
+            "one block, then the waiting event"
+        );
+
+        let queued = f.sequencer.schedule_rx.recv().await.unwrap();
+        f.sequencer.advance(queued).await.unwrap();
+        assert_eq!(f.head(), 12);
+        let built: Vec<u64> = f.build_calls().iter().map(|(parent, _)| *parent).collect();
+        assert_eq!(built, [0, 1, 2, 3, 4, 6, 7, 8, 9, 10]);
+    }
+
+    /// The speculative depth stops a tick mid-way: cursor 4, depth 5, so of
+    /// the overdue 7..=12 it builds up to height 9.
+    #[tokio::test(start_paused = true)]
+    async fn speculative_cap_stops_a_live_tick_midway() {
+        let mut f = Fixture::new(TRIGGER_MS, 5, l1_head_at(4));
+        *f.composer.prebuild.lock().unwrap() = Prebuild::Child;
+        f.sync_slot(SYNC_TS).await;
+        assert_eq!(f.head(), SYNC_HEIGHT);
+        tokio::time::advance(Duration::from_secs(19)).await;
+        f.live_tick().await;
+        assert_eq!(f.head(), 9);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1336,12 +1450,18 @@ mod tests {
         f.sync_slot(SYNC_TS).await;
         // At GENESIS_TS + 24 the children 7..=12 are due.
         tokio::time::advance(Duration::from_secs(18)).await;
-        for _ in 0..6 {
-            f.live_tick().await;
-        }
+        f.live_tick().await;
         assert_eq!(f.head(), 11);
-        let last = *f.compose_calls().last().unwrap();
-        assert_eq!((last.parent, last.mode), (11, SyncSlotMode::Empty));
+        let composed: Vec<_> = f
+            .compose_calls()
+            .iter()
+            .map(|call| (call.parent, call.mode))
+            .collect();
+        assert_eq!(
+            composed,
+            [(5, SyncSlotMode::Steady), (11, SyncSlotMode::Empty)],
+            "the tick stops at the Sync height"
+        );
         assert!(f.build_calls().iter().all(|(parent, _)| *parent < 11));
     }
 }
