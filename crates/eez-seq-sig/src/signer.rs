@@ -44,25 +44,6 @@ impl HeadSigner {
         header: &SealedHeader<Header>,
         block_rlp: Bytes,
     ) -> Result<Envelope, alloy_signer::Error> {
-        self.sign_with(header, block_rlp, HeadClaim::signing_hash)
-    }
-
-    /// A head for remote block building only. Shares the public counter so
-    /// the composer can follow promotions across both signature domains.
-    pub fn sign_provisional(
-        &mut self,
-        header: &SealedHeader<Header>,
-        block_rlp: Bytes,
-    ) -> Result<Envelope, alloy_signer::Error> {
-        self.sign_with(header, block_rlp, HeadClaim::provisional_hash)
-    }
-
-    fn sign_with(
-        &mut self,
-        header: &SealedHeader<Header>,
-        block_rlp: Bytes,
-        digest: fn(&HeadClaim, &HeadDomain) -> alloy_primitives::B256,
-    ) -> Result<Envelope, alloy_signer::Error> {
         self.counter += 1;
         let head = HeadClaim {
             rollup_id: self.domain.rollup_id,
@@ -72,7 +53,7 @@ impl HeadSigner {
             epoch_ms: self.epoch_ms,
             counter: self.counter,
         };
-        let sig = self.key.sign_hash_sync(&digest(&head, &self.domain))?;
+        let sig = self.key.sign_hash_sync(&head.signing_hash(&self.domain))?;
         Ok(Envelope {
             head,
             signature: Bytes::from(sig.as_bytes().to_vec()),

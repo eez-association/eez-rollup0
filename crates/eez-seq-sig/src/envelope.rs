@@ -78,25 +78,6 @@ impl Envelope {
         domain: &HeadDomain,
         authorized: Address,
     ) -> Result<VerifiedHead, VerifyError> {
-        self.verify_inner(domain, authorized, false)
-    }
-
-    /// Only for compose.v1. A provisional parent cannot be relayed as
-    /// evidence that the sequencer published a committed head.
-    pub fn verify_for_composer(
-        self,
-        domain: &HeadDomain,
-        authorized: Address,
-    ) -> Result<VerifiedHead, VerifyError> {
-        self.verify_inner(domain, authorized, true)
-    }
-
-    fn verify_inner(
-        self,
-        domain: &HeadDomain,
-        authorized: Address,
-        accept_provisional: bool,
-    ) -> Result<VerifiedHead, VerifyError> {
         let Self {
             head,
             signature,
@@ -108,17 +89,10 @@ impl Envelope {
                 got: head.rollup_id,
             });
         }
-        let signature = strict_signature(&signature)?;
-        let signer = signature
+        let signer = strict_signature(&signature)?
             .recover_address_from_prehash(&head.signing_hash(domain))
             .map_err(|e| VerifyError::BadSignature(e.to_string()))?;
-        if signer != authorized
-            && !(accept_provisional
-                && signature
-                    .recover_address_from_prehash(&head.provisional_hash(domain))
-                    .ok()
-                    == Some(authorized))
-        {
+        if signer != authorized {
             return Err(VerifyError::UnauthorizedSigner(signer));
         }
         let block = decode_block(&block)?;
@@ -133,9 +107,7 @@ impl Envelope {
         }
         Ok(VerifiedHead {
             claim: head,
-            // Both domains verified the same identity. The public digest
-            // recovers an unrelated address for a provisional signature.
-            signer: authorized,
+            signer,
             block,
         })
     }
@@ -198,32 +170,6 @@ mod tests {
         assert_eq!(v.signer, s.address());
         assert_eq!(v.block.hash(), header.hash());
         assert_eq!(s.sign(&header, rlp).unwrap().head.counter, 2);
-    }
-
-    #[test]
-    fn both_domains_advance_one_sequencer_source() {
-        use crate::{HeadTracker, Observation};
-        let mut s = signer();
-        let mut tracker = HeadTracker::default();
-        for number in 1..=20 {
-            let (header, rlp) = block(number);
-            let env = if number % 5 == 0 {
-                s.sign(&header, rlp).unwrap()
-            } else {
-                let env = s.sign_provisional(&header, rlp).unwrap();
-                assert!(env.clone().verify(&domain(), s.address()).is_err());
-                assert!(
-                    env.clone()
-                        .verify_for_composer(&domain(), Address::ZERO)
-                        .is_err()
-                );
-                env
-            };
-            let head = env.verify_for_composer(&domain(), s.address()).unwrap();
-            assert_eq!(head.signer, s.address());
-            assert_eq!(tracker.observe(head, 1_700_000_000_000), Observation::New);
-        }
-        assert_eq!(tracker.candidates().len(), 1);
     }
 
     #[test]

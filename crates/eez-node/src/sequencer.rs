@@ -632,9 +632,8 @@ where
                     overlay.run(Some(head_store.subscribe()), None),
                 );
             }
+            signed_heads = Some(head_store.subscribe());
             if let Some(journal) = block_committer.journal() {
-                let (private, rx) = watch::channel(None);
-                signed_heads = Some(rx);
                 task_executor.spawn_critical_task(
                     "eez-head-signer",
                     head_signer::run_replicated_signer(
@@ -644,11 +643,9 @@ where
                         domain,
                         journal.authority(),
                         head_store,
-                        private,
                     ),
                 );
             } else {
-                signed_heads = Some(head_store.subscribe());
                 let now_ms = SystemClock.now_unix_ms();
                 task_executor.spawn_critical_task(
                     "eez-head-signer",

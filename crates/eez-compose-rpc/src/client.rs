@@ -516,7 +516,7 @@ impl SequencerClient {
             };
             if !self.forward(
                 url,
-                validator.check_composer(&bytes, SystemClock.now_unix_ms()),
+                validator.check(&bytes, SystemClock.now_unix_ms()),
                 heads,
             ) {
                 return Ended::Closed;
