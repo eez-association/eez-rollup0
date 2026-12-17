@@ -74,7 +74,30 @@ async fn a_composer_with_a_certificate_from_the_ca_follows_the_sequencer() {
     sequencer.publish(&blocks[1]);
     let tls = certificates.client_from(&certificates.ca, Validity::Current);
     let endpoint = SequencerEndpoint::new(&sequencer.url, Some(&tls)).unwrap();
-    let client = SequencerClient::new(&endpoint, sequencer.signer.address(), config());
+    let client = SequencerClient::new(&[endpoint], sequencer.signer.address(), config());
+    let (mut heads, _requests, _task) = follow(client);
+    assert_eq!(next_head(&mut heads).await.block.hash(), blocks[1].hash());
+}
+
+/// One TLS configuration serves every member, and each member's certificate
+/// is checked against its own address's host: a standby first, at `localhost`
+/// with a certificate for `localhost` alone, then the ready member at
+/// `127.0.0.1` with one for `127.0.0.1` alone.
+#[tokio::test]
+async fn each_member_is_checked_against_its_own_host() {
+    let certificates = Certificates::new();
+    let standby = sequencer(certificates.server_for(&["localhost"])).await;
+    standby.composer.stand_by();
+    let blocks = chain(2);
+    let mut ready = sequencer(certificates.server_for(&["127.0.0.1"])).await;
+    ready.publish(&blocks[1]);
+    let tls = certificates.client_from(&certificates.ca, Validity::Current);
+    let members = [
+        standby.url.replace("127.0.0.1", "localhost"),
+        ready.url.clone(),
+    ]
+    .map(|url| SequencerEndpoint::new(&url, Some(&tls)).unwrap());
+    let client = SequencerClient::new(&members, ready.signer.address(), config());
     let (mut heads, _requests, _task) = follow(client);
     assert_eq!(next_head(&mut heads).await.block.hash(), blocks[1].hash());
 }
@@ -162,7 +185,7 @@ async fn a_handshake_the_sequencer_never_answers_fails_in_time() {
     let certificates = Certificates::new();
     let tls = certificates.client_from(&certificates.ca, Validity::Current);
     let endpoint = SequencerEndpoint::new(&url, Some(&tls)).unwrap();
-    let client = SequencerClient::new(&endpoint, Address::ZERO, config());
+    let client = SequencerClient::new(&[endpoint], Address::ZERO, config());
     let called = client.blocks_back(B256::ZERO, 1);
     let result = tokio::time::timeout(CONNECT_TIMEOUT + Duration::from_secs(1), called)
         .await

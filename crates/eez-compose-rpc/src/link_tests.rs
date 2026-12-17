@@ -1,9 +1,14 @@
 //! A composer's subscription: who is refused at it, which heads it follows,
-//! and the blocks it fetches.
+//! which member of replicated sequencers it follows, and the blocks it
+//! fetches.
 
+use alloy_primitives::B128;
+use eez_control_rpc::compose::v1::{Answer, Unit, answer};
 use eez_follower::BlockSource as _;
 use eez_seq_sig::HeadDomain;
+use tokio::time::Instant;
 
+use crate::client::RECONNECT_MIN;
 use crate::support::{
     Sequencer, WAIT, chain, config, eventually, follow, key, next_head, plaintext, sign, signer,
 };
@@ -35,7 +40,7 @@ async fn a_mismatch_at_subscription_stops_the_composer() {
         ),
     ];
     for (composer, sequencer_key, expected) in rows {
-        let client = SequencerClient::new(&plaintext(&sequencer.url), sequencer_key, composer);
+        let client = SequencerClient::new(&[plaintext(&sequencer.url)], sequencer_key, composer);
         let (_heads, _requests, task) = follow(client);
         let refused = tokio::time::timeout(WAIT, task)
             .await
@@ -62,7 +67,7 @@ async fn only_the_sequencers_heads_for_its_chain_are_followed() {
     let mut own = signer(key(1), domain);
     let blocks = chain(4);
     let client = SequencerClient::new(
-        &plaintext(&sequencer.url),
+        &[plaintext(&sequencer.url)],
         sequencer.signer.address(),
         config(),
     );
@@ -98,7 +103,7 @@ async fn blocks_come_back_newest_first_up_to_the_cap() {
             .map(|block| (block.hash(), block.clone().into_block())),
     );
     let client = SequencerClient::new(
-        &plaintext(&sequencer.url),
+        &[plaintext(&sequencer.url)],
         sequencer.signer.address(),
         config(),
     );
@@ -126,34 +131,124 @@ async fn old_disconnect_cannot_remove_reactivated_subscription() {
     assert!(remote.is_current(new.id));
 }
 
+/// An address where nothing listens.
+async fn unreachable() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    format!("http://{}", listener.local_addr().unwrap())
+}
+
+/// A standby's refusal and an unreachable member each move the composer to
+/// the next address at once, so the third member welcomes it within its first
+/// round, without a wait between tries.
 #[tokio::test]
-async fn resubscribe_redials_a_proxy_that_pinned_the_old_leader() {
-    use tokio::net::{TcpListener, TcpStream};
+async fn the_composer_follows_the_ready_member_after_a_standby_and_an_unreachable_one() {
     let standby = Sequencer::start(WAIT).await;
     standby.composer.stand_by();
-    let mut leader = Sequencer::start(WAIT).await;
-    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", proxy.local_addr().unwrap());
-    let targets = [standby.url.clone(), leader.url.clone()];
-    let accept = tokio::spawn(async move {
-        for target in targets {
-            let (mut down, _) = proxy.accept().await.unwrap();
-            let mut up = TcpStream::connect(target.strip_prefix("http://").unwrap())
-                .await
-                .unwrap();
-            tokio::spawn(async move {
-                let _ = tokio::io::copy_bidirectional(&mut up, &mut down).await;
-            });
-        }
-    });
-    let (mut heads, _requests, task) = follow(SequencerClient::new(
-        &plaintext(&url),
-        leader.signer.address(),
+    let mut ready = Sequencer::start(WAIT).await;
+    let block = chain(3)[2].clone();
+    ready.publish(&block);
+    let members = [
+        plaintext(&standby.url),
+        plaintext(&unreachable().await),
+        plaintext(&ready.url),
+    ];
+    let started = Instant::now();
+    let (mut heads, _requests, _task) = follow(SequencerClient::new(
+        &members,
+        ready.signer.address(),
         config(),
     ));
-    let block = chain(3)[2].clone();
-    leader.publish(&block);
     assert_eq!(next_head(&mut heads).await.block.hash(), block.hash());
-    accept.await.unwrap();
-    task.abort();
+    let waited = started.elapsed();
+    assert!(waited < RECONNECT_MIN, "welcomed after {waited:?}");
+}
+
+/// `FAILED_PRECONDITION` from one member moves the composer to the next, so
+/// it follows the ready member behind it; a whole round with a refusal and no
+/// welcome stops it, also when the other members are on standby.
+#[tokio::test]
+async fn a_refusal_stops_the_composer_after_a_round_without_a_welcome() {
+    let serving_chain = |l2_chain_id| {
+        Sequencer::start_serving(ComposeConfig {
+            l2_chain_id,
+            ..config()
+        })
+    };
+    let other_chain = serving_chain(7).await;
+    let mut ready = Sequencer::start(WAIT).await;
+    let block = chain(3)[2].clone();
+    ready.publish(&block);
+    let members = [
+        plaintext(&other_chain.url),
+        plaintext(&unreachable().await),
+        plaintext(&ready.url),
+    ];
+    let (mut heads, _requests, _task) = follow(SequencerClient::new(
+        &members,
+        ready.signer.address(),
+        config(),
+    ));
+    assert_eq!(next_head(&mut heads).await.block.hash(), block.hash());
+
+    let third_chain = serving_chain(8).await;
+    let members = [plaintext(&other_chain.url), plaintext(&third_chain.url)];
+    let (_heads, _requests, task) = follow(SequencerClient::new(
+        &members,
+        ready.signer.address(),
+        config(),
+    ));
+    let refused = tokio::time::timeout(WAIT, task)
+        .await
+        .expect("a composer every member refuses must stop following")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refused.url, third_chain.url);
+    assert!(refused.reason.contains("l2_chain_id"), "{}", refused.reason);
+
+    let standby = Sequencer::start(WAIT).await;
+    standby.composer.stand_by();
+    let members = [plaintext(&other_chain.url), plaintext(&standby.url)];
+    let (_heads, _requests, task) = follow(SequencerClient::new(
+        &members,
+        ready.signer.address(),
+        config(),
+    ));
+    let refused = tokio::time::timeout(WAIT, task)
+        .await
+        .expect("a composer the only serving member refuses must stop following")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refused.url, other_chain.url);
+}
+
+/// An answer goes only to the sequencer process that issued its ticket: one
+/// naming another process is not sent.
+#[tokio::test]
+async fn an_answer_to_another_sequencer_process_is_not_sent() {
+    let mut sequencer = Sequencer::start(WAIT).await;
+    let block = chain(2)[1].clone();
+    sequencer.publish(&block);
+    let client = SequencerClient::new(
+        &[plaintext(&sequencer.url)],
+        sequencer.signer.address(),
+        config(),
+    );
+    let (mut heads, _requests, _task) = follow(client.clone());
+    assert_eq!(next_head(&mut heads).await.block.hash(), block.hash());
+    let answer = |process: B128| Answer {
+        ticket_id: Some(1),
+        kind: Some(answer::Kind::Nothing(Unit {})),
+        sequencer_instance: process.to_vec(),
+        secret: Vec::new(),
+    };
+    let other = client
+        .submit(answer(B128::repeat_byte(9)))
+        .await
+        .unwrap_err();
+    assert_eq!(other.code(), tonic::Code::Aborted, "{other}");
+    // The issuing process gets it and replies.
+    client
+        .submit(answer(sequencer.composer.instance()))
+        .await
+        .unwrap();
 }
