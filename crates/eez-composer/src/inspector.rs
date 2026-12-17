@@ -317,13 +317,15 @@ impl Inspector<EezEvmTypes> for SessionInspector<'_> {
                 }
             };
 
-        // A proxy in a static frame routes to `staticCrossChainCall`. Only an
-        // L2-to-L1 read is supported; other static proxy calls stay with the
-        // EVM, whose lookup misses exactly as it does on chain. A callback from
-        // a target is rejected: its lookup can miss with a different error here
-        // than at settlement.
+        // Dispatch supported reads in either direction. Unsupported source
+        // reads stay with the EVM, but a target cannot hide a callback by
+        // catching its revert.
         let call_mode = CallMode::from_is_static(message.is_static());
-        if call_mode == CallMode::Static && !info.original_rollup_id.is_mainnet() {
+        if call_mode == CallMode::Static
+            && !self
+                .dispatcher
+                .supports_static_call(self.caller_rollup_id, info.original_rollup_id)
+        {
             if self.caller_rollup_id == self.dispatcher.entry_rollup_id() {
                 return None;
             }
@@ -353,6 +355,11 @@ impl Inspector<EezEvmTypes> for SessionInspector<'_> {
         };
 
         let success = sim.is_success();
+        if !success && call_mode == CallMode::Static && self.caller_rollup_id.is_mainnet() {
+            // No static entry will be posted. Run the real proxy so a catch
+            // observes the L1 lookup failure, not the remote revert payload.
+            return None;
+        }
         tracing::info!(
             dest = %info.original_address,
             rollup_id = %info.original_rollup_id,

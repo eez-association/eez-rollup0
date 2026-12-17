@@ -1748,6 +1748,56 @@ async fn inbound_dynamic_and_empty_bytes_returns_are_preserved_distinctly() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "the provers in provers/ cannot replay L1-to-L2 reads yet"]
+async fn inbound_static_read_returns_l2_data_and_settles() {
+    let w = setup_cross_chain_return_data().await.unwrap();
+    let wrapper = w.return_data_wrapper;
+    let echo = |byte: u8| {
+        let value = Bytes::from(vec![byte; 96]);
+        let expected = keccak256(value.abi_encode());
+        let data: Bytes = IReturnData::echoCall { value }.abi_encode().into();
+        (data, expected)
+    };
+    let read = |data: Bytes| {
+        ScenarioCall::new(
+            wrapper,
+            IReturnDataWrapper::staticCallAndRecordCall { data }.abi_encode(),
+        )
+        .with_gas_limit(1_200_000)
+    };
+    let (only, only_hash) = echo(0x5a);
+    let (first, _) = echo(0x11);
+    let (delivered, _) = echo(0x22);
+    let (last, last_hash) = echo(0x33);
+    run_scenarios(
+        &w,
+        [
+            Scenario::new("inbound static read")
+                .inbound(read(only))
+                .expect_l1_state(return_length_read(wrapper), 160u64)
+                .expect_l1_state(return_hash_read(wrapper), only_hash)
+                .expect_settled_fully(),
+            Scenario::new("inbound static reads around other effects")
+                .outbound(setter_call(w.outbound_proxy, 71u64))
+                .inbound(read(first))
+                .inbound(
+                    ScenarioCall::new(
+                        wrapper,
+                        IReturnDataWrapper::callAndRecordCall { data: delivered }.abi_encode(),
+                    )
+                    .with_gas_limit(1_200_000),
+                )
+                .inbound(read(last))
+                .expect_l1_state(value_read(w.outbound_value), 71u64)
+                .expect_l1_state(return_hash_read(wrapper), last_hash)
+                .expect_settled_fully(),
+        ],
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn inbound_nested_contract_to_contract_to_proxy_preserves_source_attribution() {
     // Only the inner frame invokes the proxy, so it must own the source identity.
     let w = setup_cross_chain_nested_setter().await.unwrap();

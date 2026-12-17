@@ -472,6 +472,41 @@ async fn a_tx_whose_block_left_the_chain_is_usable_again() {
     assert_eq!(fixture.held(), vec![(tx.hash, 0)], "nothing left the store");
 }
 
+/// A tx that only reads L2 is composed again while the block it was built into
+/// stands, since its nonce shows that it did not land.
+#[tokio::test]
+async fn a_read_only_tx_that_did_not_land_is_usable_though_its_block_stands() {
+    let fixture = Fixture::new();
+    let wrapper = fixture.inbound_call();
+    // The wrapper reads the proxy, and the target only loads its storage.
+    let mut read_proxy = bytes!("5f5f5f5f73").to_vec();
+    read_proxy.extend_from_slice(Address::repeat_byte(0x41).as_ref());
+    read_proxy.extend_from_slice(&bytes!("5afa5000"));
+    fixture.l1.add_account(
+        wrapper,
+        ExtendedAccount::new(0, U256::ZERO).with_bytecode(read_proxy.into()),
+    );
+    fixture.l2.add_account(
+        Address::repeat_byte(0x24),
+        ExtendedAccount::new(0, U256::ZERO).with_bytecode(bytes!("5f545f5260205ff3")),
+    );
+    let tx = inbound_tx(&fixture.sender(0), wrapper, 0);
+    fixture.pool.push_contiguous(tx.clone(), 0).unwrap();
+    let first = fixture.compose(fixture.l1_parent, Ok(None)).await.unwrap();
+    let rich = first.block.expect("the read is composed");
+    let batch = &rich.compositions[0].0.source.batch;
+    assert_eq!((batch.entries.len(), batch.staticEntries.len()), (0, 1));
+    let built = rich.header;
+    fixture.l2.add_header(built.hash(), built.header().clone());
+
+    let again = fixture
+        .compose_on(&built, fixture.l1_parent, Ok(None))
+        .await
+        .unwrap();
+    let rich = again.block.expect("the read is composed again");
+    assert_eq!(rich.txs[0].hash, tx.hash);
+}
+
 /// A ticket whose L1 parent is not this L1 node's best block drains nothing:
 /// another block at its number, or a parent whose child this node holds.
 #[tokio::test]

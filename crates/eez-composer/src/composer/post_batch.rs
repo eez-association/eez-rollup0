@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use alloy_primitives::aliases::I192;
 use alloy_primitives::{B256, Bytes, U256};
 use alloy_sol_types::SolCall;
-use eez_protocol::abi::ExecutionEntrySol;
+use eez_protocol::abi::{ExecutionEntrySol, L2ToL1CallSol};
 use eez_prover::ProverError;
 use reth_primitives_traits::AlloyBlockHeader;
 use tracing::{Level, event};
@@ -17,7 +17,7 @@ use super::batcher::{PreparePostBatchError, ensure_batch_registry_native};
 use super::blob::{PendingSidecar, PhysicalBlobs, finish_blob_carrier, target_blob_limit};
 use super::budget::{
     MAX_PROOF_BYTES, attestation_gas, calldata_floor_gas, calldata_gas, extra_call_gas,
-    projected_postbatch_gas,
+    projected_postbatch_gas, read_storage_gas,
 };
 use crate::attestation_quorum::{Attestation, assign_proof_systems};
 use crate::local::SyncCandidates;
@@ -377,7 +377,8 @@ pub(super) fn build_da_payload(
     // Outbound entries describe L1 settlement and L2 loads; inbound target
     // batches carry the delivery inputs. Published as actions in that order
     // — a lean inbound entry binds its call only via `proxyEntryHash`, so
-    // this is its only published copy.
+    // this is its only published copy. L1 reads follow every effect: they have
+    // no delivery for an effect ordinal to name.
     let action = |entry: &ExecutionEntrySol| {
         eez_protocol::entries::manifest::action_from_entry(entry, eez_protocol::RollupId(rollup_id))
             .map_err(|e| format!("DA action for entry: {e}"))
@@ -392,6 +393,20 @@ pub(super) fn build_da_payload(
                 .flat_map(|t| t.batch.entries.iter())
                 .map(|entry| action(entry).map(|action| vec![action])),
         )
+        .chain(
+            compositions
+                .iter()
+                .flat_map(|c| c.targets.iter())
+                .flat_map(|t| t.batch.staticEntries.iter())
+                .map(|read| {
+                    eez_protocol::entries::manifest::action_from_static_entry(
+                        read,
+                        eez_protocol::RollupId(rollup_id),
+                    )
+                    .map(|action| vec![action])
+                    .map_err(|e| format!("DA action for read: {e}"))
+                }),
+        )
         .collect::<Result<_, String>>()?;
     // A failed action is never emitted: an unsuccessful call is rejected
     // as unsupported long before it becomes an entry.
@@ -402,6 +417,54 @@ pub(super) fn build_da_payload(
         ));
     }
     Ok((blocks, actions))
+}
+
+/// The batch's L1 reads, each with how many of the Sync block's effects precede
+/// it, recovered from the root it is pinned to. The call itself is only in the
+/// sidecar.
+pub(super) fn pinned_reads(
+    batch: &eez_protocol::EvmBatch,
+    compositions: &[&eez_protocol::Composition],
+    candidates: &SyncCandidates,
+) -> Result<Vec<(usize, L2ToL1CallSol)>, String> {
+    let sidecars: Vec<_> = compositions
+        .iter()
+        .flat_map(|c| c.targets.iter())
+        .flat_map(|t| t.batch.staticEntries.iter())
+        .collect();
+    if sidecars.len() != batch.staticEntries.len() {
+        return Err(format!(
+            "{} read sidecars for {} static entries",
+            sidecars.len(),
+            batch.staticEntries.len(),
+        ));
+    }
+    // The RPC carries root pins, not positions. Reads are in execution
+    // order, so advance only when the pin changes and never rewind the fork.
+    let mut effects_before = 0;
+    let mut root = candidates.anchor;
+    batch
+        .staticEntries
+        .iter()
+        .zip(sidecars)
+        .enumerate()
+        .map(|(i, (entry, sidecar))| {
+            let [pin] = entry.expectedRoots.as_slice() else {
+                return Err(format!("static entry {i} needs one root pin"));
+            };
+            while root != pin.root {
+                root = *candidates.per_effect.get(effects_before).ok_or_else(|| {
+                    format!("static entry {i} has an unknown or out-of-order root")
+                })?;
+                effects_before += 1;
+            }
+            let call = sidecar
+                .l2ToL1Calls
+                .first()
+                .ok_or_else(|| format!("read sidecar {i} names no call"))?;
+            Ok((effects_before, call.clone()))
+        })
+        .collect()
 }
 
 /// Encode the DA payload into the batch: blobs when blob posting is
@@ -452,9 +515,11 @@ pub(super) fn postbatch_gas_with_floor(
     // EIP-7623 charges max(standard, floor). Standard now covers the bytes the
     // drain could not see; floor is what a fat, entry-light batch hits.
     let projected_gas = projected_postbatch_gas(
-        batch.entries.len() as u64,
+        (batch.entries.len() + batch.staticEntries.len()) as u64,
         calldata_gas(&projected),
-        outbound_target_gas.saturating_add(extra_call_gas(&batch.entries)),
+        outbound_target_gas
+            .saturating_add(extra_call_gas(&batch.entries))
+            .saturating_add(read_storage_gas(&batch.staticEntries)),
     )
     .saturating_add(attestation_gas(attesters))
     .max(calldata_floor_gas(&projected));
@@ -514,7 +579,7 @@ mod tests {
     use super::*;
     use alloy_primitives::Address;
     use eez_protocol::RollupId;
-    use eez_protocol::abi::L2ToL1CallSol;
+    use eez_protocol::abi::{ExpectedRootPerRollupSol, StaticExecutionEntrySol};
 
     const ROLLUP: u64 = 7;
 
@@ -534,6 +599,76 @@ mod tests {
             returnData: Bytes::from(vec![result]),
             ..Default::default()
         }
+    }
+
+    /// A read's effect prefix comes back from its pin, and one without a
+    /// matching sidecar or candidate is refused.
+    #[test]
+    fn reads_are_located_by_the_candidate_they_are_pinned_to() {
+        let read = |data: u8, root: Option<B256>, call: bool| StaticExecutionEntrySol {
+            expectedRoots: root
+                .map(|root| ExpectedRootPerRollupSol {
+                    rollupId: ROLLUP,
+                    root,
+                })
+                .into_iter()
+                .collect(),
+            l2ToL1Calls: if call {
+                outbound(data, 0, 0).l2ToL1Calls
+            } else {
+                Vec::new()
+            },
+            ..Default::default()
+        };
+        let batch = |reads| eez_protocol::EvmBatch {
+            staticEntries: reads,
+            ..Default::default()
+        };
+        let composition = eez_protocol::Composition {
+            source: eez_protocol::SourceComposition {
+                rollup_id: RollupId::MAINNET,
+                batch: Default::default(),
+            },
+            targets: vec![eez_protocol::TargetComposition {
+                rollup_id: RollupId(ROLLUP),
+                batch: batch(vec![read(1, None, true), read(2, None, true)]),
+            }],
+        };
+        let candidates = SyncCandidates {
+            anchor: B256::repeat_byte(0xa0),
+            per_effect: vec![B256::repeat_byte(0xc1), B256::repeat_byte(0xc2)],
+        };
+        let located = |roots: &[Option<B256>]| {
+            let pinned = roots.iter().map(|root| read(0, *root, false)).collect();
+            pinned_reads(&batch(pinned), &[&composition], &candidates)
+        };
+
+        let reads = located(&[Some(candidates.anchor), Some(candidates.per_effect[1])]).unwrap();
+        assert_eq!(
+            reads
+                .iter()
+                .map(|(before, call)| (*before, call.data.to_vec()))
+                .collect::<Vec<_>>(),
+            [(0, vec![1]), (2, vec![2])],
+        );
+        let last = Some(candidates.per_effect[1]);
+        assert!(
+            located(&[last, last]).is_ok(),
+            "reads may share a checkpoint"
+        );
+        assert!(
+            located(&[last, Some(candidates.anchor)]).is_err(),
+            "cannot rewind"
+        );
+        assert!(located(&[Some(candidates.anchor)]).is_err(), "unmatched");
+        assert!(
+            located(&[Some(candidates.anchor), None]).is_err(),
+            "unpinned"
+        );
+        assert!(
+            located(&[Some(candidates.anchor), Some(B256::repeat_byte(0xff))]).is_err(),
+            "pinned to an unknown root"
+        );
     }
 
     /// Each outbound group settles as one entry folding its calls' own results

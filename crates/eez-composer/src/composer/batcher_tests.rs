@@ -559,7 +559,7 @@ fn witness_worker_panic_is_a_build_error_even_if_the_attester_polls_first() {
             parent_hash: B256::ZERO,
         };
         let (writer, pending) = eez_prover::PendingWitness::channel(block);
-        let prepare = fixture.batcher.window_witnesses(1, 1, None, vec![writer], vec![block]);
+        let prepare = fixture.batcher.window_witnesses(1, 1, None, Vec::new(), vec![writer], vec![block]);
         tokio::pin!(prepare);
         assert!(futures_util::poll!(prepare.as_mut()).is_pending());
         source.0.wait();

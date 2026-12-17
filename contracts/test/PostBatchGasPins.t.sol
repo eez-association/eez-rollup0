@@ -76,6 +76,11 @@ contract PostBatchGasPinsTest is Test {
     /// proof systems, four entries); pinned at measured x 1.10 rounded up.
     uint256 private constant POSTBATCH_ECDSA_PROOF_SYSTEM_GAS_PIN = 14_000;
 
+    /// Mirrors `POSTBATCH_READ_WORD_GAS_PIN` in `crates/eez-composer/src/composer/budget.rs`:
+    /// what each stored return-data word of an L1-to-L2 read adds. Measured
+    /// 22_207 (worst rung); pinned at measured x 1.10 rounded up.
+    uint256 private constant POSTBATCH_READ_WORD_GAS_PIN = 25_000;
+
     uint64 private constant ROLLUP_ID = 1;
     uint256 private constant PROVER_KEY = 0xA11CE;
     bytes32 private constant GENESIS_ROOT = keccak256("postbatch gas pin genesis");
@@ -85,6 +90,10 @@ contract PostBatchGasPinsTest is Test {
     /// Accounts touched while building a rung; all cooled before the measured
     /// call, because EIP-2929 warm access is far cheaper and a real batch is cold.
     address[] private touched;
+
+    /// L1-to-L2 reads every built batch carries, and each one's return-data words.
+    uint256 private reads;
+    uint256 private readWords;
 
     function setUp() external {
         vm.roll(100);
@@ -175,6 +184,46 @@ contract PostBatchGasPinsTest is Test {
         console.log("worst marginal per extra proxy deploy:", worstProxy);
         assertLe(worstCall, POSTBATCH_CALL_GAS_PIN, "observed marginal exceeds POSTBATCH_CALL_GAS_PIN");
         assertLe(worstProxy, POSTBATCH_PROXY_GAS_PIN, "observed marginal exceeds POSTBATCH_PROXY_GAS_PIN");
+    }
+
+    /// An L1-to-L2 read is stored as a static entry, return data included. Its
+    /// fixed part fits the entry pin and its return data the word pin.
+    function testPostBatchGasPinsCoverReads() external {
+        _checkReadGasPins(0);
+    }
+
+    function testLivePostBatchGasPinsCoverReads() external {
+        _checkReadGasPins(type(uint64).max);
+    }
+
+    function _checkReadGasPins(uint64 blockNumber) private {
+        uint256[2] memory readRungs = [uint256(1), 10];
+        uint256[4] memory wordRungs = [uint256(0), 1, 32, 128];
+        uint256 base = _rung(0, 1, true, 1, blockNumber);
+        uint256 worstWord;
+        for (uint256 r = 0; r < readRungs.length; r++) {
+            reads = readRungs[r];
+            uint256 oneWord;
+            for (uint256 w = 0; w < wordRungs.length; w++) {
+                readWords = wordRungs[w];
+                uint256 marginal = (_rung(0, 1, true, 1, blockNumber) - base) / reads;
+                console.log("reads:", reads);
+                console.log("  return-data words:", readWords);
+                console.log("  marginal per read:", marginal);
+                assertLe(
+                    marginal,
+                    POSTBATCH_ENTRY_GAS_PIN + POSTBATCH_READ_WORD_GAS_PIN * readWords,
+                    "observed read exceeds its entry and word pins"
+                );
+                if (readWords == 1) oneWord = marginal;
+                if (readWords > 1) {
+                    uint256 word = (marginal - oneWord) / (readWords - 1);
+                    if (word > worstWord) worstWord = word;
+                }
+            }
+        }
+        console.log("worst marginal per return-data word:", worstWord);
+        assertLe(worstWord, POSTBATCH_READ_WORD_GAS_PIN, "observed marginal exceeds POSTBATCH_READ_WORD_GAS_PIN");
     }
 
     /// A batch attested by M of N attesters carries one proof per proof system,
@@ -328,7 +377,7 @@ contract PostBatchGasPinsTest is Test {
         ProofSystemBatchPerVerificationEntries memory batch = ProofSystemBatchPerVerificationEntries({
             expectedRootPerRollup: new ExpectedRootPerRollup[](0),
             entries: entries,
-            staticEntries: new StaticExecutionEntry[](0),
+            staticEntries: _readEntries(root),
             immediateEntryCount: entries.length,
             immediateStaticEntryCount: 0,
             proofSystems: proofSystems,
@@ -343,6 +392,28 @@ contract PostBatchGasPinsTest is Test {
             batch.proofs[i] = _proof(attesters[i], _publicInputsHash(batch, attesters[i].signer()));
         }
         return abi.encodeCall(EEZ.postAndVerifyBatch, (batch));
+    }
+
+    /// The configured reads, each pinned to `root` with nonzero return data.
+    function _readEntries(bytes32 root) private view returns (StaticExecutionEntry[] memory entries) {
+        entries = new StaticExecutionEntry[](reads);
+        for (uint256 i = 0; i < reads; i++) {
+            bytes32[] memory words = new bytes32[](readWords);
+            for (uint256 w = 0; w < readWords; w++) {
+                words[w] = keccak256(abi.encode(i, w));
+            }
+            ExpectedRootPerRollup[] memory roots = new ExpectedRootPerRollup[](1);
+            roots[0] = ExpectedRootPerRollup({rollupId: ROLLUP_ID, root: root});
+            entries[i] = StaticExecutionEntry({
+                expectedRoots: roots,
+                proxyEntryHash: keccak256(abi.encode("read", i)),
+                l2ToL1Calls: new L2ToL1Call[](0),
+                rollingHash: bytes32(0),
+                destinationRollupId: ROLLUP_ID,
+                success: true,
+                returnData: abi.encodePacked(words)
+            });
+        }
     }
 
     /// An outbound settlement entry: `proxyEntryHash == 0` so EEZ.sol drains it
@@ -405,6 +476,11 @@ contract PostBatchGasPinsTest is Test {
             entryHashes[i] = keccak256(abi.encode(batch.entries[i]));
         }
 
+        bytes32[] memory staticEntryHashes = new bytes32[](batch.staticEntries.length);
+        for (uint256 i = 0; i < batch.staticEntries.length; i++) {
+            staticEntryHashes[i] = keccak256(abi.encode(batch.staticEntries[i]));
+        }
+
         bytes32[] memory customDataHashes = new bytes32[](1);
         bytes memory customData =
             batch.blockNumber == 0 ? bytes("") : abi.encode(block.timestamp, blockhash(block.number - 1));
@@ -412,7 +488,7 @@ contract PostBatchGasPinsTest is Test {
         bytes32 sharedPublicInput = keccak256(
             abi.encodePacked(
                 abi.encode(entryHashes),
-                abi.encode(new bytes32[](0)),
+                abi.encode(staticEntryHashes),
                 abi.encode(new bytes32[](0)),
                 keccak256(batch.callData),
                 abi.encode(customDataHashes),

@@ -247,11 +247,13 @@ fn validate_public_input_structure(
         }
     }
 
-    if !batch.staticEntries.is_empty() {
-        return Err(invalid_structure(format!(
-            "staticEntries must be empty in the supported profile, got {}",
-            batch.staticEntries.len()
-        )));
+    for (entry_index, entry) in batch.staticEntries.iter().enumerate() {
+        if entry.destinationRollupId != expected_rollup {
+            return Err(invalid_structure(format!(
+                "static entry {entry_index} destination rollup {} does not match expected rollup id {expected_rollup_id}",
+                entry.destinationRollupId,
+            )));
+        }
     }
     if !batch.immediateStaticEntryCount.is_zero() {
         return Err(invalid_structure(format!(

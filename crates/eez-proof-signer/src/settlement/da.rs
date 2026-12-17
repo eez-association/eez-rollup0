@@ -1,11 +1,11 @@
 //! Decoding and exact verification of the batch data-availability payload.
 
-use alloy_primitives::{B256, Bytes};
+use alloy_primitives::{Address, B256, Bytes};
 use alloy_sol_types::SolValue as _;
 use eez_payload_codec::{Action, DecodedSpan};
 use eez_protocol::RollupId;
-use eez_protocol::abi::ExecutionEntrySol;
-use eez_protocol::entries::manifest::entry_from_action;
+use eez_protocol::abi::{ExecutionEntrySol, StaticExecutionEntrySol};
+use eez_protocol::entries::manifest::{entry_from_action, static_entry_from_action};
 use reth_primitives_traits::BlockBody as _;
 use thiserror::Error;
 
@@ -14,7 +14,8 @@ use super::{
     SystemTransactionReconstructor,
 };
 use super::{inbound::AuthorizedInboundEffect, outbound::AuthorizedOutboundEffect};
-use crate::validate::ValidatedWindow;
+use crate::EEZL2_ADDRESS;
+use crate::validate::{InboundRead, StateCheckpoint, ValidatedWindow};
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub(crate) enum DaPayloadError {
@@ -76,6 +77,10 @@ pub(crate) enum DaPayloadError {
         reason: String,
     },
     #[error(
+        "static entry {entry_index} is not a read its batch callData action describes: {reason}"
+    )]
+    ReadMismatch { entry_index: usize, reason: String },
+    #[error(
         "batch callData claims {field} for block {block_number} that the validated header does not carry"
     )]
     HeaderInputMismatch {
@@ -103,6 +108,7 @@ pub(crate) enum DaPayloadError {
 #[derive(Debug)]
 pub(crate) struct VerifiedDa {
     versioned_hashes: Vec<B256>,
+    reads: Vec<InboundRead>,
 }
 
 impl VerifiedDa {
@@ -110,11 +116,17 @@ impl VerifiedDa {
         &self.versioned_hashes
     }
 
+    /// The L1-to-L2 reads still to be replayed, in `staticEntries` order.
+    pub(crate) fn into_reads(self) -> Vec<InboundRead> {
+        self.reads
+    }
+
     /// Calldata DA for tests that hash a batch without running the DA gate.
     #[cfg(test)]
     pub(crate) const fn calldata_for_test() -> Self {
         Self {
             versioned_hashes: Vec::new(),
+            reads: Vec::new(),
         }
     }
 }
@@ -230,7 +242,7 @@ fn invalid_da_payload(reason: impl Into<String>) -> DaPayloadError {
 /// settling block, system loads and inbound deliveries are omitted while
 /// outbound user transactions remain. Each effect has one exact, ordered
 /// derivation sidecar, and the resulting mixed Sync sequence is reconstructed
-/// byte for byte.
+/// byte for byte. The effect sidecars are followed by one per L1-to-L2 read.
 pub(crate) fn verify_da_payload(
     batch: &CanonicalPostBatch,
     blobs: &[Vec<u8>],
@@ -242,7 +254,7 @@ pub(crate) fn verify_da_payload(
     context: Option<eez_protocol::l1_context::LiveSettlementContext>,
 ) -> Result<VerifiedDa, DaPayloadError> {
     let settling = validated_window.settling_block();
-    verify_decoded_da_payload(
+    let reads = verify_decoded_da_payload(
         DaPayload::decode(&batch.as_batch().callData, blobs, expected_rollup_id)?,
         validated_window
             .preceding_blocks()
@@ -255,12 +267,17 @@ pub(crate) fn verify_da_payload(
         expected_rollup_id,
         context,
         &settling.settlement_evidence().cumulative_gas_used,
+        &batch.as_batch().staticEntries,
+        settling.transaction_state_checkpoints(),
     )?;
 
     // Derive the signed hashes only after the payload matches validated execution.
     let versioned_hashes = eez_blob::versioned_hashes(blobs)
         .map_err(|error| DaPayloadError::Kzg(error.to_string()))?;
-    Ok(VerifiedDa { versioned_hashes })
+    Ok(VerifiedDa {
+        versioned_hashes,
+        reads,
+    })
 }
 
 /// Raw-input adapter for focused DA unit tests.
@@ -296,7 +313,10 @@ where
             timestamp: 1,
         }),
         &vec![0; settling.body.transactions.len()],
+        &[],
+        &[],
     )
+    .map(drop)
 }
 
 fn verify_decoded_da_payload<'a, I>(
@@ -309,7 +329,9 @@ fn verify_decoded_da_payload<'a, I>(
     expected_rollup_id: u64,
     context: Option<eez_protocol::l1_context::LiveSettlementContext>,
     cumulative_gas_used: &[u64],
-) -> Result<(), DaPayloadError>
+    static_entries: &[StaticExecutionEntrySol],
+    checkpoints: &[StateCheckpoint],
+) -> Result<Vec<InboundRead>, DaPayloadError>
 where
     I: ExactSizeIterator<Item = (u64, &'a EthereumBlock)>,
 {
@@ -342,7 +364,13 @@ where
         &payload_cursor,
         outbound_effects,
         inbound_effects,
-        omitted_terminal_count,
+        omitted_terminal_count + static_entries.len(),
+        expected_rollup_id,
+    )?;
+    let reads = verify_read_sidecars(
+        &payload_cursor.actions[omitted_terminal_count..],
+        static_entries,
+        checkpoints,
         expected_rollup_id,
     )?;
     if settling.requires_sync_reconstruction {
@@ -359,7 +387,7 @@ where
             cumulative_gas_used,
         )?;
     }
-    Ok(())
+    Ok(reads)
 }
 
 /// Verify that every preceding block is reproduced transaction-for-transaction.
@@ -572,6 +600,59 @@ fn verify_effect_sidecars(
         });
     }
     Ok(outbound_da_entries)
+}
+
+/// Bind each L1 static entry to the read its sidecar describes and to the
+/// locally computed candidate it is pinned to.
+///
+/// The entry names its call only by `proxyEntryHash`, so it is rebuilt from the
+/// action and must match in full. Its return data is still a claim: the replay
+/// of the returned reads settles it.
+fn verify_read_sidecars(
+    brackets: &[Vec<Action>],
+    static_entries: &[StaticExecutionEntrySol],
+    checkpoints: &[StateCheckpoint],
+    expected_rollup_id: u64,
+) -> Result<Vec<InboundRead>, DaPayloadError> {
+    brackets
+        .iter()
+        .zip(static_entries)
+        .enumerate()
+        .map(|(entry_index, (bracket, entry))| {
+            let mismatch = |reason: &str| DaPayloadError::ReadMismatch {
+                entry_index,
+                reason: reason.to_owned(),
+            };
+            let ([action], [pin]) = (bracket.as_slice(), entry.expectedRoots.as_slice()) else {
+                return Err(mismatch("expected one action and one expected root"));
+            };
+            let mut rebuilt = static_entry_from_action(action, RollupId(expected_rollup_id))
+                .map_err(|error| mismatch(&error.to_string()))?;
+            rebuilt.expectedRoots.clone_from(&entry.expectedRoots);
+            if !entry.success || rebuilt.abi_encode() != entry.abi_encode() {
+                return Err(mismatch("the entry is not the successful read"));
+            }
+            let target_address = Address::from(action.target_address);
+            // L2 refuses a proxy call into its own manager.
+            if target_address == EEZL2_ADDRESS {
+                return Err(mismatch("the target is the L2 manager"));
+            }
+            let checkpoint = checkpoints
+                .iter()
+                .find(|checkpoint| {
+                    pin.rollupId == expected_rollup_id && checkpoint.block_hash == pin.root
+                })
+                .ok_or_else(|| mismatch("the expected root is no settling candidate"))?;
+            Ok(InboundRead {
+                at: checkpoint.at,
+                source_address: action.source_address.into(),
+                source_rollup_id: action.source_rollup_id,
+                target_address,
+                data: action.data.clone().into(),
+                return_data: entry.returnData.clone(),
+            })
+        })
+        .collect()
 }
 
 /// Bind the span's claimed per-block header inputs to the validated header.

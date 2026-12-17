@@ -226,13 +226,14 @@ fn seed_session(
 /// effects on accept and drops them on eviction.
 ///
 /// Third element is the probed target gas: the call runs again inside
-/// `postAndVerifyBatch`, so the budget charges for it.
+/// `postAndVerifyBatch`, so the budget charges for it. Fourth is
+/// [`eez_protocol::CompositionBuilder::read_positions`]. L1-to-L2 reads
+/// consume `read_budget` even if the source transaction fails.
+///
 /// # Errors
 ///
 /// Source-side executor failures and composition/finalize failures, classified
-/// by the drain as poison, state-dependent, or transient. A source simulation
-/// that merely reverts is not an error here — it finalizes to an empty
-/// composition, classified downstream.
+/// by the drain as poison, state-dependent, or transient.
 // Preserve the protocol crate's structured public error type.
 #[allow(clippy::result_large_err)]
 #[tracing::instrument(skip_all, fields(tx_len = raw_tx.len(), %entry_rollup_id))]
@@ -244,7 +245,8 @@ fn compose_crosschain(
     sessions: SlotSessions,
     source_state: &mut crate::local::sim::SimState,
     source_env: &reth_evm::EvmEnvFor<EezEvmConfig>,
-) -> eez_protocol::ComposerResult<(eez_protocol::Composition, SlotSessions, u64)> {
+    read_budget: &mut u64,
+) -> eez_protocol::ComposerResult<(eez_protocol::Composition, SlotSessions, u64, Vec<usize>)> {
     use eez_protocol::ChainClient as _;
     use eez_protocol::composition::Rollup;
 
@@ -280,13 +282,16 @@ fn compose_crosschain(
         );
     }
 
-    let mut builder =
-        eez_protocol::CompositionBuilder::new(entry_rollup_id, rollups).with_sessions(sessions);
-    entry_client
-        .simulate_source_tx_on(raw_tx.to_vec(), &mut builder, source_state, source_env)
-        .map_err(eez_protocol::CompositionError::from)?;
+    let mut builder = eez_protocol::CompositionBuilder::new(entry_rollup_id, rollups)
+        .with_sessions(sessions)
+        .with_read_budget(*read_budget);
+    let simulated =
+        entry_client.simulate_source_tx_on(raw_tx.to_vec(), &mut builder, source_state, source_env);
+    *read_budget = read_budget.saturating_sub(builder.read_gas_used().unwrap_or_default());
+    simulated.map_err(eez_protocol::CompositionError::from)?;
     let recorded_count = builder.recorded_count();
     let target_gas = builder.recorded_gas_used();
+    let read_positions = builder.read_positions();
     // Reclaimed before `finalize` consumes the builder — the accepted effects
     // live in the sessions, not in the composition.
     let sessions = builder.take_sessions();
@@ -317,7 +322,7 @@ fn compose_crosschain(
         "composition complete"
     );
 
-    Ok((composition, sessions, target_gas))
+    Ok((composition, sessions, target_gas, read_positions))
 }
 
 /// The refused pair's numbers, for the block-gas cut event.
@@ -335,6 +340,8 @@ enum BudgetCut {
     PostBatchGas { rejected_cost: u64 },
     /// The L2 block's gas, not the postBatch's.
     BlockGas(BlockGasCut),
+    /// The L2 gas one slot's L1-to-L2 reads may use.
+    Reads,
     /// The blob byte budget.
     Blob,
 }
@@ -771,7 +778,7 @@ where
                 }
             })
         };
-        // A tx whose block stands is never usable, so with no other tx held
+        // With every held tx settled by its standing block, none is usable and
         // there is nothing to pin the L1 parent for.
         if !pool.holds_tx_outside_standing_blocks(&mut stands) {
             let standing = Drained {
@@ -971,6 +978,7 @@ where
             system_txs_appended: 0,
             survivors: Vec::with_capacity(drained.len()),
             survivor_comps: Vec::with_capacity(drained.len()),
+            read_positions: Vec::new(),
             pending_out: Vec::new(),
             pending_in: Vec::new(),
             outbound_entries: Vec::new(),
@@ -1035,7 +1043,8 @@ where
             draft,
             sync_txs,
             survivors,
-            survivor_comps,
+            mut survivor_comps,
+            read_positions,
             pending_out,
             pending_in,
             outbound_entries,
@@ -1242,6 +1251,25 @@ where
                 return None;
             }
         };
+        // L1 answers a read only while the rollup's root is the one it ran on:
+        // the root its last preceding effect left, else the anchor's.
+        let reads = survivor_comps
+            .iter_mut()
+            .flat_map(|(composition, _)| &mut composition.source.batch.staticEntries);
+        for (read, effects_before) in reads.zip(read_positions) {
+            // A read left without a root is refused when the batch is built.
+            let root = match effects_before.checked_sub(1) {
+                None => Some(candidates.anchor),
+                Some(last) => candidates.per_effect.get(last).copied(),
+            };
+            read.expectedRoots = root
+                .map(|root| eez_protocol::abi::ExpectedRootPerRollupSol {
+                    rollupId: rollup_id,
+                    root,
+                })
+                .into_iter()
+                .collect();
+        }
         // Outbound user txs (the SyncPair user halves) travel in the sync-block
         // DA slot — the deriver can't reconstruct them from the postBatch entries
         // (only the system/load txs are). Empty for inbound-only.
@@ -1286,8 +1314,23 @@ where
     /// Records `rich`'s block on the held txs it carries and keeps it as
     /// `rollup_id`'s last rich Sync block, in place of the one before.
     fn hold(&self, rollup_id: u64, pool: &HeldPool, rich: &RichSyncBlock, candidate: Candidate) {
-        let carried: Vec<TxHash> = rich.txs.iter().map(|tx| tx.hash).collect();
-        pool.record_block(&carried, candidate.block);
+        let reads_only: Vec<TxHash> = rich
+            .compositions
+            .iter()
+            .filter(|(composition, _)| {
+                let source = &composition.source;
+                source.rollup_id.is_mainnet() && source.batch.entries.is_empty()
+            })
+            .map(|(_, hash)| *hash)
+            .collect();
+        let with_entries: Vec<TxHash> = rich
+            .txs
+            .iter()
+            .map(|tx| tx.hash)
+            .filter(|hash| !reads_only.contains(hash))
+            .collect();
+        pool.record_block(&with_entries, candidate.block);
+        pool.record_reads_only(&reads_only, candidate.block);
         self.candidates
             .lock()
             .expect("candidates mutex poisoned")
@@ -1578,6 +1621,9 @@ struct CrossChainDrain {
     /// Keep each inbound composition attached to its HeldTx. The same
     /// compositions feed batch assembly and actionable entry resolution.
     survivor_comps: Vec<(eez_protocol::Composition, B256)>,
+    /// How many of the block's effects precede each read in `survivor_comps`,
+    /// in order.
+    read_positions: Vec<usize>,
     /// Staged for the post-drain canonical rebuild, which must reproduce
     /// `sync_txs` byte-for-byte. `pending_out` pairs an outbound settlement
     /// group with its user tx; `pending_in` holds inbound target-side
@@ -1625,9 +1671,18 @@ impl CrossChainDrain {
             );
             let rejected_cost = match cut {
                 BudgetCut::PostBatchGas { rejected_cost } => *rejected_cost,
-                BudgetCut::BlockGas(_) | BudgetCut::Blob => 0,
+                BudgetCut::BlockGas(_) | BudgetCut::Blob | BudgetCut::Reads => 0,
             };
-            if accepted_count == 0 && !matches!(cut, BudgetCut::Blob) {
+            if matches!(cut, BudgetCut::Reads) {
+                event!(
+                    name: "eez.composer.sync_slot.read_budget_cut",
+                    Level::INFO,
+                    rollup_id,
+                    accepted_count,
+                    deferred_count,
+                    "L2 read budget reached",
+                );
+            } else if accepted_count == 0 && !matches!(cut, BudgetCut::Blob) {
                 // It lost against the whole budget, so no slot is roomier and
                 // keeping it would block the queue forever. It sits first.
                 let (_, head) = rest.remove(0);
@@ -1778,9 +1833,11 @@ impl CrossChainDrain {
                 sessions,
                 state,
                 env,
+                // An L2 transaction makes no L1-to-L2 read.
+                &mut 0,
             );
             match sim {
-                Ok((composition, mut sessions, target_gas)) => {
+                Ok((composition, mut sessions, target_gas, _)) => {
                     // Only L1 calls settle in this postBatch; another target's
                     // entries would merge into the L1 settlement entry silently.
                     if let Some(other) = composition
@@ -1909,8 +1966,12 @@ impl CrossChainDrain {
                     }
                     // Commit both projections only after the block append succeeds.
                     let mut candidate_budget = self.budget;
-                    match candidate_budget.try_accept_da(rollup_id, &l1_entries, Some(&held.raw_tx))
-                    {
+                    match candidate_budget.try_accept_da(
+                        rollup_id,
+                        &l1_entries,
+                        &[],
+                        Some(&held.raw_tx),
+                    ) {
                         Ok(BlockGasFit::Accept) => {}
                         Ok(BlockGasFit::Unfittable) => {
                             event!(
@@ -2169,6 +2230,10 @@ impl CrossChainDrain {
         // claim off the real `EEZL2 → proxy` frame. On accept the delivery
         // extends the block and the source fork's writes become the state.
         // Skipped after a phase-1 abort or cut; these txs stay held.
+        // Reads use no block gas, so they get an allowance of their own, as
+        // large as the block's. A failed probe spends it too.
+        let full_read_budget = self.draft.gas_limit();
+        let mut read_budget = full_read_budget;
         let mut in_iter = inbounds.into_iter();
         while let Some((idx, held)) = in_iter.next() {
             if let Some(gap_at) = poison_gap_for(&self.poison_gaps, &held) {
@@ -2230,6 +2295,7 @@ impl CrossChainDrain {
                 }
             };
             let sessions = seed_session(eez_protocol::RollupId(rollup_id), probe);
+            let prior_reads = read_budget < full_read_budget;
             let sim = compose_crosschain(
                 cc,
                 cc.entry_rollup_id,
@@ -2238,13 +2304,30 @@ impl CrossChainDrain {
                 sessions,
                 &mut l1_fork,
                 &l1_env,
+                &mut read_budget,
             );
             match sim {
-                Ok((composition, _sessions, _probe_gas)) => {
+                // Retry on a fresh slot only if earlier probes spent some of
+                // the allowance. A tx exceeding the full budget is poison.
+                Err(eez_protocol::ComposerError::Executor(
+                    eez_protocol::ExecutorError::ReadCapacity,
+                )) if prior_reads => {
+                    self.end = DrainEnd::Cut {
+                        cut: BudgetCut::Reads,
+                        rest: cut_rest((idx, held), &mut in_iter),
+                    };
+                    break;
+                }
+                Ok((composition, _sessions, _probe_gas, read_positions)) => {
                     let target_entries: Vec<eez_protocol::abi::ExecutionEntrySol> = composition
                         .targets
                         .iter()
                         .flat_map(|t| t.batch.entries.iter().cloned())
+                        .collect();
+                    let target_reads: Vec<eez_protocol::abi::StaticExecutionEntrySol> = composition
+                        .targets
+                        .iter()
+                        .flat_map(|t| t.batch.staticEntries.iter().cloned())
                         .collect();
                     // Shape gate at accept, both halves: an entry the delivery
                     // lowering cannot represent, or a nested recording on the
@@ -2285,7 +2368,12 @@ impl CrossChainDrain {
 
                     // Commit both projections only after the block append succeeds.
                     let mut candidate_budget = self.budget;
-                    match candidate_budget.try_accept_da(rollup_id, &target_entries, None) {
+                    match candidate_budget.try_accept_da(
+                        rollup_id,
+                        &target_entries,
+                        &target_reads,
+                        None,
+                    ) {
                         Ok(BlockGasFit::Accept) => {}
                         Ok(BlockGasFit::Unfittable) => {
                             event!(
@@ -2317,6 +2405,11 @@ impl CrossChainDrain {
                         &target_entries,
                         &[],
                         0,
+                    );
+                    let cost = candidate_budget.with_reads(
+                        cost,
+                        &composition.source.batch.staticEntries,
+                        &target_reads,
                     );
                     if !candidate_budget.try_accept(cost) {
                         self.end = DrainEnd::Cut {
@@ -2429,6 +2522,10 @@ impl CrossChainDrain {
                     self.l1_state.cache = l1_fork.into_cache();
 
                     let target_count = target_entries.len();
+                    // Effects run outbound first, then each inbound delivery.
+                    let effects_before = self.outbound_entries.len() + self.pending_in.len();
+                    self.read_positions
+                        .extend(read_positions.into_iter().map(|at| effects_before + at));
                     self.pending_in.extend(target_entries);
                     event!(
                         name: "eez.composer.cc_compose.tx",

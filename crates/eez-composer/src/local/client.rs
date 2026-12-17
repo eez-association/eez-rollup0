@@ -330,6 +330,11 @@ impl LocalChainClient {
         if let Some(err) = inspector.take_error() {
             return Err(err);
         }
+        if !success && dispatcher.read_gas_used().is_some() {
+            return Err(ExecutorError::Evm(
+                "L1 source transaction reverted after a read".into(),
+            ));
+        }
         // Later simulations on the same fork must see this tx's writes.
         if let Some(pending) = pending {
             state.commit(&pending);
