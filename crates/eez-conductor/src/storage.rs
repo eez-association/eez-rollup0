@@ -27,6 +27,7 @@ use tracing::{Level, event};
 
 use crate::{
     TypeConfig,
+    network::MAX_SNAPSHOT_BYTES,
     state::{Base, Head, Link, RowChanges, Rows, State},
 };
 
@@ -85,6 +86,17 @@ impl SnapshotFiles {
             .and_then(|name| name.to_str())
             .ok_or_else(|| io_error("conductor storage path names no file"))?
             .to_owned();
+        // Another store's startup deletes its snapshot files, so a database
+        // named like one of them would be deleted with them.
+        if name
+            .match_indices('.')
+            .any(|(dot, _)| snapshot_file(&name[dot + 1..]).is_some())
+        {
+            return Err(io_error(format!(
+                "conductor storage file name {name} has the form of another store's snapshot \
+                 file (<name>.receiving, <name>.snapshot-<n>, <name>.snapshot-<n>.partial)"
+            )));
+        }
         let dir = match path.parent() {
             Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
             _ => PathBuf::from("."),
@@ -145,13 +157,11 @@ impl SnapshotFiles {
             else {
                 continue;
             };
-            let leftover = rest == "receiving"
-                || rest.strip_prefix("snapshot-").is_some_and(|number| {
-                    match number.strip_suffix(".partial") {
-                        Some(number) => number.parse::<u64>().is_ok(),
-                        None => number.parse::<u64>().is_ok_and(|n| Some(n) != selected),
-                    }
-                });
+            let leftover = match snapshot_file(rest) {
+                Some(SnapshotFile::Complete(number)) => Some(number) != selected,
+                Some(SnapshotFile::Partial) => true,
+                None => false,
+            };
             if leftover {
                 std::fs::remove_file(entry.path())?;
                 event!(
@@ -163,6 +173,26 @@ impl SnapshotFiles {
             }
         }
         Ok(())
+    }
+}
+
+/// A snapshot file of a store, named `<db>.` and then its kind's form.
+enum SnapshotFile {
+    /// `snapshot-<n>`: snapshot `n`.
+    Complete(u64),
+    /// `snapshot-<n>.partial` or `receiving`: a partial build or transfer.
+    Partial,
+}
+
+/// The snapshot file a name is, by its part after `<db>.`.
+fn snapshot_file(rest: &str) -> Option<SnapshotFile> {
+    if rest == "receiving" {
+        return Some(SnapshotFile::Partial);
+    }
+    let number = rest.strip_prefix("snapshot-")?;
+    match number.strip_suffix(".partial") {
+        Some(number) => number.parse::<u64>().ok().map(|_| SnapshotFile::Partial),
+        None => number.parse::<u64>().ok().map(SnapshotFile::Complete),
     }
 }
 
@@ -704,7 +734,7 @@ impl RaftLogStorage<TypeConfig> for Store {
 
 impl RaftStateMachine<TypeConfig> for Store {
     type SnapshotData = File;
-    type SnapshotBuilder = Self;
+    type SnapshotBuilder = SnapshotBuilder;
     async fn applied_state(
         &mut self,
     ) -> io::Result<(Option<LogIdOf<TypeConfig>>, StoredMembershipOf<TypeConfig>)> {
@@ -725,8 +755,19 @@ impl RaftStateMachine<TypeConfig> for Store {
         }
         Ok(())
     }
-    fn get_snapshot_builder(&mut self) -> impl Future<Output = Self> {
-        std::future::ready(self.clone())
+    fn get_snapshot_builder(&mut self) -> impl Future<Output = SnapshotBuilder> {
+        std::future::ready(SnapshotBuilder {
+            store: self.clone(),
+            view: None,
+        })
+    }
+    /// A policy build is skipped while its snapshot would be larger than a
+    /// peer receives, so the log is never compacted behind it.
+    async fn try_create_snapshot_builder(&mut self, force: bool) -> Option<SnapshotBuilder> {
+        if force {
+            return Some(self.get_snapshot_builder().await);
+        }
+        self.checked_builder(MAX_SNAPSHOT_BYTES).await
     }
     async fn install_snapshot(
         &mut self,
@@ -815,31 +856,59 @@ fn install_snapshot_file(
     Ok(applied)
 }
 
-impl RaftSnapshotBuilder<TypeConfig> for Store {
+/// Builds a snapshot of one read transaction: the one whose snapshot length
+/// was checked, or one it begins.
+pub(crate) struct SnapshotBuilder {
+    store: Store,
+    view: Option<redb::ReadTransaction>,
+}
+
+impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {
     type SnapshotData = File;
     /// Stream what one read transaction sees into a new file, so entries keep
     /// applying while it is written, then select it.
     async fn build_snapshot(&mut self) -> io::Result<SnapshotOf<TypeConfig, File>> {
-        let files = self.files.clone();
+        let files = self.store.files.clone();
+        let view = self.view.take();
         let (meta, number) = self
-            .blocking(move |db| write_snapshot_file(db, &files))
+            .store
+            .blocking(move |db| {
+                let tx = match view {
+                    Some(view) => view,
+                    None => db.begin_read().map_err(io_error)?,
+                };
+                write_snapshot_file(&tx, &files)
+            })
             .await?;
-        self.select_built(meta, number).await
+        self.store.select_built(meta, number).await
     }
 }
 
-/// Write a snapshot of the current applied state to a new file. Returns its
-/// metadata and file number.
+/// Counts what is written to it.
+#[derive(Default)]
+struct Length(u64);
+
+impl Write for Length {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len() as u64;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Write a snapshot of what `tx` sees to a new file. Returns its metadata
+/// and file number.
 fn write_snapshot_file(
-    db: &Database,
+    tx: &redb::ReadTransaction,
     files: &SnapshotFiles,
 ) -> io::Result<(SnapshotMetaOf<TypeConfig>, u64)> {
     let number = files.allocate();
     let partial = files.partial(number);
     let written = (|| {
-        let tx = db.begin_read().map_err(io_error)?;
         let mut out = BufWriter::new(File::create(&partial)?);
-        let meta = write_snapshot(&tx, &mut out)?;
+        let meta = write_snapshot(tx, &mut out)?;
         out.into_inner()
             .map_err(io::IntoInnerError::into_error)?
             .sync_all()?;
@@ -857,6 +926,39 @@ fn write_snapshot_file(
 }
 
 impl Store {
+    /// A builder of what one read transaction sees, or none while its snapshot
+    /// would be longer than `limit` bytes.
+    async fn checked_builder(&self, limit: u64) -> Option<SnapshotBuilder> {
+        let checked = self
+            .blocking(|db| {
+                let view = db.begin_read().map_err(io_error)?;
+                let mut length = Length::default();
+                write_snapshot(&view, &mut length)?;
+                Ok((view, length.0))
+            })
+            .await;
+        let view = match checked {
+            Ok((_, length)) if length > limit => {
+                event!(
+                    name: "eez.conductor.snapshot.deferred",
+                    Level::WARN,
+                    length,
+                    limit,
+                    "skipped a snapshot longer than a peer receives; the log is compacted no \
+                     further than the last snapshot until an L1 post moves the base",
+                );
+                return None;
+            }
+            Ok((view, _)) => Some(view),
+            // The build begins its own read and reports the error.
+            Err(_) => None,
+        };
+        Some(SnapshotBuilder {
+            store: self.clone(),
+            view,
+        })
+    }
+
     /// Select a built snapshot file as the current snapshot, unless a newer
     /// one was installed while it was built. Returns the file to read.
     async fn select_built(
@@ -1091,7 +1193,7 @@ mod tests {
         // then the old builder finishes its write.
         let files = store.files.clone();
         let (old_meta, old_file) = store
-            .blocking(move |db| write_snapshot_file(db, &files))
+            .blocking(move |db| write_snapshot_file(&db.begin_read().map_err(io_error)?, &files))
             .await
             .unwrap();
         let applied = Applied {
@@ -1119,7 +1221,12 @@ mod tests {
             ..applied
         };
         store.put("applied", &later).await.unwrap();
-        store.build_snapshot().await.unwrap();
+        store
+            .get_snapshot_builder()
+            .await
+            .build_snapshot()
+            .await
+            .unwrap();
         assert_eq!(snapshot_last(&mut store).await, later.last);
         assert_eq!(snapshot_files(dir.path()).len(), 1);
         // A partial file and an unselected snapshot are gone after a restart.
@@ -1136,5 +1243,53 @@ mod tests {
             .unwrap();
         assert_eq!(snapshot_files(dir.path()).len(), 1);
         assert_eq!(snapshot_last(&mut store).await, later.last);
+    }
+
+    /// The startup of a store named `raft.db` deletes these names, so no
+    /// database is created under one.
+    #[tokio::test]
+    async fn a_database_named_like_a_snapshot_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "raft.db.receiving",
+            "raft.db.snapshot-7",
+            "raft.db.snapshot-7.partial",
+        ] {
+            let path = dir.path().join(name);
+            let refused = Store::open(path.clone(), "named".into()).await.unwrap_err();
+            assert!(refused.to_string().contains("snapshot file"), "{refused}");
+            assert!(!path.exists());
+        }
+    }
+
+    /// No builder is made while the snapshot would be longer than the limit,
+    /// and the length checked is the length of the file a build writes.
+    #[tokio::test]
+    async fn a_snapshot_longer_than_the_limit_is_not_built() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("raft.db"), "limit".into())
+            .await
+            .unwrap();
+        store
+            .blocking(|db| {
+                let tx = db.begin_write().map_err(io_error)?;
+                tx.open_table(BLOCKS)
+                    .map_err(io_error)?
+                    .insert("row", [7u8; 100].as_slice())
+                    .map_err(io_error)?;
+                tx.commit().map_err(io_error)
+            })
+            .await
+            .unwrap();
+        let built = store
+            .checked_builder(u64::MAX)
+            .await
+            .unwrap()
+            .build_snapshot()
+            .await
+            .unwrap();
+        let length = built.snapshot.metadata().unwrap().len();
+        assert!(store.checked_builder(length).await.is_some());
+        assert!(store.checked_builder(length - 1).await.is_none());
     }
 }

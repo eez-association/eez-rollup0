@@ -385,7 +385,11 @@ to a peer in pieces of 4 MiB (`POST /rpc/snapshot-piece`, with the snapshot's
 ID, the piece's offset and whether it is the last). Each piece gets its own
 `rpc_timeout_ms`. The receiver appends the pieces to a temporary file and, at
 the last one, installs the snapshot, replacing all its rows in one
-transaction. Each piece carries the sender's vote: a piece whose vote is below
+transaction. A member builds no snapshot larger than a peer receives (4 GiB):
+while its rows make a larger one, it skips each build the policy starts, every
+128 entries, with a WARN (`eez.conductor.snapshot.deferred`), and compacts no
+log past its last snapshot, until a post moves the base and its rows are
+deleted. Each piece carries the sender's vote: a piece whose vote is below
 the receiver's is refused with the receiver's vote, which ends the sender's
 leadership. It receives one snapshot at a time: a piece at offset 0 starts a
 new transfer and deletes an unfinished one whose vote is not above its own, and
@@ -393,15 +397,18 @@ it refuses a piece out of order, a piece of another snapshot, a piece at offset
 0 below the unfinished transfer's vote, and a snapshot larger than 4 GiB. A
 transfer that gets no piece for three times `rpc_timeout_ms` is deleted at the
 next check, which runs every three times `rpc_timeout_ms`: three to six times
-`rpc_timeout_ms` after its last piece. A
-restart deletes partial files.
+`rpc_timeout_ms` after its last piece. A member's snapshot files sit beside
+its database: `<storage>.snapshot-<n>`, `<storage>.snapshot-<n>.partial` while
+one is written, and `<storage>.receiving`. A restart deletes those its database
+did not select, so a member refuses a `storage` file name of one of those
+forms, which another member's restart would delete.
 
 | Limit | Value | Notes |
 | --- | --- | --- |
 | Log entry | 16 MiB (`MAX_ENTRY_BYTES`) | the conductor's only rule on a log entry's size; a larger proposal is refused |
 | Run | 64 blocks (`MAX_RUN_BLOCKS`) or 8 MiB of encoded payload (`MAX_RUN_BYTES`) | a run the leader builds is cut at either bound: a block that would pass one starts the next run, so the run's write carries at most 64 blocks and the larger of 8 MiB and one block; half the entry limit leaves room for the checkpoint. The blocks a head or delivery write carries below its newest block, with that block and a delivery's bundle counted as one more, go first in one write when they pass either bound; only the entry limit bounds that write |
 | Snapshot piece | 4 MiB (`SNAPSHOT_PIECE_BYTES`) | each within one `rpc_timeout_ms` |
-| Received snapshot | 4 GiB (`MAX_SNAPSHOT_BYTES`) | a larger transfer is refused and its file deleted |
+| Snapshot | 4 GiB (`MAX_SNAPSHOT_BYTES`) | a member builds none larger and keeps its log instead; a larger transfer is refused and its file deleted |
 | HTTP body | 64 MiB after inflation | |
 
 A member refuses to start when its L2 gas limit and `EEZ_MAX_POSTBATCH_GAS`
@@ -422,7 +429,8 @@ numbers are estimates for load tests to confirm, as is the cost of the whole
 recovery checkpoint that every head write carries. Nothing bounds the rows
 while no post lands: they grow by about 72 MB per hour at 40 KB per block, and
 production never stops for it. Each member logs a WARN once its rows hold more
-blocks than one hour of L2 blocks.
+blocks than one hour of L2 blocks. Past 4 GiB of rows, members keep their log
+instead of compacting it (see Snapshots).
 
 ## L1 submission requirement
 
