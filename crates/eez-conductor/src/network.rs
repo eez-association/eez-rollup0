@@ -43,10 +43,10 @@ const COMPRESS_ABOVE: usize = 1024;
 /// The size of each piece a snapshot is sent in. Each piece is one request
 /// with its own `rpc_timeout_ms`, so no deadline covers a whole snapshot.
 pub(crate) const SNAPSHOT_PIECE_BYTES: usize = 4 * 1024 * 1024;
-/// The largest snapshot a member accepts: far above what the rows hold even
-/// after a day without an L1 post, low enough that a broken sender cannot
-/// fill the disk.
-const MAX_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// The largest snapshot a member accepts, and so the largest it builds: far
+/// above what the rows hold even after a day without an L1 post, low enough
+/// that a broken sender cannot fill the disk.
+pub(crate) const MAX_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct Network {
