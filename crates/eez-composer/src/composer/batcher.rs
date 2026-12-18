@@ -2089,6 +2089,15 @@ where
     ) {
         let tracked = authority.is_some();
         if tracked && !self.inner.observers.lock().unwrap().insert(id.clone()) {
+            event!(
+                name: "eez.composer.bundle.already_observed",
+                Level::DEBUG,
+                rollup_id = delivery.rollup_id,
+                sync_height = delivery.sync_height,
+                post_batch_hash = %delivery.post_batch_hash,
+                delivery = %id,
+                "an observer already runs for this delivery; not starting another",
+            );
             return;
         }
         let observers = self.inner.observers.clone();

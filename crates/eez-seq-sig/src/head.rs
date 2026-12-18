@@ -62,19 +62,6 @@ impl HeadClaim {
     }
 
     pub fn signing_hash(&self, domain: &HeadDomain) -> B256 {
-        self.digest(&domain.eip712())
-    }
-
-    // A composer can follow a local reorg while its journal write is
-    // pending. Its proof must be unusable on the public overlay.
-    pub(crate) fn provisional_hash(&self, domain: &HeadDomain) -> B256 {
-        self.digest(&Eip712Domain {
-            name: Some("EEZ Composer Head".into()),
-            ..domain.eip712()
-        })
-    }
-
-    fn digest(&self, domain: &Eip712Domain) -> B256 {
         SignedHead {
             rollupId: self.rollup_id,
             number: self.number,
@@ -83,6 +70,6 @@ impl HeadClaim {
             epochMs: self.epoch_ms,
             counter: self.counter,
         }
-        .eip712_signing_hash(domain)
+        .eip712_signing_hash(&domain.eip712())
     }
 }

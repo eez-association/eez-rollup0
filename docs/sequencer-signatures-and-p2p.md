@@ -153,13 +153,15 @@ Peers mode follows the spec's joining procedure. Code is in
   A seed is a floor, as in peers mode. Boot fails with "L1 history incomplete"
   when L1 no longer serves a block it needs.
 - **Composers then drop their unsettled tail** (`drop_unsettled_tail`):
-  - The composer rewinds to L1 safe before the sequencer starts.
-  - Transactions in the dropped blocks are logged by hash. The held pool
-    doesn't survive a restart, and reth doesn't re-add rewound transactions,
-    so this node loses them. A composer process following an `eez-sequencer`
-    still holds the dropped blocks: when it leaves them by a reorg onto the
-    new chain, not by a rewind, its reth returns their pure L2 transactions
-    to its pool, and they can land again.
+  - The composer moves back to L1 safe before the sequencer starts, in the two
+    steps of `Deriver::drop_above`: it commits the empty child of L1 safe while
+    the tail is canonical, a reth reorg, then unwinds that empty block.
+  - The dropped blocks' transactions are logged by hash. The reorg returns
+    their pure L2 transactions to the pool, which mines them again, and refuses
+    their cross-chain ones: the held pool doesn't survive a restart, so users
+    resubmit those. A composer process following an `eez-sequencer` that still
+    holds the dropped blocks leaves them by a reorg onto the new chain too, so
+    its reth returns their pure L2 transactions to its pool.
   - A postBatch in flight from before the restart may still land. The Deriver
     then replays L1's version.
 - **Then the gate opens**, in this order:

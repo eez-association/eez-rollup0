@@ -12,6 +12,7 @@ eez-conductor.workspace = true
 eez-driver.workspace = true
 eez-composer.workspace = true
 eez-compose-rpc.workspace = true
+eez-deriver.workspace = true
 eez-l1.workspace = true
 eez-engine.workspace = true
 eez-primitives.workspace = true

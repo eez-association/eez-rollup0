@@ -243,12 +243,16 @@ enum HeadSource {
     Caller(BindFeed),
 }
 
+/// The L2 node's chain reader.
+type Provider = reth_provider::providers::BlockchainProvider<
+    reth_node_api::NodeTypesWithDBAdapter<EezNode, reth_db::DatabaseEnv>,
+>;
+
 /// What the unsafe-head follower runs on, short of its head feed.
 struct UnsafeHeadParts {
     committer: BlockCommitterHandle<eez_engine::EezEngineTypes>,
-    provider: reth_provider::providers::BlockchainProvider<
-        reth_node_api::NodeTypesWithDBAdapter<EezNode, reth_db::DatabaseEnv>,
-    >,
+    deriver: Deriver<Provider>,
+    provider: Provider,
     l1_head: Arc<L1CanonicalHead>,
     retry_interval: Duration,
     refuse_txs: RefuseTxs,
@@ -263,6 +267,7 @@ impl UnsafeHeadParts {
     {
         let follower = UnsafeHeadFollower::new(
             self.committer,
+            self.deriver,
             heads,
             blocks,
             self.provider,
@@ -399,8 +404,9 @@ async fn launch(
         "spawning eez deriver",
     );
     let deriver_events = l1_watcher.subscribe();
+    let deriver_run = deriver.clone();
     task_executor.spawn_critical_task("eez-deriver", async move {
-        deriver.run(deriver_events).await;
+        deriver_run.run(deriver_events).await;
     });
 
     let follower_context = FollowerContext {
@@ -413,6 +419,7 @@ async fn launch(
 
     let unsafe_head = UnsafeHeadParts {
         committer: block_committer,
+        deriver,
         provider,
         l1_head,
         retry_interval: timing.l2_block_time(),
