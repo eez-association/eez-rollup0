@@ -514,9 +514,9 @@ impl RaftNetworkV2<TypeConfig> for Connection {
         vote: VoteOf<TypeConfig>,
         snapshot: SnapshotOf<TypeConfig, File>,
         cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
-        option: RPCOption,
+        _option: RPCOption,
     ) -> Result<SnapshotResponse<TypeConfig>, StreamingError<TypeConfig>> {
-        let timeout = option.hard_ttl().max(self.network.write_timeout);
+        let timeout = self.network.write_timeout;
         tokio::select! {
             result = self.send_snapshot(vote, snapshot, timeout) => result.map_err(Into::into),
             closed = cancel => Err(StreamingError::Closed(closed)),
