@@ -85,6 +85,17 @@ impl SnapshotFiles {
             .and_then(|name| name.to_str())
             .ok_or_else(|| io_error("conductor storage path names no file"))?
             .to_owned();
+        // Another store's startup deletes its snapshot files, so a database
+        // named like one of them would be deleted with them.
+        if name
+            .match_indices('.')
+            .any(|(dot, _)| snapshot_file(&name[dot + 1..]).is_some())
+        {
+            return Err(io_error(format!(
+                "conductor storage file name {name} has the form of another store's snapshot \
+                 file (<name>.receiving, <name>.snapshot-<n>, <name>.snapshot-<n>.partial)"
+            )));
+        }
         let dir = match path.parent() {
             Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
             _ => PathBuf::from("."),
@@ -145,13 +156,11 @@ impl SnapshotFiles {
             else {
                 continue;
             };
-            let leftover = rest == "receiving"
-                || rest.strip_prefix("snapshot-").is_some_and(|number| {
-                    match number.strip_suffix(".partial") {
-                        Some(number) => number.parse::<u64>().is_ok(),
-                        None => number.parse::<u64>().is_ok_and(|n| Some(n) != selected),
-                    }
-                });
+            let leftover = match snapshot_file(rest) {
+                Some(SnapshotFile::Complete(number)) => Some(number) != selected,
+                Some(SnapshotFile::Partial) => true,
+                None => false,
+            };
             if leftover {
                 std::fs::remove_file(entry.path())?;
                 event!(
@@ -163,6 +172,26 @@ impl SnapshotFiles {
             }
         }
         Ok(())
+    }
+}
+
+/// A snapshot file of a store, named `<db>.` and then its kind's form.
+enum SnapshotFile {
+    /// `snapshot-<n>`: snapshot `n`.
+    Complete(u64),
+    /// `snapshot-<n>.partial` or `receiving`: a partial build or transfer.
+    Partial,
+}
+
+/// The snapshot file a name is, by its part after `<db>.`.
+fn snapshot_file(rest: &str) -> Option<SnapshotFile> {
+    if rest == "receiving" {
+        return Some(SnapshotFile::Partial);
+    }
+    let number = rest.strip_prefix("snapshot-")?;
+    match number.strip_suffix(".partial") {
+        Some(number) => number.parse::<u64>().ok().map(|_| SnapshotFile::Partial),
+        None => number.parse::<u64>().ok().map(SnapshotFile::Complete),
     }
 }
 
@@ -1136,5 +1165,22 @@ mod tests {
             .unwrap();
         assert_eq!(snapshot_files(dir.path()).len(), 1);
         assert_eq!(snapshot_last(&mut store).await, later.last);
+    }
+
+    /// The startup of a store named `raft.db` deletes these names, so no
+    /// database is created under one.
+    #[tokio::test]
+    async fn a_database_named_like_a_snapshot_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "raft.db.receiving",
+            "raft.db.snapshot-7",
+            "raft.db.snapshot-7.partial",
+        ] {
+            let path = dir.path().join(name);
+            let refused = Store::open(path.clone(), "named".into()).await.unwrap_err();
+            assert!(refused.to_string().contains("snapshot file"), "{refused}");
+            assert!(!path.exists());
+        }
     }
 }
