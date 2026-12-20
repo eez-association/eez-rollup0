@@ -6,9 +6,10 @@
 //! but from a REAL one read back off L1, with entries appended and the
 //! attestation recomputed, so every root is one the composer chose.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use alloy_consensus::Transaction as _;
+use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_provider::{Provider, ProviderBuilder};
 use alloy_sol_types::SolCall;
@@ -166,8 +167,32 @@ async fn resumed_batch_settles_only_its_new_suffix() {
     )
     .await
     .expect("crafted resumed batch submitted");
-    // Mine exactly one block, then hand pacing back to anvil.
-    chain.mine().await.unwrap();
+    // Mine exactly one block, a slot late, then hand pacing back to the
+    // ticker. Skipping a slot keeps out the composer's bundle, pinned to the
+    // next slot. Keeping the slot grid keeps the Sync slots after it: the
+    // ticker keeps the grid of this block, and off it no L2 block can carry
+    // an L1 block's timestamp.
+    let l1_provider = ProviderBuilder::new().connect_http(l1.parse().unwrap());
+    let paused_at = l1_provider
+        .get_block_by_number(BlockNumberOrTag::Latest)
+        .await
+        .unwrap()
+        .expect("the L1 tip")
+        .header
+        .timestamp;
+    let slot_late_ms = (paused_at + 2 * Chain::block_time_secs()) * 1_000;
+    let now_ms = u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(
+        slot_late_ms.saturating_sub(now_ms) + 100,
+    ))
+    .await;
+    chain.mine_slot().await.unwrap();
     chain
         .set_interval_mining(Chain::block_time_secs())
         .await

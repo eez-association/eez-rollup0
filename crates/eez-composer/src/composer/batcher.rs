@@ -42,8 +42,8 @@ use crate::rollup::{CommittedRange, RollupState};
 /// The L1 targets of a slot's postBatch and of a cap-triggered historical
 /// chunk. Steady bundles pin both block and timestamp. Catch-up markers take
 /// the next available block so an L1 reorg cannot strand them, while their
-/// historical chunks name the child of `l1_parent` without a timestamp pin. A
-/// deferred-late slot has missed that child, so it pins nothing.
+/// historical chunks name the child of `l1_parent` without a timestamp pin. An
+/// empty-mode block has missed that child, so it pins nothing.
 pub(super) fn bundle_targets_for_slot(
     l1_parent: L1BlockRef,
     timestamp: u64,
@@ -68,7 +68,7 @@ pub(super) struct SlotInputs {
     /// The ledger holds a postBatch above the cursor that is not yet resolved.
     pub(super) batch_in_flight: bool,
     /// Why no blob post can land now. `None` when one can, when posting
-    /// calldata, or when a batch in flight decides the slot first.
+    /// calldata, or when the slot cannot post ([`slot_can_post`]).
     pub(super) blob_fee_error: Option<String>,
     /// The L1-confirmed cursor.
     pub(super) cursor: u64,
@@ -100,8 +100,9 @@ pub(super) enum NoPostReason {
     BatchInFlight,
     /// No blob post can land; holds why.
     BlobFeeUnavailable(String),
-    /// The trigger was too late for its L1 slot ([`SyncSlotMode::Empty`]).
-    DeferredLate,
+    /// The block cannot carry a batch in its L1 slot ([`SyncSlotMode::Empty`]):
+    /// its trigger came too late, or none came by its timestamp.
+    MissesL1Slot,
 }
 
 /// What a Sync slot emits. The checks run in order; the first that holds decides.
@@ -143,17 +144,26 @@ pub(super) fn slot_emission(inputs: SlotInputs) -> SlotEmission {
     }
 
     match mode {
-        // Deferred-late: the bundle missed its L1 slot, so suppress PINNED
-        // emission only. Ordered after bounded emission on purpose — this path
+        // Empty: the block missed its L1 slot, so suppress PINNED emission
+        // only. Ordered after bounded emission on purpose — this path
         // supplies NextBlock, so its historical chunk carries no pin and
         // remains valid; checking first would starve a chronically late node
         // (slow prover, relay latency) of settlement entirely.
-        SyncSlotMode::Empty => SlotEmission::EmptyBlock(NoPostReason::DeferredLate),
+        SyncSlotMode::Empty => SlotEmission::EmptyBlock(NoPostReason::MissesL1Slot),
         // Catchup: structural-only — skip the drain, emit a minimal postBatch
         // (cross-chain stays pooled for the next Steady slot).
         SyncSlotMode::Catchup => SlotEmission::MinimalBatch,
         SyncSlotMode::Steady => SlotEmission::Ticket,
     }
+}
+
+/// Whether [`slot_emission`] can emit a post if the blob fee allows: not with
+/// a batch in flight, nor on a [`SyncSlotMode::Empty`] slot whose range is at
+/// or under the cap. Only a slot that can post reads the fee.
+pub(super) fn slot_can_post(inputs: &SlotInputs) -> bool {
+    !inputs.batch_in_flight
+        && (inputs.mode != SyncSlotMode::Empty
+            || inputs.sync_height.saturating_sub(inputs.cursor) > inputs.max_blocks)
 }
 
 /// Emission bounds, resolved once at construction. `timing` is here for its
@@ -628,8 +638,9 @@ where
         }))
     }
 
-    /// The cadence block for every no-emission path (gate-blocked, deferred-
-    /// late, historical chunk) — one shape, the one a deriver rebuilds from L1.
+    /// The cadence block for every no-emission path (gate-blocked, a late
+    /// trigger, a Live tick on a Sync height no trigger built, historical
+    /// chunk) — one shape, the one a deriver rebuilds from L1.
     pub(super) fn build_empty_slot_block(
         &self,
         rollup: &RollupState<L2>,
@@ -2452,7 +2463,7 @@ mod tests {
     /// Every row of the Sync-slot decision; the first check that holds decides.
     #[test]
     fn slot_emission_follows_the_decision_table() {
-        use NoPostReason::{BatchInFlight, BlobFeeUnavailable, DeferredLate};
+        use NoPostReason::{BatchInFlight, BlobFeeUnavailable, MissesL1Slot};
         use SlotEmission::{EmptyBlock, HistoricalChunk, MinimalBatch, Ticket};
         use SyncSlotMode::{Catchup, Empty, Steady};
         const CURSOR: u64 = 1_000;
@@ -2471,12 +2482,14 @@ mod tests {
             (Steady, false, fee(), past_cap, EmptyBlock(no_fee())),
             (Catchup, false, fee(), CURSOR + 1, EmptyBlock(no_fee())),
             (Empty, false, fee(), CURSOR + 1, EmptyBlock(no_fee())),
+            (Empty, false, fee(), at_cap, EmptyBlock(no_fee())),
+            (Empty, false, fee(), past_cap, EmptyBlock(no_fee())),
             // Past the cap a historical chunk, in every mode.
             (Steady, false, None, past_cap, HistoricalChunk),
             (Catchup, false, None, past_cap, HistoricalChunk),
             (Empty, false, None, past_cap, HistoricalChunk),
             // At or under the cap the mode decides.
-            (Empty, false, None, at_cap, EmptyBlock(DeferredLate)),
+            (Empty, false, None, at_cap, EmptyBlock(MissesL1Slot)),
             (Catchup, false, None, at_cap, MinimalBatch),
             (Steady, false, None, at_cap, Ticket),
             (Steady, false, None, CURSOR + 1, Ticket),
@@ -2493,6 +2506,17 @@ mod tests {
                 max_blocks: MAX_BLOCKS,
             };
             assert_eq!(slot_emission(inputs.clone()), emission, "{inputs:?}");
+            // A fee error always gives an empty block, so the fee read is
+            // skipped exactly where the block is empty without one.
+            let no_fee_error = SlotInputs {
+                blob_fee_error: None,
+                ..inputs.clone()
+            };
+            assert_eq!(
+                slot_can_post(&inputs),
+                !matches!(slot_emission(no_fee_error), EmptyBlock(_)),
+                "{inputs:?}"
+            );
         }
     }
 

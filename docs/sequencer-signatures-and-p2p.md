@@ -154,9 +154,12 @@ Peers mode follows the spec's joining procedure. Code is in
   when L1 no longer serves a block it needs.
 - **Composers then drop their unsettled tail** (`drop_unsettled_tail`):
   - The composer rewinds to L1 safe before the sequencer starts.
-  - Transactions in the dropped blocks are lost and logged by hash. The held
-    pool doesn't survive a restart, and reth doesn't re-add rewound
-    transactions.
+  - Transactions in the dropped blocks are logged by hash. The held pool
+    doesn't survive a restart, and reth doesn't re-add rewound transactions,
+    so this node loses them. A composer process following an `eez-sequencer`
+    still holds the dropped blocks: when it leaves them by a reorg onto the
+    new chain, not by a rewind, its reth returns their pure L2 transactions
+    to its pool, and they can land again.
   - A postBatch in flight from before the restart may still land. The Deriver
     then replays L1's version.
 - **Then the gate opens**, in this order:
