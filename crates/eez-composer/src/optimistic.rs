@@ -184,6 +184,17 @@ impl OptimisticallyIncluded {
         map.range(cursor + 1..).next().map(|(h, _)| *h)
     }
 
+    /// Whether a batch above `cursor` may still replace its Sync block: one
+    /// with txs that is not Settled. A failure replaces it with an empty
+    /// sibling and a partial settlement with the Deriver's rebuild. A batch
+    /// without txs never moves the head.
+    #[must_use]
+    pub fn awaits_l1_verdict(&self, cursor: u64) -> bool {
+        let map = self.by_sync_height.lock().unwrap();
+        map.range(cursor + 1..)
+            .any(|(_, e)| !e.txs.is_empty() && e.resolution != Resolution::Settled)
+    }
+
     /// Resolve entries the Deriver's cursor covers; the cursor outranks any
     /// observer verdict, including Failed. A settled entry leaves the ledger.
     /// The cursor confirms the height, not which txs ran, so every other
@@ -403,6 +414,31 @@ mod tests {
     /// Dummy postBatch tx hash, distinguishable per batch.
     fn pb_hash(tag: u8) -> TxHash {
         TxHash::repeat_byte(tag)
+    }
+
+    /// Only a rich batch above the cursor that is not settled can still
+    /// replace its block.
+    #[test]
+    fn a_rich_batch_awaits_its_l1_verdict_until_settled_or_confirmed() {
+        let ledger = OptimisticallyIncluded::new();
+        let _ = ledger.begin(6, pb_hash(0xA0), hdr(), B256::ZERO, Vec::new());
+        assert!(
+            !ledger.awaits_l1_verdict(0),
+            "a minimal batch moves no block"
+        );
+
+        let _ = ledger.begin(12, pb_hash(0xA1), hdr(), B256::ZERO, vec![tx(1)]);
+        assert!(ledger.awaits_l1_verdict(6));
+        ledger.mark_settled_partial(12, pb_hash(0xA1));
+        assert!(
+            ledger.awaits_l1_verdict(6),
+            "the Deriver has yet to rebuild it"
+        );
+        assert!(!ledger.awaits_l1_verdict(12), "the cursor covers it");
+
+        let _ = ledger.begin(18, pb_hash(0xA2), hdr(), B256::ZERO, vec![tx(2)]);
+        ledger.mark_settled(18, pb_hash(0xA2));
+        assert!(!ledger.awaits_l1_verdict(12));
     }
 
     /// The cursor confirms the height, not which txs ran. When it arrives before

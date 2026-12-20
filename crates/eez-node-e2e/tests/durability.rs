@@ -42,7 +42,7 @@ async fn restart_with_datadir_ahead_of_l1_retreats_before_production() {
     };
     let env = harness.env_for(STAGING_USER_KEY, true).await.unwrap();
 
-    let staged_tx;
+    let (staged_tx, staged_block);
     {
         let node = NodeHandle::start_with_datadir("ahead-of-l1-stage", datadir.path(), &cfg, &env)
             .await
@@ -63,6 +63,13 @@ async fn restart_with_datadir_ahead_of_l1_retreats_before_production() {
         node.wait_for_persisted(staged.number, TIMEOUT)
             .await
             .expect("reth did not save the staged suffix to disk");
+        let receipt = ProviderBuilder::new()
+            .connect_http(node.sequencer_rpc_url().parse().unwrap())
+            .get_transaction_receipt(staged_tx)
+            .await
+            .unwrap()
+            .expect("the sequencer holds the staged transfer");
+        staged_block = (receipt.block_number.unwrap(), receipt.block_hash.unwrap());
         assert_eq!(
             chain.batches_posted().await.unwrap(),
             0,
@@ -99,17 +106,17 @@ async fn restart_with_datadir_ahead_of_l1_retreats_before_production() {
         "the dropped staged transaction is not reported: {:?}",
         dropped.fields
     );
-    // The signal saw the transfer on the restarted chain; reth losing its receipt shows the unwind.
-    let l2 = ProviderBuilder::new().connect_http(restarted.sequencer_rpc_url().parse().unwrap());
+    // The signal saw the transfer on the restarted chain; reth no longer holding
+    // its block shows the unwind. The transfer itself may land again: a composer
+    // process that leaves the dropped blocks by a reorg returns it to its pool.
+    let (number, hash) = staged_block;
+    let sequencer_rpc = restarted.sequencer_rpc_url();
     wait_for(Duration::from_mins(1), || async {
-        Ok(l2
-            .get_transaction_receipt(staged_tx)
-            .await?
-            .is_none()
-            .then_some(()))
+        let at = block_number_and_hash_at(&sequencer_rpc, BlockNumberOrTag::Number(number)).await?;
+        Ok((at != Some((number, hash))).then_some(()))
     })
     .await
-    .expect("reth still serves the dropped staged transfer");
+    .expect("reth still serves the dropped block of the staged transfer");
     // Catchup ignores the speculative cap, so the restarted chain's height says nothing;
     // the order does: the tail goes before the first Sync slot.
     let order: Vec<_> = restarted

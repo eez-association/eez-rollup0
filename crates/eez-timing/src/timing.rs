@@ -276,8 +276,9 @@ impl RollupTiming {
         blocks.saturating_sub(1)
     }
 
-    /// Live blocks per slot — the L2 blocks already produced on
-    /// wall-clock cadence by the time the trigger fires.
+    /// Live blocks per slot — those timestamped up to the trigger's
+    /// instant. Live ticks make each as its timestamp arrives, all but the
+    /// last, which the trigger makes.
     #[must_use]
     pub const fn live_count(self) -> u32 {
         self.k() - self.future_count() - 1
@@ -368,8 +369,8 @@ impl RollupTiming {
             }
         } else {
             // Inside the Future region already — produce the remainder
-            // of the slot suffix. This happens if a previous trigger
-            // overshot.
+            // of the slot suffix. Live ticks built up to the clock before a
+            // late trigger.
             let in_future = head_block - live_region_end;
             let remaining_future = future.saturating_sub(in_future);
             SlotComposition::Slot {
@@ -377,6 +378,15 @@ impl RollupTiming {
                 future: remaining_future,
             }
         }
+    }
+
+    /// Whether `height` shares `sync_height`'s K-residue: the Sync grid, on
+    /// which catch-up terminals and historical chunk boundaries lie.
+    #[must_use]
+    pub fn on_sync_grid(self, height: u64, sync_height: u64) -> bool {
+        height
+            .abs_diff(sync_height)
+            .is_multiple_of(u64::from(self.k()))
     }
 
     /// Terminal for a bounded settlement chunk: the largest height
