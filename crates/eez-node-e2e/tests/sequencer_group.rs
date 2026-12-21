@@ -357,18 +357,17 @@ async fn cut_inside_a_run(
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     };
-    let send = async {
+    let mut adopted = std::pin::pin!(adopted);
+    tokio::time::timeout(TIMEOUT, async {
         loop {
+            // A send runs to its end: `traffic` records a tx once the call returns.
             if unmined(node, leader).await < MAX_UNMINED {
                 traffic.send_l2(&rpc, TO_LEADER).await.unwrap();
             }
-            tokio::time::sleep(TX_INTERVAL).await;
-        }
-    };
-    tokio::time::timeout(TIMEOUT, async {
-        tokio::select! {
-            () = adopted => {}
-            () = send => {}
+            tokio::select! {
+                () = &mut adopted => return,
+                () = tokio::time::sleep(TX_INTERVAL) => {}
+            }
         }
     })
     .await
