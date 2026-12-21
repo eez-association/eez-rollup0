@@ -3594,6 +3594,7 @@ impl NodeHandle {
     /// names the last difference seen.
     pub async fn wait_for_agreement(&self, followers: &[&Self], timeout: Duration) -> Result<u64> {
         let deadline = Instant::now() + timeout;
+        let mut last_error = None;
         loop {
             if let Some(death) = self
                 .death()
@@ -3601,11 +3602,15 @@ impl NodeHandle {
             {
                 bail!("{death}");
             }
-            let error = match self.agree_once(followers).await {
-                Ok(number) => return Ok(number),
-                Err(error) => error,
-            };
+            // A check a process does not answer ends at the deadline.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(remaining, self.agree_once(followers)).await {
+                Ok(Ok(number)) => return Ok(number),
+                Ok(Err(error)) => last_error = Some(error),
+                Err(_) => {}
+            }
             if Instant::now() >= deadline {
+                let error = last_error.unwrap_or_else(|| anyhow!("a process did not answer"));
                 return Err(error.context(format!(
                     "{}: the group, its composers and followers did not agree within {timeout:?}",
                     self.name
