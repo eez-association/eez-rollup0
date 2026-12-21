@@ -241,7 +241,7 @@ impl Conductor {
     async fn serve_on(config: Config, listener: tokio::net::TcpListener) -> Result<Self> {
         let store = storage::Store::open(
             config.storage.clone(),
-            format!("v5:{}:{}", config.cluster, config.id),
+            format!("v1:{}:{}", config.cluster, config.id),
         )
         .await?;
         let raft_config = Arc::new(

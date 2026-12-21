@@ -494,9 +494,9 @@ members in turn until the successor welcomes it, and a batch staged before the
 change is charged nothing.
 An admission response gives no quorum durability guarantee.
 
-The database records its storage format, `v5`, with the cluster identity and
+The database records its storage format, `v1`, with the cluster identity and
 the member ID, and a member refuses a database in any other format. Format
-`v5` stores each block as its own row, embeds valid JSON payloads directly and
+`v1` stores each block as its own row, embeds valid JSON payloads directly and
 keeps base64 for other byte strings. All voters run the same build. To move to
 another format, start every member on fresh storage after outstanding work has
 settled. Peer requests above 1 KiB use zstd.
