@@ -99,7 +99,10 @@ for try in 1 2; do
     for s in "${!BAD[@]}"; do
         still=""
         for h in ${BAD[$s]}; do
-            [[ "$(block_at "$LEADER" "$h" | fake | cut -d' ' -f2)" == "$(block_at "$s" "$h" | cut -d' ' -f2)" ]] || still+="$h "
+            # A read without an answer leaves the difference standing.
+            ours="$(block_at "$LEADER" "$h" | fake | cut -d' ' -f2)" || ours=""
+            theirs="$(block_at "$s" "$h" | cut -d' ' -f2)" || theirs=""
+            [[ -n "$ours" && "$ours" == "$theirs" ]] || still+="$h "
         done
         BAD[$s]="$still"
     done
@@ -144,9 +147,11 @@ else
 fi
 
 # logs
-panics="" errors=0 shown=""
+panics="" errors=0 shown="" unread=""
 for s in $(services_like '^eez-(sequencer|composer)-[0-9]+$') $(services_like '^eez-l2-(overlay-)?follower$'); do
-    docker logs "$(service_container "$s")" 2>&1 | grep -E 'panicked at|"level":"ERROR"' >"$TMP/log" || true
+    c="$(service_container "$s")" || { unread+=" $s"; continue; }
+    docker logs "$c" 2>&1 | grep -E 'panicked at|"level":"ERROR"' >"$TMP/log"
+    (( PIPESTATUS[0] == 0 )) || { unread+=" $s"; continue; }
     n="$(grep -c 'panicked at' "$TMP/log" || true)"
     (( n )) && panics+=" $s:$n"
     [[ "$s" == eez-sequencer-* ]] || continue
@@ -156,10 +161,10 @@ for s in $(services_like '^eez-(sequencer|composer)-[0-9]+$') $(services_like '^
     errors=$((errors + n))
     (( n )) && shown+=" $s:$n [$(head -1 "$TMP/errors" | cut -c1-240)]"
 done
-if [[ -z "$panics" && "$errors" == 0 ]]; then
+if [[ -z "$panics$unread" && "$errors" == 0 ]]; then
     row logs ok "no panic; no unexpected conductor ERROR"
 else
-    row logs FAIL "${panics:+panics:$panics; }${errors} unexpected conductor ERROR lines:$shown"
+    row logs FAIL "${unread:+no log read from:$unread; }${panics:+panics:$panics; }${errors} unexpected conductor ERROR lines:$shown"
 fi
 
 (( FAILS == 0 )) || { echo "verify-sequencer-group: $FAILS check(s) failed" >&2; exit 1; }

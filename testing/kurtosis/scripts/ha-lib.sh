@@ -57,24 +57,29 @@ block_at() { # <service> <tag | number> → "<number> <hash>"
 }
 
 # The bearer token and cluster identity every conductor request carries,
-# read once from a running member's config and chain.
+# read once from the first running member that answers every read: one that
+# does not (an isolated member, say) is passed over.
 CONDUCTOR_AUTH=()
 conductor_auth() {
     (( ${#CONDUCTOR_AUTH[@]} )) && return 0
-    local m c config="" registry rollup chain genesis
+    local m c config registry rollup chain genesis
     for m in $(members); do
         [[ "$(state_of "$m")" == running ]] || continue
-        c="$(service_container "$m")"
-        config="$(docker exec "$c" cat /identity/conductor.json 2>/dev/null)" && break
+        c="$(service_container "$m")" || continue
+        config="$(docker exec "$c" cat /identity/conductor.json 2>/dev/null)" || continue
+        registry="" rollup=""
+        read -r registry rollup < <(docker exec "$c" sh -c '. /out/deployments.env; echo "$EEZ_REGISTRY_ADDRESS $EEZ_ROLLUP_ID"') || true
+        chain="$(rpc "$(l2_url "$m")" eth_chainId | jq -r .)" || chain=""
+        genesis="$(block_at "$m" 0 | cut -d' ' -f2)" || genesis=""
+        [[ -n "$rollup" && -n "$chain" && -n "$genesis" ]] || continue
+        CONDUCTOR_AUTH=(
+            -H "Authorization: Bearer $(jq -r .token <<<"$config")"
+            -H "x-eez-cluster: $(jq -r .cluster <<<"$config"):$((chain)):$(cast to-check-sum-address "$registry"):$rollup:$genesis"
+        )
+        return 0
     done
-    [[ -n "$config" ]] || { echo "no running member to read the conductor config from" >&2; return 1; }
-    read -r registry rollup < <(docker exec "$c" sh -c '. /out/deployments.env; echo "$EEZ_REGISTRY_ADDRESS $EEZ_ROLLUP_ID"')
-    chain="$(rpc "$(l2_url "$m")" eth_chainId | jq -r .)" || return 1
-    genesis="$(block_at "$m" 0 | cut -d' ' -f2)" || return 1
-    CONDUCTOR_AUTH=(
-        -H "Authorization: Bearer $(jq -r .token <<<"$config")"
-        -H "x-eez-cluster: $(jq -r .cluster <<<"$config"):$((chain)):$(cast to-check-sum-address "$registry"):$rollup:$genesis"
-    )
+    echo "no running member answers with the conductor config and the chain's identity" >&2
+    return 1
 }
 
 # conductor <service> <GET|POST> <path>: sets CONDUCTOR_CODE (000 when the
