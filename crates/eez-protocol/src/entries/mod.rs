@@ -1,7 +1,8 @@
 //! Entry construction and ABI encoding for the pinned protocol.
 //!
-//! The materializer accepts mutable, successful, top-level calls with no
-//! revert span. It rejects other shapes before emitting entries.
+//! The materializer accepts successful, top-level calls with no revert span; a
+//! static call must be an L2-to-L1 read. It rejects other shapes before
+//! emitting entries.
 
 use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_sol_types::{SolCall, SolValue};
@@ -10,14 +11,16 @@ use tracing::{debug, trace};
 pub mod manifest;
 
 use crate::abi::{
-    CrossChainCallSol, EvmBatch, ExecutionEntrySol, L2ExecutionEntrySol, L2ToL1CallSol,
-    postAndVerifyBatchCall,
+    CrossChainCallSol, EvmBatch, ExecutionEntrySol, L2ExecutionEntrySol, L2StaticExecutionEntrySol,
+    L2ToL1CallSol, postAndVerifyBatchCall,
 };
 use crate::action::{CallHashInput, CallMode, common_cross_chain_call_hash, l2_outbound_call_hash};
-use crate::{ExecutedAction, ProtocolResult, RollupId, rolling_hash::EntryRollingHash};
+use crate::rolling_hash::{EntryRollingHash, StaticCallRollingHash};
+use crate::{ExecutedAction, ProtocolResult, RollupId};
 
 const UNSUCCESSFUL_CALL: &str = "unsuccessful cross-chain calls are not supported";
-const STATIC_CALL: &str = "static cross-chain calls are not supported";
+const STATIC_CALL: &str = "static cross-chain calls are only supported from L2 to L1";
+const STATIC_VALUE: &str = "static cross-chain calls cannot carry value";
 const REVERT_SPAN: &str = "cross-chain call revert spans are not supported";
 const NESTED_CALL: &str = "nested cross-chain calls are not supported";
 const SELF_CALL: &str = "same-chain cross-chain calls are not supported";
@@ -61,8 +64,8 @@ pub(crate) fn ensure_source_side_calls<'a>(
 ///
 /// # Errors
 ///
-/// Returns an error for pending, static, unsuccessful, reverted-span, or
-/// nested calls.
+/// Returns an error for pending, unsuccessful, reverted-span, or nested calls,
+/// and for static calls other than L2-to-L1 reads.
 #[tracing::instrument(level = "debug", name = "build_batch", skip_all, fields(source = %source_rollup_id), err)]
 pub fn build_batch(
     recorded: &[ExecutedAction],
@@ -159,10 +162,10 @@ pub(crate) fn build_l1_postbatch(
 /// state updates.
 ///
 /// Every entry must be successful, have at least one `RollupUpdate`, contain no
-/// reentrant expected calls, and contain at most one flat mutable call with no
-/// gas limit or revert span. Immediate entries retain their simulated call
-/// result only until it has been folded into the rolling hash, so finalize an
-/// entry exactly once.
+/// reentrant expected calls, and contain at most one flat call with no gas
+/// limit or revert span; a static flat call carries no value. Immediate entries
+/// retain their simulated call result only until it has been folded into the
+/// rolling hash, so finalize an entry exactly once.
 ///
 /// # Errors
 ///
@@ -237,7 +240,7 @@ pub fn finalize_l1_rolling_hashes_with_results(
         for (call, result) in entry.l2ToL1Calls.iter().zip(results) {
             ensure_supported_flat_call(call)?;
             let call_hash = common_cross_chain_call_hash(CallHashInput {
-                call_mode: CallMode::Mutable,
+                call_mode: CallMode::from_is_static(call.isStatic),
                 source_address: call.sourceAddress,
                 source_rollup_id: RollupId(call.sourceRollupId),
                 target_address: call.targetAddress,
@@ -518,6 +521,58 @@ pub fn build_l2_outbound_entry(entry: OutboundEntry) -> ProtocolResult<L2Executi
     })
 }
 
+/// Build the top-level source-L2 static entry for an outbound read.
+///
+/// `EEZL2` serves it only while its entry cursor is at `expected_entry_index`,
+/// the number of the transaction's mutable calls before the read. It carries
+/// no callbacks, so its static rolling hash stays at the zero seed.
+///
+/// # Errors
+///
+/// Returns an error for an unsuccessful outcome or a nonzero value.
+pub fn build_l2_static_outbound_entry(
+    entry: OutboundEntry,
+    expected_entry_index: usize,
+) -> ProtocolResult<L2StaticExecutionEntrySol> {
+    let OutboundEntry {
+        target,
+        source,
+        value,
+        data,
+        l2_rollup_id,
+        return_data,
+        success,
+    } = entry;
+    if !success {
+        return Err(crate::ProtocolError::Unsupported(UNSUCCESSFUL_CALL));
+    }
+    if !value.is_zero() {
+        return Err(crate::ProtocolError::Unsupported(STATIC_VALUE));
+    }
+
+    let proxy_entry_hash = l2_outbound_call_hash(
+        CallHashInput {
+            call_mode: CallMode::Static,
+            source_address: source,
+            source_rollup_id: l2_rollup_id,
+            target_address: target,
+            target_rollup_id: RollupId::MAINNET,
+            value,
+            data: &data,
+        },
+        0,
+    );
+
+    Ok(L2StaticExecutionEntrySol {
+        expectedEntryIndex: U256::from(expected_entry_index),
+        proxyEntryHash: proxy_entry_hash,
+        incomingCalls: Vec::new(),
+        rollingHash: StaticCallRollingHash::new().current(),
+        success: true,
+        returnData: return_data,
+    })
+}
+
 /// Build one deferred L1 entry representing a successful L1-to-L2 call.
 ///
 /// Its rolling hash remains unfinished until settlement attaches at least one
@@ -755,7 +810,12 @@ fn supported_return_data(call: &ExecutedAction) -> ProtocolResult<&[u8]> {
         ));
     }
     if call.call_mode == CallMode::Static {
-        return Err(crate::ProtocolError::Unsupported(STATIC_CALL));
+        if !call.target_rollup_id.is_mainnet() {
+            return Err(crate::ProtocolError::Unsupported(STATIC_CALL));
+        }
+        if !call.value.is_zero() {
+            return Err(crate::ProtocolError::Unsupported(STATIC_VALUE));
+        }
     }
     if call.revert_span.is_some() {
         return Err(crate::ProtocolError::Unsupported(REVERT_SPAN));
@@ -788,8 +848,8 @@ fn ensure_supported_flat_call(call: &L2ToL1CallSol) -> ProtocolResult<()> {
     if call.revertNextNCalls != 0 {
         return Err(crate::ProtocolError::Unsupported(REVERT_SPAN));
     }
-    if call.isStatic {
-        return Err(crate::ProtocolError::Unsupported(STATIC_CALL));
+    if call.isStatic && !call.value.is_zero() {
+        return Err(crate::ProtocolError::Unsupported(STATIC_VALUE));
     }
     if call.gas != 0 {
         return Err(crate::ProtocolError::Unsupported(
@@ -802,7 +862,7 @@ fn ensure_supported_flat_call(call: &L2ToL1CallSol) -> ProtocolResult<()> {
 fn l1_call_from_action(call: &ExecutedAction) -> L2ToL1CallSol {
     L2ToL1CallSol {
         revertNextNCalls: 0,
-        isStatic: false,
+        isStatic: call.call_mode == CallMode::Static,
         gas: 0,
         sourceAddress: call.source_address,
         sourceRollupId: call.source_rollup_id.0,
@@ -937,6 +997,12 @@ mod tests {
         let mut static_call = record(RollupId(1), RollupId::MAINNET);
         static_call.call_mode = CallMode::Static;
         assert!(ensure_materializable_calls(&[static_call]).is_err());
+
+        let mut static_read = record(RollupId::MAINNET, RollupId(1));
+        static_read.call_mode = CallMode::Static;
+        assert!(ensure_materializable_calls(std::slice::from_ref(&static_read)).is_ok());
+        static_read.value = U256::from(1);
+        assert!(ensure_materializable_calls(&[static_read]).is_err());
 
         let mut failed = record(RollupId(1), RollupId::MAINNET);
         let ExecutionOutcome::Resolved { success, .. } = &mut failed.outcome else {
@@ -1085,6 +1151,33 @@ mod tests {
     }
 
     #[test]
+    fn l1_finalizer_folds_a_static_read_under_its_static_call_hash() {
+        let mut action = record(RollupId::MAINNET, RollupId(7));
+        action.call_mode = CallMode::Static;
+        let mut batch = build_l1_postbatch(std::slice::from_ref(&action), RollupId(7)).unwrap();
+        batch.entries[0]
+            .rollupUpdates
+            .push(state_update(7, B256::with_last_byte(0x11)));
+
+        finalize_l1_rolling_hashes(&mut batch).unwrap();
+
+        let entry = &batch.entries[0];
+        assert!(entry.l2ToL1Calls[0].isStatic);
+        let mut expected =
+            EntryRollingHash::seed_for_l1([(7, B256::with_last_byte(0x11))], B256::ZERO);
+        expected.call_begin(source_side_call_hash(&action));
+        expected.call_end(true, &[0xab]);
+        assert_eq!(entry.rollingHash, expected.current());
+
+        let mut valued = build_l1_postbatch(&[action], RollupId(7)).unwrap();
+        valued.entries[0]
+            .rollupUpdates
+            .push(state_update(7, B256::ZERO));
+        valued.entries[0].l2ToL1Calls[0].value = U256::from(1);
+        assert!(finalize_l1_rolling_hashes(&mut valued).is_err());
+    }
+
+    #[test]
     fn l1_finalizer_rejects_incomplete_or_complex_entries() {
         let action = record(RollupId::MAINNET, RollupId(7));
         let mut missing_updates =
@@ -1209,6 +1302,53 @@ mod tests {
             EntryRollingHash::seed_for_l2(entry.proxyEntryHash).current()
         );
         assert!(entry.success);
+    }
+
+    #[test]
+    fn source_l2_static_outbound_entry_is_a_top_level_read() {
+        let outbound = OutboundEntry {
+            target: address!("00000000000000000000000000000000000000aa"),
+            source: address!("00000000000000000000000000000000000000bb"),
+            value: U256::ZERO,
+            data: Bytes::from_static(&[2]),
+            l2_rollup_id: RollupId(7),
+            return_data: Bytes::from_static(&[3]),
+            success: true,
+        };
+        let entry = build_l2_static_outbound_entry(outbound.clone(), 2).unwrap();
+
+        assert_eq!(entry.expectedEntryIndex, U256::from(2));
+        assert_eq!(
+            entry.proxyEntryHash,
+            l2_outbound_call_hash(
+                CallHashInput {
+                    call_mode: CallMode::Static,
+                    source_address: outbound.source,
+                    source_rollup_id: RollupId(7),
+                    target_address: outbound.target,
+                    target_rollup_id: RollupId::MAINNET,
+                    value: U256::ZERO,
+                    data: &outbound.data,
+                },
+                0,
+            )
+        );
+        assert!(entry.incomingCalls.is_empty());
+        assert_eq!(entry.rollingHash, B256::ZERO);
+        assert_eq!(entry.returnData, outbound.return_data);
+
+        for invalid in [
+            OutboundEntry {
+                success: false,
+                ..outbound.clone()
+            },
+            OutboundEntry {
+                value: U256::from(1),
+                ..outbound
+            },
+        ] {
+            assert!(build_l2_static_outbound_entry(invalid, 0).is_err());
+        }
     }
 
     #[test]
