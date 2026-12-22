@@ -118,8 +118,8 @@ fn context(window: &Window, finalize: &str) -> ProvingContext {
     }
 }
 
-/// The window's calldata DA as span blocks and actions.
-fn da(ctx: &ProvingContext) -> (Vec<SpanBlock>, Vec<Action>) {
+/// The window's calldata DA as span blocks and action brackets.
+fn da(ctx: &ProvingContext) -> (Vec<SpanBlock>, Vec<Vec<Action>>) {
     let decoded = eez_payload_codec::decode_container(&ctx.batch.callData).unwrap();
     let mut txs = decoded.span.transactions.into_iter();
     let blocks = decoded
@@ -139,7 +139,7 @@ fn da(ctx: &ProvingContext) -> (Vec<SpanBlock>, Vec<Action>) {
 /// The window with its calldata DA edited and re-encoded.
 fn edit_da(
     ctx: &ProvingContext,
-    edit: impl FnOnce(&mut [SpanBlock], &mut [Action]),
+    edit: impl FnOnce(&mut [SpanBlock], &mut [Vec<Action>]),
 ) -> ProvingContext {
     let mut bad = ctx.clone();
     let (mut blocks, mut actions) = da(ctx);
@@ -241,8 +241,14 @@ fn tampered(ctx: &ProvingContext, how: &str) -> Option<ProvingContext> {
             call.data = data.into();
         }
         "action-call-data" => {
-            let action = da(ctx).1.iter().position(|a| !a.data.is_empty())?;
-            bad = edit_da(ctx, |_, actions| flip_last(&mut actions[action].data));
+            let action = da(ctx)
+                .1
+                .iter()
+                .flatten()
+                .position(|a| !a.data.is_empty())?;
+            bad = edit_da(ctx, |_, actions| {
+                flip_last(&mut actions.iter_mut().flatten().nth(action).unwrap().data);
+            });
         }
         "posting-parent-hash" => {
             bad.l1_context.as_mut()?.parent_hash = B256::repeat_byte(0x33);
@@ -251,7 +257,10 @@ fn tampered(ctx: &ProvingContext, how: &str) -> Option<ProvingContext> {
         // The signature of the first user tx in a Sync block that calls L1.
         "outbound-user-tx" => {
             let (blocks, actions) = da(ctx);
-            let outbound = actions.iter().any(|a| a.source_rollup_id == ctx.rollup_id);
+            let outbound = actions
+                .iter()
+                .flatten()
+                .any(|a| a.source_rollup_id == ctx.rollup_id);
             if !outbound || blocks.last()?.transactions.is_empty() {
                 return None;
             }
