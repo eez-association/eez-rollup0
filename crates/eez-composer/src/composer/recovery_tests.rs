@@ -110,12 +110,15 @@ impl Fixture {
             deploy_block: 0,
             beacon_url: None,
         };
-        let submitter = Submitter::new(SubmitterConfig {
+        let config = SubmitterConfig {
             builder_rpc_url: reader.rpc_url.clone(),
             reader,
             target_rpc_url: None,
+            l1_block_time: Duration::from_secs(5),
+            submission_slack: Duration::from_millis(100),
             poster: signer.clone(),
-        });
+        };
+        let submitter = Submitter::new(config, Arc::new(eez_timing::SystemClock));
         let client = crate::LocalChainClient::new_entry(
             l2.as_ref().clone(),
             evm_config.clone(),

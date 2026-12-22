@@ -9,6 +9,7 @@ description            = "L1 RPC client + Submitter task that posts L2 batches t
 [dependencies]
 eez-blob.workspace          = true
 eez-protocol.workspace      = true
+eez-timing.workspace        = true
 
 # alloy
 alloy-consensus.workspace     = true
