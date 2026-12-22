@@ -328,7 +328,7 @@ fn classify_claimed_entry(
         return if entry
             .l2ToL1Calls
             .iter()
-            .all(|call| call.revertNextNCalls == 0 && !call.isStatic && call.gas == 0)
+            .all(|call| call.revertNextNCalls == 0 && call.gas == 0)
         {
             ClaimedEntryShape::Outbound
         } else {

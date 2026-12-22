@@ -89,9 +89,9 @@ impl OutboundCallObservation {
 ///
 /// # Errors
 /// The first outbound entry that is malformed (non-zero `proxyEntryHash`, empty
-/// `l2ToL1Calls`, or `sourceRollupId != l2_rollup_id`) or whose recomputed call
-/// hash has no matching emitted event — a phantom / tampered / redirected /
-/// non-mainnet-target withdrawal.
+/// `l2ToL1Calls`, `sourceRollupId != l2_rollup_id`, or a value-bearing static
+/// call) or whose recomputed mutable call hash has no matching emitted event —
+/// a phantom / tampered / redirected / non-mainnet-target withdrawal.
 pub fn verify_outbound_authorized(
     outbound_entries: &[ExecutionEntrySol],
     observed_calls: &[OutboundCallObservation],
@@ -128,9 +128,14 @@ pub fn verify_outbound_authorized(
                 "outbound entry {i} uses an unsuccessful or nested execution shape"
             ));
         }
-        if call.isStatic || call.revertNextNCalls != 0 || call.gas != 0 {
+        if call.revertNextNCalls != 0 || call.gas != 0 {
             return Err(format!(
-                "outbound entry {i} uses unsupported static, revert-span, or explicit-gas semantics"
+                "outbound entry {i} uses unsupported revert-span or explicit-gas semantics"
+            ));
+        }
+        if call.isStatic && !call.value.is_zero() {
+            return Err(format!(
+                "outbound entry {i} is a static call carrying value"
             ));
         }
 
@@ -142,6 +147,10 @@ pub fn verify_outbound_authorized(
                 "outbound entry {i}: sourceRollupId {} != this L2 {l2_rollup_id}",
                 call.sourceRollupId,
             ));
+        }
+        // `EEZL2.staticCrossChainCall` is a view and emits no event to match.
+        if call.isStatic {
+            continue;
         }
 
         // Recompute the key EEZL2 uses to find the loaded entry. MAINNET binds
@@ -445,5 +454,26 @@ mod tests {
         ] {
             assert!(verify_outbound_authorized(&[entry(vec![unsupported])], &[], 1).is_err());
         }
+    }
+
+    #[test]
+    fn gate_authorizes_a_static_read_without_an_event() {
+        let source = address!("00000000000000000000000000000000000000aa");
+        let target = address!("dc64a140aa3e981100a9beca4e685f962f0cf6c9");
+        let read = L2ToL1CallSol {
+            isStatic: true,
+            ..call(source, target, 0, &[0x12, 0x34])
+        };
+        let write = call(source, target, 7, &[0x12, 0x34]);
+
+        assert!(verify_outbound_authorized(&[entry(vec![read.clone()])], &[], 1).is_ok());
+        assert!(
+            verify_outbound_authorized(
+                &[entry(vec![read]), entry(vec![write.clone()])],
+                &[observed(&write, 1)],
+                1,
+            )
+            .is_ok()
+        );
     }
 }

@@ -1524,8 +1524,95 @@ async fn outbound_dynamic_and_empty_bytes_returns_are_preserved_distinctly() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outbound_static_read_returns_l1_data_and_settles() {
+    let w = setup_cross_chain_outbound_return_data().await.unwrap();
+    let payload = Bytes::from(vec![0x5a; 96]);
+    let wrapper = w.return_data_wrapper;
+    run_scenarios(
+        &w,
+        [Scenario::new("outbound static read")
+            .outbound(
+                ScenarioCall::new(
+                    wrapper,
+                    IReturnDataWrapper::staticCallAndRecordCall {
+                        data: IReturnData::echoCall {
+                            value: payload.clone(),
+                        }
+                        .abi_encode()
+                        .into(),
+                    }
+                    .abi_encode(),
+                )
+                .with_gas_limit(1_200_000),
+            )
+            .expect_l2_state(return_length_read(wrapper), 160u64)
+            .expect_l2_state(return_hash_read(wrapper), keccak256(payload.abi_encode()))
+            .expect_settled_fully()],
+    )
+    .await
+    .unwrap();
+
+    // An earlier settlement also satisfies `expect_settled_fully`.
+    let l2 = ProviderBuilder::new().connect_http(w.sequencer_rpc().parse().unwrap());
+    wait_for(SETTLE_TIMEOUT, || async {
+        let length = l2
+            .get_storage_at(wrapper, U256::ZERO)
+            .block_id(BlockNumberOrTag::Safe.into())
+            .await?;
+        Ok((length == U256::from(160)).then_some(()))
+    })
+    .await
+    .expect("the read did not settle");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn outbound_call_reads_the_l1_block_it_settles_in() {
     let w = setup_cross_chain_outbound_return_data().await.unwrap();
+    let input = IReturnDataWrapper::callAndRecordCall {
+        data: IReturnData::currentBlockCall {}.abi_encode().into(),
+    };
+    assert_outbound_settles(&w, w.return_data_wrapper, input.abi_encode()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outbound_static_read_observes_the_l1_block_it_settles_in() {
+    let w = setup_cross_chain_outbound_return_data().await.unwrap();
+    let input = IReturnDataWrapper::staticCallAndRecordCall {
+        data: IReturnData::currentBlockCall {}.abi_encode().into(),
+    };
+    assert_outbound_settles(&w, w.return_data_wrapper, input.abi_encode()).await;
+
+    // The rolling hash binds all three ABI words to the L1 replay.
+    let l2 = ProviderBuilder::new().connect_http(w.sequencer_rpc().parse().unwrap());
+    let length = l2
+        .get_storage_at(w.return_data_wrapper, U256::ZERO)
+        .block_id(BlockNumberOrTag::Safe.into())
+        .await
+        .unwrap();
+    assert_eq!(length, U256::from(96));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outbound_static_reads_around_a_write_settle() {
+    let w = setup_cross_chain().await.unwrap();
+    let value = U256::from(43);
+    let input = ISetterWrapper::readSetReadCall {
+        expectedBefore: U256::from(5),
+        v: value,
+    };
+    // The wrapper reverts unless both reads see the expected value at their cursor.
+    assert_outbound_settles(&w, w.outbound_wrapper, input.abi_encode()).await;
+    assert_eq!(
+        l2_value(&w.l1_rpc(), w.outbound_value).await.unwrap(),
+        value
+    );
+}
+
+async fn assert_outbound_settles(
+    w: &eez_testkit::CrossChainWorld,
+    wrapper: Address,
+    input: Vec<u8>,
+) {
     let l1_rpc = w.l1_rpc();
     let l2_rpc = w.sequencer_rpc();
     let nonce = onchain_nonce(&l2_rpc, OUTBOUND_USER).await.unwrap();
@@ -1534,28 +1621,32 @@ async fn outbound_call_reads_the_l1_block_it_settles_in() {
         OUTBOUND_USER,
         w.l2_chain_id,
         nonce,
-        Some(w.return_data_wrapper),
+        Some(wrapper),
         U256::ZERO,
-        IReturnDataWrapper::callAndRecordCall {
-            data: IReturnData::currentBlockCall {}.abi_encode().into(),
-        }
-        .abi_encode(),
-        1_200_000,
+        input,
+        2_000_000,
     )
     .await
     .unwrap();
 
-    // L1 applies the entry only if the call returns what L2 recorded.
+    // L1 applies the entry only if replay returns what L2 recorded.
     let l2 = ProviderBuilder::new().connect_http(l2_rpc.parse().unwrap());
     wait_for(SETTLE_TIMEOUT, || async {
         let Some(receipt) = l2.get_transaction_receipt(hash).await? else {
             return Ok(None);
         };
+        let (Some(number), Some(block_hash)) = (receipt.block_number, receipt.block_hash) else {
+            return Ok(None);
+        };
         let safe = block_number_and_hash_at(&l2_rpc, BlockNumberOrTag::Safe).await?;
-        Ok((safe.map(|(number, _)| number) >= receipt.block_number).then_some(()))
+        let canonical = block_number_and_hash_at(&l2_rpc, BlockNumberOrTag::Number(number)).await?;
+        Ok((receipt.status()
+            && canonical == Some((number, block_hash))
+            && safe.is_some_and(|(height, _)| height >= number))
+        .then_some(()))
     })
     .await
-    .expect("a call returning its L1 block's values did not settle");
+    .expect("outbound transaction did not settle successfully");
     let skipped = count_events(
         &l1_rpc,
         w.cfg.eez_address,
