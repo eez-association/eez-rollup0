@@ -5,7 +5,7 @@
 //! `eez-composer::RollupConfig`; the registry deploy block lives here because
 //! it defines the lower bound of the L1 reader's historical scan.
 
-use std::{env, str::FromStr};
+use std::{env, str::FromStr, time::Duration};
 
 use alloy_primitives::Address;
 use alloy_signer_local::PrivateKeySigner;
@@ -99,11 +99,17 @@ pub struct SubmitterConfig {
     pub builder_rpc_url: Url,
     /// Optional RPC used ONLY for `BundleTarget::NextBlock` target-block
     /// calculation. The embedded L1 can lag the canonical tip by 2-3
-    /// blocks, so `target = local.latest + slack` lands already-past and
-    /// the bundler drops it; point this at a tip-following node to pick
+    /// blocks, so a target counted from its latest block lands already-past
+    /// and the bundler drops it; point this at a tip-following node to pick
     /// an unproposed future block. `None` falls back to
     /// [`L1ReaderConfig::rpc_url`].
     pub target_rpc_url: Option<Url>,
+    /// L1 block time, which places the next L1 slot for
+    /// `BundleTarget::NextBlock`.
+    pub l1_block_time: Duration,
+    /// The least lead on an L1 block's slot at which a `BundleTarget::NextBlock`
+    /// bundle still targets that block (`EEZ_SUBMISSION_SLACK_MS`).
+    pub submission_slack: Duration,
     /// EOA that signs L1 txs (pays gas).
     pub poster: PrivateKeySigner,
 }
@@ -117,19 +123,22 @@ impl std::fmt::Debug for SubmitterConfig {
                 "target_rpc_url",
                 &self.target_rpc_url.as_ref().map(Url::as_str),
             )
+            .field("l1_block_time", &self.l1_block_time)
+            .field("submission_slack", &self.submission_slack)
             .field("poster", &self.poster.address())
             .finish()
     }
 }
 
 impl SubmitterConfig {
-    /// Read from `EEZ_*` env vars.
+    /// Read from `EEZ_*` env vars, with the rollup timing's L1 block time
+    /// and submission slack.
     ///
     /// # Errors
     ///
     /// Returns [`L1Error::Config`] for any missing required var or
     /// malformed value.
-    pub fn from_env() -> L1Result<Self> {
+    pub fn from_env(l1_block_time: Duration, submission_slack: Duration) -> L1Result<Self> {
         let target_rpc_url = match env::var(ENV_TARGET_RPC_URL) {
             Ok(raw) if !raw.is_empty() => Some(
                 Url::parse(&raw)
@@ -146,6 +155,8 @@ impl SubmitterConfig {
             reader: L1ReaderConfig::from_env()?,
             builder_rpc_url,
             target_rpc_url,
+            l1_block_time,
+            submission_slack,
             poster: parse_key(ENV_POSTER_KEY)?,
         })
     }

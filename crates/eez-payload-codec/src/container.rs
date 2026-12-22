@@ -8,7 +8,7 @@
 //! ```text
 //!   stream := 00                                       # protocol version, never a message
 //!           ‖ ChainOperation(rollup_id, operations)      # type 2
-//!           ‖ ( Initiate ‖ ( Call ‖ Return ) + ‖ Finish ) *   # one bracket per outbound tx or inbound call
+//!           ‖ ( Initiate ‖ ( (Call | StaticCall) ‖ Return ) + ‖ Finish ) *   # one bracket per outbound tx or inbound call
 //! ```
 //!
 //! `CloseBlobStream` (type 1) ends the blob portion (§2.1, §5 cond. 2) and is
@@ -34,6 +34,7 @@ const MSG_CHAIN_OPERATION: u8 = 2;
 const MSG_CLOSE_BLOB_STREAM: u8 = 1;
 const MSG_INITIATE: u8 = 3;
 const MSG_CALL: u8 = 4;
+const MSG_STATIC_CALL: u8 = 5;
 const MSG_RETURN_SUCCESS: u8 = 6;
 const MSG_RETURN_FAIL: u8 = 7;
 const MSG_FINISH: u8 = 10;
@@ -50,10 +51,10 @@ pub const LOGICAL_BYTES_PER_BLOB: usize = FIELD_ELEMENTS_PER_BLOB * LOGICAL_FIEL
 
 /// One cross-chain action, in its semantic form.
 ///
-/// On the wire this is a `Call` ‖ `ReturnSuccess`/`ReturnFail` inside an
-/// `InitiateCrossChainTransaction` … `FinishCrossChainTransaction` bracket.
-/// A `Call`'s `from_chain` is never encoded — it is the executing chain
-/// (§1.2) — so it is recovered from the enclosing `Initiate`.
+/// On the wire this is a `Call`/`StaticCall` ‖ `ReturnSuccess`/`ReturnFail`
+/// inside an `InitiateCrossChainTransaction` … `FinishCrossChainTransaction`
+/// bracket. A `Call`'s `from_chain` is never encoded — it is the executing
+/// chain (§1.2) — so it is recovered from the enclosing `Initiate`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Action {
     /// EEZ network the call originates on; the `Initiate`'s `chain_id`.
@@ -66,6 +67,8 @@ pub struct Action {
     pub target_address: [u8; 20],
     /// Value moved with the call. Big-endian here, little-endian on the wire.
     pub value: [u8; VALUE_BYTES],
+    /// `true` selects `StaticCall`, a read that carries no value (§2.4).
+    pub is_static: bool,
     /// Gas limit forwarded to the call.
     pub gas: u64,
     /// The call's exact calldata.
@@ -96,6 +99,7 @@ pub struct DecodedContainer {
 ///
 /// - [`CodecError::EmptySpan`] if `blocks` is empty.
 /// - [`CodecError::ValueTooLarge`] if a `bytes` field exceeds `u32`.
+/// - [`CodecError::StaticCallWithValue`] if a static action carries value.
 /// - [`CodecError::InvalidBracket`] if a bracket is empty or mixes sources.
 pub fn encode_container(
     rollup_id: u64,
@@ -107,6 +111,9 @@ pub fn encode_container(
     let actions = brackets.iter().flatten().collect::<Vec<_>>();
     for (index, action) in actions.iter().enumerate() {
         validate_target_rollup(rollup_id, action.target_rollup_id)?;
+        if action.is_static && action.value != [0; VALUE_BYTES] {
+            return Err(CodecError::StaticCallWithValue);
+        }
         if !action.success && index + 1 != actions.len() {
             warn!(
                 rollup_id,
@@ -149,13 +156,19 @@ pub fn encode_container(
     Ok(out)
 }
 
-/// One sibling `Call` and its return.
+/// One sibling `Call`/`StaticCall` and its return.
 fn encode_call(out: &mut Vec<u8>, action: &Action) -> CodecResult<()> {
-    out.push(MSG_CALL);
+    out.push(if action.is_static {
+        MSG_STATIC_CALL
+    } else {
+        MSG_CALL
+    });
     out.extend_from_slice(&action.target_rollup_id.to_le_bytes());
     out.extend_from_slice(&action.source_address);
     out.extend_from_slice(&action.target_address);
-    out.extend_from_slice(&reversed(&action.value));
+    if !action.is_static {
+        out.extend_from_slice(&reversed(&action.value));
+    }
     out.extend_from_slice(&action.gas.to_le_bytes());
     put_bytes(out, &action.data)?;
 
@@ -275,34 +288,57 @@ fn decode_bracket(cur: &mut Cursor<'_>, rollup_id: u64) -> CodecResult<Vec<Actio
     }
 
     // At least one call; after each return, either a sibling or the finish.
-    expect_message(cur, MSG_CALL)?;
+    let mut is_static = call_kind(cur.byte("message type")?)
+        .ok_or(CodecError::UnexpectedMessage { expected: MSG_CALL })?;
     let mut bracket = Vec::new();
     loop {
-        bracket.push(decode_call(cur, rollup_id, source_rollup_id)?);
+        bracket.push(decode_call(cur, rollup_id, source_rollup_id, is_static)?);
         match cur.byte("message type")? {
-            MSG_CALL if bracket.last().is_some_and(|action| !action.success) => warn!(
-                rollup_id,
-                bracket_actions = bracket.len(),
-                "ActionAfterFailure: action follows failed return"
-            ),
-            MSG_CALL => {}
             MSG_FINISH => return Ok(bracket),
-            _ => {
-                return Err(CodecError::UnexpectedMessage {
-                    expected: MSG_FINISH,
-                });
+            message => {
+                let Some(next_is_static) = call_kind(message) else {
+                    return Err(CodecError::UnexpectedMessage {
+                        expected: MSG_FINISH,
+                    });
+                };
+                if bracket.last().is_some_and(|action| !action.success) {
+                    warn!(
+                        rollup_id,
+                        bracket_actions = bracket.len(),
+                        "ActionAfterFailure: action follows failed return"
+                    );
+                }
+                is_static = next_is_static;
             }
         }
     }
 }
 
-/// One sibling call, its `Call` type byte already consumed.
-fn decode_call(cur: &mut Cursor<'_>, rollup_id: u64, source_rollup_id: u64) -> CodecResult<Action> {
+/// Whether a call message type is `StaticCall`; `None` if it is no call.
+fn call_kind(message: u8) -> Option<bool> {
+    match message {
+        MSG_CALL => Some(false),
+        MSG_STATIC_CALL => Some(true),
+        _ => None,
+    }
+}
+
+/// One sibling call, its `Call`/`StaticCall` type byte already consumed.
+fn decode_call(
+    cur: &mut Cursor<'_>,
+    rollup_id: u64,
+    source_rollup_id: u64,
+    is_static: bool,
+) -> CodecResult<Action> {
     let target_rollup_id = u64::from_le_bytes(cur.take_array::<8>("to_chain")?);
     validate_target_rollup(rollup_id, target_rollup_id)?;
     let source_address = cur.take_array::<20>("from_address")?;
     let target_address = cur.take_array::<20>("to_address")?;
-    let value = reversed(&cur.take_array::<VALUE_BYTES>("value")?);
+    let value = if is_static {
+        [0; VALUE_BYTES]
+    } else {
+        reversed(&cur.take_array::<VALUE_BYTES>("value")?)
+    };
     let gas = u64::from_le_bytes(cur.take_array::<8>("gas")?);
     let data = take_bytes(cur, "data")?.to_vec();
 
@@ -319,6 +355,7 @@ fn decode_call(cur: &mut Cursor<'_>, rollup_id: u64, source_rollup_id: u64) -> C
         source_address,
         target_address,
         value,
+        is_static,
         gas,
         data,
         success,
@@ -408,6 +445,7 @@ mod tests {
             source_address: [0xaa; 20],
             target_address: [0xbb; 20],
             value,
+            is_static: false,
             gas: 21_000,
             data: vec![0x51, 0xdd, 0x0a, 0xf6],
             success,
@@ -714,6 +752,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_static_call_round_trips_without_a_value_field() {
+        let mut action = action(true);
+        action.value = [0; VALUE_BYTES];
+        action.is_static = true;
+        let encoded = encode_container(ROLLUP, &span(), &[vec![action.clone()]]).unwrap();
+        // StaticCall: type(1) | to_chain(8) | from(20) | to(20) → gas at +49.
+        let call = first_bracket_offset() + 10;
+        assert_eq!(
+            encoded[call], MSG_STATIC_CALL,
+            "StaticCall follows Initiate"
+        );
+        assert_eq!(encoded[call + 49..call + 57], action.gas.to_le_bytes());
+        assert_eq!(
+            decode_container(&encoded).unwrap().actions,
+            vec![vec![action]]
+        );
+    }
+
+    #[test]
+    fn a_static_call_with_value_is_rejected() {
+        let mut action = action(true);
+        action.is_static = true;
+        assert!(matches!(
+            encode_container(ROLLUP, &span(), &[vec![action]]),
+            Err(CodecError::StaticCallWithValue)
+        ));
+    }
+
     /// Rollup0 V1 rejects the whole container when `tx_data` is non-empty.
     #[test]
     fn a_non_empty_tx_data_is_rejected() {
@@ -844,6 +911,7 @@ mod tests {
             source_address: [0x00; 20],
             target_address: [0xff; 20],
             value: [0xff; VALUE_BYTES],
+            is_static: false,
             gas: u64::MAX,
             data: vec![0x5a; 128],
             success: false,
@@ -879,6 +947,7 @@ mod tests {
                 any::<[u8; 20]>(),
                 any::<[u8; 20]>(),
                 any::<[u8; VALUE_BYTES]>(),
+                any::<bool>(),
                 any::<u64>(),
                 proptest::collection::vec(any::<u8>(), 0..128),
                 any::<bool>(),
@@ -891,6 +960,7 @@ mod tests {
                         source_address,
                         target_address,
                         value,
+                        is_static,
                         gas,
                         data,
                         success,
@@ -900,7 +970,8 @@ mod tests {
                         target_rollup_id: if targets_l1 { 0 } else { ROLLUP },
                         source_address,
                         target_address,
-                        value,
+                        value: if is_static { [0; VALUE_BYTES] } else { value },
+                        is_static,
                         gas,
                         data,
                         success,

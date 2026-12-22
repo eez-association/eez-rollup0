@@ -281,8 +281,8 @@ impl CompositionBuilder {
     ///
     /// 1. Require recorded calls and a non-empty target plan, and verify that
     ///    every call targets a registered rollup.
-    /// 2. Require every call to be resolved, mutable, successful, free of a
-    ///    revert span, and sourced from the entry rollup.
+    /// 2. Require every call to be resolved, successful, free of a revert
+    ///    span, and sourced from the entry rollup; a static call must target L1.
     /// 3. Build one `EvmBatch` for each non-empty, non-entry target.
     /// 4. Build the entry-rollup batch.
     /// 5. Package the source and sorted target batches as [`Composition`].
@@ -551,6 +551,12 @@ impl CompositionBuilder {
         // When `revert_span` is `None`, the checkpoint remains available for
         // an enclosing frame that may still revert. Unused checkpoints are
         // dropped with the builder.
+    }
+
+    /// Rollup the composed transaction runs on.
+    #[must_use]
+    pub const fn entry_rollup_id(&self) -> RollupId {
+        self.entry_rollup_id
     }
 
     /// Number of [`ExecutedAction`]s captured so far in this composition.
@@ -1014,10 +1020,34 @@ mod tests {
                 if matches!(
                     &protocol,
                     crate::ProtocolError::Unsupported(
-                        "static cross-chain calls are not supported"
+                        "static cross-chain calls are only supported from L2 to L1"
                     )
                 )
         ));
+    }
+
+    #[test]
+    fn finalize_materializes_an_l2_to_l1_static_read() {
+        let mut l1_rollup = rollup_with_session([0x22; 32]);
+        l1_rollup.config.dialect = ChainDialect::EvmL1Style;
+        let mut rollups = HashMap::new();
+        rollups.insert(RollupId(1), entry_rollup([0u8; 32]));
+        rollups.insert(RollupId::MAINNET, l1_rollup);
+        let mut builder = CompositionBuilder::new(RollupId(1), rollups);
+        let mut request = make_request_from(0, RollupId(1));
+        request.call_mode = crate::CallMode::Static;
+        builder
+            .dispatch_call(RollupId::MAINNET, request)
+            .expect("dispatch");
+
+        let composition = builder.finalize().expect("an L2-to-L1 read materializes");
+
+        let [entry] = composition.targets[0].batch.entries.as_slice() else {
+            panic!("one L1 settlement entry");
+        };
+        assert!(entry.l2ToL1Calls[0].isStatic);
+        assert_eq!(entry.returnData, Bytes::from(vec![0x22; 32]));
+        assert!(composition.targets[0].batch.staticEntries.is_empty());
     }
 
     #[test]

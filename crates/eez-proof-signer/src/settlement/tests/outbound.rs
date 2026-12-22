@@ -42,7 +42,7 @@ fn refresh_outbound_rolling_hash(entry: &mut ExecutionEntrySol) {
         panic!("outbound fixture must contain one call");
     };
     let call_hash = eez_protocol::common_cross_chain_call_hash(CallHashInput {
-        call_mode: eez_protocol::CallMode::Mutable,
+        call_mode: eez_protocol::CallMode::from_is_static(call.isStatic),
         source_address: call.sourceAddress,
         source_rollup_id: RollupId(call.sourceRollupId),
         target_address: call.targetAddress,
@@ -364,18 +364,12 @@ fn outbound_effect_prefix_rejects_unsupported_target_shapes() {
     let valid = effect_batch(&[B256::ZERO; 3], &[ClaimedEntryShape::Outbound]);
     let settling = settling_with_outbound_pairs(1);
     let checkpoints = [checkpoint(1, B256::ZERO)];
-    let shape_mutations: [fn(&mut ExecutionEntrySol); 6] = [
+    let shape_mutations: [fn(&mut ExecutionEntrySol); 4] = [
         |entry| entry.success = false,
         (|entry| {
             entry.expectedL1ToL2Calls.push(expected_call());
         }),
-        (|entry| {
-            let mut sibling = l2_to_l1_call();
-            sibling.isStatic = true;
-            entry.l2ToL1Calls.push(sibling);
-        }),
         |entry| entry.l2ToL1Calls[0].revertNextNCalls = 1,
-        |entry| entry.l2ToL1Calls[0].isStatic = true,
         |entry| entry.l2ToL1Calls[0].gas = 1,
     ];
     for mutate in shape_mutations {
@@ -386,6 +380,49 @@ fn outbound_effect_prefix_rejects_unsupported_target_shapes() {
             Some(EffectPrefixError::InvalidEntry { entry_index: 1 })
         );
     }
+}
+
+#[test]
+fn a_static_outbound_read_binds_without_an_event() {
+    let return_data = Bytes::from_static(&[0xca, 0xfe]);
+    let mut batch = effect_batch(&[B256::ZERO; 3], &[ClaimedEntryShape::Outbound]);
+    batch.entries[1].l2ToL1Calls[0].isStatic = true;
+    batch.entries[1].returnData = return_data.clone();
+    refresh_outbound_rolling_hash(&mut batch.entries[1]);
+    batch.entries[1].returnData = Bytes::new();
+
+    let settling = settling_with_outbound_pairs(1);
+    let authorized = authorize_outbound_effects(&effect_plan(&batch, &settling)).unwrap();
+    let binding = authorized.iter().next().unwrap();
+    assert_eq!(
+        binding.bind_return_data(std::slice::from_ref(&return_data)),
+        Ok(())
+    );
+    assert!(binding.bind_return_data(&[Bytes::new()]).is_err());
+
+    let mut with_event = settling_with_outbound_pairs(1);
+    with_event
+        .outbound_event_candidates_mut_for_test()
+        .push(observed_outbound_call(
+            1,
+            0,
+            &batch.entries[1].l2ToL1Calls[0],
+        ));
+    assert!(matches!(
+        authorize_outbound_effects(&effect_plan(&batch, &with_event)),
+        Err(OutboundEffectError::UnexpectedObservation {
+            transaction_index: 1,
+            ..
+        })
+    ));
+
+    let mut value_bearing = batch;
+    value_bearing.entries[1].l2ToL1Calls[0].value = U256::from(1);
+    value_bearing.entries[1].rollupUpdates[0].etherDelta = -alloy_primitives::aliases::I192::ONE;
+    assert_eq!(
+        authorize_outbound_effects(&effect_plan(&value_bearing, &settling)).err(),
+        Some(OutboundEffectError::StaticCallWithValue { entry_index: 1 })
+    );
 }
 
 #[test]

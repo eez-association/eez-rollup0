@@ -44,6 +44,19 @@ contract SetterWrapper {
         _setViaProxy(v);
     }
 
+    /// The same static lookup must see different values on either side of the write.
+    function readSetRead(uint256 expectedBefore, uint256 v) external {
+        require(_readViaProxy() == expectedBefore, "wrong value before write");
+        _setViaProxy(v);
+        require(_readViaProxy() == v, "wrong value after write");
+    }
+
+    function _readViaProxy() private view returns (uint256) {
+        (bool ok, bytes memory ret) = proxy.staticcall(abi.encodeWithSignature("value()"));
+        require(ok, "cross-chain value read reverted");
+        return abi.decode(ret, (uint256));
+    }
+
     function _setViaProxy(uint256 v) private {
         (bool ok, bytes memory ret) = proxy.call(abi.encodeWithSignature("setValue(uint256)", v));
         require(ok, "cross-chain setValue reverted");
