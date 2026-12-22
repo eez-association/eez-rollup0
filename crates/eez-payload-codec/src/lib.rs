@@ -155,6 +155,9 @@ pub enum CodecError {
         /// Rollup named by the action's `Call.to_chain`.
         actual: u64,
     },
+    /// A `StaticCall` action carried value, which its message cannot encode.
+    #[error("static call action carries value")]
+    StaticCallWithValue,
     /// An encoded bracket held no call, or calls from different sources.
     #[error("action bracket must hold at least one call, all from its initiating rollup")]
     InvalidBracket,

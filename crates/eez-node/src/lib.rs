@@ -390,7 +390,10 @@ async fn launch_stack(builder: L2NodeBuilder, role: Role) -> eyre::Result<()> {
         blob_da,
         p2p_config,
         timing,
-        submitter_config: SubmitterConfig::from_env()?,
+        submitter_config: SubmitterConfig::from_env(
+            timing.l1_block_time(),
+            timing.submission_slack(),
+        )?,
         l1_watcher_config: L1WatcherConfig::from_env()?,
     };
 

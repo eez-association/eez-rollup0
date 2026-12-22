@@ -389,7 +389,7 @@ where
 
         let deploy_block = submitter_config.reader.deploy_block;
 
-        let submitter = Submitter::new(submitter_config);
+        let submitter = Submitter::new(submitter_config, clock.clone());
         // Handle only — polling starts after boot catch-up fixes the
         // seed and every consumer has subscribed.
         let l1_watcher = L1Watcher::new(l1_watcher_config);

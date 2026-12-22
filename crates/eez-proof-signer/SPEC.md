@@ -37,15 +37,16 @@ where:
 
 - the anchor commits the validated L2 state transition before settlement
   effects;
-- each outbound effect represents one L2 transaction's successful mutable
-  L2-to-L1 calls, settled as one entry; and
+- each outbound effect represents one L2 transaction's successful L2-to-L1
+  calls, each mutable or a top-level static read, settled as one entry; and
 - each inbound effect represents one successful mutable L1-to-L2 delivery.
 
 The profile supports exactly one nonzero rollup ID, one nonzero proof-system
-address, and one nonzero proof-system verification key. It does not support
-static entries, nested calls, explicit call gas,
-force-revert spans, historical L1 block selectors, sender binding, or multiple
-proof systems. Live batches can bind the intended L1 parent and inclusion time.
+address, and one nonzero proof-system verification key. It does not support L1
+static entries, L1-to-L2 static calls, failed static reads, nested calls,
+explicit call gas, force-revert spans, historical L1 block selectors, sender
+binding, or multiple proof systems. Live batches can bind the intended L1
+parent and inclusion time.
 
 The profile carries DA in `callData` or, through streaming `Finalize` only, in
 physical blobs, using the stock protocol `Rollup.sol`. Calldata settlement is
@@ -491,7 +492,7 @@ The leading entry is a canonical anchor only if:
 Every later entry MUST be one of:
 
 - **outbound:** `proxyEntryHash == 0`, at least one `l2ToL1Call`, each with
-  `revertNextNCalls == 0`, `isStatic == false`, and `gas == 0`; or
+  `revertNextNCalls == 0` and `gas == 0`; or
 - **inbound:** `proxyEntryHash != 0` and `l2ToL1Calls` is empty.
 
 A second anchor or any other shape MUST be rejected.
@@ -561,10 +562,15 @@ effect and no unclaimed inbound candidate.
 All outbound effects MUST precede all inbound effects.
 
 An outbound candidate transaction MUST be immediately preceded by a
-`SYSTEM_ADDRESS` transaction. The candidate MUST have exactly one matching
-current six-field `EEZL2.CrossChainCallExecuted` event per `l2ToL1Call`, in
-call order. Every matching EEZL2 event in the terminal receipts MUST be claimed
-exactly once; malformed, duplicate, missing, or extra observations MUST fail.
+`SYSTEM_ADDRESS` transaction. The load MUST stage at least one entry: one
+mutable entry per mutable call and one static entry per static read, whose
+`expectedEntryIndex` is the number of mutable calls before it. The
+candidate MUST have exactly one matching current six-field
+`EEZL2.CrossChainCallExecuted` event per mutable `l2ToL1Call`, in call order. A
+static read is served by the view `staticCrossChainCall`, emits no event, and
+MUST have none. Every matching EEZL2 event in the terminal receipts MUST be
+claimed exactly once; malformed, duplicate, missing, or extra observations MUST
+fail.
 
 Each event's `callGas` MUST be zero. The batch entry MUST:
 
@@ -574,17 +580,20 @@ Each event's `callGas` MUST be zero. The batch entry MUST:
 - contain no `expectedL1ToL2Calls`;
 - have `success == true`; and
 - carry calls with the expected source rollup,
-  `revertNextNCalls == 0`, `isStatic == false`, and `gas == 0`.
+  `revertNextNCalls == 0`, and `gas == 0`.
 
-No call source address may be `SYSTEM_ADDRESS`.
+No call source address may be `SYSTEM_ADDRESS`. A static call MUST carry zero
+value.
 
 The batch entry's `returnData` MUST be empty.
 
-For each call, the signer MUST recompute the mutable cross-chain call hash with
-target rollup `0` and the event's zero `callGas`; it MUST equal the hash of the
-event at the call's position. The same zero-`callGas` identities are committed
-by the entry's L1 rolling hash. The DA actions supply the return data used to
-complete that hash, one per call in call order:
+For each call, the signer MUST recompute the cross-chain call hash with the
+call's `isStatic`, target rollup `0`, and zero `callGas`; for a mutable call it
+MUST equal the hash of the event at the call's position. L1 replays a static
+read as a `STATICCALL`, so its result is bound only by the rolling hash. The
+same zero-`callGas` identities are committed by the entry's L1 rolling hash.
+The DA actions supply the return data used to complete that hash, one per call
+in call order:
 
 ```text
 L1 seed(sole update, proxyEntryHash = 0)
@@ -602,7 +611,7 @@ The DA stream MUST have this exact shape:
 
 ```text
 0x00 || ChainOperation(rollup_id, operations)
-     || (Initiate || (Call || Return)+ || Finish)*
+     || (Initiate || ((Call | StaticCall) || Return)+ || Finish)*
 ```
 
 `operations` contains the version-0 columnar block span defined by
