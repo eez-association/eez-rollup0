@@ -3759,6 +3759,7 @@ dependencies = [
  "alloy-transport",
  "eez-blob",
  "eez-protocol",
+ "eez-timing",
  "fail",
  "jsonrpsee",
  "reqwest 0.12.28",

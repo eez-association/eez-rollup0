@@ -81,6 +81,8 @@ pub(crate) enum OutboundEffectError {
     },
     #[error("outbound entry {entry_index} has non-empty return data")]
     NonCanonicalReturnData { entry_index: usize },
+    #[error("outbound entry {entry_index} is a static call carrying value")]
+    StaticCallWithValue { entry_index: usize },
     #[error("outbound entry {entry_index} uses the reserved system account as its source")]
     ReservedSourceAddress { entry_index: usize },
     #[error("outbound entry {entry_index} value {value} exceeds the non-negative int192 range")]
@@ -116,6 +118,7 @@ impl OutboundEffectError {
             | Self::SourceRollupMismatch { .. }
             | Self::CallHashMismatch { .. }
             | Self::NonCanonicalReturnData { .. }
+            | Self::StaticCallWithValue { .. }
             | Self::ReservedSourceAddress { .. }
             | Self::ValueOutOfRange { .. }
             | Self::EtherDeltaMismatch { .. } => None,
@@ -209,10 +212,12 @@ impl AuthorizedOutboundEffect {
 ///
 /// Each outbound effect must occupy a user transaction immediately after a
 /// system load. The function enforces outbound-before-inbound ordering, one
-/// matching event per call in call order, matching rollup IDs and call hashes,
-/// successful calls with empty return data, non-system sources, and an ether
-/// delta of `-value` summed over the calls. Stored entries omit state updates
-/// and their unfinished L1 rolling hash for DA reconstruction.
+/// matching event per mutable call in call order, matching rollup IDs and call
+/// hashes, successful calls with empty return data, non-system sources, and an
+/// ether delta of `-value` summed over the calls. A static read emits no event,
+/// so it matches none and must carry no value; L1 binds its result when it
+/// replays the read. Stored entries omit state updates and their unfinished L1
+/// rolling hash for DA reconstruction.
 pub(crate) fn authorize_outbound_effects(
     bound_effects: &BoundEffectSequence<'_, '_>,
     expected_rollup_id: NonZeroU64,
@@ -269,9 +274,15 @@ pub(crate) fn authorize_outbound_effects(
                         transaction_index: effect.transaction_index(),
                     });
                 }
-                // The user transaction emits one event per sibling call, in
-                // call order; each binds the call at its own position.
-                let call_count = effect.claimed_entry().l2ToL1Calls.len();
+                // The user transaction emits one event per mutable sibling
+                // call, in call order; each binds the call at its own
+                // position. A static read emits none.
+                let call_count = effect
+                    .claimed_entry()
+                    .l2ToL1Calls
+                    .iter()
+                    .filter(|call| !call.isStatic)
+                    .count();
                 let mut effect_observations = Vec::with_capacity(call_count);
                 while let Some(observation) = observations.next_if(|observation| {
                     observation.transaction_index() == effect.transaction_index()
@@ -323,6 +334,7 @@ fn unexpected_outbound_observation(observation: &OutboundEventObservation) -> Ou
     }
 }
 
+/// `observations` holds one event per mutable call; static reads have none.
 fn authorize_outbound_effect(
     effect: &BoundEffect<'_>,
     observations: &[&OutboundEventObservation],
@@ -339,7 +351,8 @@ fn authorize_outbound_effect(
         });
     }
     let mut call_hashes = Vec::with_capacity(entry.l2ToL1Calls.len());
-    for (call, observation) in entry.l2ToL1Calls.iter().zip(observations) {
+    let mut observations = observations.iter();
+    for call in &entry.l2ToL1Calls {
         if call.sourceRollupId != expected_rollup_id.get() {
             return Err(OutboundEffectError::SourceRollupMismatch {
                 entry_index,
@@ -347,6 +360,32 @@ fn authorize_outbound_effect(
                 actual: call.sourceRollupId,
             });
         }
+        let recomputed_call_hash = l2_outbound_call_hash(
+            CallHashInput {
+                call_mode: CallMode::from_is_static(call.isStatic),
+                source_address: call.sourceAddress,
+                source_rollup_id: RollupId(expected_rollup_id.get()),
+                target_address: call.targetAddress,
+                target_rollup_id: RollupId::MAINNET,
+                value: call.value,
+                data: &call.data,
+            },
+            0,
+        );
+        if call.isStatic {
+            if !call.value.is_zero() {
+                return Err(OutboundEffectError::StaticCallWithValue { entry_index });
+            }
+            call_hashes.push(recomputed_call_hash);
+            continue;
+        }
+        // The caller matched one observation to each mutable call.
+        let Some(observation) = observations.next() else {
+            return Err(OutboundEffectError::MissingObservation {
+                entry_index,
+                transaction_index: effect.transaction_index(),
+            });
+        };
         let decoded_event =
             observation
                 .decoded_event()
@@ -362,18 +401,6 @@ fn authorize_outbound_effect(
             });
         }
         let observed_call_hash = decoded_event.call_hash();
-        let recomputed_call_hash = l2_outbound_call_hash(
-            CallHashInput {
-                call_mode: CallMode::Mutable,
-                source_address: call.sourceAddress,
-                source_rollup_id: RollupId(expected_rollup_id.get()),
-                target_address: call.targetAddress,
-                target_rollup_id: RollupId::MAINNET,
-                value: call.value,
-                data: &call.data,
-            },
-            decoded_event.call_gas(),
-        );
         if observed_call_hash != recomputed_call_hash {
             return Err(OutboundEffectError::CallHashMismatch {
                 entry_index,
@@ -382,8 +409,8 @@ fn authorize_outbound_effect(
                 observed: observed_call_hash,
             });
         }
-        // With the supported zero-callGas profile, the event hash is also the
-        // call identity committed by the L1 entry rolling hash.
+        // With the supported zero-callGas profile, the recomputed hash is also
+        // the call identity committed by the L1 entry rolling hash.
         call_hashes.push(recomputed_call_hash);
     }
 

@@ -704,3 +704,143 @@ fn native_intrinsic_gas_exceeding_clamped_budget_is_capacity_without_commit() {
             .success
     );
 }
+
+/// The real EEZL2 serves the reads of a tx before and after its write: the same
+/// call read twice has one entry at each cursor.
+#[test]
+fn outbound_reads_around_a_write_execute_on_their_load() {
+    use alloy_sol_types::{SolCall as _, sol};
+    use eez_protocol::ChainDialect;
+    use eez_protocol::abi::{ExecutionEntrySol, L2ToL1CallSol};
+
+    sol! {
+        function executeCrossChainCall(address sourceAddress, bytes callData) external payable returns (bytes);
+        function staticCrossChainCall(address sourceAddress, bytes callData) external view returns (bytes);
+    }
+    let genesis: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../genesis.json")).unwrap();
+    let eezl2 = eez_primitives::EEZL2_ADDRESS;
+    let code = genesis["alloc"][eezl2.to_string()]["code"]
+        .as_str()
+        .unwrap()
+        .parse::<Bytes>()
+        .unwrap();
+    let (provider, config, parent, signer, _) = fixture(code.clone());
+    let (proxy, source, target) = (
+        Address::repeat_byte(0x41),
+        Address::repeat_byte(0x34),
+        Address::repeat_byte(0x24),
+    );
+    // Register `proxy` for `target` on L1, rollup 0.
+    let mut registration = [0u8; 32];
+    registration[11..31].copy_from_slice(target.as_ref());
+    registration[31] = 1;
+    provider.add_account(
+        eezl2,
+        ExtendedAccount::new(0, U256::ZERO)
+            .with_bytecode(code)
+            .extend_storage([(
+                eez_protocol::proxy_mapping_key(
+                    proxy,
+                    ChainDialect::EvmL2Style.proxy_lookup_slot(),
+                ),
+                U256::from_be_bytes(registration),
+            )]),
+    );
+
+    let data = Bytes::from_static(b"call");
+    let reads = [true, false, true];
+    // Make the calls in order as the proxy does, and revert if any fails.
+    let steps = reads.map(|is_static| {
+        let input = if is_static {
+            staticCrossChainCallCall {
+                sourceAddress: source,
+                callData: data.clone(),
+            }
+            .abi_encode()
+        } else {
+            executeCrossChainCallCall {
+                sourceAddress: source,
+                callData: data.clone(),
+            }
+            .abi_encode()
+        };
+        (is_static, input)
+    });
+    // Every step is 43 bytes; STOP and the revert follow them.
+    let fail = (43 * steps.len() + 1) as u16;
+    let mut program = Vec::new();
+    let mut inputs = Vec::new();
+    for (is_static, input) in &steps {
+        let len = (input.len() as u16).to_be_bytes();
+        let offset = (fail + 4 + inputs.len() as u16).to_be_bytes();
+        // CODECOPY(0, offset, len)
+        program.extend([0x61, len[0], len[1], 0x61, offset[0], offset[1], 0x5f, 0x39]);
+        // CALL or STATICCALL(gas, EEZL2, [value,] 0, len, 0, 0)
+        program.extend([0x5f, 0x5f, 0x61, len[0], len[1], 0x5f]);
+        // A JUMPDEST stands in for the value STATICCALL does not take.
+        program.extend([if *is_static { 0x5b } else { 0x5f }, 0x73]);
+        program.extend_from_slice(eezl2.as_ref());
+        program.extend([0x5a, if *is_static { 0xfa } else { 0xf1 }]);
+        // JUMPI(fail, !success)
+        let [high, low] = fail.to_be_bytes();
+        program.extend([0x15, 0x61, high, low, 0x57]);
+        inputs.extend_from_slice(input);
+    }
+    program.push(0x00);
+    assert_eq!(program.len(), usize::from(fail));
+    program.extend([0x5b, 0x5f, 0x5f, 0xfd]);
+    program.extend(inputs);
+    provider.add_account(
+        proxy,
+        ExtendedAccount::new(0, U256::ZERO).with_bytecode(program.into()),
+    );
+
+    let group = reads.map(|is_static| ExecutionEntrySol {
+        rollupUpdates: Vec::new(),
+        proxyEntryHash: B256::ZERO,
+        l2ToL1Calls: vec![L2ToL1CallSol {
+            revertNextNCalls: 0,
+            isStatic: is_static,
+            gas: 0,
+            sourceAddress: source,
+            sourceRollupId: 1,
+            targetAddress: target,
+            value: U256::ZERO,
+            data: data.clone(),
+        }],
+        expectedL1ToL2Calls: Vec::new(),
+        rollingHash: B256::ZERO,
+        destinationRollupId: 1,
+        success: true,
+        returnData: Bytes::new(),
+    });
+    let pairs = eez_protocol::system_tx::build_outbound_pair(
+        &group,
+        &signed(&signer, 0, proxy, 2_000_000),
+        &SystemTxContext {
+            eezl2_address: eezl2,
+            l2_chain_id: 1,
+            this_rollup_id: 1,
+        },
+        eez_protocol::native_source::SourceEntry::new(1, B256::repeat_byte(1), 0).unwrap(),
+    )
+    .unwrap();
+    let mut draft = SyncBlockState::open(
+        Arc::new(provider),
+        &config,
+        &parent,
+        1012,
+        Address::ZERO,
+        &[],
+    )
+    .unwrap();
+    let logs = append_and_execute(
+        &mut draft,
+        &eez_protocol::system_tx::interleave_sync_block_txs(&pairs),
+        &mut Vec::new(),
+    )
+    .expect("every call finds its entry");
+    let observed = eez_protocol::outbound_gate::observations_from_logs(&logs, eezl2);
+    eez_protocol::outbound_gate::verify_outbound_authorized(&group, &observed, 1).unwrap();
+}

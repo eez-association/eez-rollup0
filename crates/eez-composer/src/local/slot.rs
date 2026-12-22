@@ -412,14 +412,8 @@ impl TargetExecutionSession for L1TargetSession {
         req: ExecutionRequest,
         dispatcher: &mut CompositionBuilder,
     ) -> ExecutorResult<ExecutionOutcome> {
-        // `Encoding` because `sim_error_is_poison` classifies it POISON: a call
-        // mode is fixed by the tx, so retrying it re-fails forever.
-        if req.call_mode == CallMode::Static {
-            return Err(ExecutorError::Encoding(
-                "static target execution is not supported".into(),
-            ));
-        }
         reject_manager_destination(req.target_address, self.manager)?;
+        let is_static = req.call_mode == CallMode::Static;
 
         let proxy = self.proxy_address(req.source_address, req.source_rollup_id)?;
         if !self.is_authorized_proxy(proxy)? {
@@ -448,7 +442,8 @@ impl TargetExecutionSession for L1TargetSession {
         // outermost frame is skipped: it targets an authorized proxy itself,
         // and intercepting it would re-dispatch the very frame that IS the
         // dispatch.
-        let mut inspector = SkipTopFrame::new(self.client.inspector_factory().build(dispatcher));
+        let mut inspector =
+            SkipTopFrame::new(self.client.inspector_factory().build(dispatcher), is_static);
         let outcome =
             self.state
                 .transact(&self.evm_config, &self.evm_env, &call, Some(&mut inspector));
@@ -466,7 +461,8 @@ impl TargetExecutionSession for L1TargetSession {
 
         // A reverted frame's only state is the caller's nonce bump; keeping it
         // would tie the slot-shared state to what the EVM reports for a revert.
-        if success {
+        // A read's frame likewise leaves only that bump.
+        if success && !is_static {
             reset_frame_caller_nonce(&mut pending_state, self.manager);
             self.state.commit(&pending_state);
         }
@@ -514,15 +510,28 @@ struct SkipTopFrame<I> {
     inner: I,
     /// Open CALL frames; the top frame is the one entered at depth 0.
     depth: usize,
+    /// The top frame is still to be initialized in static context.
+    static_top: bool,
 }
 
 impl<I> SkipTopFrame<I> {
-    fn new(inner: I) -> Self {
-        Self { inner, depth: 0 }
+    fn new(inner: I, static_top: bool) -> Self {
+        Self {
+            inner,
+            depth: 0,
+            static_top,
+        }
     }
 }
 
 impl<I: Inspector<EezEvmTypes>> Inspector<EezEvmTypes> for SkipTopFrame<I> {
+    fn initialize_interp(&mut self, interp: &mut Interpreter<'_, '_, EezEvmTypes>) {
+        if std::mem::take(&mut self.static_top) {
+            interp.set_static(true);
+        }
+        self.inner.initialize_interp(interp);
+    }
+
     fn inspector_config(&self) -> InspectorConfig {
         self.inner.inspector_config()
     }
