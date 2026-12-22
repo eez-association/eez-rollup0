@@ -2288,7 +2288,7 @@ mod tests {
 
     /// A submitter whose L1 reads and relay both go to `url`.
     fn submitter_at(url: &str) -> Submitter {
-        Submitter::new(eez_l1::SubmitterConfig {
+        let config = eez_l1::SubmitterConfig {
             builder_rpc_url: url.parse().unwrap(),
             reader: eez_l1::L1ReaderConfig {
                 rpc_url: url.parse().unwrap(),
@@ -2299,8 +2299,11 @@ mod tests {
                 beacon_url: None,
             },
             target_rpc_url: None,
+            l1_block_time: std::time::Duration::from_secs(12),
+            submission_slack: std::time::Duration::from_millis(100),
             poster: alloy_signer_local::PrivateKeySigner::random(),
-        })
+        };
+        Submitter::new(config, Arc::new(eez_timing::SystemClock))
     }
 
     /// An L1 whose only block is an empty block 9 at timestamp 1, where tx
