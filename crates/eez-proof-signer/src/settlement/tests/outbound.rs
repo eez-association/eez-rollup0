@@ -107,10 +107,10 @@ fn outbound_events_bind_by_transaction_and_preserve_duplicate_hashes() {
     let plan = effect_plan(&batch, &settling);
     let authorized = authorize_outbound_effects(&plan).unwrap();
     for binding in authorized.iter() {
-        let da_entry = binding.derived_da_entry(&Bytes::new());
+        let da_entry = binding.derived_da_entry(0, &Bytes::new()).unwrap();
         assert!(da_entry.rollupUpdates.is_empty());
         assert_eq!(da_entry.rollingHash, B256::ZERO);
-        assert_eq!(binding.bind_return_data(&Bytes::new()), Ok(()));
+        assert_eq!(binding.bind_return_data(&[Bytes::new()]), Ok(()));
     }
 
     let duplicate_batch = effect_batch(
@@ -369,7 +369,11 @@ fn outbound_effect_prefix_rejects_unsupported_target_shapes() {
         (|entry| {
             entry.expectedL1ToL2Calls.push(expected_call());
         }),
-        |entry| entry.l2ToL1Calls.push(l2_to_l1_call()),
+        (|entry| {
+            let mut sibling = l2_to_l1_call();
+            sibling.isStatic = true;
+            entry.l2ToL1Calls.push(sibling);
+        }),
         |entry| entry.l2ToL1Calls[0].revertNextNCalls = 1,
         |entry| entry.l2ToL1Calls[0].isStatic = true,
         |entry| entry.l2ToL1Calls[0].gas = 1,
@@ -406,15 +410,21 @@ fn outbound_l1_rolling_hash_is_closed_by_the_da_return_data() {
 
     let authorized = authorize(&batch);
     let binding = authorized.iter().next().unwrap();
-    assert_eq!(binding.bind_return_data(&return_data), Ok(()));
     assert_eq!(
-        binding.derived_da_entry(&return_data).returnData,
+        binding.bind_return_data(std::slice::from_ref(&return_data)),
+        Ok(())
+    );
+    assert_eq!(
+        binding
+            .derived_da_entry(0, &return_data)
+            .unwrap()
+            .returnData,
         return_data
     );
-    assert!(binding.bind_return_data(&Bytes::new()).is_err());
+    assert!(binding.bind_return_data(&[Bytes::new()]).is_err());
     assert!(
         binding
-            .bind_return_data(&Bytes::from_static(&[0xbe, 0xef]))
+            .bind_return_data(&[Bytes::from_static(&[0xbe, 0xef])])
             .is_err()
     );
 
@@ -422,7 +432,155 @@ fn outbound_l1_rolling_hash_is_closed_by_the_da_return_data() {
     wrong_rolling_hash.entries[1].rollingHash = B256::repeat_byte(2);
     let authorized = authorize(&wrong_rolling_hash);
     let binding = authorized.iter().next().unwrap();
-    assert!(binding.bind_return_data(&return_data).is_err());
+    assert!(
+        binding
+            .bind_return_data(std::slice::from_ref(&return_data))
+            .is_err()
+    );
+}
+
+/// One user transaction's sibling calls settle as one entry: each call binds
+/// the event at its own position and passes the per-call checks, the entry
+/// releases the calls' summed value, and the DA closes the rolling hash with
+/// each call's own result, in order.
+#[test]
+fn outbound_sibling_calls_bind_ordered_events_and_their_own_results() {
+    use alloy_primitives::aliases::I192;
+
+    let mut batch = effect_batch(&[B256::ZERO; 3], &[ClaimedEntryShape::Outbound]);
+    let mut sibling = batch.entries[1].l2ToL1Calls[0].clone();
+    sibling.data = Bytes::from_static(&[0x02]);
+    batch.entries[1].l2ToL1Calls.push(sibling);
+    let results = [Bytes::from_static(&[0x01]), Bytes::from_static(&[0x02])];
+    let update = &batch.entries[1].rollupUpdates[0];
+    let mut rolling_hash = eez_protocol::rolling_hash::EntryRollingHash::seed_for_l1(
+        [(update.rollupId, update.currentRoot)],
+        B256::ZERO,
+    );
+    for (call, result) in batch.entries[1].l2ToL1Calls.iter().zip(&results) {
+        rolling_hash.call_begin(eez_protocol::common_cross_chain_call_hash(CallHashInput {
+            call_mode: CallMode::Mutable,
+            source_address: call.sourceAddress,
+            source_rollup_id: RollupId(call.sourceRollupId),
+            target_address: call.targetAddress,
+            target_rollup_id: RollupId::MAINNET,
+            value: call.value,
+            data: &call.data,
+        }));
+        rolling_hash.call_end(true, result);
+    }
+    batch.entries[1].rollingHash = rolling_hash.current();
+    let calls = batch.entries[1].l2ToL1Calls.clone();
+    let authorize = |batch: &CanonicalPostBatch, events: &[&L2ToL1CallSol]| {
+        let mut settling = settling_with_outbound_pairs(1);
+        *settling.outbound_event_candidates_mut_for_test() = events
+            .iter()
+            .enumerate()
+            .map(|(log, call)| observed_outbound_call(1, log, call))
+            .collect();
+        authorize_outbound_effects(&effect_plan(batch, &settling))
+    };
+    // A mutated batch, each call observed in order.
+    let check = |batch: &CanonicalPostBatch| {
+        let calls = batch.entries[1].l2ToL1Calls.iter().collect::<Vec<_>>();
+        authorize(batch, &calls).err()
+    };
+
+    let authorized = authorize(&batch, &[&calls[0], &calls[1]]).unwrap();
+    let binding = authorized.iter().next().unwrap();
+    assert_eq!(binding.call_count(), 2);
+    assert_eq!(binding.bind_return_data(&results), Ok(()));
+    let swapped = [results[1].clone(), results[0].clone()];
+    assert!(binding.bind_return_data(&swapped).is_err());
+    assert!(binding.bind_return_data(&results[..1]).is_err());
+    let second = binding.derived_da_entry(1, &results[1]).unwrap();
+    assert_eq!(second.l2ToL1Calls.len(), 1);
+    assert_eq!(second.l2ToL1Calls[0].data, calls[1].data);
+    assert_eq!(second.returnData, results[1]);
+    assert!(binding.derived_da_entry(2, &results[0]).is_none());
+
+    assert_eq!(
+        authorize(&batch, &[&calls[0]]).err(),
+        Some(OutboundEffectError::MissingObservation {
+            entry_index: 1,
+            transaction_index: 1,
+        })
+    );
+    assert_eq!(
+        authorize(&batch, &[&calls[0], &calls[1], &calls[1]]).err(),
+        Some(OutboundEffectError::UnexpectedObservation {
+            transaction_index: 1,
+            receipt_log_index: 2,
+        })
+    );
+    assert!(matches!(
+        authorize(&batch, &[&calls[1], &calls[0]]),
+        Err(OutboundEffectError::CallHashMismatch {
+            entry_index: 1,
+            transaction_index: 1,
+            ..
+        })
+    ));
+
+    // The delta covers every call; a sum of in-range values can leave range,
+    // and an overflowing sum saturates out of range.
+    let neg = |value: u64| -I192::try_from(value).unwrap();
+    let half = U256::from(1) << 190;
+    for (first, second, delta, expected) in [
+        (U256::from(5), U256::from(7), neg(12), None),
+        (
+            U256::from(5),
+            U256::from(7),
+            neg(5),
+            Some(OutboundEffectError::EtherDeltaMismatch {
+                entry_index: 1,
+                expected: neg(12),
+                actual: neg(5),
+            }),
+        ),
+        (
+            half,
+            half,
+            I192::ZERO,
+            Some(OutboundEffectError::ValueOutOfRange {
+                entry_index: 1,
+                value: U256::from(1) << 191,
+            }),
+        ),
+        (
+            U256::MAX,
+            U256::from(1),
+            I192::ZERO,
+            Some(OutboundEffectError::ValueOutOfRange {
+                entry_index: 1,
+                value: U256::MAX,
+            }),
+        ),
+    ] {
+        let mut valued = batch.clone();
+        valued.entries[1].l2ToL1Calls[0].value = first;
+        valued.entries[1].l2ToL1Calls[1].value = second;
+        valued.entries[1].rollupUpdates[0].etherDelta = delta;
+        assert_eq!(check(&valued), expected);
+    }
+
+    // The second call is checked too, not only the first.
+    let mut reserved_second = batch.clone();
+    reserved_second.entries[1].l2ToL1Calls[1].sourceAddress = TEST_SYSTEM_ADDRESS;
+    assert_eq!(
+        check(&reserved_second),
+        Some(OutboundEffectError::ReservedSourceAddress { entry_index: 1 })
+    );
+    let mut wrong_second_source = batch.clone();
+    wrong_second_source.entries[1].l2ToL1Calls[1].sourceRollupId = 2;
+    assert_eq!(
+        check(&wrong_second_source),
+        Some(OutboundEffectError::SourceRollupMismatch {
+            entry_index: 1,
+            expected: 1,
+            actual: 2,
+        })
+    );
 }
 
 #[test]

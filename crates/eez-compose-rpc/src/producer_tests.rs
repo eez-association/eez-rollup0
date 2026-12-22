@@ -1,12 +1,8 @@
 //! The composer process's block producer: against a real sequencer server,
-//! when a Sync ticket is composed and which outcomes settle the block it
-//! holds; against a sequencer that holds its replies, which tickets it
-//! serves, and the release of a block whose answer is refused.
+//! when a Sync ticket is composed and how outcomes reach its composition;
+//! against a sequencer that holds its replies, which tickets it serves.
 
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::{Arc, Mutex, atomic::Ordering};
 use std::time::Duration;
 
 use alloy_consensus::{Header, transaction::TxHashRef as _};
@@ -15,10 +11,9 @@ use alloy_primitives::{Address, B128, B256, TxHash};
 use async_trait::async_trait;
 use eez_composer::{CandidateOutcome, Composer as _, RichSyncBlock, SyncDrain, SyncTicket};
 use eez_control_rpc::compose::v1::{
-    Acknowledgement, Answer, BlocksReply, BlocksRequest, Frame, SubmitRefusal, SubmitReply,
-    SubscribeRequest, Unit, answer,
+    Answer, BlocksReply, BlocksRequest, Frame, SubmitRefusal, SubmitReply, SubscribeRequest,
+    answer,
     compose_server::{self, Compose},
-    frame,
 };
 use eez_driver::{BlockBuilder, BuiltBlock, DriverResult, SlotKind, SystemClock};
 use eez_engine::EezEngineTypes;
@@ -37,10 +32,8 @@ use crate::support::{
     config, ended, eventually, l1_parent, plaintext, rich_block, sync_ticket, sync_ticket_due_soon,
     unavailable,
 };
-use crate::wire::{RichSyncTerms, TicketOutcome, Wire};
-use crate::{
-    BlockProducer, FrameNumber, NewestTicket, Request, SequencerClient, Ticket, TicketKind,
-};
+use crate::wire::{OutcomeCharge, RichSyncTerms, TicketOutcome};
+use crate::{BlockProducer, NewestTicket, Request, SequencerClient, Ticket, TicketKind};
 
 /// A sequencer whose head is `chain[1]`, and a composer process holding it.
 async fn pair() -> (Sequencer, Composer, SealedBlock<Block>) {
@@ -107,79 +100,52 @@ async fn a_sync_ticket_is_composed_only_once_the_l1_node_holds_its_l1_parent() {
     );
 }
 
-/// An outcome naming another block, or from another sequencer process,
-/// settles nothing and is acknowledged; the held block still takes its own.
+/// Every outcome reaches the composition with the block it names, also one
+/// naming another block: the composition applies it to the held txs built
+/// into that block, if any.
 #[tokio::test]
-async fn an_outcome_settles_only_the_block_it_names() {
-    for from_another_process in [false, true] {
-        let (sequencer, composer, parent) = pair().await;
-        let slot = sync_ticket(&parent);
-        composer.will_compose(rich_for(&slot));
-        let drain = ended(sequencer.compose(slot)).await.unwrap();
-        let held = drain.block.unwrap().header.num_hash();
-        let ticket_id = sequencer.composer.held_ticket().unwrap();
-        let stray = |block| TicketOutcome {
-            ticket_id,
-            block,
-            outcome: CandidateOutcome::BlockRefused,
-        };
-        if from_another_process {
-            let frame = FrameNumber {
-                sequencer_instance: B128::repeat_byte(0x77),
-                numbering: 1,
-                seq: 1,
-            };
-            let outcome = stray(held);
-            let request = Request::Outcome { frame, outcome };
-            composer.requests.send(request).await.unwrap();
-        } else {
-            let other = BlockNumHash::new(held.number, B256::repeat_byte(0xee));
-            let outcome = frame::Kind::Outcome(stray(other).to_wire());
-            let process = sequencer.composer.connected()[0];
-            let numbering = sequencer
-                .composer
-                .lock()
-                .sessions
-                .get(process)
-                .unwrap()
-                .outbox
-                .numbering();
-            sequencer
-                .composer
-                .push_frame(process, numbering, outcome)
-                .unwrap();
-        }
-        sequencer
-            .composer
-            .candidate_outcome(1, CandidateOutcome::NotPosted)
-            .await
-            .unwrap();
-        eventually("every frame is acknowledged", || {
-            sequencer.composer.unacknowledged() == 0
-        })
-        .await;
-        let outcomes = || composer.composition.outcomes.lock().unwrap().clone();
-        eventually("the held block's outcome is applied", || {
-            !outcomes().is_empty()
-        })
-        .await;
-        assert_eq!(
-            outcomes(),
-            [CandidateOutcome::NotPosted],
-            "from another process: {from_another_process}"
-        );
-    }
+async fn an_outcome_reaches_the_composition_with_the_block_it_names() {
+    let (sequencer, composer, parent) = pair().await;
+    let slot = sync_ticket(&parent);
+    composer.will_compose(rich_for(&slot));
+    let drain = ended(sequencer.compose(slot)).await.unwrap();
+    let held = drain.block.unwrap().header.num_hash();
+    let ticket_id = sequencer.composer.held_ticket().unwrap();
+    let other = BlockNumHash::new(held.number, B256::repeat_byte(0xee));
+    let outcome = TicketOutcome {
+        ticket_id,
+        block: other,
+        charge: OutcomeCharge::BlockRefused,
+    };
+    composer
+        .requests
+        .send(Request::Outcome(outcome))
+        .await
+        .unwrap();
+    let next = sequencer
+        .composer
+        .candidate_outcome(1, CandidateOutcome::BlockRefused)
+        .await
+        .unwrap();
+    assert!(next.is_none(), "no other answer to prove");
+    let outcomes = || composer.composition.outcomes.lock().unwrap().clone();
+    eventually("both outcomes are applied", || outcomes().len() == 2).await;
+    assert_eq!(
+        outcomes(),
+        [
+            (other, CandidateOutcome::BlockRefused),
+            (held, CandidateOutcome::BlockRefused)
+        ]
+    );
 }
 
 /// The sequencer process the held-reply tests' tickets come from.
 const SEQUENCER: B128 = B128::repeat_byte(0x5e);
 
 /// A sequencer as one block producer sees it: each answer reaches the test
-/// with the means to reply when it chooses, and each acknowledgement is
-/// recorded.
+/// with the means to reply when it chooses.
 struct HeldReplies {
     answers: mpsc::UnboundedSender<(Answer, oneshot::Sender<SubmitReply>)>,
-    acknowledged: Arc<Mutex<Vec<u64>>>,
 }
 
 #[tonic::async_trait]
@@ -203,15 +169,6 @@ impl Compose for HeldReplies {
             .await
             .map_err(|_| Status::cancelled("the test gave no reply"))?;
         Ok(tonic::Response::new(reply))
-    }
-
-    async fn acknowledge(
-        &self,
-        request: tonic::Request<Acknowledgement>,
-    ) -> Result<tonic::Response<Unit>, Status> {
-        let through = request.into_inner().through.expect("a frame is named");
-        self.acknowledged.lock().unwrap().push(through);
-        Ok(tonic::Response::new(Unit {}))
     }
 
     async fn blocks(
@@ -243,44 +200,6 @@ impl BlockBuilder<EezEngineTypes> for HeldBuilds {
     }
 }
 
-/// Counts the `eez.composer.ticket.refused` lines logged on this thread while
-/// it lives; a test runs all its tasks on its one thread. An answer's task
-/// logs that line and hands the refusal to its producer with nothing to await
-/// between, so once a line is counted its refusal waits for the producer or
-/// is applied.
-struct RefusedLines {
-    count: Arc<AtomicUsize>,
-    _guard: tracing::subscriber::DefaultGuard,
-}
-
-impl RefusedLines {
-    fn capture() -> Self {
-        use tracing_subscriber::layer::SubscriberExt as _;
-
-        let count = Arc::default();
-        let layer = RefusedLayer(Arc::clone(&count));
-        let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
-        Self {
-            count,
-            _guard: guard,
-        }
-    }
-
-    fn count(&self) -> usize {
-        self.count.load(Ordering::Relaxed)
-    }
-}
-
-struct RefusedLayer(Arc<AtomicUsize>);
-
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for RefusedLayer {
-    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-        if event.metadata().name() == "eez.composer.ticket.refused" {
-            self.0.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-}
-
 /// A block producer whose head starts at `blocks[1]` and whose sequencer
 /// holds every reply until the test gives it.
 struct HeldReplyProducer {
@@ -291,8 +210,6 @@ struct HeldReplyProducer {
     newest: Arc<NewestTicket>,
     composition: Arc<ScriptedComposition>,
     answers: mpsc::UnboundedReceiver<(Answer, oneshot::Sender<SubmitReply>)>,
-    /// The frame each acknowledgement names, in order.
-    acknowledged: Arc<Mutex<Vec<u64>>>,
     head: watch::Sender<SealedHeader<Header>>,
     /// While true, each build waits until it is false again.
     hold_builds: watch::Sender<bool>,
@@ -304,10 +221,8 @@ impl HeldReplyProducer {
     async fn start() -> Self {
         let blocks = chain(4);
         let (answers_to_test, answers) = mpsc::unbounded_channel();
-        let acknowledged = Arc::default();
         let service = compose_server::ComposeServer::new(HeldReplies {
             answers: answers_to_test,
-            acknowledged: Arc::clone(&acknowledged),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -348,7 +263,6 @@ impl HeldReplyProducer {
             newest,
             composition,
             answers,
-            acknowledged,
             head,
             hold_builds,
             refused,
@@ -412,7 +326,11 @@ impl HeldReplyProducer {
     }
 
     fn outcomes(&self) -> Vec<CandidateOutcome> {
-        self.composition.outcomes.lock().unwrap().clone()
+        let outcomes = self.composition.outcomes.lock().unwrap();
+        outcomes
+            .iter()
+            .map(|(_, outcome)| outcome.clone())
+            .collect()
     }
 }
 
@@ -446,35 +364,18 @@ fn rich(slot: &SyncTicket) -> TicketKind {
     }))
 }
 
-fn frame_number(seq: u64) -> FrameNumber {
-    FrameNumber {
-        sequencer_instance: SEQUENCER,
-        numbering: 1,
-        seq,
-    }
-}
-
-/// Outcome frame `seq`: `outcome` for `block`, the answer to ticket `id`.
-fn outcome_frame(seq: u64, id: u64, block: BlockNumHash, outcome: CandidateOutcome) -> Request {
-    let outcome = TicketOutcome {
+/// An outcome frame: `charge` for `block`, the answer to ticket `id`.
+fn outcome_frame(id: u64, block: BlockNumHash, charge: OutcomeCharge) -> Request {
+    Request::Outcome(TicketOutcome {
         ticket_id: id,
         block,
-        outcome,
-    };
-    let frame = frame_number(seq);
-    Request::Outcome { frame, outcome }
+        charge,
+    })
 }
 
-/// Dispose frame `seq`, with no dispositions.
-fn dispose_frame(seq: u64) -> Request {
-    Request::Dispose {
-        frame: frame_number(seq),
-        dispositions: Vec::new(),
-    }
-}
-
-fn late() -> SubmitReply {
-    refused(SubmitRefusal::Late, "the ticket closed")
+/// A dispose frame with no dispositions.
+fn dispose_frame() -> Request {
+    Request::Dispose(Vec::new())
 }
 
 /// A rich Sync ticket that arrives while the answer to the ticket before is
@@ -515,11 +416,11 @@ async fn the_newest_ticket_is_served_after_a_full_queue_of_frames() {
     producer.hold_builds.send_replace(true);
     producer.put(ticket(2, LIVE, &head, WAIT));
     producer.taken().await;
-    let frames = producer.requests.max_capacity() as u64;
-    let outcome = outcome_frame(1, 1, block, CandidateOutcome::BlockRefused);
+    let frames = producer.requests.max_capacity();
+    let outcome = outcome_frame(1, block, OutcomeCharge::BlockRefused);
     producer.requests.try_send(outcome).unwrap();
-    for seq in 2..=frames {
-        producer.requests.try_send(dispose_frame(seq)).unwrap();
+    for _ in 1..frames {
+        producer.requests.try_send(dispose_frame()).unwrap();
     }
     assert_eq!(producer.requests.capacity(), 0, "the request queue is full");
     for id in [3, 4] {
@@ -539,10 +440,6 @@ async fn the_newest_ticket_is_served_after_a_full_queue_of_frames() {
     // Ticket 4 is taken, and waits for its parent, once every frame is applied.
     producer.taken().await;
     assert_eq!(producer.outcomes(), [CandidateOutcome::BlockRefused]);
-    eventually("every frame is acknowledged", || {
-        producer.acknowledged.lock().unwrap().last() == Some(&frames)
-    })
-    .await;
     producer.adopt(&parent);
     let (id, said, _) = producer.next_answer().await;
     assert_eq!((id, said.as_str()), (4, "block"));
@@ -567,8 +464,8 @@ async fn frames_that_arrive_behind_a_ticket_are_applied_before_it_is_served() {
     // All of them arrive before the producer looks again.
     producer.put(ticket(2, LIVE, &parent, WAIT));
     for request in [
-        outcome_frame(1, 1, block, CandidateOutcome::BlockRefused),
-        dispose_frame(2),
+        outcome_frame(1, block, OutcomeCharge::BlockRefused),
+        dispose_frame(),
     ] {
         producer.requests.try_send(request).unwrap();
     }
@@ -578,10 +475,6 @@ async fn frames_that_arrive_behind_a_ticket_are_applied_before_it_is_served() {
         [CandidateOutcome::BlockRefused],
         "the ticket was taken ahead of a frame"
     );
-    eventually("the frames are acknowledged in order", || {
-        producer.acknowledged.lock().unwrap().last() == Some(&2)
-    })
-    .await;
     producer.adopt(&parent);
     let (id, said, _) = producer.next_answer().await;
     assert_eq!((id, said.as_str()), (2, "block"));
@@ -623,116 +516,10 @@ async fn a_later_ticket_ends_the_wait_for_an_earlier_tickets_parent() {
     }
 }
 
-/// A refused rich Sync answer gets no outcome: the producer returns its
-/// block, uncharged, also when the refusal comes back after it took the
-/// next request. A refusal that comes back only after the next rich Sync
-/// block is composed and held releases nothing: that block stays held for
-/// its own outcome.
-#[tokio::test]
-async fn a_refused_rich_answer_returns_its_block_once() {
-    let refusals = RefusedLines::capture();
-    let mut producer = HeldReplyProducer::start().await;
-    let parent = producer.blocks[1].clone();
-    let slot = sync_ticket(&parent);
-    producer.will_compose(rich_for(&slot));
-    producer.put(ticket(1, rich(&slot), &parent, WAIT));
-    let (_, _, refuse_later) = producer.next_answer().await;
-    producer.put(ticket(2, LIVE, &parent, WAIT));
-    let (id, _, reply) = producer.next_answer().await;
-    assert_eq!(id, 2);
-    reply.send(accepted()).unwrap();
-    refuse_later.send(late()).unwrap();
-    eventually("the refused block is returned", || {
-        producer.outcomes() == [CandidateOutcome::NotPosted]
-    })
-    .await;
-
-    producer.will_compose(rich_for(&slot));
-    producer.put(ticket(3, rich(&slot), &parent, WAIT));
-    let (_, _, refuse_later) = producer.next_answer().await;
-    // The next Sync slot, on a later parent.
-    let next_parent = producer.blocks[2].clone();
-    producer.adopt(&next_parent);
-    let next_slot = sync_ticket(&next_parent);
-    let held = rich_for(&next_slot);
-    let block = held.header.num_hash();
-    producer.will_compose(held);
-    producer.put(ticket(4, rich(&next_slot), &next_parent, WAIT));
-    let (id, said, reply) = producer.next_answer().await;
-    assert_eq!((id, said.as_str()), (4, "rich"));
-    reply.send(accepted()).unwrap();
-    refuse_later.send(late()).unwrap();
-    // The refusal reaches the producer first.
-    eventually("the refusal reaches the producer", || refusals.count() == 2).await;
-    producer
-        .send(outcome_frame(1, 4, block, CandidateOutcome::BlockRefused))
-        .await;
-    eventually("a second block is settled", || {
-        producer.outcomes().len() == 2
-    })
-    .await;
-    assert_eq!(
-        producer.outcomes(),
-        [CandidateOutcome::NotPosted, CandidateOutcome::BlockRefused]
-    );
-}
-
-/// A refusal that comes back while the producer waits for a later ticket's
-/// parent returns the refused block once, and the wait goes on: the later
-/// ticket is answered once its parent is adopted.
-#[tokio::test]
-async fn a_refusal_during_a_wait_returns_its_block_and_the_wait_goes_on() {
-    let mut producer = HeldReplyProducer::start().await;
-    let (head, parent) = (producer.blocks[1].clone(), producer.blocks[2].clone());
-    let slot = sync_ticket(&head);
-    producer.will_compose(rich_for(&slot));
-    producer.put(ticket(1, rich(&slot), &head, WAIT));
-    let (_, _, refuse) = producer.next_answer().await;
-    producer.put(ticket(2, LIVE, &parent, WAIT));
-    producer.taken().await;
-    refuse.send(late()).unwrap();
-    eventually("the refused block is returned", || {
-        producer.outcomes() == [CandidateOutcome::NotPosted]
-    })
-    .await;
-    producer.adopt(&parent);
-    let (id, said, _) = producer.next_answer().await;
-    assert_eq!((id, said.as_str()), (2, "block"));
-    assert_eq!(producer.outcomes(), [CandidateOutcome::NotPosted]);
-}
-
-/// A refusal that comes back while the producer builds a block is applied
-/// before the requests queued during that build: the refused block is
-/// returned before a restart drops it.
-#[tokio::test]
-async fn a_refusal_is_applied_before_the_requests_queued_with_it() {
-    let refusals = RefusedLines::capture();
-    let mut producer = HeldReplyProducer::start().await;
-    let parent = producer.blocks[1].clone();
-    let slot = sync_ticket(&parent);
-    producer.will_compose(rich_for(&slot));
-    producer.put(ticket(1, rich(&slot), &parent, WAIT));
-    let (_, _, refuse) = producer.next_answer().await;
-    // Ticket 2's build is held, and the restart arrives during it.
-    producer.hold_builds.send_replace(true);
-    producer.put(ticket(2, LIVE, &parent, WAIT));
-    producer.taken().await;
-    let restarted = Request::Restarted {
-        reason: "another sequencer process took over".to_owned(),
-    };
-    producer.requests.try_send(restarted).unwrap();
-    refuse.send(late()).unwrap();
-    eventually("the refusal reaches the producer", || refusals.count() == 1).await;
-    producer.hold_builds.send_replace(false);
-    let (id, said, _) = producer.next_answer().await;
-    assert_eq!((id, said.as_str()), (2, "block"));
-    assert_eq!(producer.outcomes(), [CandidateOutcome::NotPosted]);
-}
-
 /// Outcome and dispose frames that arrive while the producer waits for a
 /// ticket's parent are kept, and the wait goes on: once the parent is
 /// adopted the ticket is built and answered, and then the frames are applied
-/// and acknowledged in order.
+/// in order.
 #[tokio::test]
 async fn frames_that_arrive_during_a_wait_are_kept_and_the_wait_goes_on() {
     let mut producer = HeldReplyProducer::start().await;
@@ -747,16 +534,15 @@ async fn frames_that_arrive_during_a_wait_are_kept_and_the_wait_goes_on() {
     producer.put(ticket(2, LIVE, &parent, WAIT));
     producer.taken().await;
     producer
-        .send(outcome_frame(1, 1, block, CandidateOutcome::BlockRefused))
+        .send(outcome_frame(1, block, OutcomeCharge::BlockRefused))
         .await;
-    producer.send(dispose_frame(2)).await;
+    producer.send(dispose_frame()).await;
     producer.taken().await;
     producer.adopt(&parent);
     let (id, said, _) = producer.next_answer().await;
     assert_eq!((id, said.as_str()), (2, "block"));
-    eventually("the frames are applied and acknowledged in order", || {
+    eventually("the frames are applied", || {
         producer.outcomes() == [CandidateOutcome::BlockRefused]
-            && producer.acknowledged.lock().unwrap().last() == Some(&2)
     })
     .await;
 }

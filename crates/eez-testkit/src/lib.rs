@@ -3782,17 +3782,6 @@ impl<'a> Chain<'a> {
         Ok(())
     }
 
-    /// Mine exactly one block.
-    pub async fn mine(&self) -> Result<()> {
-        let provider = ProviderBuilder::new().connect_http(self.rpc_url.parse()?);
-        let _: serde_json::Value = provider
-            .client()
-            .request("eez_mine", ())
-            .await
-            .context("eez_mine")?;
-        Ok(())
-    }
-
     /// Mines the next slot's block, stamped on the slot grid, once that slot
     /// has begun: a sequencer skips the slot of an L1 block off the grid. For
     /// an L1 whose mining is paused.
@@ -4607,6 +4596,7 @@ sol! {
     interface IReturnData {
         function echo(bytes calldata value) external returns (bytes memory);
         function emptyBytes() external returns (bytes memory);
+        function currentBlock() external returns (uint256, uint256, uint256);
     }
     #[sol(rpc)]
     interface IReturnDataWrapper {
@@ -4937,24 +4927,26 @@ async fn deploy_value(rpc_url: &str, key: &str, chain_id: u64, initial: U256) ->
     .await
 }
 
-/// Deploy a `ParityGate` forwarding to `target`.
+/// Deploy an `InclusionGate` forwarding to `target`.
 ///
 /// # Errors
 ///
 /// Propagates deployment and receipt failures.
-pub async fn deploy_parity_gate(
+pub async fn deploy_inclusion_gate(
     rpc_url: &str,
     key: &str,
     chain_id: u64,
     target: Address,
+    eez: Address,
+    rollup_id: u64,
 ) -> Result<Address> {
     let out = repo_root().join("contracts/out");
     deploy_raw(
         rpc_url,
         key,
         chain_id,
-        &out.join("ParityGate.sol/ParityGate.json"),
-        target.abi_encode(),
+        &out.join("InclusionGate.sol/InclusionGate.json"),
+        (target, eez, rollup_id).abi_encode_params(),
     )
     .await
 }

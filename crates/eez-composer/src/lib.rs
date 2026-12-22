@@ -37,10 +37,11 @@
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 
 pub mod attestation_quorum;
+mod charges;
 pub mod composer;
 mod disposition;
+mod finality_sweep;
 pub mod held_pool;
-mod in_flight;
 pub mod ingress;
 pub mod inspector;
 pub mod local;
@@ -55,16 +56,16 @@ pub use attestation_quorum::{
 };
 #[doc(inline)]
 pub use composer::{
-    BatchBudget, Batcher, BlobBytes, BlobPostingConfig, CandidateOutcome, Composer,
-    ComposerConfigError, CrossChainExecCtx, InFlightRequeued, L1Posting, LocalComposer,
-    RichSyncBlock, SyncDrain, SyncTicket,
+    BatchBudget, Batcher, BlobBytes, BlobPostingConfig, CandidateOutcome, ComposeError, Composer,
+    ComposerConfigError, CrossChainExecCtx, L1Posting, LocalComposer, RichSyncBlock, SyncDrain,
+    SyncTicket,
 };
 #[doc(inline)]
 pub use disposition::{BatchDisposition, BatchTx, TxDisposition};
 #[doc(inline)]
-pub use held_pool::{AdmissionError, HeldPool, HeldTx};
+pub use finality_sweep::{FinalitySweep, FinalizedMoves, finalized_moves};
 #[doc(inline)]
-pub use in_flight::InFlightBatches;
+pub use held_pool::{AdmissionError, HeldPool, HeldTx};
 #[doc(inline)]
 pub use ingress::Direction;
 #[doc(inline)]

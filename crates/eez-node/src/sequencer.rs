@@ -694,7 +694,7 @@ where
         to = head,
         tx_count = tx_hashes.len(),
         ?tx_hashes,
-        "dropped the L2 blocks L1 has not settled; their transactions are lost and users resubmit",
+        "dropped the L2 blocks L1 has not settled; users resubmit their transactions, unless a composer process that leaves these blocks by a reorg returns them to its pool",
     );
     Ok(tx_hashes.len())
 }

@@ -194,7 +194,7 @@ pub(crate) fn paired_outbound_transaction(
     let load = decoded.body.transactions.get(load_index)?;
     let load_call = loadExecutionTableCall::abi_decode(load.input()).ok()?;
     if load_call.abi_encode().as_slice() != load.input()
-        || load_call._entries.len() != 1
+        || load_call._entries.is_empty()
         || !load_call._staticEntries.is_empty()
         || !load.value().is_zero()
     {

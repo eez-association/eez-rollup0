@@ -26,7 +26,6 @@ while (( SECONDS < deadline )); do
             | select(
                 .event_name == "eez.deriver.safe.advanced"
                 and (.applied_entries | tonumber) == 1
-                and ((.l1_block_number | tonumber) % 2) == 1
                 and .tx_hash == $partial.tx_hash
             )
         ] | last // empty

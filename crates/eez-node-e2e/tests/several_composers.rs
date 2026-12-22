@@ -145,10 +145,11 @@ async fn deposit(w: &CrossChainWorld, front: &str, key: &str, nonce: u64, bit: u
 /// peers. Plain L2 txs sent to each composer land in blocks that composer built
 /// and is paid for; one sent to a composer cut from its sequencer lands in a
 /// block another built. Deposits held by either composer settle; one held by
-/// both settles once, the other drops its copy as spent, and the sender's next
-/// deposit still lands. A cross-chain tx enters no node's normal pool, not when
-/// it is held and not when the rich Sync block that carries it is rolled back,
-/// and settles at the retry. The follower derives the chain L1 settles.
+/// both settles once, the other finds its copy spent and keeps it waiting
+/// until its nonce is final, and the sender's next deposit still lands. A
+/// cross-chain tx enters no node's normal pool, not when it is held and not
+/// when the rich Sync block that carries it is rolled back, and settles at
+/// the retry. The follower derives the chain L1 settles.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pair_two_composers_share_one_sequencer() {
     require_topology(Topology::Pair);
@@ -268,20 +269,20 @@ async fn pair_two_composers_share_one_sequencer() {
     .await
     .expect("L2 never credited every deposit exactly once");
     wait_for(TIMEOUT, || async {
-        let mut dropped = false;
+        let mut waits = false;
         for index in [0, second] {
-            dropped |= node
+            waits |= node
                 .composer_signals_since(index, SignalCursor::START)?
                 .iter()
                 .any(|signal| {
-                    signal.name == signals::COMPOSER_STALE_NONCE_EVICTED
+                    signal.name == signals::COMPOSER_HELD_WAITING
                         && signal.b256("tx_hash").ok() == Some(double)
                 });
         }
-        Ok(dropped.then_some(()))
+        Ok(waits.then_some(()))
     })
     .await
-    .expect("no composer dropped its copy of the double deposit as spent");
+    .expect("no composer found its copy of the double deposit spent");
     let evicted: Vec<NodeSignal> = node
         .signals_since(start)
         .unwrap()
@@ -759,14 +760,14 @@ async fn pair_a_composer_on_a_slow_link_does_not_take_the_time_of_the_sync_block
     // A Sync trigger's share cut a block's time. Neither sign of it below can
     // appear without the shares: every block ticket would have the 500 ms
     // timeout and close on the slowed composer's answer, some 410 ms after it
-    // was asked, and no block would be built without a ticket. Which sign
-    // appears depends on the phase of the live ticks against the trigger.
-    // While the trigger leaves its blocks 100 ms or more, each gets a ticket
-    // of at most a third of its 700 ms, which runs to its deadline before the
-    // slowed composer answers. When a live tick due just before the trigger
-    // waits for that answer, the trigger starts some 400 ms late, its Future
-    // block's share falls under 100 ms, and the sequencer builds that block
-    // without a ticket, at every slot while the phase holds.
+    // was asked, and no block would be built without a ticket. The last live
+    // tick before a trigger falls a whole L2 block time ahead of it, so the
+    // trigger leaves its blocks 100 ms or more, and each gets a ticket of at
+    // most a third of its 700 ms, which runs to its deadline before the
+    // slowed composer answers. When the sequencer takes a tick up late and
+    // its ticket still waits for that answer at the trigger, the trigger
+    // starts that much later, its Future block's share can fall under
+    // 100 ms, and the sequencer builds that block without a ticket.
     wait_for(TIMEOUT, || async {
         let cut_short = block_answers(node, slowed, 0).iter().any(|answer| {
             answer.bool("ran_to_deadline").unwrap()

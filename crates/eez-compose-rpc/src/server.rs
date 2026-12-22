@@ -10,17 +10,16 @@ use std::{
 
 use alloy_primitives::{Address, B256};
 use eez_control_rpc::compose::v1::{
-    Acknowledgement, Answer, BlocksReply, BlocksRequest, Frame, SubmitReply, SubscribeRequest,
-    Unit, Welcome,
+    Answer, BlocksReply, BlocksRequest, Frame, SubmitReply, SubscribeRequest, Welcome,
     compose_server::{Compose, ComposeServer as ComposeService},
     frame,
 };
-use eez_control_rpc::presence::{self, WireError, hash, required};
+use eez_control_rpc::presence::{WireError, hash, required};
 use eez_seq_sig::Envelope;
 use reth_storage_api::BlockReader;
 use tokio::{
     net::TcpListener,
-    sync::{Semaphore, mpsc, oneshot, watch},
+    sync::{Semaphore, mpsc, mpsc::error::TryRecvError, oneshot, watch},
 };
 use tokio_stream::{Stream, wrappers::ReceiverStream};
 use tonic::{Request, Response, Status, transport::server::TcpIncoming};
@@ -52,11 +51,11 @@ type Frames = mpsc::Sender<Result<Frame, Status>>;
 
 /// Serves `compose.v1`. A subscriber whose config matches gets a welcome, the
 /// current signed head and then the newest head each time its writer finds
-/// a newer one, and its session's tickets and frames, each subscription from
-/// its own writer task and queue. `heads` keeps only the newest head, which
-/// the writer reads once its queue has room: a head replaced before then is
-/// skipped, and a subscriber that misses one fetches the blocks under the
-/// next with `Blocks`, which reads `chain`.
+/// a newer one, and its session's tickets and outcome and dispose frames,
+/// each subscription from its own writer task and queue. `heads` keeps only
+/// the newest head, which the writer reads once its queue has room: a head
+/// replaced before then is skipped, and a subscriber that misses one fetches
+/// the blocks under the next with `Blocks`, which reads `chain`.
 #[derive(Debug, Clone)]
 pub struct ComposeServer<P> {
     config: ComposeConfig,
@@ -115,16 +114,14 @@ where
         }
     }
 
-    fn welcome(&self, numbering: u64) -> Frame {
+    fn welcome(&self) -> Frame {
         Frame {
             rollup_id: Some(self.config.rollup_id),
             kind: Some(frame::Kind::Welcome(Welcome {
                 version: Some(COMPOSE_VERSION),
                 sequencer: self.sequencer.to_vec(),
                 instance: self.composers.instance().to_vec(),
-                numbering: Some(numbering),
             })),
-            seq: None,
         }
     }
 }
@@ -214,7 +211,7 @@ where
             remote = ?remote,
             %instance,
             name,
-            numbering = subscribed.numbering,
+            session = subscribed.session,
             %link,
             "composer {{name}} subscribed to the signed heads over {{link}}",
         );
@@ -223,17 +220,16 @@ where
             frames,
             heads: self.heads.clone(),
             tickets: subscribed.tickets,
-            pushed: self.composers.pushed(),
+            charges: subscribed.frames,
             composers: self.composers.clone(),
             subscription,
             rollup_id: self.config.rollup_id,
             remote,
             last_head: None,
             waiting: None,
-            sent_through: 0,
         };
         let composers = self.composers.clone();
-        let welcome = self.welcome(subscribed.numbering);
+        let welcome = self.welcome();
         tokio::spawn(async move {
             writer.run(welcome).await;
             composers.unsubscribe(subscription);
@@ -248,23 +244,6 @@ where
     async fn submit(&self, request: Request<Answer>) -> Result<Response<SubmitReply>, Status> {
         let reply = self.composers.answer(request.into_inner()).await?;
         Ok(Response::new(reply))
-    }
-
-    async fn acknowledge(
-        &self,
-        request: Request<Acknowledgement>,
-    ) -> Result<Response<Unit>, Status> {
-        let request = request.into_inner();
-        let invalid = |e: WireError| Status::invalid_argument(e.to_string());
-        let secret = Secret::from_wire(&request.secret, "secret").map_err(invalid)?;
-        let sequencer = presence::instance(&request.sequencer_instance, "sequencer_instance")
-            .map_err(invalid)?;
-        let numbering = required(request.numbering, "numbering").map_err(invalid)?;
-        let through = required(request.through, "through").map_err(invalid)?;
-        self.composers
-            .acknowledge(secret, sequencer, numbering, through)
-            .map_err(Status::failed_precondition)?;
-        Ok(Response::new(Unit {}))
     }
 
     async fn blocks(
@@ -347,19 +326,20 @@ impl Stream for FrameStream {
 }
 
 /// One subscription's writer: the welcome, then the newest signed head each
-/// time it changes, the outcome and dispose frames, and each ticket after the
-/// head of its parent and the frames pushed before it. It reads the head, or
-/// the time a ticket has left, once the queue has room for the frame: a head
-/// replaced before then is skipped, and a ticket that then waits unread in
-/// the queue still states the time left when it was queued. A ticket whose
-/// parent's head has not gone out, or that finds no room in the queue, by its
-/// deadline is dropped, logged. A queue full for [`SEND_WAIT`] ends it.
+/// time it changes, each outcome and dispose frame as soon as it is queued,
+/// also while a ticket waits, and each ticket after the head of its parent
+/// and the frames queued before it. It reads the head, or the time a ticket
+/// has left, once the queue has room for the frame: a head replaced before
+/// then is skipped, and a ticket that then waits unread in the queue still
+/// states the time left when it was queued. A ticket whose parent's head has
+/// not gone out, or that finds no room in the queue, by its deadline is
+/// dropped, logged. A queue full for [`SEND_WAIT`] ends it.
 struct Writer {
     frames: Frames,
     heads: watch::Receiver<Option<Envelope>>,
     tickets: mpsc::Receiver<TicketOut>,
-    /// See [`RemoteComposers::pushed`].
-    pushed: watch::Receiver<()>,
+    /// The session's outcome and dispose frames, apart from its tickets.
+    charges: mpsc::Receiver<Frame>,
     composers: RemoteComposers,
     subscription: u64,
     rollup_id: u64,
@@ -368,8 +348,6 @@ struct Writer {
     last_head: Option<B256>,
     /// A ticket whose parent's head has not been sent yet.
     waiting: Option<TicketOut>,
-    /// The last outcome or dispose frame sent.
-    sent_through: u64,
 }
 
 impl Writer {
@@ -420,7 +398,11 @@ impl Writer {
                         self.withheld(&out);
                     }
                 }
-                Ok(()) = self.pushed.changed() => {},
+                Some(frame) = self.charges.recv() => {
+                    if !self.send(frame).await {
+                        return;
+                    }
+                }
                 () = self.frames.closed() => {
                     self.disconnected();
                     return;
@@ -443,7 +425,6 @@ impl Writer {
                 slot.send(Ok(Frame {
                     rollup_id: Some(self.rollup_id),
                     kind: Some(frame::Kind::Head(bytes)),
-                    seq: None,
                 }));
                 self.last_head = Some(envelope.head.block_hash);
             }
@@ -460,25 +441,21 @@ impl Writer {
         true
     }
 
-    /// Sends the outcome and dispose frames not sent yet; false once the
+    /// Sends the outcome and dispose frames queued; false once the
     /// subscription is over or replaced.
     async fn send_frames(&mut self) -> bool {
-        self.pushed.borrow_and_update();
-        let Some(frames) = self
-            .composers
-            .frames_after(self.subscription, self.sent_through)
-        else {
-            // Ended by a newer subscription or a refusal, which logged it.
-            return false;
-        };
-        for frame in frames {
-            let seq = frame.seq;
-            if !self.send(frame).await {
-                return false;
+        loop {
+            match self.charges.try_recv() {
+                Ok(frame) => {
+                    if !self.send(frame).await {
+                        return false;
+                    }
+                }
+                Err(TryRecvError::Empty) => return true,
+                // Ended by a newer subscription, which logged it.
+                Err(TryRecvError::Disconnected) => return false,
             }
-            self.sent_through = seq.unwrap_or(self.sent_through);
         }
-        true
     }
 
     /// Sends `out`'s ticket once the queue has room for it, with the time
@@ -498,7 +475,6 @@ impl Writer {
         slot.send(Ok(Frame {
             rollup_id: Some(self.rollup_id),
             kind: Some(frame::Kind::Ticket(out.ticket.to_wire(time_left))),
-            seq: None,
         }));
         true
     }

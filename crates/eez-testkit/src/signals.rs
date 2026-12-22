@@ -32,8 +32,6 @@ pub const COMPOSER_SYNC_SLOT_INVOKED: &str = "eez.composer.sync_slot.invoked";
 pub const COMPOSER_SYNC_SLOT_DRAIN: &str = "eez.composer.sync_slot.drain";
 pub const COMPOSER_PHASE1_BUNDLE_DISPATCHED: &str = "eez.composer.phase1.bundle.dispatched";
 pub const COMPOSER_HISTORICAL_CHUNK: &str = "eez.composer.emission.historical_chunk";
-pub const COMPOSER_OUTBOUND_MULTICALL_UNSUPPORTED: &str =
-    "eez.composer.cc_compose.outbound_multicall_unsupported";
 pub const COMPOSER_POISON_EVICTION_COMPLETED: &str =
     "eez.composer.cc_compose.poison_eviction_completed";
 pub const POOL_TX_REJECTED: &str = "eez.node.pool.tx_rejected";
@@ -48,8 +46,6 @@ pub const L1_WATCHER_STARTED: &str = "eez.l1_watcher.started";
 pub const TX_NONCE_CHAIN_EVICTED: &str = "eez.composer.recovery.nonce_chain_evicted";
 /// L1 kept only some of a batch's entries — the composer's partial verdict.
 pub const COMPOSER_SETTLED_PARTIAL: &str = "eez.composer.recovery.settled_partial";
-/// A user_tx whose nonce is spent is not re-queued; if it reverted, its user resubmits.
-pub const COMPOSER_NONCE_BURNED: &str = "eez.composer.recovery.nonce_burned";
 /// The deriver rebuilt only the entries L1 ran.
 pub const DERIVER_PARTIAL_CONSUMPTION: &str = "eez.deriver.reconcile.partial_consumption";
 pub const TX_POISON_EVICTED: &str = "eez.composer.recovery.poison_evicted";
@@ -68,16 +64,16 @@ pub const SEQUENCER_BLOCK_BUILT_WITHOUT_TICKET: &str = "eez.sequencer.block.buil
 /// A composer process the sequencer had no session for subscribed and got
 /// one.
 pub const SEQUENCER_COMPOSER_JOINED: &str = "eez.sequencer.composer.joined";
-/// The composer carried out the sequencer's outcome for its rich Sync block.
-pub const COMPOSER_OUTCOME_APPLIED: &str = "eez.composer.outcome.applied";
-/// The composer follows another sequencer process: what it dropped and
-/// re-queued.
-pub const COMPOSER_SEQUENCER_RESTARTED: &str = "eez.composer.sequencer.restarted";
-/// The drain dropped a held tx whose nonce its source chain has spent.
-pub const COMPOSER_STALE_NONCE_EVICTED: &str = "eez.composer.cc_compose.stale_nonce_evicted";
-/// The composer carried out a disposition that returned a batch's txs to its
-/// pool.
-pub const COMPOSER_RE_PUSHED: &str = "eez.composer.recovery.re_pushed";
+/// A drain found a held tx's nonce passed at the ticket's parent: the tx
+/// waits, held, until that nonce is final. If it reverted, its user
+/// resubmits.
+pub const COMPOSER_HELD_WAITING: &str = "eez.composer.held.waiting";
+/// A drain found the block a held tx was built into off the ticket's chain,
+/// and the tx usable again.
+pub const COMPOSER_HELD_RETURNED: &str = "eez.composer.held.returned";
+/// The finality sweep ran, once at startup and then at each move of the
+/// embedded L1's or the L2's finalized block; it names both finalized blocks.
+pub const COMPOSER_HELD_SWEPT: &str = "eez.composer.held.swept";
 /// A composer missed a ticket's deadline or was not ready. Its pace is kept
 /// per kind of ticket: until it answers one of that kind in time, a ticket of
 /// that kind waits for it only while no block has arrived.

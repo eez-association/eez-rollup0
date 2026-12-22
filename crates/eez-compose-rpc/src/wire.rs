@@ -55,9 +55,53 @@ pub struct TicketOutcome {
     pub ticket_id: u64,
     /// The block the answer carried.
     pub block: BlockNumHash,
-    /// A rejection arrives with [`NO_BUDGET`]: a composer process never
-    /// recomposes.
-    pub outcome: CandidateOutcome,
+    pub charge: OutcomeCharge,
+}
+
+/// The [`CandidateOutcome`]s an outcome frame carries: those of a rich Sync
+/// block the sequencer took and did not stage, each a charge on the txs built
+/// into it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutcomeCharge {
+    /// [`CandidateOutcome::BlockRefused`].
+    BlockRefused,
+    /// [`CandidateOutcome::ProverFailed`].
+    ProverFailed { charge_attempt: bool },
+    /// [`CandidateOutcome::Rejected`], without the budget, which stays with
+    /// the sequencer.
+    Rejected { culprit: Option<TxHash> },
+}
+
+impl OutcomeCharge {
+    /// The charge `outcome` makes; `None` for `Staged` and `NotPosted`, which
+    /// no frame carries.
+    pub(crate) fn of(outcome: &CandidateOutcome) -> Option<Self> {
+        match outcome {
+            CandidateOutcome::Staged { .. } | CandidateOutcome::NotPosted => None,
+            CandidateOutcome::BlockRefused => Some(Self::BlockRefused),
+            CandidateOutcome::ProverFailed { charge_attempt } => Some(Self::ProverFailed {
+                charge_attempt: *charge_attempt,
+            }),
+            CandidateOutcome::Rejected { culprit, .. } => {
+                Some(Self::Rejected { culprit: *culprit })
+            }
+        }
+    }
+
+    /// The outcome the composition carries out; a rejection with
+    /// [`NO_BUDGET`], since a composer process never recomposes.
+    pub(crate) const fn into_outcome(self) -> CandidateOutcome {
+        match self {
+            Self::BlockRefused => CandidateOutcome::BlockRefused,
+            Self::ProverFailed { charge_attempt } => {
+                CandidateOutcome::ProverFailed { charge_attempt }
+            }
+            Self::Rejected { culprit } => CandidateOutcome::Rejected {
+                culprit,
+                budget: NO_BUDGET,
+            },
+        }
+    }
 }
 
 /// The budget of a rejection read from an outcome frame, which carries none.
@@ -394,7 +438,7 @@ impl Wire for RichSyncBlock {
             outbound_entries: message
                 .outbound_entries
                 .iter()
-                .map(|bytes| abi::<ExecutionEntrySol>(bytes, "outbound_entries"))
+                .map(|bytes| abi::<Vec<ExecutionEntrySol>>(bytes, "outbound_entries"))
                 .collect::<Result<_, _>>()?,
             outbound_user_txs: message
                 .outbound_user_txs
@@ -417,7 +461,6 @@ impl Wire for RichSyncBlock {
                 .map(Wire::from_wire)
                 .collect::<Result<_, _>>()?,
             evicted_poison: 0,
-            evicted_stale: 0,
         };
         Ok(rich)
     }
@@ -427,55 +470,41 @@ impl Wire for TicketOutcome {
     type Message = wire::Outcome;
 
     fn to_wire(&self) -> wire::Outcome {
-        let kind = match &self.outcome {
-            CandidateOutcome::Staged { batch_id } => OutcomeKind::Staged(batch_id.to_vec()),
-            CandidateOutcome::NotPosted => OutcomeKind::NotPosted(wire::Unit {}),
-            CandidateOutcome::BlockRefused => OutcomeKind::BlockRefused(wire::Unit {}),
-            CandidateOutcome::ProverFailed { charge_attempt } => {
+        let kind = match &self.charge {
+            OutcomeCharge::BlockRefused => OutcomeKind::BlockRefused(wire::Unit {}),
+            OutcomeCharge::ProverFailed { charge_attempt } => {
                 OutcomeKind::ProverFailed(wire::ProverFailed {
                     charge_attempt: Some(*charge_attempt),
                 })
             }
-            CandidateOutcome::Rejected { culprit, .. } => OutcomeKind::Rejected(wire::Rejected {
+            OutcomeCharge::Rejected { culprit } => OutcomeKind::Rejected(wire::Rejected {
                 culprit: culprit.map(|hash| hash.to_vec()).unwrap_or_default(),
             }),
         };
         wire::Outcome {
             ticket_id: Some(self.ticket_id),
-            block: Some(wire::BlockRef {
-                number: Some(self.block.number),
-                hash: self.block.hash.to_vec(),
-            }),
+            block: Some(self.block.to_wire()),
             kind: Some(kind),
         }
     }
 
     fn from_wire(message: &wire::Outcome) -> Result<Self, WireError> {
-        let outcome = match message.kind.as_ref().ok_or(WireError::Missing("kind"))? {
-            OutcomeKind::Staged(batch_id) => CandidateOutcome::Staged {
-                batch_id: hash(batch_id, "staged")?,
-            },
-            OutcomeKind::NotPosted(_) => CandidateOutcome::NotPosted,
-            OutcomeKind::BlockRefused(_) => CandidateOutcome::BlockRefused,
-            OutcomeKind::ProverFailed(failed) => CandidateOutcome::ProverFailed {
+        let charge = match message.kind.as_ref().ok_or(WireError::Missing("kind"))? {
+            OutcomeKind::BlockRefused(_) => OutcomeCharge::BlockRefused,
+            OutcomeKind::ProverFailed(failed) => OutcomeCharge::ProverFailed {
                 charge_attempt: required(failed.charge_attempt, "charge_attempt")?,
             },
-            OutcomeKind::Rejected(rejected) => CandidateOutcome::Rejected {
+            OutcomeKind::Rejected(rejected) => OutcomeCharge::Rejected {
                 culprit: (!rejected.culprit.is_empty())
                     .then(|| hash(&rejected.culprit, "culprit"))
                     .transpose()?,
-                budget: NO_BUDGET,
             },
         };
-        let block = present(message.block.as_ref(), "block")?;
-        let block = BlockNumHash::new(
-            required(block.number, "block.number")?,
-            hash(&block.hash, "block.hash")?,
-        );
+        let block = BlockNumHash::from_wire(present(message.block.as_ref(), "block")?)?;
         Ok(Self {
             ticket_id: required(message.ticket_id, "ticket_id")?,
             block,
-            outcome,
+            charge,
         })
     }
 }
@@ -485,25 +514,37 @@ impl Wire for TxDisposition {
 
     fn to_wire(&self) -> i32 {
         match self {
-            Self::Release => wire::TxDisposition::Release,
-            Self::Requeue => wire::TxDisposition::Requeue,
             Self::Charge => wire::TxDisposition::Charge,
             Self::Exclude => wire::TxDisposition::Exclude,
-            Self::Forget => wire::TxDisposition::Forget,
         }
         .into()
     }
 
     fn from_wire(message: &i32) -> Result<Self, WireError> {
         match wire::TxDisposition::try_from(*message) {
-            Ok(wire::TxDisposition::Release) => Ok(Self::Release),
-            Ok(wire::TxDisposition::Requeue) => Ok(Self::Requeue),
             Ok(wire::TxDisposition::Charge) => Ok(Self::Charge),
             Ok(wire::TxDisposition::Exclude) => Ok(Self::Exclude),
-            Ok(wire::TxDisposition::Forget) => Ok(Self::Forget),
             Ok(wire::TxDisposition::Unspecified) => Err(WireError::Missing("disposition")),
             Err(e) => Err(invalid("disposition", e)),
         }
+    }
+}
+
+impl Wire for BlockNumHash {
+    type Message = wire::BlockRef;
+
+    fn to_wire(&self) -> wire::BlockRef {
+        wire::BlockRef {
+            number: Some(self.number),
+            hash: self.hash.to_vec(),
+        }
+    }
+
+    fn from_wire(message: &wire::BlockRef) -> Result<Self, WireError> {
+        Ok(Self::new(
+            required(message.number, "block.number")?,
+            hash(&message.hash, "block.hash")?,
+        ))
     }
 }
 
@@ -513,7 +554,7 @@ impl Wire for BatchDisposition {
     fn to_wire(&self) -> wire::BatchDisposition {
         wire::BatchDisposition {
             batch_id: self.batch_id.to_vec(),
-            refuse_at: self.refuse_at,
+            block: Some(self.block.to_wire()),
             txs: self
                 .txs
                 .iter()
@@ -522,14 +563,13 @@ impl Wire for BatchDisposition {
                     disposition: disposition.to_wire(),
                 })
                 .collect(),
-            keep_released: Some(self.keep_released),
         }
     }
 
     fn from_wire(message: &wire::BatchDisposition) -> Result<Self, WireError> {
         Ok(Self {
             batch_id: hash(&message.batch_id, "batch_id")?,
-            refuse_at: message.refuse_at,
+            block: BlockNumHash::from_wire(present(message.block.as_ref(), "block")?)?,
             txs: message
                 .txs
                 .iter()
@@ -540,12 +580,11 @@ impl Wire for BatchDisposition {
                     ))
                 })
                 .collect::<Result<_, WireError>>()?,
-            keep_released: required(message.keep_released, "keep_released")?,
         })
     }
 }
 
-/// Recovery's decisions on one rollup's held txs, in one frame.
+/// Recovery's charges on one rollup's held txs, in one frame.
 impl Wire for Vec<BatchDisposition> {
     type Message = wire::Dispose;
 
