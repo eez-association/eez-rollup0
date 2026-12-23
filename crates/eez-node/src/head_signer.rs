@@ -332,7 +332,7 @@ mod tests {
     async fn provisional_parent_stays_private_and_pause_does_not_reuse_versions() {
         use eez_conductor::{
             Authority as _,
-            state::{Branch, Change, Head},
+            state::{Base, Branch, Change, Head},
         };
         use eez_p2p::{Validator, Verdict, encode};
         let cluster = eez_conductor::testing::leader_cluster("publish").await;
@@ -391,12 +391,17 @@ mod tests {
                 Change::Head {
                     expected: None,
                     branch: Branch {
-                        settled: (0, header.parent_hash.to_string()),
+                        base: Base {
+                            l2_number: 0,
+                            l2_hash: header.parent_hash.to_string(),
+                            l1_number: 0,
+                            l1_hash: B256::ZERO.to_string(),
+                            l1_log_index: 0,
+                        },
                         blocks: vec![Head {
                             hash: header.hash().to_string(),
                             parent: header.parent_hash.to_string(),
                             number: 1,
-                            anchor: None,
                             payload: vec![1],
                             header: vec![1],
                         }],

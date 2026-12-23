@@ -4117,6 +4117,7 @@ dependencies = [
  "eez-l1",
  "eez-node",
  "eez-primitives",
+ "eez-timing",
  "eyre",
  "reth-primitives-traits",
  "reth-provider",
