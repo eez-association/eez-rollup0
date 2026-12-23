@@ -630,7 +630,7 @@ async fn l1_with_settled_post(root: B256) -> (Submitter, Bytes, jsonrpsee::serve
         .await
         .unwrap();
     let url = format!("http://{}", server.local_addr().unwrap());
-    let submitter = Submitter::new(SubmitterConfig {
+    let config = SubmitterConfig {
         builder_rpc_url: url.parse().unwrap(),
         reader: L1ReaderConfig {
             rpc_url: url.parse().unwrap(),
@@ -641,8 +641,11 @@ async fn l1_with_settled_post(root: B256) -> (Submitter, Bytes, jsonrpsee::serve
             beacon_url: None,
         },
         target_rpc_url: None,
+        l1_block_time: Duration::from_secs(5),
+        submission_slack: Duration::from_millis(100),
         poster: signer,
-    });
+    };
+    let submitter = Submitter::new(config, Arc::new(eez_timing::SystemClock));
     (submitter, raw, server.start(module))
 }
 

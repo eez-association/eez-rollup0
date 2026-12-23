@@ -1748,7 +1748,6 @@ async fn inbound_dynamic_and_empty_bytes_returns_are_preserved_distinctly() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "the provers in provers/ cannot replay L1-to-L2 reads yet"]
 async fn inbound_static_read_returns_l2_data_and_settles() {
     let w = setup_cross_chain_return_data().await.unwrap();
     let wrapper = w.return_data_wrapper;
