@@ -558,7 +558,7 @@ where
                     Level::INFO,
                     event_name = "eez.sequencer.catchup.built",
                     live,
-                    blocks = built.blocks(),
+                    blocks = built.blocks,
                     first = built.first,
                     last = built.last,
                     elapsed_ms = millis(started.elapsed()),
@@ -996,24 +996,21 @@ impl std::io::Write for ByteCount {
     }
 }
 
-/// The heights a catch-up committed, which are consecutive.
+/// The blocks a catch-up committed: how many, and the first and the last
+/// height. The heights are consecutive unless the head moved down between two
+/// commits.
 #[derive(Debug, Default)]
 struct BuiltRange {
+    blocks: u64,
     first: Option<u64>,
     last: Option<u64>,
 }
 
 impl BuiltRange {
     fn add(&mut self, number: u64) {
+        self.blocks += 1;
         self.first.get_or_insert(number);
         self.last = Some(number);
-    }
-
-    fn blocks(&self) -> u64 {
-        match (self.first, self.last) {
-            (Some(first), Some(last)) => last - first + 1,
-            _ => 0,
-        }
     }
 }
 
