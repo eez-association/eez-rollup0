@@ -850,7 +850,7 @@ in `Rejected.details` when the validated execution identifies one
 cross-chain candidate that the Composer can safely remove. The status code,
 not the details payload, remains authoritative for retry classification.
 
-`ProveFailure.actionable_failure` has exactly two supported variants:
+`ProveFailure.actionable_failure` has exactly three supported variants:
 
 - `OutboundFailure` identifies the original signed L2 user transaction by its
   zero-based index in the terminal Sync block and its canonical 32-byte
@@ -862,12 +862,18 @@ not the details payload, remains authoritative for retry classification.
   encoding. The original signed L1 transaction is not present in the proof
   request, so the Composer MUST resolve it through the request-local
   entry-to-held-transaction mapping retained during composition.
+- `InboundReadFailure` identifies an L1-to-L2 read by its zero-based index in
+  `PostBatch.staticEntries` and the 32-byte keccak hash of that static entry's
+  canonical ABI encoding. The Composer resolves it as it does an
+  `InboundFailure`.
 
 The signer MUST attach an outbound detail only when validated terminal-block
 execution safely identifies the original user transaction: a reverted
 canonical synthetic load/user pair, or a positioned outbound observation
 failure attributable to the user transaction. It MUST attach an inbound detail
-only for a positioned inbound delivery transaction that reverted. Structural,
+only for a positioned inbound delivery transaction that reverted, and an
+inbound-read detail only for a read whose replay (§11.1) failed or returned
+other data than its entry claims. Structural,
 ordering, envelope, claim-only, missing-candidate, extra-observation, DA, and
 state-chain failures MUST remain non-actionable even when their diagnostic
 contains an index. A mismatch between a claimed entry's call hash and an
@@ -876,7 +882,7 @@ non-actionable.
 
 Before changing pool state, the Composer MUST verify both fields against the
 exact rejected request: index and transaction hash for outbound, or index and
-canonical entry hash for inbound. Empty, malformed, unknown, wrong-width, or
+canonical entry hash for inbound and inbound reads. Empty, malformed, unknown, wrong-width, or
 mismatched details MUST be handled as an ordinary non-actionable rejection.
 The Composer MUST NOT retry an unchanged request after an actionable failure.
 It MAY remove the resolved held transaction and its same-sender,

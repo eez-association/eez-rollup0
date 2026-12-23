@@ -485,6 +485,13 @@ pub enum ValidationError {
     /// The backend rejected the input before claiming successful validation.
     #[error("{0}")]
     Rejected(String),
+    /// One L1-to-L2 read failed its replay or returned other data than claimed.
+    #[error("L1-to-L2 read {index}: {reason}")]
+    ReadRejected {
+        /// Position in the reads given to [`ValidationBackend::execute_reads`].
+        index: usize,
+        reason: String,
+    },
     /// A backend claimed success with output that violates its internal contract.
     #[error("{0}")]
     InvalidBackendOutput(String),
@@ -506,7 +513,9 @@ impl ValidationError {
             Self::Aborted(_) => {
                 Status::aborted("validation backend snapshot changed during validation")
             }
-            Self::Rejected(_) => Status::failed_precondition("window validation rejected"),
+            Self::Rejected(_) | Self::ReadRejected { .. } => {
+                Status::failed_precondition("window validation rejected")
+            }
             Self::InvalidBackendOutput(_) => {
                 Status::internal("validation backend returned invalid output")
             }
@@ -567,8 +576,9 @@ pub trait ValidationBackend: std::fmt::Debug + Send + Sync + 'static {
     ) -> Result<(Arc<ValidatedBlock>, bool), ValidationError>;
 
     /// Replay each read at its checkpoint in the validated block. Return the
-    /// results in request order and reject any failed read. Authenticate any
-    /// witness data used for replay, even when block validation was cached.
+    /// results in request order and name any failed read with
+    /// [`ValidationError::ReadRejected`]. Authenticate any witness data used for
+    /// replay, even when block validation was cached.
     async fn execute_reads(
         &self,
         _parent: BlockAnchor,

@@ -574,6 +574,7 @@ async fn a_static_entry_carrier_is_rejected() {
 /// candidate and the replay returns what it claims.
 #[tokio::test]
 async fn an_l1_read_is_signed_only_as_replayed() {
+    use eez_control_rpc::v1::{InboundReadFailure, ProveFailure};
     use eez_payload_codec::Action;
     type Mutate = fn(&mut eez_protocol::EvmBatch, &mut Vec<Vec<Action>>);
     let cases: [(&str, Mutate, Option<&str>); 9] = [
@@ -656,6 +657,10 @@ async fn an_l1_read_is_signed_only_as_replayed() {
             .unwrap()
             .into();
         let expected_hash = recompute_test_public_inputs_hash(&batch);
+        let read_hash = batch
+            .staticEntries
+            .first()
+            .map(|entry| keccak256(entry.abi_encode()));
         let mut window = happy_window();
         replace_post_batch(&mut window, public_input_post_batch_for(batch));
         let server = TestServer::new(one_accepting_validator()).await;
@@ -674,6 +679,18 @@ async fn an_l1_read_is_signed_only_as_replayed() {
                     "{name}: {status:?}"
                 );
                 assert_eq!(status.message(), message, "{name}");
+                // Only a failed replay names the read to remove.
+                let failure = (!status.details().is_empty())
+                    .then(|| eez_control_rpc::decode_prove_failure(status.details()).unwrap());
+                let expected = (name == "wrong return data").then(|| ProveFailure {
+                    actionable_failure: Some(prove_failure::ActionableFailure::InboundRead(
+                        InboundReadFailure {
+                            static_entry_index: 0,
+                            static_entry_hash: read_hash.unwrap().to_vec(),
+                        },
+                    )),
+                });
+                assert_eq!(failure, expected, "{name}");
             }
         }
     }

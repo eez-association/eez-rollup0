@@ -24,6 +24,7 @@
 //! would not.
 
 use alloy_primitives::{Address, Bytes};
+use alloy_sol_types::SolError as _;
 use eez_evm::EezEvmTypes;
 use evm2::{
     DatabaseError, Inspector, InspectorConfig,
@@ -356,9 +357,11 @@ impl Inspector<EezEvmTypes> for SessionInspector<'_> {
 
         let success = sim.is_success();
         if !success && call_mode == CallMode::Static && self.caller_rollup_id.is_mainnet() {
-            // No static entry will be posted. Run the real proxy so a catch
-            // observes the L1 lookup failure, not the remote revert payload.
-            return None;
+            // No static entry will be posted, so a catch must observe the L1
+            // lookup failure, not the remote revert payload. The real proxy
+            // cannot give it here: no batch is posted in this block yet.
+            let not_found = eez_protocol::abi::ExecutionNotFound {}.abi_encode();
+            return Some(self.answer(message, InstrStop::Revert, not_found.into()));
         }
         tracing::info!(
             dest = %info.original_address,

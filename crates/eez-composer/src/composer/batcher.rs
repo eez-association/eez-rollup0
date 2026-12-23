@@ -553,8 +553,7 @@ where
             .sum();
         let has_reads = rich.compositions.iter().any(|(composition, _)| {
             let source = &composition.source;
-            source.rollup_id.is_mainnet()
-                && (source.batch.entries.is_empty() || !source.batch.staticEntries.is_empty())
+            source.rollup_id.is_mainnet() && source.batch.entries.is_empty()
         });
 
         // ── Dispatch the rich L1 bundle and register the optimistic block. ──
@@ -1692,7 +1691,8 @@ pub(super) struct Staged {
     /// Receives the hash of the block committed at the Sync height, or `None`
     /// when reth rejected the block.
     pub(super) released: tokio::sync::oneshot::Receiver<Option<B256>>,
-    /// Read-only transactions need nonce checks even if the final root settled.
+    /// The bundle carries a tx with only reads, whose nonce must be checked even
+    /// if the final root settled.
     pub(super) has_reads: bool,
     /// The event the bundle logs when it is sent.
     pub(super) dispatched: Dispatched,

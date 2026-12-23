@@ -1001,10 +1001,7 @@ impl SessionRuntime {
         );
         let hash = match timeout(remaining, replay).await {
             Ok(Ok(hash)) => hash,
-            Ok(Err(error)) => {
-                warn!(gate = "inbound_reads", %error, "session settlement rejected");
-                return Err(validation_status(error));
-            }
+            Ok(Err(status)) => return Err(status),
             Err(_) => {
                 cancellation.cancel();
                 return Err(Status::deadline_exceeded(

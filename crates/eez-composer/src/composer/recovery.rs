@@ -736,7 +736,8 @@ async fn pin_checked_verdict<F: std::future::Future<Output = bool>>(
 /// node charges nothing.
 ///
 /// A read applies no entry, so the final root does not show that a tx with only
-/// reads ran: in a bundle that `has_reads`, the nonces name the tx to charge.
+/// reads ran: in a bundle that `has_reads`, holding such a tx, the nonces name
+/// the tx to charge once the cursor covers the height.
 pub(super) async fn observe_bundle_outcome(
     rollup_id: u64,
     sync_height: u64,
@@ -778,12 +779,13 @@ pub(super) async fn observe_bundle_outcome(
     .await;
     log_bundle_verdict(rollup_id, sync_height, &sent, verdict);
     match verdict {
-        BundleVerdict::Settled if !has_reads => {
-            optimistic.mark_settled(sync_height, post_batch_hash)
+        BundleVerdict::Settled if has_reads => {
+            optimistic.mark_settled_with_reads(sync_height, post_batch_hash)
         }
-        // L1 kept at least part of the batch, so this height stays canonical and
+        BundleVerdict::Settled => optimistic.mark_settled(sync_height, post_batch_hash),
+        // L1 kept part of the batch, so this height stays canonical and
         // recovery owes only the tail disposition — no rollback.
-        BundleVerdict::Settled | BundleVerdict::SettledPartial => {
+        BundleVerdict::SettledPartial => {
             optimistic.mark_settled_partial(sync_height, post_batch_hash)
         }
         // L1 ran nothing of this batch, so the height is unratified and the

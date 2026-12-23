@@ -681,6 +681,10 @@ async fn a_dropped_read_only_tx_is_usable_after_its_batch_fully_settled() {
         .await
         .expect("the post landed");
         assert!(!rollup.optimistic.is_pending(10, BATCH));
+        assert!(
+            !rollup.optimistic.awaits_l1_verdict(9),
+            "a full settlement keeps its block, reads or not"
+        );
 
         rollup.l1_head.append(record(101, 10, BATCH));
         rollup.optimistic.resolve_below_cursor(10);

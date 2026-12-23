@@ -468,8 +468,8 @@ impl CompositionBuilder {
             if *spent > self.read_budget {
                 return Err(ExecutorError::ReadCapacity);
             }
-            // A failed static call leaves no writes and no entry. Let the L1
-            // proxy perform its normal lookup, including the actual revert data.
+            // A failed static call leaves no writes and no entry, so on L1 its
+            // lookup finds nothing.
             if matches!(response, ExecutionOutcome::Resolved { success: false, .. })
                 && self.recorded.len() == idx + 1
             {
@@ -653,9 +653,15 @@ impl CompositionBuilder {
 
     /// Mark the bracketing call with `revert_span` and queue checkpoints for
     /// recorded calls in that range. Rollbacks are coalesced per rollup and
-    /// applied before a later dispatch.
+    /// applied before a later dispatch. A range of only L1-to-L2 reads is left
+    /// alone: they change no state, and L1 answers them inside the reverting
+    /// frame too.
     pub fn annotate_revert_span(&mut self, idx: usize, span: u32) {
         if idx >= self.recorded.len() || span == 0 {
+            return;
+        }
+        let end = idx.saturating_add(span as usize).min(self.recorded.len());
+        if self.recorded[idx..end].iter().all(entries::is_inbound_read) {
             return;
         }
         // Only the head carries the scope; bracketed inner calls do not.
@@ -664,7 +670,6 @@ impl CompositionBuilder {
         // `process_pending_rollbacks` consolidates by rollup id and
         // applies one rollback per affected session at the next dispatch
         // boundary.
-        let end = idx.saturating_add(span as usize).min(self.recorded.len());
         for i in idx..end {
             if self.pending_snapshots.contains_key(&i) {
                 self.pending_rollbacks.push(i);
@@ -1376,6 +1381,32 @@ mod tests {
                 Err(ExecutorError::ReadCapacity)
             ));
             assert_eq!(builder.read_gas_used(), Some(spent));
+        }
+    }
+
+    /// A reverted frame around only reads still composes; one that also holds a
+    /// delivery does not.
+    #[test]
+    fn a_reverted_frame_may_hold_reads_only() {
+        for (with_write, composes) in [(false, true), (true, false)] {
+            let mut rollups = HashMap::new();
+            rollups.insert(RollupId(0), entry_rollup([0u8; 32]));
+            rollups.insert(RollupId(1), rollup_with_session([0x11; 32]));
+            let mut builder = CompositionBuilder::new(RollupId(0), rollups);
+            let mut read = make_request(1);
+            read.call_mode = crate::CallMode::Static;
+            builder.dispatch_call(RollupId(1), read.clone()).unwrap();
+            let last = if with_write { make_request(1) } else { read };
+            builder.dispatch_call(RollupId(1), last).unwrap();
+            builder.annotate_revert_span(0, 2);
+            assert_eq!(builder.pending_rollbacks.is_empty(), composes);
+            match builder.finalize() {
+                Ok(composition) => {
+                    assert!(composes);
+                    assert_eq!(composition.source.batch.staticEntries.len(), 2);
+                }
+                Err(error) => assert!(!composes, "{error}"),
+            }
         }
     }
 

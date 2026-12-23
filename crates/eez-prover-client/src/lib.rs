@@ -998,6 +998,12 @@ fn decode_actionable_failure(details: &[u8]) -> Option<ActionableProverFailure> 
                 entry_hash: exact_hash(&inbound.entry_hash)?,
             })
         }
+        prove_failure::ActionableFailure::InboundRead(read) => {
+            Some(ActionableProverFailure::InboundRead {
+                static_entry_index: read.static_entry_index.try_into().ok()?,
+                static_entry_hash: exact_hash(&read.static_entry_hash)?,
+            })
+        }
     }
 }
 
@@ -1059,7 +1065,7 @@ mod tests {
     use alloy_primitives::address;
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
-    use eez_control_rpc::v1::{InboundFailure, OutboundFailure, ProveFailure};
+    use eez_control_rpc::v1::{InboundFailure, InboundReadFailure, OutboundFailure, ProveFailure};
     use eez_control_rpc::v1::{
         Proof as StreamProof, Ready, Validated as StreamValidated,
         prover_server::{Prover as StreamingProverService, ProverServer as StreamingProverServer},
@@ -2809,6 +2815,31 @@ mod tests {
             Some(ActionableProverFailure::Inbound {
                 entry_index: 4,
                 entry_hash: B256::repeat_byte(0x55),
+            })
+        );
+
+        let read = ProveFailure {
+            actionable_failure: Some(prove_failure::ActionableFailure::InboundRead(
+                InboundReadFailure {
+                    static_entry_index: 5,
+                    static_entry_hash: vec![0x66; 32],
+                },
+            )),
+        };
+        let error = map_rpc_status(
+            5,
+            9,
+            Status::with_details(
+                Code::FailedPrecondition,
+                "rejected",
+                eez_control_rpc::encode_prove_failure(&read).into(),
+            ),
+        );
+        assert_eq!(
+            error.actionable_failure(),
+            Some(ActionableProverFailure::InboundRead {
+                static_entry_index: 5,
+                static_entry_hash: B256::repeat_byte(0x66),
             })
         );
     }

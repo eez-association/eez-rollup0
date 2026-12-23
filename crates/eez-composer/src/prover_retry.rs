@@ -47,6 +47,23 @@ pub(crate) fn actionable_held_tx<'a>(
             }
             (Direction::Inbound, owner?)
         }
+        ActionableProverFailure::InboundRead {
+            static_entry_index, ..
+        } => {
+            // Static entries come from the inbound compositions alone.
+            let owner = inbound_compositions
+                .iter()
+                .flat_map(|(composition, held_hash)| {
+                    composition
+                        .source
+                        .batch
+                        .staticEntries
+                        .iter()
+                        .map(move |_| *held_hash)
+                })
+                .nth(static_entry_index)?;
+            (Direction::Inbound, owner)
+        }
     };
     survivors
         .iter()
@@ -138,6 +155,23 @@ pub(crate) fn validate_actionable_prover_failure(
                 return Err(format!(
                     "inbound proof failure hash {entry_hash} does not match entry {entry_index} \
                      hash {actual}"
+                ));
+            }
+        }
+        ActionableProverFailure::InboundRead {
+            static_entry_index,
+            static_entry_hash,
+        } => {
+            let entry = batch.staticEntries.get(static_entry_index).ok_or_else(|| {
+                format!(
+                    "inbound read failure static entry index {static_entry_index} is out of range"
+                )
+            })?;
+            let actual = alloy_primitives::keccak256(entry.abi_encode());
+            if actual != static_entry_hash {
+                return Err(format!(
+                    "inbound read failure hash {static_entry_hash} does not match static entry \
+                     {static_entry_index} hash {actual}"
                 ));
             }
         }
@@ -389,6 +423,24 @@ mod tests {
         .unwrap();
         assert_eq!(resolved.hash, inbound.hash);
 
+        // Static entries 0 and 1 are the second inbound tx's reads.
+        let mut with_reads = inbound_compositions.clone();
+        with_reads[1].0.source.batch.staticEntries = vec![Default::default(); 2];
+        let read_owner = |static_entry_index| {
+            actionable_held_tx(
+                ActionableProverFailure::InboundRead {
+                    static_entry_index,
+                    static_entry_hash: B256::repeat_byte(0xee),
+                },
+                &survivors,
+                2,
+                &with_reads,
+            )
+            .map(|tx| tx.hash)
+        };
+        assert_eq!(read_owner(1), Some(second_inbound.hash));
+        assert_eq!(read_owner(2), None);
+
         assert!(
             actionable_held_tx(
                 ActionableProverFailure::Inbound {
@@ -451,6 +503,22 @@ mod tests {
             .entries
             .push(eez_protocol::abi::ExecutionEntrySol::default());
         let entry_hash = alloy_primitives::keccak256(batch.entries[0].abi_encode());
+        batch.staticEntries.push(Default::default());
+        let read_hash = alloy_primitives::keccak256(batch.staticEntries[0].abi_encode());
+        for (static_entry_index, static_entry_hash, valid) in [
+            (0, read_hash, true),
+            (0, entry_hash, false),
+            (1, read_hash, false),
+        ] {
+            let failure = ActionableProverFailure::InboundRead {
+                static_entry_index,
+                static_entry_hash,
+            };
+            assert_eq!(
+                validate_actionable_prover_failure(failure, &batch, None).is_ok(),
+                valid
+            );
+        }
 
         assert!(
             validate_actionable_prover_failure(

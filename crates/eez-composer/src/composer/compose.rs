@@ -17,7 +17,7 @@ use tracing::{Level, event};
 
 use super::budget::{
     BatchBudget, BlockGasFit, PostBatchGasBudget, block_gas_fit, declared_gas_limit,
-    gas_limit_violation,
+    gas_limit_violation, read_scan_gas, tx_read_budget,
 };
 use super::nonces::source_nonce;
 use super::post_batch::merged_outbound_entry;
@@ -227,8 +227,9 @@ fn seed_session(
 ///
 /// Third element is the probed target gas: the call runs again inside
 /// `postAndVerifyBatch`, so the budget charges for it. Fourth is
-/// [`eez_protocol::CompositionBuilder::read_positions`]. L1-to-L2 reads
-/// consume `read_budget` even if the source transaction fails.
+/// [`eez_protocol::CompositionBuilder::read_positions`]. Fifth is the gas the
+/// source tx had left. L1-to-L2 reads consume `read_budget` even if the source
+/// transaction fails.
 ///
 /// # Errors
 ///
@@ -246,7 +247,13 @@ fn compose_crosschain(
     source_state: &mut crate::local::sim::SimState,
     source_env: &reth_evm::EvmEnvFor<EezEvmConfig>,
     read_budget: &mut u64,
-) -> eez_protocol::ComposerResult<(eez_protocol::Composition, SlotSessions, u64, Vec<usize>)> {
+) -> eez_protocol::ComposerResult<(
+    eez_protocol::Composition,
+    SlotSessions,
+    u64,
+    Vec<usize>,
+    u64,
+)> {
     use eez_protocol::ChainClient as _;
     use eez_protocol::composition::Rollup;
 
@@ -288,7 +295,7 @@ fn compose_crosschain(
     let simulated =
         entry_client.simulate_source_tx_on(raw_tx.to_vec(), &mut builder, source_state, source_env);
     *read_budget = read_budget.saturating_sub(builder.read_gas_used().unwrap_or_default());
-    simulated.map_err(eez_protocol::CompositionError::from)?;
+    let gas_left = simulated.map_err(eez_protocol::CompositionError::from)?;
     let recorded_count = builder.recorded_count();
     let target_gas = builder.recorded_gas_used();
     let read_positions = builder.read_positions();
@@ -322,7 +329,7 @@ fn compose_crosschain(
         "composition complete"
     );
 
-    Ok((composition, sessions, target_gas, read_positions))
+    Ok((composition, sessions, target_gas, read_positions, gas_left))
 }
 
 /// The refused pair's numbers, for the block-gas cut event.
@@ -340,8 +347,6 @@ enum BudgetCut {
     PostBatchGas { rejected_cost: u64 },
     /// The L2 block's gas, not the postBatch's.
     BlockGas(BlockGasCut),
-    /// The L2 gas one slot's L1-to-L2 reads may use.
-    Reads,
     /// The blob byte budget.
     Blob,
 }
@@ -1671,18 +1676,9 @@ impl CrossChainDrain {
             );
             let rejected_cost = match cut {
                 BudgetCut::PostBatchGas { rejected_cost } => *rejected_cost,
-                BudgetCut::BlockGas(_) | BudgetCut::Blob | BudgetCut::Reads => 0,
+                BudgetCut::BlockGas(_) | BudgetCut::Blob => 0,
             };
-            if matches!(cut, BudgetCut::Reads) {
-                event!(
-                    name: "eez.composer.sync_slot.read_budget_cut",
-                    Level::INFO,
-                    rollup_id,
-                    accepted_count,
-                    deferred_count,
-                    "L2 read budget reached",
-                );
-            } else if accepted_count == 0 && !matches!(cut, BudgetCut::Blob) {
+            if accepted_count == 0 && !matches!(cut, BudgetCut::Blob) {
                 // It lost against the whole budget, so no slot is roomier and
                 // keeping it would block the queue forever. It sits first.
                 let (_, head) = rest.remove(0);
@@ -1837,7 +1833,7 @@ impl CrossChainDrain {
                 &mut 0,
             );
             match sim {
-                Ok((composition, mut sessions, target_gas, _)) => {
+                Ok((composition, mut sessions, target_gas, _, _)) => {
                     // Only L1 calls settle in this postBatch; another target's
                     // entries would merge into the L1 settlement entry silently.
                     if let Some(other) = composition
@@ -2231,9 +2227,12 @@ impl CrossChainDrain {
         // extends the block and the source fork's writes become the state.
         // Skipped after a phase-1 abort or cut; these txs stay held.
         // Reads use no block gas, so they get an allowance of their own, as
-        // large as the block's. A failed probe spends it too.
-        let full_read_budget = self.draft.gas_limit();
-        let mut read_budget = full_read_budget;
+        // large as the block's. A failed probe spends it too, up to one tx's
+        // share.
+        let mut read_budget = self.draft.gas_limit();
+        let tx_read_budget = tx_read_budget(read_budget);
+        // Reading txs left held for a later slot, whose later nonces wait too.
+        let mut read_gaps = Vec::new();
         let mut in_iter = inbounds.into_iter();
         while let Some((idx, held)) = in_iter.next() {
             if let Some(gap_at) = poison_gap_for(&self.poison_gaps, &held) {
@@ -2249,6 +2248,20 @@ impl CrossChainDrain {
                     "same-sender tx above an evicted poison nonce in the same drain; evicted (resubmit in order)",
                 );
                 self.poison.push(held);
+                continue;
+            }
+            if let Some(gap_at) = poison_gap_for(&read_gaps, &held) {
+                event!(
+                    name: "eez.composer.cc_compose.inbound_read_chain_deferred",
+                    Level::INFO,
+                    rollup_id,
+                    tx_idx = idx,
+                    tx_hash = %held.hash,
+                    sender = %held.sender,
+                    nonce = held.nonce,
+                    gap_at,
+                    "same-sender tx above a deferred reading nonce; holding for a later slot",
+                );
                 continue;
             }
 
@@ -2295,7 +2308,8 @@ impl CrossChainDrain {
                 }
             };
             let sessions = seed_session(eez_protocol::RollupId(rollup_id), probe);
-            let prior_reads = read_budget < full_read_budget;
+            let allowance = read_budget.min(tx_read_budget);
+            let mut unspent = allowance;
             let sim = compose_crosschain(
                 cc,
                 cc.entry_rollup_id,
@@ -2304,21 +2318,29 @@ impl CrossChainDrain {
                 sessions,
                 &mut l1_fork,
                 &l1_env,
-                &mut read_budget,
+                &mut unspent,
             );
+            read_budget -= allowance - unspent;
             match sim {
-                // Retry on a fresh slot only if earlier probes spent some of
-                // the allowance. A tx exceeding the full budget is poison.
+                // Retry on a fresh slot only if earlier probes left less than a
+                // tx's share. A tx exceeding a full share is poison.
                 Err(eez_protocol::ComposerError::Executor(
                     eez_protocol::ExecutorError::ReadCapacity,
-                )) if prior_reads => {
-                    self.end = DrainEnd::Cut {
-                        cut: BudgetCut::Reads,
-                        rest: cut_rest((idx, held), &mut in_iter),
-                    };
-                    break;
+                )) if allowance < tx_read_budget => {
+                    event!(
+                        name: "eez.composer.cc_compose.inbound_read_deferred",
+                        Level::INFO,
+                        rollup_id,
+                        tx_idx = idx,
+                        tx_hash = %held.hash,
+                        sender = %held.sender,
+                        nonce = held.nonce,
+                        allowance,
+                        "the slot's remaining L2 read budget is too small for this tx; holding it for a later slot",
+                    );
+                    read_gaps.push((held.sender, held.direction, held.nonce));
                 }
-                Ok((composition, _sessions, _probe_gas, read_positions)) => {
+                Ok((composition, _sessions, _probe_gas, read_positions, gas_left)) => {
                     let target_entries: Vec<eez_protocol::abi::ExecutionEntrySol> = composition
                         .targets
                         .iter()
@@ -2363,6 +2385,41 @@ impl CrossChainDrain {
                             "inbound composition uses an unsupported entry shape; evicting (resubmit required)",
                         );
                         push_poison_root(&mut self.poison, &mut self.poison_gaps, held);
+                        continue;
+                    }
+
+                    // On L1 each read scans the static entries ahead of its own.
+                    // With none of another tx's ahead, no slot is cheaper.
+                    let entries_ahead = self.read_positions.len();
+                    let scan_gas = read_scan_gas(read_positions.len(), entries_ahead);
+                    if gas_left < scan_gas && entries_ahead == 0 {
+                        event!(
+                            name: "eez.composer.cc_compose.read_gas_unfittable",
+                            Level::WARN,
+                            rollup_id,
+                            tx_idx = idx,
+                            tx_hash = %held.hash,
+                            gas_left,
+                            scan_gas,
+                            "the tx's gas limit does not cover its reads' scans in any slot; evicting (resubmit with a higher gas limit)",
+                        );
+                        push_poison_root(&mut self.poison, &mut self.poison_gaps, held);
+                        continue;
+                    }
+                    if gas_left < scan_gas {
+                        event!(
+                            name: "eez.composer.cc_compose.inbound_read_deferred",
+                            Level::INFO,
+                            rollup_id,
+                            tx_idx = idx,
+                            tx_hash = %held.hash,
+                            sender = %held.sender,
+                            nonce = held.nonce,
+                            gas_left,
+                            scan_gas,
+                            "the tx's gas limit does not cover scanning the reads ahead of its own; holding it for a later slot",
+                        );
+                        read_gaps.push((held.sender, held.direction, held.nonce));
                         continue;
                     }
 

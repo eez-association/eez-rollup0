@@ -218,8 +218,8 @@ fn inbound_drain_rejects_full_cap_failures_but_defers_capacity_under_load() {
         let registry = Address::repeat_byte(0x40);
         let proxies = [Address::repeat_byte(0x41), Address::repeat_byte(0x42)];
         let wrappers = [Address::repeat_byte(0x51), Address::repeat_byte(0x52)];
-        if matches!(name, "revert" | "outer revert" | "manager") {
-            // Model the L1 lookup failure when no static entry was published.
+        if matches!(name, "outer revert" | "manager") {
+            // The real proxy never runs: a catch must not see its 0x42.
             provider.add_account(
                 proxies[0],
                 ExtendedAccount::new(0, U256::ZERO).with_bytecode(bytes!("60425f5360015ffd")),
@@ -244,14 +244,13 @@ fn inbound_drain_rejects_full_cap_failures_but_defers_capacity_under_load() {
                 U256::from_be_bytes(word),
             ));
             let mut code = Vec::new();
-            if matches!(name, "revert" | "manager") && wrapper == wrappers[1] {
+            if name == "manager" && wrapper == wrappers[1] {
                 // Catch a failed static read before the successful delivery.
-                // The proxy returns 0x42, while the L2 write in static context
-                // fails with empty data. Only the L1 answer may reach the CALL.
+                // Only L1's ExecutionNotFound() may reach the CALL.
                 code.extend_from_slice(&bytes!("60015f5f5f73"));
                 code.extend_from_slice(proxies[0].as_ref());
-                // STATICCALL, require failure and memory[0] == 0x42.
-                code.extend_from_slice(&bytes!("5afa155f515f1a60421416602957fe5b"));
+                // STATICCALL, require failure and memory[0] == 0xed.
+                code.extend_from_slice(&bytes!("5afa155f515f1a60ed1416602957fe5b"));
             }
             // Increment L1 storage so a rejected simulation has writes to discard.
             code.extend_from_slice(&bytes!("5f546001015f55"));
@@ -382,15 +381,11 @@ fn inbound_drain_rejects_full_cap_failures_but_defers_capacity_under_load() {
             budget: PostBatchGasBudget::new(DEFAULT_MAX_POSTBATCH_GAS, 1),
             end: DrainEnd::Complete,
         };
-        // The caught read burns the slot's whole read budget, so a second one
-        // waits for the next slot.
-        let deferred = (name == "revert").then_some((&good_signer, 1, wrappers[1]));
         let held: Vec<_> = [
             (&bad_signer, 0, wrappers[0]),
             (&good_signer, 0, wrappers[1]),
         ]
         .into_iter()
-        .chain(deferred)
         .map(|(signer, nonce, wrapper)| {
             let raw_tx = signed(signer, nonce, wrapper, 1_000_000);
             HeldTx {
@@ -436,18 +431,10 @@ fn inbound_drain_rejects_full_cap_failures_but_defers_capacity_under_load() {
             assert_eq!(drain.sync_txs, prefix);
             [0u64, 0]
         } else {
-            match &drain.end {
-                DrainEnd::Complete => assert!(deferred.is_none(), "{name}"),
-                DrainEnd::Cut {
-                    cut: BudgetCut::Reads,
-                    rest,
-                } => assert_eq!(
-                    rest.iter().map(|(_, tx)| tx.hash).collect::<Vec<_>>(),
-                    held[2..].iter().map(|tx| tx.hash).collect::<Vec<_>>(),
-                    "{name}"
-                ),
-                _ => panic!("{name}: drain must not defer the suffix"),
-            }
+            assert!(
+                matches!(drain.end, DrainEnd::Complete),
+                "{name}: drain must not defer the suffix"
+            );
             assert_eq!(
                 drain.poison.iter().map(|tx| tx.hash).collect::<Vec<_>>(),
                 [held[0].hash],

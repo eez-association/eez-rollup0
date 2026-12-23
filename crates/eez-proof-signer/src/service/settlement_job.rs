@@ -4,8 +4,11 @@ use std::num::NonZeroU64;
 
 use alloy_primitives::{Address, B256};
 use alloy_rpc_types_debug::ExecutionWitness;
-use eez_control_rpc::v1::{InboundFailure, OutboundFailure, ProveFailure, prove_failure};
+use eez_control_rpc::v1::{
+    InboundFailure, InboundReadFailure, OutboundFailure, ProveFailure, prove_failure,
+};
 use tonic::Status;
+use tracing::warn;
 
 use crate::cancel::CancellationToken;
 use crate::{settlement, validate};
@@ -29,19 +32,47 @@ impl AttestablePublicInputsHash {
 #[derive(Debug)]
 pub(super) struct UnreplayedSettlement {
     hash: settlement::RecomputedPublicInputsHash,
+    /// One per static entry of the batch, in order.
     reads: Vec<validate::InboundRead>,
+    /// Hash of each static entry, to name the one whose read fails.
+    static_entry_hashes: Vec<B256>,
 }
 
 impl UnreplayedSettlement {
     /// Replay the reads on the window's settling block, the last gate before
-    /// the digest is attestable. `anchor` is the window's starting anchor.
+    /// the digest is attestable. `anchor` is the window's starting anchor. The
+    /// status of a failed read names its static entry.
     pub(super) async fn replay_reads(
         self,
         backend: &dyn validate::ValidationBackend,
         anchor: validate::BlockAnchor,
         window: &validate::ValidatedWindow,
         witness: Option<std::sync::Arc<ExecutionWitness>>,
-    ) -> Result<AttestablePublicInputsHash, validate::ValidationError> {
+    ) -> Result<AttestablePublicInputsHash, Status> {
+        self.check_reads(backend, anchor, window, witness)
+            .await
+            .map_err(|error| {
+                warn!(gate = "inbound_reads", %error, "session settlement rejected");
+                let status = error.status();
+                match self.actionable_read_failure(&error) {
+                    Some(failure) => Status::with_details(
+                        status.code(),
+                        status.message(),
+                        eez_control_rpc::encode_prove_failure(&failure).into(),
+                    ),
+                    None => status,
+                }
+            })?;
+        Ok(AttestablePublicInputsHash(self.hash))
+    }
+
+    async fn check_reads(
+        &self,
+        backend: &dyn validate::ValidationBackend,
+        anchor: validate::BlockAnchor,
+        window: &validate::ValidatedWindow,
+        witness: Option<std::sync::Arc<ExecutionWitness>>,
+    ) -> Result<(), validate::ValidationError> {
         if !self.reads.is_empty() {
             let witness = witness.ok_or_else(|| {
                 validate::ValidationError::Rejected("missing Sync block read witness".to_owned())
@@ -58,16 +89,39 @@ impl UnreplayedSettlement {
                     &self.reads,
                 )
                 .await?;
-            if !results
+            if results.len() != self.reads.len() {
+                return Err(validate::ValidationError::InvalidBackendOutput(format!(
+                    "{} results for {} L1-to-L2 reads",
+                    results.len(),
+                    self.reads.len()
+                )));
+            }
+            if let Some(index) = results
                 .iter()
-                .eq(self.reads.iter().map(|read| &read.return_data))
+                .zip(&self.reads)
+                .position(|(result, read)| *result != read.return_data)
             {
-                return Err(validate::ValidationError::Rejected(
-                    "an L1-to-L2 read does not return its claimed data".to_owned(),
-                ));
+                return Err(validate::ValidationError::ReadRejected {
+                    index,
+                    reason: "does not return its claimed data".to_owned(),
+                });
             }
         }
-        Ok(AttestablePublicInputsHash(self.hash))
+        Ok(())
+    }
+
+    fn actionable_read_failure(&self, error: &validate::ValidationError) -> Option<ProveFailure> {
+        let validate::ValidationError::ReadRejected { index, .. } = error else {
+            return None;
+        };
+        Some(ProveFailure {
+            actionable_failure: Some(prove_failure::ActionableFailure::InboundRead(
+                InboundReadFailure {
+                    static_entry_index: (*index).try_into().ok()?,
+                    static_entry_hash: self.static_entry_hashes.get(*index)?.to_vec(),
+                },
+            )),
+        })
     }
 
     /// The digest of a batch without reads.
@@ -381,6 +435,7 @@ pub(super) fn run_settlement(
     Ok(UnreplayedSettlement {
         hash,
         reads: verified_da.into_reads(),
+        static_entry_hashes: canonical_batch.static_entry_hashes(),
     })
 }
 

@@ -38,6 +38,25 @@ const POSTBATCH_PROXY_GAS_PIN: u64 = 317_000;
 /// slots. Same pin test; measured 22,207 worst case, 10% slack.
 const POSTBATCH_READ_WORD_GAS_PIN: u64 = 25_000;
 
+/// What each static entry ahead of a read's own adds to the L1 tx making it:
+/// EEZ.sol scans them in order, which the simulation does not charge. Same pin
+/// test; measured 13,540 worst case, 10% slack.
+const READ_SCAN_GAS_PIN: u64 = 15_000;
+
+/// L1 gas a tx's `reads` reads cost it in scans of the static entries ahead of
+/// each: `ahead` of other txs, then its own earlier ones.
+pub(super) fn read_scan_gas(reads: usize, ahead: usize) -> u64 {
+    (ahead..ahead + reads)
+        .map(|entries| READ_SCAN_GAS_PIN.saturating_mul(entries as u64))
+        .fold(0, u64::saturating_add)
+}
+
+/// One tx's share of the L2 gas a slot's reads may use. A tx over it is evicted
+/// and charged no more than it, so its sender cannot use up the slot's reads.
+pub(super) const fn tx_read_budget(slot_budget: u64) -> u64 {
+    slot_budget / 4
+}
+
 /// What storing the return data of `reads` adds past their entry pins.
 pub(super) fn read_storage_gas(reads: &[eez_protocol::abi::StaticExecutionEntrySol]) -> u64 {
     reads

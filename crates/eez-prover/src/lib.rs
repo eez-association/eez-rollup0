@@ -63,6 +63,14 @@ pub enum ActionableProverFailure {
         /// Keccak256 of the canonical `ExecutionEntrySol` ABI encoding.
         entry_hash: B256,
     },
+    /// The posted batch contains an L1-to-L2 read that does not replay.
+    #[error("inbound read {static_entry_index} ({static_entry_hash})")]
+    InboundRead {
+        /// Zero-based position in `PostBatch.staticEntries`.
+        static_entry_index: usize,
+        /// Keccak256 of the canonical `StaticExecutionEntrySol` ABI encoding.
+        static_entry_hash: B256,
+    },
 }
 
 /// Error returned by [`Prover::prove`].
