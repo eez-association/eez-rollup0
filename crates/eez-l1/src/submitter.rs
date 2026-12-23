@@ -16,6 +16,7 @@ use alloy_primitives::{TxHash, hex};
 use alloy_provider::{Provider, ProviderBuilder};
 use alloy_sol_types::SolEvent;
 use eez_protocol::abi::BatchPosted;
+use eez_timing::{SharedClock, millis};
 use tracing::{Level, event};
 
 use crate::config::SubmitterConfig;
@@ -29,16 +30,35 @@ const TARGET_READ_ATTEMPTS: u32 = 3;
 /// How often a settlement read that keeps failing is logged again.
 const SETTLEMENT_READ_WARN_EVERY: Duration = Duration::from_mins(1);
 const TARGET_POLL_INTERVAL: Duration = Duration::from_millis(500);
-/// L1 block offset for [`BundleTarget::NextBlock`]. slack=2 (over the
-/// minimal latest+1) gives a one-block cushion for when our local
-/// `latest` is stale by the time the relay sees the bundle.
-const NEXT_BLOCK_SLACK: u64 = 2;
+
+/// The L1 block a [`BundleTarget::NextBlock`] bundle sent at `now_ms` aims at:
+/// the child of the latest block while the send is at least `lead` before the
+/// child's slot, else the block after it, since the child may already be
+/// built.
+fn next_block_after(
+    latest: u64,
+    latest_timestamp: u64,
+    now_ms: u64,
+    l1_block_time: Duration,
+    lead: Duration,
+) -> u64 {
+    let child_slot_ms = latest_timestamp
+        .saturating_mul(1_000)
+        .saturating_add(millis(l1_block_time));
+    if now_ms.saturating_add(millis(lead)) <= child_slot_ms {
+        latest + 1
+    } else {
+        latest + 2
+    }
+}
 
 /// Which L1 block the bundle should land in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BundleTarget {
-    /// Resolved to `latest + NEXT_BLOCK_SLACK` at send time. Unpinned —
-    /// used for off-cadence catch-up.
+    /// Resolved at send time: the latest L1 block's child while the send is
+    /// at least the submission slack before that child's slot, else the block
+    /// after. Unpinned: used by a post that names no L1 block, a catch-up's
+    /// minimal postBatch or one from a Sync block that missed its L1 slot.
     NextBlock,
     /// Land in exactly L1 block `block`, without pinning its timestamp.
     /// Cap-triggered historical batches use this to target the slot that
@@ -158,6 +178,8 @@ pub struct Submitter {
 
 struct Inner {
     config: SubmitterConfig,
+    /// The wall clock a `NextBlock` target is chosen by.
+    clock: SharedClock,
     reader: L1Reader,
     http: reqwest::Client,
 }
@@ -171,13 +193,14 @@ impl std::fmt::Debug for Submitter {
 }
 
 impl Submitter {
-    /// Build a Submitter from its config.
+    /// Build a Submitter from its config and the node's wall clock.
     #[must_use]
-    pub fn new(config: SubmitterConfig) -> Self {
+    pub fn new(config: SubmitterConfig, clock: SharedClock) -> Self {
         let reader = L1Reader::new(config.reader.clone());
         Self {
             inner: Arc::new(Inner {
                 config,
+                clock,
                 reader,
                 // Bounded timeout so a relay that never answers cannot stall
                 // the send: the bundle is then `Unanswered` and L1 decides,
@@ -344,18 +367,31 @@ impl Inner {
             .connect_http(url)
     }
 
-    /// `latest + NEXT_BLOCK_SLACK` from the target provider, read a few times.
+    /// The [`BundleTarget::NextBlock`] target for a bundle sent now, from the
+    /// target provider's latest block, read a few times.
     async fn next_block_target(&self) -> L1Result<u64> {
         let provider = self.build_target_provider();
         let mut attempt = 1;
         loop {
-            match provider.get_block_number().await {
-                Ok(head) => return Ok(head + NEXT_BLOCK_SLACK),
-                Err(e) if attempt >= TARGET_READ_ATTEMPTS => {
-                    return Err(L1Error::Provider(format!("get_block_number: {e}")));
+            let failure = match provider.get_block_by_number(BlockNumberOrTag::Latest).await {
+                Ok(Some(latest)) => {
+                    return Ok(next_block_after(
+                        latest.header.number,
+                        latest.header.timestamp,
+                        self.clock.now_unix_ms(),
+                        self.config.l1_block_time,
+                        self.config.submission_slack,
+                    ));
                 }
-                Err(_) => attempt += 1,
+                Ok(None) => "the node returned no block".to_string(),
+                Err(e) => e.to_string(),
+            };
+            if attempt >= TARGET_READ_ATTEMPTS {
+                return Err(L1Error::Provider(format!(
+                    "get_block_by_number(latest): {failure}"
+                )));
             }
+            attempt += 1;
             tokio::time::sleep(TARGET_POLL_INTERVAL).await;
         }
     }
@@ -843,14 +879,38 @@ fn settlement_of_our_post(
 #[cfg(test)]
 mod tests {
     use super::{
-        PinnedVerdict, RelayReply, SendOutcome, included_outcome, pinned_verdict, post_bundle,
-        reverting_whitelist, settlement_of_our_post,
+        PinnedVerdict, RelayReply, SendOutcome, included_outcome, next_block_after, pinned_verdict,
+        post_bundle, reverting_whitelist, settlement_of_our_post,
     };
     use crate::error::L1Error;
     use crate::scan::{Post, PostId, Settlement};
     use alloy_primitives::{Address, B256, TxHash};
+    use std::time::Duration;
 
     const PIN: u64 = 1_700_000_012;
+
+    /// A `NextBlock` bundle aims at the latest block's child up to the
+    /// submission slack before the child's slot, and at the block after from
+    /// then on.
+    #[test]
+    fn next_block_is_the_child_while_the_send_can_reach_it() {
+        let target = |now_ms| {
+            next_block_after(
+                10,
+                1_000,
+                now_ms,
+                Duration::from_secs(12),
+                Duration::from_millis(500),
+            )
+        };
+        // In the latest block's own slot, and exactly the slack before the
+        // child's.
+        assert_eq!(target(1_000_000), 11);
+        assert_eq!(target(1_011_500), 11);
+        // Inside the slack, and after an L1 slot with no block.
+        assert_eq!(target(1_011_501), 12);
+        assert_eq!(target(1_030_000), 12);
+    }
 
     #[tokio::test]
     async fn observe_returns_the_reason_for_each_drop_path() {
@@ -862,7 +922,7 @@ mod tests {
 
         const TARGET: u64 = 10;
         let url = "http://127.0.0.1:1".parse::<url::Url>().unwrap();
-        let submitter = Submitter::new(SubmitterConfig {
+        let config = SubmitterConfig {
             builder_rpc_url: url.clone(),
             target_rpc_url: None,
             reader: L1ReaderConfig {
@@ -873,8 +933,11 @@ mod tests {
                 deploy_block: 0,
                 beacon_url: None,
             },
+            l1_block_time: Duration::from_secs(12),
+            submission_slack: Duration::from_millis(100),
             poster: PrivateKeySigner::from_bytes(&B256::repeat_byte(1)).unwrap(),
-        });
+        };
+        let submitter = Submitter::new(config, std::sync::Arc::new(eez_timing::SystemClock));
         for (pin, timestamp, expected) in [
             (Some(PIN), Some(PIN), DropReason::PinnedSlotExcluded),
             (Some(PIN), Some(PIN + 5), DropReason::PinnedSlotSkipped),
