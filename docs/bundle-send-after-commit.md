@@ -36,7 +36,12 @@ nothing was sent.
   including a relay 408, 429 or 5xx, so the relay may have taken the bundle) or `Unsupported` (the
   relay has no `eth_sendBundle`).
 - `outcome` is what L1 shows: the post landed (`Included`), landed but its settlement could not be
-  read (`IncludedUnread`), or the target passed without it (`Dropped`).
+  read (`IncludedUnread`), or the target passed without it (`Dropped`, with a `DropReason`).
+
+Once L1's head has passed the target, only a readable target block without the post proves the
+drop. A target block that stays unreadable ends the wait too: when it is still unreadable and the
+post has no receipt 30 s (`TARGET_WAIT_BUDGET`) after the head first passed the target, the
+observer returns `Dropped` with `DropReason::TargetUnreadable` and logs it at ERROR.
 
 `bundle_verdict` maps the sent bundle to a verdict from `outcome` alone:
 
@@ -47,11 +52,16 @@ nothing was sent.
 | post landed, nothing applied | failed |
 | post landed, settlement unread | unresolved: the batch stays pending until the cursor decides; failed without a charge if an L1 reorg drops the post first or it reverts |
 | target passed without the post | failed |
+| target passed, target block unreadable for 30 s, no receipt | failed, never charged |
 
 The relay's answer only affects the charge. A sent bundle's failed batch is charged only if the
-relay reply was `Accepted`, the node did not send it late, the pinned slot was not skipped and the
-target block's timestamp matches the pin. A `Rejected` or `Unanswered` reply says nothing about the
-txs, so it is never charged.
+relay reply was `Accepted`, the node did not send it late, the pinned slot was not skipped, the
+target block could be read and its timestamp matches the pin. A `Rejected` or `Unanswered` reply
+says nothing about the txs, so it is never charged. If the post did land in a target block that
+could not be read, recovery, which checks the cursor before it rolls a failed batch back, leaves the
+block in place when the cursor has reached the Sync block by then
+(`eez.composer.recovery.stale_verdict`); otherwise it replaces the block, and the Deriver restores
+what L1 settled once it reads the post.
 
 L1 then picks which budget the charge uses:
 
@@ -76,7 +86,8 @@ The send starts later by the time the commit takes. Both `dispatched` events car
   the bundle and drops the reply (`ack-lost`); the batch still settles.
 - `bundle_verdict_selects_the_retry_budget`, `empty_settlement_checks_the_pin_before_charging` and
   `withheld_bundle_is_never_sent` (`eez-composer`).
-- `post_bundle_classifies_every_reply` (`eez-l1`).
+- `post_bundle_classifies_every_reply` and `observe_returns_the_reason_for_each_drop_path`
+  (`eez-l1`), the latter with a target block that stays unreadable.
 - `valid_cross_chain_tx_survives_repeated_builder_exclusions` (`eez-node-e2e`, `cross_chain`): an
   accepted bundle that keeps being excluded uses up exclusions, not attempts, and the tx still settles.
 - `stale_parent_withholds_the_bundle` (`eez-driver`).

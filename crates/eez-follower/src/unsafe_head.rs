@@ -15,13 +15,16 @@
 //!
 //! A head move that drops local blocks first hands the cross-chain user txs of
 //! those blocks to the [`RefuseTxs`] hook, as the Deriver does for the blocks
-//! it replaces.
+//! it replaces. A move back to an ancestor goes through
+//! [`Deriver::drop_above`], a reth reorg, so the L2 pool takes back the pure L2
+//! txs of the blocks it drops.
 
 use std::{collections::HashSet, ops::RangeInclusive, sync::Arc, time::Duration};
 
 use alloy_consensus::Header;
-use alloy_eips::BlockNumHash;
+use alloy_eips::{BlockNumHash, Encodable2718};
 use alloy_primitives::B256;
+use eez_deriver::Deriver;
 use eez_driver::{BlockCommitterHandle, Clock as _, RefuseTxs, SystemClock};
 use eez_engine::EezEngineTypes;
 use eez_l1::L1CanonicalHead;
@@ -34,7 +37,10 @@ use reth_network_p2p::{
 };
 use reth_payload_primitives::PayloadTypes as _;
 use reth_primitives_traits::{SealedBlock, SealedHeader};
-use reth_storage_api::{BlockIdReader, BlockNumReader, BlockReader, HeaderProvider};
+use reth_storage_api::{
+    BlockIdReader, BlockNumReader, BlockReader, HeaderProvider, ReceiptProvider,
+    StateProviderFactory, TransactionsProvider,
+};
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tracing::{Level, event};
@@ -208,8 +214,10 @@ pub(crate) struct Missing {
 
 /// Follows verified signed heads and routes every engine call through the
 /// shared [`BlockCommitterHandle`].
-pub(crate) struct UnsafeHeadFollower<P, S> {
+pub(crate) struct UnsafeHeadFollower<P: BlockReader, S> {
     committer: BlockCommitterHandle<EezEngineTypes>,
+    /// Moves the head back to an ancestor as a reth reorg.
+    deriver: Deriver<P>,
     /// Heads the feed verified against the sequencer's address and domain.
     heads: mpsc::Receiver<VerifiedHead>,
     /// Serves missing ancestors.
@@ -227,7 +235,7 @@ pub(crate) struct UnsafeHeadFollower<P, S> {
     rejections: Rejections,
 }
 
-impl<P, S> std::fmt::Debug for UnsafeHeadFollower<P, S> {
+impl<P: BlockReader, S> std::fmt::Debug for UnsafeHeadFollower<P, S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UnsafeHeadFollower")
             .field("committer", &self.committer)
@@ -238,11 +246,15 @@ impl<P, S> std::fmt::Debug for UnsafeHeadFollower<P, S> {
 
 impl<P, S> UnsafeHeadFollower<P, S>
 where
-    P: BlockReader<Header = Header> + BlockIdReader,
+    P: BlockReader<Header = Header> + BlockIdReader + StateProviderFactory + Send + Sync + 'static,
+    <P as TransactionsProvider>::Transaction: Encodable2718,
+    <P as ReceiptProvider>::Receipt: alloy_consensus::TxReceipt<Log = alloy_primitives::Log>,
     S: BlockSource,
 {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         committer: BlockCommitterHandle<EezEngineTypes>,
+        deriver: Deriver<P>,
         heads: mpsc::Receiver<VerifiedHead>,
         blocks: S,
         local: P,
@@ -252,6 +264,7 @@ where
     ) -> Self {
         Self {
             committer,
+            deriver,
             heads,
             blocks,
             local,
@@ -429,19 +442,20 @@ where
             );
             return Ok(false);
         }
+        if missing.blocks.is_empty() {
+            if fork_point.hash() == head.hash() {
+                return Ok(false);
+            }
+            // A move back to an ancestor refuses and drops the blocks above it.
+            self.deriver
+                .drop_above(missing.fork_point)
+                .await
+                .map_err(|e| FollowerError::Driver(e.to_string()))?;
+            return Ok(true);
+        }
         // A move onto a canonical block drops exactly the blocks above it.
         if fork_point.number < head.number {
             self.refuse_dropped(fork_point.number + 1..=head.number)?;
-        }
-        if missing.blocks.is_empty() {
-            if missing.fork_point.hash() == self.committer.last_header().hash() {
-                return Ok(false);
-            }
-            self.committer
-                .reorg_to(missing.fork_point)
-                .await
-                .map_err(driver)?;
-            return Ok(true);
         }
         for block in missing.blocks {
             let header = block.clone_sealed_header();
@@ -1105,8 +1119,33 @@ mod tests {
             None,
         );
         let (refuse, refusal) = eez_driver::refused::test_chain::recording_hook(engine_calls);
+        let unused = "http://127.0.0.1:1".parse().unwrap();
+        let deriver = Deriver::new(
+            committer.clone(),
+            Arc::new(local.clone()),
+            eez_l1::L1Reader::new(eez_l1::L1ReaderConfig {
+                rpc_url: Clone::clone(&unused),
+                trace_rpc_url: unused,
+                eez: alloy_primitives::Address::ZERO,
+                rollup_id: 1,
+                deploy_block: 0,
+                beacon_url: None,
+            }),
+            Arc::new(
+                reth_chainspec::ChainSpecBuilder::mainnet()
+                    .cancun_activated()
+                    .build(),
+            ),
+            2,
+            0,
+            Arc::new(L1CanonicalHead::default()),
+            None,
+            eez_deriver::DeriverBoot::Peers,
+            Some(Arc::clone(&refuse)),
+        );
         let follower = UnsafeHeadFollower::new(
             committer,
+            deriver,
             mpsc::channel(1).1,
             serving(&[]),
             local,

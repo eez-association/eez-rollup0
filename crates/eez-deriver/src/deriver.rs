@@ -284,8 +284,8 @@ where
     /// [`Self::seed`] before the first catch-up.
     ///
     /// `refuse_txs` keeps the cross-chain txs of the blocks the Deriver drops,
-    /// by an L1-reorg retreat or a replay that replaces them, out of the L2
-    /// pool; the node's pool filter backs it.
+    /// by an L1-reorg retreat, a move back ([`Self::drop_above`]) or a replay
+    /// that replaces them, out of the L2 pool; the node's pool filter backs it.
     pub fn new(
         committer: BlockCommitterHandle<EezEngineTypes>,
         l2_provider: Arc<L2>,
@@ -1677,7 +1677,8 @@ where
             .committer
             .advance_safe_finalized(safe_header.clone(), finalized_hash)
             .await?;
-        if let Err(error) = self.replace_above(&safe_header).await {
+        // The empty block stays and a later batch posts it, so the prover needs its witness.
+        if let Err(error) = self.replace_above(&safe_header, true).await {
             event!(
                 name: "eez.deriver.l1.reorg.replace_failed",
                 Level::WARN,
@@ -1692,12 +1693,73 @@ where
         Ok(safe_hash)
     }
 
+    /// Drops the canonical blocks above `target` and ends at `target`, in two
+    /// steps. It commits the empty child of `target` while those blocks are
+    /// still canonical, which is a reth reorg: the L2 pool takes back their pure
+    /// L2 txs, and the refuse hook their cross-chain ones. It then moves the
+    /// head back to `target`, which unwinds only the empty block. Nothing
+    /// happens when the head is `target`. The caller holds the reconcile lock.
+    ///
+    /// # Errors
+    ///
+    /// `target` is not a canonical block below the head, or an L2 provider,
+    /// execution or committer failure. After a failure of the second step the
+    /// head stays on the empty block until the caller tries again.
+    pub async fn drop_above(
+        &self,
+        target: SealedHeader<alloy_consensus::Header>,
+    ) -> DeriverResult<()> {
+        let head = self.inner.committer.last_header();
+        if head.hash() == target.hash() {
+            event!(
+                name: "eez.deriver.drop_above.at_target",
+                Level::DEBUG,
+                target = target.number(),
+                target_hash = %target.hash(),
+                "the head is already the target; nothing to drop",
+            );
+            return Ok(());
+        }
+        if head.number() <= target.number() || self.l2_hash_at(target.number())? != target.hash() {
+            return Err(DeriverError::NotBelowHead {
+                number: target.number(),
+                hash: target.hash(),
+                head: head.number(),
+            });
+        }
+        // Never posted, so the prover needs no witness of it.
+        self.replace_above(&target, false).await?;
+        if let Err(error) = self.inner.committer.reorg_to(target.clone()).await {
+            event!(
+                name: "eez.deriver.drop_above.unwind_failed",
+                Level::WARN,
+                target = target.number(),
+                target_hash = %target.hash(),
+                error = %error,
+                "dropped the blocks above the target but could not move the head back to it; the next try moves it",
+            );
+            return Err(error.into());
+        }
+        event!(
+            name: "eez.deriver.drop_above.dropped",
+            Level::INFO,
+            target = target.number(),
+            target_hash = %target.hash(),
+            old_head = head.number(),
+            old_head_hash = %head.hash(),
+            "dropped the blocks above the target as a reorg; the head is the target",
+        );
+        Ok(())
+    }
+
     /// Drop the blocks above `cursor` by committing an empty block in their
     /// place while they are still canonical. That is a reth reorg, so the L2
     /// pool takes back their pure L2 txs; a rewind would lose them.
+    /// `feed_witness` sends the empty block to the prover's witness feed.
     async fn replace_above(
         &self,
         cursor: &SealedHeader<alloy_consensus::Header>,
+        feed_witness: bool,
     ) -> DeriverResult<()> {
         let head = self.inner.committer.last_header().number();
         let inputs = BlockHeaderInputs {
@@ -1710,10 +1772,9 @@ where
             let (payload, header) = self.execute_block(parent, &[], &inputs)?;
             if self.l2_hash_at(parent + 1)? != header.hash() {
                 self.refuse_cross_chain_txs(parent + 1..=head)?;
-                // feed_witness=true: a PRODUCED block, posted with the next batch.
                 self.inner
                     .committer
-                    .commit_derived(payload, header, true)
+                    .commit_derived(payload, header, feed_witness)
                     .await?;
                 break;
             }
@@ -3795,5 +3856,131 @@ mod replay_refusal_tests {
             refusal.lock().unwrap().take(),
             Some((vec![chain.cross_chain], chain.live.number, false))
         );
+    }
+}
+
+#[cfg(test)]
+mod drop_above_tests {
+    use std::sync::Mutex;
+
+    use alloy_rpc_types_engine::{PayloadStatus, PayloadStatusEnum};
+    use eez_driver::RefusedTxs;
+    use eez_driver::refused::test_chain::Chain;
+    use eez_l1::L1ReaderConfig;
+    use eez_primitives::EezPrimitives;
+    use reth_chainspec::ChainSpecBuilder;
+    use reth_engine_primitives::{BeaconEngineMessage, ConsensusEngineHandle, OnForkChoiceUpdated};
+    use reth_payload_builder::PayloadBuilderHandle;
+    use reth_provider::test_utils::MockEthProvider;
+    use tokio::sync::mpsc;
+
+    use super::*;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum EngineCall {
+        NewPayload(B256),
+        Forkchoice(B256),
+    }
+
+    /// A Deriver over the test chain whose head is `head`, on an engine that
+    /// answers VALID and records its calls, refusing into `refused`.
+    fn deriver_at(
+        chain: &Chain,
+        head: SealedHeader,
+        refused: &RefusedTxs,
+    ) -> (
+        Deriver<MockEthProvider<EezPrimitives>>,
+        Arc<Mutex<Vec<EngineCall>>>,
+    ) {
+        let l2 = Arc::new(MockEthProvider::<EezPrimitives>::new());
+        l2.add_header(chain.genesis.hash(), chain.genesis.header().clone());
+        for block in [&chain.sync, &chain.live] {
+            l2.add_block(block.hash(), block.clone().into_block());
+        }
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&calls);
+        let (engine, mut messages) =
+            mpsc::unbounded_channel::<BeaconEngineMessage<EezEngineTypes>>();
+        tokio::spawn(async move {
+            while let Some(message) = messages.recv().await {
+                let valid = PayloadStatus::from_status(PayloadStatusEnum::Valid);
+                match message {
+                    BeaconEngineMessage::NewPayload { payload, tx, .. } => {
+                        let call = EngineCall::NewPayload(payload.block_hash());
+                        log.lock().unwrap().push(call);
+                        let _ = tx.send(Ok(valid));
+                    }
+                    BeaconEngineMessage::ForkchoiceUpdated { state, tx, .. } => {
+                        let call = EngineCall::Forkchoice(state.head_block_hash);
+                        log.lock().unwrap().push(call);
+                        let _ = tx.send(Ok(OnForkChoiceUpdated::valid(valid)));
+                    }
+                    other => panic!("unexpected engine message: {other}"),
+                }
+            }
+        });
+        let committer = BlockCommitterHandle::spawn(
+            head,
+            chain.genesis.clone(),
+            chain.genesis.hash(),
+            ConsensusEngineHandle::new(engine),
+            PayloadBuilderHandle::new(mpsc::unbounded_channel().0),
+            None,
+        );
+        let unused = "http://127.0.0.1:1".parse().unwrap();
+        let reader = L1Reader::new(L1ReaderConfig {
+            rpc_url: Clone::clone(&unused),
+            trace_rpc_url: unused,
+            eez: Address::ZERO,
+            rollup_id: 1,
+            deploy_block: 0,
+            beacon_url: None,
+        });
+        let deriver = Deriver::new(
+            committer,
+            l2,
+            reader,
+            Arc::new(ChainSpecBuilder::mainnet().cancun_activated().build()),
+            2,
+            0,
+            Arc::new(L1CanonicalHead::default()),
+            None,
+            DeriverBoot::Peers,
+            Some(refused.hook()),
+        );
+        (deriver, calls)
+    }
+
+    /// The empty child of the target goes in while the dropped blocks are
+    /// canonical, a reorg that returns their txs to the pool; only then does
+    /// the head move back to the target. At the target, nothing happens.
+    #[tokio::test]
+    async fn drop_above_commits_the_empty_child_then_moves_back() {
+        let chain = Chain::default();
+        let refused = RefusedTxs::default();
+        let (deriver, calls) = deriver_at(&chain, chain.live.clone_sealed_header(), &refused);
+        let inputs = BlockHeaderInputs {
+            beneficiary: chain.genesis.beneficiary,
+            extra_data: Bytes::new(),
+        };
+        let (_, empty) = deriver.execute_block(0, &[], &inputs).unwrap();
+
+        deriver.drop_above(chain.genesis.clone()).await.unwrap();
+
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                EngineCall::NewPayload(empty.hash()),
+                EngineCall::Forkchoice(empty.hash()),
+                EngineCall::Forkchoice(chain.genesis.hash()),
+            ]
+        );
+        assert!(refused.refuses(&chain.cross_chain));
+        let head = deriver.inner.committer.last_header();
+        assert_eq!(head.hash(), chain.genesis.hash());
+
+        let (deriver, calls) = deriver_at(&chain, chain.genesis.clone(), &refused);
+        deriver.drop_above(chain.genesis.clone()).await.unwrap();
+        assert_eq!(*calls.lock().unwrap(), []);
     }
 }

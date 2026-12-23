@@ -284,7 +284,6 @@ pub(crate) fn p2p_config_from_env(
 
 /// What the sequencer side reads from the environment before it is built.
 pub(crate) struct Settings {
-    pub(crate) replicated: bool,
     pub(crate) sequencer_key: Option<PrivateKeySigner>,
     pub(crate) proving: Proving,
     pub(crate) blob_da: bool,
@@ -305,7 +304,6 @@ impl Settings {
 pub(crate) struct SequencerSide<P: BlockReader> {
     sequencer: Sequencer<EezEngineTypes>,
     pub(crate) batcher: Batcher<P>,
-    pub(crate) ledger: Arc<eez_composer::OptimisticallyIncluded>,
     pub(crate) deriver: Deriver<P>,
     pub(crate) submitter: Submitter,
     l1_watcher: L1Watcher,
@@ -346,7 +344,6 @@ where
         sync_mode: SyncMode,
     ) -> eyre::Result<Self> {
         let Settings {
-            replicated,
             sequencer_key,
             proving:
                 Proving {
@@ -405,7 +402,6 @@ where
             committed_da: Default::default(),
         };
         let mut rollups = HashMap::with_capacity(1);
-        let ledger = rollup_state.optimistic.clone();
         rollups.insert(rollup_id, rollup_state);
 
         // Submission RPC for postBatch. This can differ from the embedded L1
@@ -522,7 +518,6 @@ where
             timing,
             l2_genesis_timestamp,
             Arc::clone(&clock),
-            replicated,
         );
         let sequencer = Sequencer::composer(
             block_builder,
@@ -558,7 +553,6 @@ where
         Ok(Self {
             sequencer,
             batcher,
-            ledger,
             deriver,
             submitter,
             l1_watcher,
@@ -586,7 +580,6 @@ where
         let Self {
             sequencer,
             batcher,
-            ledger: _,
             deriver,
             submitter: _,
             l1_watcher,
@@ -632,9 +625,8 @@ where
                     overlay.run(Some(head_store.subscribe()), None),
                 );
             }
+            signed_heads = Some(head_store.subscribe());
             if let Some(journal) = block_committer.journal() {
-                let (private, rx) = watch::channel(None);
-                signed_heads = Some(rx);
                 task_executor.spawn_critical_task(
                     "eez-head-signer",
                     head_signer::run_replicated_signer(
@@ -644,11 +636,9 @@ where
                         domain,
                         journal.authority(),
                         head_store,
-                        private,
                     ),
                 );
             } else {
-                signed_heads = Some(head_store.subscribe());
                 let now_ms = SystemClock.now_unix_ms();
                 task_executor.spawn_critical_task(
                     "eez-head-signer",
@@ -684,16 +674,26 @@ where
     }
 }
 
-/// Rewinds the head to `settled`, L1's cursor, and returns how many transactions
-/// the dropped blocks held. The optimistic ledger that could post those blocks
-/// did not survive this process's restart.
+/// Moves the head back to `settled`, L1's cursor, through
+/// [`Deriver::drop_above`], and returns how many transactions the dropped
+/// blocks held. The optimistic ledger that could post those blocks did not
+/// survive this process's restart. The drop is a reth reorg: the pool takes
+/// back the blocks' pure L2 txs and the Deriver refuses their cross-chain ones.
 pub(crate) async fn drop_unsettled_tail<P>(
     provider: &P,
     committer: &BlockCommitterHandle<EezEngineTypes>,
+    deriver: &Deriver<P>,
     settled: u64,
 ) -> eyre::Result<usize>
 where
-    P: BlockReader<Block = eez_primitives::Block> + HeaderProvider<Header = Header>,
+    P: BlockReader<Block = eez_primitives::Block, Header = Header>
+        + HeaderProvider<Header = Header>
+        + StateProviderFactory
+        + Send
+        + Sync
+        + 'static,
+    <P as TransactionsProvider>::Transaction: Encodable2718,
+    <P as ReceiptProvider>::Receipt: alloy_consensus::TxReceipt<Log = alloy_primitives::Log>,
 {
     let head = committer.last_header().number();
     if head <= settled {
@@ -709,7 +709,10 @@ where
     let target = provider
         .sealed_header(settled)?
         .ok_or_else(|| eyre::eyre!("no local header at settled L2 height {settled}"))?;
-    committer.reorg_to(target).await?;
+    {
+        let _reconcile = committer.begin_reconcile().await;
+        deriver.drop_above(target).await?;
+    }
     event!(
         name: "eez.node.composer.unsettled_tail.dropped",
         Level::WARN,
@@ -718,7 +721,7 @@ where
         to = head,
         tx_count = tx_hashes.len(),
         ?tx_hashes,
-        "dropped the L2 blocks L1 has not settled; users resubmit their transactions, unless a composer process that leaves these blocks by a reorg returns them to its pool",
+        "dropped the L2 blocks L1 has not settled as a reorg: their pure L2 transactions are back in the pool, their cross-chain ones are refused and users resubmit them",
     );
     Ok(tx_hashes.len())
 }

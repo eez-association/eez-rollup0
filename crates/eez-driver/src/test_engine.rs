@@ -58,6 +58,8 @@ struct State {
     next_job: u64,
     fcu_statuses: VecDeque<MockStatus>,
     new_payload_statuses: VecDeque<MockStatus>,
+    /// Bytes of extra data each built block carries.
+    padding: usize,
 }
 
 type PayloadFuture =
@@ -129,6 +131,11 @@ impl MockEngine {
     /// Logs a bundle release in call order.
     pub(crate) fn note_release(&self, hash: B256) {
         self.lock().log.push(EngineCall::BundleReleased { hash });
+    }
+
+    /// Gives each block built from now on `bytes` bytes of extra data.
+    pub(crate) fn pad_built_blocks(&self, bytes: usize) {
+        self.lock().padding = bytes;
     }
 
     /// Answers the next FCU without a queued status with `status`.
@@ -247,6 +254,7 @@ impl MockEngine {
             gas_limit: parent.gas_limit,
             beneficiary: attrs.suggested_fee_recipient,
             mix_hash: attrs.prev_randao,
+            extra_data: vec![0; state.padding].into(),
             ..Default::default()
         };
         let block = SealedBlock::seal_slow(reth_ethereum_primitives::Block {

@@ -175,8 +175,9 @@ impl Session {
 }
 
 impl Sessions {
-    // Preserve both counters. A delayed disconnect must never refer to a
-    // subscription opened by the next leader session on this process.
+    /// Ends and drops every session. The subscription and session ids keep
+    /// counting, so a delayed disconnect cannot name a subscription opened
+    /// after the next activation.
     pub(crate) fn stand_by(&mut self) {
         for mut session in self.table.drain(..) {
             session.end("sequencer on standby".into());

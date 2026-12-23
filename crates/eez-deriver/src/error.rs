@@ -49,6 +49,16 @@ pub enum DeriverError {
     /// Peers mode found an empty batch index: the boot never seeded it.
     #[error("batch index is empty in peers mode; boot must seed it before catch-up")]
     Unseeded,
+    /// A move back named a block that is not a canonical block below the head.
+    #[error("L2 block {number} ({hash}) is not a canonical block below the head {head}")]
+    NotBelowHead {
+        /// Height of the named block.
+        number: u64,
+        /// Hash of the named block.
+        hash: alloy_primitives::B256,
+        /// Height of the head.
+        head: u64,
+    },
     /// A resumed batch appends to a Sync block that is already finalized.
     #[error(
         "resumed batch would rewrite Sync block {l2_block}, at or below the finalized L2 head {finalized_l2}"

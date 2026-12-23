@@ -10,7 +10,9 @@
 //!
 //! - **Settled**: the observer's verdict leaves the entry in place; the
 //!   Deriver's cursor passing its height removes it
-//!   ([`OptimisticallyIncluded::resolve_below_cursor`]).
+//!   ([`OptimisticallyIncluded::resolve_below_cursor`]). An entry the cursor
+//!   covers whose Sync block is still canonical settled too, whatever the
+//!   verdict ([`OptimisticallyIncluded::settle_canonical`]).
 //! - **Failed**: the observer only marks it
 //!   ([`OptimisticallyIncluded::mark_failed`]); recovery (commit an empty
 //!   sibling over the block, charge the txs) reads it at the next slot event,
@@ -206,6 +208,25 @@ impl OptimisticallyIncluded {
     pub fn blocking_height(&self, cursor: u64) -> Option<u64> {
         let map = self.by_sync_height.lock().unwrap();
         map.range(cursor + 1..).next().map(|(h, _)| *h)
+    }
+
+    /// Settles each entry at or below `cursor`, whatever the observer's
+    /// verdict, whose Sync block is the block `canonical` gives at its height:
+    /// the Deriver keeps a Sync block only when L1 ended at it, so every tx it
+    /// holds ran. Call before [`Self::resolve_below_cursor`].
+    pub fn settle_canonical(
+        &self,
+        cursor: u64,
+        canonical: impl Fn(u64) -> Option<alloy_primitives::B256>,
+    ) {
+        let mut map = self.by_sync_height.lock().unwrap();
+        for (&height, entry) in map.range_mut(..=cursor) {
+            if matches!(entry.resolution, Resolution::Pending | Resolution::Failed)
+                && canonical(height) == Some(entry.block)
+            {
+                entry.resolution = Resolution::Settled;
+            }
+        }
     }
 
     /// Whether a batch above `cursor` may still replace its Sync block: one
@@ -874,6 +895,31 @@ mod tests {
         );
         assert!(pool.resolve_below_cursor(10).is_empty());
         assert!(rolled_out(&pool, 0).is_empty(), "nothing left to roll out");
+    }
+
+    /// The cursor settles a batch whose Sync block it kept, before or after a
+    /// verdict, and leaves any other batch to partial disposition.
+    #[test]
+    fn the_cursor_settles_a_batch_whose_sync_block_is_canonical() {
+        let pool = OptimisticallyIncluded::new();
+        let kept = B256::repeat_byte(0xbb);
+        let _ = pool.begin(10, pb_hash(0xa), hdr(), kept, vec![tx(1)]);
+        let _ = pool.begin(12, pb_hash(0xb), hdr(), kept, vec![tx(2)]);
+        let _ = pool.begin(
+            14,
+            pb_hash(0xc),
+            hdr(),
+            B256::repeat_byte(0xcc),
+            vec![tx(3)],
+        );
+        pool.mark_failed(12, pb_hash(0xb), AttemptCharge::Excluded);
+        pool.settle_canonical(14, |_| Some(kept));
+        let removed = pool.resolve_below_cursor(14);
+        assert_eq!(
+            removed.iter().map(|b| b.batch_id).collect::<Vec<_>>(),
+            [pb_hash(0xa), pb_hash(0xb)]
+        );
+        assert_eq!(pool.partial_to_dispose(14).unwrap().sync_height, 14);
     }
 
     #[test]

@@ -526,6 +526,21 @@ impl Sequencer {
         clock: eez_driver::SharedClock,
         tls: Option<ServerTls>,
     ) -> Self {
+        Self::launch(timeout, clock, tls, config()).await
+    }
+
+    /// A sequencer whose compose config is `serving`, so it refuses a
+    /// composer of [`config`].
+    pub(crate) async fn start_serving(serving: ComposeConfig) -> Self {
+        Self::launch(WAIT, Arc::new(eez_driver::SystemClock), None, serving).await
+    }
+
+    async fn launch(
+        timeout: Duration,
+        clock: eez_driver::SharedClock,
+        tls: Option<ServerTls>,
+        serving: ComposeConfig,
+    ) -> Self {
         let signer = signer(key(1), config().head_domain());
         let (heads, receiver) = watch::channel(None);
         let (engine, committer) = Engine::committer(&chain(2)[1].clone_sealed_header());
@@ -544,7 +559,7 @@ impl Sequencer {
         let url = format!("{scheme}://{}", listener.local_addr().unwrap());
         let blocks = MockEthProvider::<EezPrimitives>::new();
         let server = ComposeServer::new(
-            config(),
+            serving,
             signer.address(),
             receiver,
             blocks.clone(),
@@ -925,7 +940,7 @@ impl Composer {
     /// Follows `sequencer` with its head at `head`, once it is served.
     pub(crate) async fn start(sequencer: &Sequencer, head: &SealedBlock<Block>) -> Self {
         let client = SequencerClient::new(
-            &plaintext(&sequencer.url),
+            &[plaintext(&sequencer.url)],
             sequencer.signer.address(),
             config(),
         );

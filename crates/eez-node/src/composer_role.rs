@@ -1,5 +1,6 @@
 //! The composer role: an L2 node that follows the chain of the sequencer at
-//! `EEZ_SEQUENCER_URL` and builds the blocks that sequencer asks for. Its safe
+//! `EEZ_SEQUENCER_URL`, or of the leading member of the replicated sequencers
+//! it lists, and builds the blocks that sequencer asks for. Its safe
 //! and finalized heads are derived from L1, as a follower's are; its unsafe
 //! head follows the signed heads the sequencer streams, accepted only when
 //! `EEZ_SEQUENCER_ADDRESS` signed them.
@@ -18,7 +19,7 @@
 //! block this node never held, they are refused into the same set and
 //! dropped from the L2 pool.
 
-use std::{str::FromStr, sync::Arc};
+use std::{collections::HashSet, str::FromStr, sync::Arc};
 
 use alloy_primitives::Address;
 use eez_compose_rpc::{
@@ -59,14 +60,16 @@ const SEQUENCER_KEYS: [&str; 3] = [
     "EEZ_COMPOSE_TLS_KEY",
 ];
 
-/// Launches the composer role against the sequencer at `url`.
+/// Launches the composer role against the sequencer at `url`, or the members
+/// it lists, separated by commas.
 ///
 /// # Errors
 ///
 /// One of the sequencer's keys is set, `EEZ_SEQUENCER_ADDRESS` is missing or
-/// malformed, `url` is not a URI, the TLS files and `url`'s scheme do not go
-/// together or a TLS file is unusable, a composer-side variable is missing or
-/// malformed, the embedded L1 fails to launch, or the follower launch fails.
+/// malformed, `url` is not a list of distinct URIs of one scheme, the TLS
+/// files and that scheme do not go together or a TLS file is unusable, a
+/// composer-side variable is missing or malformed, the embedded L1 fails to
+/// launch, or the follower launch fails.
 pub(crate) async fn launch(builder: L2NodeBuilder, url: String) -> eyre::Result<()> {
     event!(
         name: "eez.node.launching",
@@ -77,14 +80,14 @@ pub(crate) async fn launch(builder: L2NodeBuilder, url: String) -> eyre::Result<
     );
     no_sequencer_keys(optional_env)?;
     let sequencer = sequencer_address_from_env()?;
-    let endpoint = sequencer_endpoint_from_env(&url)?;
+    let members = sequencer_endpoints_from_env(&url)?;
     let name = composer_name_from_env()?;
     event!(
         name: "eez.node.sequencer_link",
         Level::INFO,
         event_name = "eez.node.sequencer_link",
         %url,
-        link = %endpoint.security(),
+        link = %members[0].security(),
         "the link to the sequencer at {{url}} is {{link}}",
     );
     let (eez_registry, eezl2_address) = contracts_from_env()?;
@@ -146,7 +149,7 @@ pub(crate) async fn launch(builder: L2NodeBuilder, url: String) -> eyre::Result<
             context.timing,
             eez_evm::fee_collector(&node.chain_spec.genesis().config)?,
         );
-        let client = SequencerClient::new(&endpoint, sequencer, config);
+        let client = SequencerClient::new(&members, sequencer, config);
         let client = match name {
             Some(name) => client.with_name(name),
             None => client,
@@ -189,20 +192,64 @@ pub(crate) async fn launch(builder: L2NodeBuilder, url: String) -> eyre::Result<
     .await
 }
 
-/// The sequencer at `url`: plaintext for `http`, mutual TLS for `https`
-/// with the `EEZ_SEQUENCER_TLS_*` files.
-fn sequencer_endpoint_from_env(url: &str) -> eyre::Result<SequencerEndpoint> {
+/// The sequencer addresses in `urls`, separated by commas, in the order the
+/// composer tries them: plaintext for `http`, mutual TLS for `https` with the
+/// `EEZ_SEQUENCER_TLS_*` files.
+fn sequencer_endpoints_from_env(urls: &str) -> eyre::Result<Vec<SequencerEndpoint>> {
     let tls = link_tls::files_from_env(link_tls::COMPOSER)?
         .map(|files| ClientTls::load(&files))
         .transpose()
         .map_err(|e| eyre::eyre!("compose.v1 TLS: {e}"))?;
-    SequencerEndpoint::new(url, tls.as_ref()).map_err(|error| match error {
-        EndpointError::HttpsWithoutTls | EndpointError::TlsWithoutHttps => eyre::eyre!(
-            "EEZ_SEQUENCER_URL={url:?}: {error} ({})",
+    sequencer_endpoints(urls, tls.as_ref())
+}
+
+/// The addresses in `urls` with the TLS settings `tls`. An empty entry, an
+/// entry listed twice, `http` beside `https`, or an entry
+/// [`SequencerEndpoint::new`] refuses is an error naming `EEZ_SEQUENCER_URL`.
+fn sequencer_endpoints(
+    urls: &str,
+    tls: Option<&ClientTls>,
+) -> eyre::Result<Vec<SequencerEndpoint>> {
+    let refused = |reason: String| eyre::eyre!("EEZ_SEQUENCER_URL={urls:?}: {reason}");
+    let entries: Vec<&str> = urls.split(',').map(str::trim).collect();
+    if entries.iter().any(|url| url.is_empty()) {
+        return Err(refused(
+            "an address is empty; separate the addresses with single commas".to_owned(),
+        ));
+    }
+    let mut seen = HashSet::new();
+    if let Some(url) = entries
+        .iter()
+        .find(|url| !seen.insert(url.trim_end_matches('/').to_ascii_lowercase()))
+    {
+        return Err(refused(format!("{url} is listed twice")));
+    }
+    let scheme = |url: &str| {
+        url.split_once("://")
+            .map(|(scheme, _)| scheme.to_ascii_lowercase())
+    };
+    let has = |name: &str| {
+        entries
+            .iter()
+            .any(|url| scheme(url).as_deref() == Some(name))
+    };
+    if has("http") && has("https") {
+        return Err(refused(format!(
+            "it mixes http and https addresses; one TLS configuration ({}) serves all of them",
             link_tls::COMPOSER.join(", ")
-        ),
-        error => eyre::eyre!("EEZ_SEQUENCER_URL={url:?}: {error}"),
-    })
+        )));
+    }
+    entries
+        .into_iter()
+        .map(|url| {
+            SequencerEndpoint::new(url, tls).map_err(|error| match error {
+                EndpointError::HttpsWithoutTls | EndpointError::TlsWithoutHttps => refused(
+                    format!("{url}: {error} ({})", link_tls::COMPOSER.join(", ")),
+                ),
+                error => refused(format!("{url}: {error}")),
+            })
+        })
+        .collect()
 }
 
 /// `EEZ_COMPOSER_NAME`, this composer's name in its sequencer's logs; unset,
@@ -246,6 +293,30 @@ fn no_sequencer_keys(value: impl Fn(&str) -> eyre::Result<Option<String>>) -> ey
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One address or several, each distinct and of one scheme, is a list;
+    /// an empty entry, a repeated one or `http` beside `https` is refused
+    /// naming the variable.
+    #[test]
+    fn sequencer_addresses_are_distinct_and_of_one_scheme() {
+        for (urls, members) in [("http://a:1", 1), ("http://a:1, http://b:2,http://c:3", 3)] {
+            assert_eq!(
+                sequencer_endpoints(urls, None).unwrap().len(),
+                members,
+                "{urls}"
+            );
+        }
+        for (urls, says) in [
+            ("http://a:1,,http://b:2", "an address is empty"),
+            ("http://a:1,", "an address is empty"),
+            ("http://a:1,http://A:1/", "http://A:1/ is listed twice"),
+            ("http://a:1,https://b:2", "mixes http and https"),
+        ] {
+            let error = sequencer_endpoints(urls, None).unwrap_err().to_string();
+            assert!(error.starts_with("EEZ_SEQUENCER_URL="), "{error}");
+            assert!(error.contains(says), "{urls}: {error}");
+        }
+    }
 
     /// Each key set is refused by name; an unset or empty one is not.
     #[test]

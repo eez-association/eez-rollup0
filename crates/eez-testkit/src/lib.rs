@@ -2678,8 +2678,30 @@ impl NodeHandle {
         cfg: &NodeConfig<'_>,
         env: &[(&'static str, String)],
     ) -> Result<Self> {
+        Self::start_owned(name, cfg, env, signals::SEQUENCER_TICKET_ANSWERED).await
+    }
+
+    /// [`Self::start`] while L1 mines no blocks. The sequencer builds the
+    /// blocks that catch it up at boot itself and asks its composer for a block
+    /// only once L1 mines again: the pair is ready once its composer has joined.
+    pub async fn start_while_l1_stopped(
+        name: &str,
+        cfg: &NodeConfig<'_>,
+        env: &[(&'static str, String)],
+    ) -> Result<Self> {
+        Self::start_owned(name, cfg, env, signals::SEQUENCER_COMPOSER_JOINED).await
+    }
+
+    /// Starts the node on a datadir of its own, kept if the test fails, and
+    /// waits for `ready` as [`Self::start_ready_on`] does.
+    async fn start_owned(
+        name: &str,
+        cfg: &NodeConfig<'_>,
+        env: &[(&'static str, String)],
+        ready: &str,
+    ) -> Result<Self> {
         let mut datadir = FailureDatadir::new(&format!("eez-node-{name}"))?;
-        let mut handle = Self::start_with_datadir(name, datadir.path(), cfg, env).await?;
+        let mut handle = Self::start_ready_on(name, datadir.path(), cfg, env, ready).await?;
         datadir.fixture_ready();
         handle.owned_datadir = Some(datadir);
         Ok(handle)
@@ -2695,9 +2717,9 @@ impl NodeHandle {
     }
 
     /// [`Self::start_with_datadir`] for a restart while L1 mines no blocks.
-    /// The restarted sequencer gives tickets only for the L1 heads already
-    /// mined, so a composer that joins after the last of them is asked for no
-    /// block: the pair is ready once its composer has joined.
+    /// The restarted sequencer builds the blocks that catch it up itself and
+    /// gives tickets only for the L1 heads already mined, so its composer may
+    /// be asked for no block: the pair is ready once its composer has joined.
     pub async fn restart_while_l1_stopped(
         name: &str,
         datadir: &std::path::Path,
