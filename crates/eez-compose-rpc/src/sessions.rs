@@ -175,6 +175,14 @@ impl Session {
 }
 
 impl Sessions {
+    // Preserve both counters. A delayed disconnect must never refer to a
+    // subscription opened by the next leader session on this process.
+    pub(crate) fn stand_by(&mut self) {
+        for mut session in self.table.drain(..) {
+            session.end("sequencer on standby".into());
+        }
+    }
+
     /// Serves composer process `instance`, named `name`, on a new
     /// subscription in its own session, which keeps its id and first ticket,
     /// or in a new one whose first ticket is `next_ticket`, which takes the

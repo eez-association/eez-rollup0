@@ -4,7 +4,7 @@
 use super::*;
 use crate::attestation_quorum::AttestationQuorum;
 use crate::charges::MAX_BUNDLE_ATTEMPTS;
-use crate::composer::tests::chain_spec;
+use crate::composer::tests::{chain_spec, held};
 use crate::composer::{CrossChainExecCtx, CrossChainWiring, L1Posting, LocalComposer};
 use crate::held_pool::{HeldPool, HeldTx};
 use crate::rollup::RollupPool;
@@ -12,6 +12,7 @@ use alloy_consensus::Header;
 use alloy_primitives::U256;
 use alloy_provider::{ProviderBuilder, RootProvider, mock::Asserter};
 use async_trait::async_trait;
+use eez_conductor::Authority as _;
 use eez_driver::{BlockCommitterHandle, RollupTiming};
 use eez_evm::EezEvmConfig;
 use eez_l1::{BatchRecord, L1CanonicalHead, L1ReaderConfig, SubmitterConfig, scan::PostId};
@@ -64,6 +65,9 @@ struct Fixture {
     /// The composer side's pool.
     pool: Arc<HeldPool>,
     engine: tokio::task::JoinHandle<()>,
+    hold_adoption: Arc<std::sync::atomic::AtomicBool>,
+    adoption_started: Arc<tokio::sync::Notify>,
+    resume_adoption: Arc<tokio::sync::Notify>,
 }
 
 impl Drop for Fixture {
@@ -74,13 +78,29 @@ impl Drop for Fixture {
 
 impl Fixture {
     fn new(l1_provider: RootProvider) -> Self {
+        Self::with_reader_rpc(l1_provider, "http://127.0.0.1:1")
+    }
+
+    fn with_reader_rpc(l1_provider: RootProvider, rpc: &str) -> Self {
         let l2 = Arc::new(MockEthProvider::new());
         let evm_config = EezEvmConfig::new(Arc::new(chain_spec())).unwrap();
         let (engine_tx, mut engine_rx) = mpsc::unbounded_channel();
+        let hold_adoption = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let adoption_started = Arc::new(tokio::sync::Notify::new());
+        let resume_adoption = Arc::new(tokio::sync::Notify::new());
+        let (hold, started, resume) = (
+            hold_adoption.clone(),
+            adoption_started.clone(),
+            resume_adoption.clone(),
+        );
         let engine = tokio::spawn(async move {
             while let Some(message) = engine_rx.recv().await {
                 match message {
                     BeaconEngineMessage::ForkchoiceUpdated { tx, .. } => {
+                        if hold.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                            started.notify_one();
+                            resume.notified().await;
+                        }
                         tx.send(Ok(OnForkChoiceUpdated::valid(
                             alloy_rpc_types_engine::PayloadStatus::from_status(
                                 alloy_rpc_types_engine::PayloadStatusEnum::Valid,
@@ -88,7 +108,13 @@ impl Fixture {
                         )))
                         .unwrap();
                     }
-                    _ => panic!("recovery fixture only expects rollback FCUs"),
+                    BeaconEngineMessage::NewPayload { tx, .. } => {
+                        tx.send(Ok(alloy_rpc_types_engine::PayloadStatus::from_status(
+                            alloy_rpc_types_engine::PayloadStatusEnum::Valid,
+                        )))
+                        .unwrap();
+                    }
+                    _ => panic!("unexpected recovery engine message"),
                 }
             }
         });
@@ -103,8 +129,8 @@ impl Fixture {
         let signer =
             alloy_signer_local::PrivateKeySigner::from_bytes(&B256::repeat_byte(1)).unwrap();
         let reader = L1ReaderConfig {
-            rpc_url: "http://127.0.0.1:1".parse().unwrap(),
-            trace_rpc_url: "http://127.0.0.1:1".parse().unwrap(),
+            rpc_url: rpc.parse().unwrap(),
+            trace_rpc_url: rpc.parse().unwrap(),
             eez: Address::ZERO,
             rollup_id: 1,
             deploy_block: 0,
@@ -199,6 +225,9 @@ impl Fixture {
             batcher,
             pool,
             engine,
+            hold_adoption,
+            adoption_started,
+            resume_adoption,
         }
     }
 
@@ -521,13 +550,14 @@ async fn excluded_failure_before_rival_is_indexed_does_not_evict() {
         };
         assert_eq!(charge, AttemptCharge::Excluded);
         rollup.optimistic.mark_failed(10, BATCH, charge);
-        let failed = rollup.optimistic.take_failed_for_recovery(9).unwrap();
+        let failed = rollup.optimistic.failed_for_recovery(9).unwrap();
 
         // Exercise the charges directly: rollback receipt checks use a separate
         // HTTP client that is outside the fixture's mocked provider.
         let disposition = failed_batch_charges(&failed, &[]);
         fixture.batcher.inner.composer.dispose(1, vec![disposition]);
 
+        assert!(rollup.optimistic.finish_failed_recovery(10, BATCH));
         // The rival's batch is indexed only after our failure was recovered. It
         // must not reach partial disposition and charge a culprit.
         rollup
@@ -535,7 +565,7 @@ async fn excluded_failure_before_rival_is_indexed_does_not_evict() {
             .append(record(101, 10, B256::repeat_byte(0xb2)));
         assert!(rollup.optimistic.resolve_below_cursor(10).is_empty());
         assert!(rollup.optimistic.partial_to_dispose(10).is_none());
-        assert!(rollup.optimistic.take_failed_for_recovery(9).is_none());
+        assert!(rollup.optimistic.failed_for_recovery(9).is_none());
 
         // tx0 was one strike from MAX_BUNDLE_ATTEMPTS; only the batched txs
         // pay an exclusion, and the queued suffix is untouched.
@@ -544,4 +574,386 @@ async fn excluded_failure_before_rival_is_indexed_does_not_evict() {
         }
         fixture.assert_held(&expected);
     }
+}
+
+#[tokio::test]
+async fn sibling_commit_keeps_failed_transactions_in_the_checkpoint() {
+    let (server, url) = null_receipt_server().await;
+    let fixture = Fixture::with_reader_rpc(
+        ProviderBuilder::default().connect_mocked_client(Asserter::new()),
+        &url,
+    );
+    let rollup = fixture.rollup();
+    let tx = held(SENDER, Direction::Outbound, 0, 1);
+    fixture.pool.push_contiguous(tx.clone(), 0).unwrap();
+    for h in [header(9), header(10)] {
+        rollup.l2_provider.add_header(h.hash(), h.header().clone());
+    }
+    let _ = rollup
+        .optimistic
+        .begin(10, BATCH, header(9), header(10).hash(), vec![(&tx).into()]);
+    rollup
+        .optimistic
+        .mark_failed(10, BATCH, AttemptCharge::None);
+    fixture
+        .hold_adoption
+        .store(true, std::sync::atomic::Ordering::Release);
+    let recovery = fixture.batcher.recover_batches(1, rollup, 0);
+    tokio::pin!(recovery);
+    tokio::select! {
+        () = fixture.adoption_started.notified() => {},
+        result = &mut recovery => panic!("recovery never reached sibling adoption: {result:?}"),
+        () = tokio::time::sleep(Duration::from_secs(5)) => panic!("sibling adoption did not start"),
+    }
+    // The journal checkpoint precedes this adoption, so the failed batch must
+    // still be live state with its charges suspended.
+    assert_eq!(
+        rollup.optimistic.failed_for_recovery(0).unwrap().txs[0].hash,
+        tx.hash
+    );
+    fixture.resume_adoption.notify_one();
+    assert!(matches!(recovery.await, Some(RecoveryOutcome::HeadMoved)));
+    assert!(rollup.optimistic.failed_for_recovery(0).is_none());
+    fixture.assert_held(&[tx]);
+    server.stop().unwrap();
+    server.stopped().await;
+}
+
+/// A successor restores the sibling checkpoint: the entry is still Failed but
+/// the sibling already holds its height. Recovery must only remove the batch
+/// with its charges, once, without building another sibling.
+#[tokio::test]
+async fn restored_sibling_checkpoint_builds_no_second_sibling() {
+    let (server, url) = null_receipt_server().await;
+    let fixture = Fixture::with_reader_rpc(
+        ProviderBuilder::default().connect_mocked_client(Asserter::new()),
+        &url,
+    );
+    let rollup = fixture.rollup();
+    let tx = held(SENDER, Direction::Outbound, 0, 1);
+    fixture.pool.push_contiguous(tx.clone(), 0).unwrap();
+    // The committer's head, header(10), is the sibling; the failed block differs.
+    let sibling = header(10);
+    rollup
+        .l2_provider
+        .add_header(sibling.hash(), sibling.header().clone());
+    let failed_block = B256::repeat_byte(0xfb);
+    let _ = rollup
+        .optimistic
+        .begin(10, BATCH, header(9), failed_block, vec![(&tx).into()]);
+    rollup
+        .optimistic
+        .mark_failed(10, BATCH, AttemptCharge::None);
+    // Any sibling build would adopt through a forkchoice update and stall here.
+    fixture
+        .hold_adoption
+        .store(true, std::sync::atomic::Ordering::Release);
+
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture.batcher.recover_batches(1, rollup, 0),
+    )
+    .await
+    .expect("recovery must not build another sibling");
+    assert!(matches!(outcome, Some(RecoveryOutcome::HeadUnchanged)));
+    assert_eq!(
+        fixture.batcher.inner.committer.last_header().hash(),
+        sibling.hash()
+    );
+    assert!(rollup.optimistic.failed_for_recovery(0).is_none());
+    assert!(
+        fixture
+            .batcher
+            .recover_batches(1, rollup, 0)
+            .await
+            .is_none(),
+        "a second pass finds nothing left to recover"
+    );
+    fixture.assert_held(&[tx]);
+    server.stop().unwrap();
+    server.stopped().await;
+}
+
+/// Replies `null` to every receipt query.
+async fn null_receipt_server() -> (jsonrpsee::server::ServerHandle, String) {
+    let mut rpc = jsonrpsee::RpcModule::new(());
+    rpc.register_method("eth_getTransactionReceipt", |_, _, _| {
+        serde_json::Value::Null
+    })
+    .unwrap();
+    let server = jsonrpsee::server::ServerBuilder::default()
+        .build("127.0.0.1:0")
+        .await
+        .unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    (server.start(rpc), url)
+}
+
+/// Real Raft replication with the ledger as the application checkpoint; no L1 mining.
+async fn observer_cluster(
+    ledger: &Arc<OptimisticallyIncluded>,
+) -> eez_conductor::testing::LeaderCluster {
+    let cluster = eez_conductor::testing::leader_cluster("observer-regression").await;
+    let ledger = ledger.clone();
+    cluster
+        .leader
+        .install_checkpoint(Arc::new(move || ledger.checkpoint()))
+        .unwrap();
+    cluster
+}
+
+/// Commits a delivery for `id` and returns the authority that observes it.
+async fn authorize(
+    conductor: &eez_conductor::Conductor,
+    session: eez_conductor::state::Session,
+    ledger: &OptimisticallyIncluded,
+    id: &str,
+) -> DeliveryAuthority {
+    conductor
+        .write(
+            session,
+            eez_conductor::state::Change::Delivery {
+                id: id.into(),
+                data: vec![1],
+                checkpoint: ledger.checkpoint().unwrap(),
+                branch: None,
+                expected: None,
+            },
+        )
+        .await
+        .unwrap();
+    DeliveryAuthority {
+        authority: Arc::new(conductor.clone()),
+        session,
+        generation: conductor.generation(),
+        id: id.into(),
+    }
+}
+
+#[tokio::test]
+async fn pre_pause_observer_cannot_retire_or_fail_a_restored_delivery() {
+    let ledger = Arc::new(OptimisticallyIncluded::new());
+    let cluster = observer_cluster(&ledger).await;
+    let (conductor, session) = (&cluster.leader, cluster.session);
+    let _ = ledger.begin(10, BATCH, header(9), header(10).hash(), vec![]);
+    let old = authorize(conductor, session, &ledger, "batch").await;
+    ledger.resolve_below_cursor(10);
+    let operation = conductor.operations().lock().await;
+    let observer = record_verdict(&ledger, 10, BATCH, None, Some(&old));
+    tokio::pin!(observer);
+    assert!(futures_util::poll!(&mut observer).is_pending());
+    conductor.pause();
+    ledger.restore(&conductor.state().checkpoint).unwrap();
+    conductor
+        .activate(session, 2, conductor.state().revision)
+        .await
+        .unwrap();
+    assert!(
+        conductor.is_current(session),
+        "the Raft term alone would accept the old task"
+    );
+    drop(operation);
+    observer.await;
+    record_verdict(
+        &ledger,
+        10,
+        BATCH,
+        Some(BundleVerdict::Failed {
+            charge: AttemptCharge::None,
+        }),
+        Some(&old),
+    )
+    .await;
+    assert!(ledger.is_pending(10, BATCH));
+    assert!(conductor.state().deliveries.contains_key("batch"));
+    let current = DeliveryAuthority {
+        generation: conductor.generation(),
+        authority: Arc::new(conductor.clone()),
+        session,
+        id: old.id.clone(),
+    };
+    // Also guard a same-activation empty verdict, independently of generation.
+    record_verdict(&ledger, 10, BATCH, None, Some(&current)).await;
+    assert!(conductor.state().deliveries.contains_key("batch"));
+    ledger.resolve_below_cursor(10);
+    record_verdict(&ledger, 10, BATCH, None, Some(&current)).await;
+    assert!(!conductor.state().deliveries.contains_key("batch"));
+    cluster.shutdown().await;
+}
+
+#[test]
+fn only_committed_settlements_wait_for_the_cursor() {
+    let mut settlement = eez_l1::scan::Settlement::default();
+    settlement.final_state = Some(B256::repeat_byte(7));
+    let included = SendOutcome::Included {
+        tx_hash: BATCH,
+        l1_block: 42,
+        settlement,
+    };
+    for verdict in [BundleVerdict::Settled, BundleVerdict::SettledPartial] {
+        assert_eq!(awaits_cursor(verdict, &included, true), Some(42));
+        assert_eq!(awaits_cursor(verdict, &included, false), None);
+    }
+    let unresolved = BundleVerdict::Unresolved { l1_block: 9 };
+    assert_eq!(awaits_cursor(unresolved, &included, false), Some(9));
+    let failed = BundleVerdict::Failed {
+        charge: AttemptCharge::None,
+    };
+    assert_eq!(awaits_cursor(failed, &included, true), None);
+}
+
+/// A committed settlement observer must stay registered until the cursor
+/// resolves its entry: if it returned, takeover replay would respawn an
+/// observer for the retained delivery on every controller tick.
+#[tokio::test]
+async fn committed_settlement_observer_holds_until_the_cursor_resolves() {
+    let fixture = Fixture::new(ProviderBuilder::default().connect_mocked_client(Asserter::new()));
+    let ledger = Arc::new(OptimisticallyIncluded::new());
+    let cluster = observer_cluster(&ledger).await;
+    let (conductor, session) = (&cluster.leader, cluster.session);
+    let _ = ledger.begin(10, BATCH, header(9), header(10).hash(), vec![]);
+    let authority = authorize(conductor, session, &ledger, "batch").await;
+    let settles = [BundleVerdict::Settled, BundleVerdict::SettledPartial];
+    // An RPC settle verdict cannot retire the delivery before canonical reconciliation.
+    for verdict in settles {
+        record_verdict(&ledger, 10, BATCH, Some(verdict), Some(&authority)).await;
+        assert!(ledger.is_pending(10, BATCH));
+        assert!(conductor.state().deliveries.contains_key("batch"));
+    }
+    let submitter = fixture.batcher.inner.submitter.clone();
+    let watcher = watch_unresolved(1, 10, BATCH, 100, &ledger, &submitter, Some(&authority));
+    tokio::pin!(watcher);
+    assert!(
+        tokio::time::timeout(UNRESOLVED_POLL_INTERVAL * 3, &mut watcher)
+            .await
+            .is_err(),
+        "the observer must keep running while the entry is pending"
+    );
+    assert!(conductor.state().deliveries.contains_key("batch"));
+    ledger.resolve_below_cursor(10);
+    tokio::time::timeout(Duration::from_secs(5), watcher)
+        .await
+        .expect("the cursor resolution ends the observer");
+    assert!(!conductor.state().deliveries.contains_key("batch"));
+    assert!(ledger.partial_to_dispose(10).is_some());
+    // A settle verdict reaching a resolved entry while its delivery is still
+    // journaled retires the delivery without overwriting canonical disposition.
+    for (i, verdict) in settles.into_iter().enumerate() {
+        let id = format!("late-{i}");
+        let late = authorize(conductor, session, &ledger, &id).await;
+        record_verdict(&ledger, 10, BATCH, Some(verdict), Some(&late)).await;
+        assert!(!conductor.state().deliveries.contains_key(&id));
+        assert!(
+            ledger.partial_to_dispose(10).is_some(),
+            "canonical nonce disposition must not be overwritten by the old verdict"
+        );
+    }
+    cluster.shutdown().await;
+}
+
+/// A successor restores a checkpoint taken before an L1 reorg it already
+/// consumed: a settlement above its retreated cursor would block emission with
+/// no observer left. Before activation, the ones L1 dropped or reverted leave
+/// the ledger uncharged; the one L1 still holds stays for the lagging index to
+/// confirm, and nothing at or below the cursor is touched.
+#[tokio::test]
+async fn takeover_drops_restored_settlements_l1_no_longer_holds() {
+    let (at_cursor, reverted, kept) = (
+        B256::repeat_byte(0xa0),
+        B256::repeat_byte(0xa4),
+        B256::repeat_byte(0xa3),
+    );
+    let mut rpc = jsonrpsee::RpcModule::new(());
+    rpc.register_method("eth_getTransactionReceipt", move |params, _, _| {
+        let (hash,): (B256,) = params.parse().unwrap();
+        let status = match hash {
+            h if h == kept => "0x1",
+            h if h == reverted => "0x0",
+            _ => return serde_json::Value::Null,
+        };
+        serde_json::json!({
+            "transactionHash": hash, "transactionIndex": "0x0", "blockHash": B256::repeat_byte(1),
+            "blockNumber": "0x65", "from": Address::ZERO, "to": Address::ZERO,
+            "cumulativeGasUsed": "0x5208", "gasUsed": "0x5208", "effectiveGasPrice": "0x1",
+            "status": status, "type": "0x0", "logs": [], "logsBloom": format!("0x{}", "00".repeat(256))
+        })
+    })
+    .unwrap();
+    let server = jsonrpsee::server::ServerBuilder::default()
+        .build("127.0.0.1:0")
+        .await
+        .unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let server = server.start(rpc);
+    let fixture = Fixture::with_reader_rpc(
+        ProviderBuilder::default().connect_mocked_client(Asserter::new()),
+        &url,
+    );
+    let rollup = fixture.rollup();
+    let txs: Vec<_> = (1..=4)
+        .map(|i| held(Address::repeat_byte(0x20 + i), Direction::Outbound, 0, i))
+        .collect();
+    let entries = [(9, at_cursor), (10, BATCH), (11, reverted), (12, kept)];
+    for ((height, post), tx) in entries.into_iter().zip(&txs) {
+        fixture.pool.push_contiguous(tx.clone(), 0).unwrap();
+        let _ = rollup.optimistic.begin(
+            height,
+            post,
+            header(height - 1),
+            header(height).hash(),
+            vec![tx.into()],
+        );
+        if post == reverted {
+            rollup.optimistic.mark_settled_partial(height, post);
+        } else {
+            rollup.optimistic.mark_settled(height, post);
+        }
+    }
+    // The reorg already retreated this node's cursor to 9.
+    rollup
+        .l1_head
+        .append(record(100, 9, B256::repeat_byte(0x90)));
+    assert_eq!(rollup.optimistic.blocking_height(9), Some(10));
+
+    let batcher = &fixture.batcher;
+    let budget = Duration::from_secs(5);
+    assert!(
+        batcher
+            .reconcile_restored_settlements(budget)
+            .await
+            .unwrap()
+    );
+    assert_eq!(rollup.optimistic.settled_above(9), vec![(12, kept)]);
+    assert_eq!(rollup.optimistic.blocking_height(9), Some(12));
+    // The ledger names no bodies: every tx stays held, uncharged.
+    fixture.assert_held(&txs);
+    // Nothing left to roll out: the caller need not retreat again.
+    assert!(
+        !batcher
+            .reconcile_restored_settlements(budget)
+            .await
+            .unwrap()
+    );
+    server.stop().unwrap();
+    server.stopped().await;
+}
+
+/// A takeover retreat must drop the blocks above `safe` by committing an empty
+/// sibling, as the Deriver does, not by rewinding: a rewind loses the dropped
+/// blocks' pure L2 txs instead of returning them to reth's pool.
+#[tokio::test]
+async fn retreat_commits_an_empty_sibling_instead_of_rewinding() {
+    let fixture = Fixture::new(ProviderBuilder::default().connect_mocked_client(Asserter::new()));
+    let l2 = &fixture.rollup().l2_provider;
+    let (safe, dropped) = (header(9), header(10));
+    l2.add_header(safe.hash(), safe.header().clone());
+    l2.add_block(
+        dropped.hash(),
+        reth_ethereum_primitives::Block::new(dropped.header().clone(), Default::default()),
+    );
+    fixture.batcher.retreat_to(safe.clone()).await.unwrap();
+    let head = fixture.batcher.inner.committer.last_header();
+    assert_eq!(head.number(), 10, "a rewind would leave the head at 9");
+    assert_eq!(head.parent_hash(), safe.hash());
+    assert_ne!(head.hash(), dropped.hash());
 }
