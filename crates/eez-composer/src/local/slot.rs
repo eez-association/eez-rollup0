@@ -670,6 +670,9 @@ impl Inspector<EezEvmTypes> for StaticFrames {
     }
 }
 
+/// Intrinsic gas, the least a read that runs costs.
+const MIN_READ_GAS: u64 = 21_000;
+
 /// Run one L1-to-L2 read on `fork`, keeping none of its writes.
 ///
 /// The target is called in static context by the L2 proxy of the L1 source,
@@ -688,7 +691,7 @@ fn execute_read(
     if target == manager {
         return Ok(ExecutionOutcome::Resolved {
             return_data: Vec::new(),
-            gas_used: 0,
+            gas_used: MIN_READ_GAS,
             success: false,
         });
     }

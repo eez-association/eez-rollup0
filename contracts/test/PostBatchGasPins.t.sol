@@ -86,6 +86,17 @@ contract PostBatchGasPinsTest is Test {
     /// Measured 13_540 (worst rung); pinned at measured x 1.10 rounded up.
     uint256 private constant READ_SCAN_GAS_PIN = 15_000;
 
+    /// Mirrors `READ_LOOKUP_GAS_PIN` in `crates/eez-composer/src/composer/budget.rs`:
+    /// what a read costs the L1 tx making it when its static entry is the first.
+    /// Measured 39_745 (`--isolate`; 32_245 without); pinned at measured x 1.10
+    /// rounded up.
+    uint256 private constant READ_LOOKUP_GAS_PIN = 44_000;
+
+    /// Mirrors `READ_LOOKUP_WORD_GAS_PIN` in `crates/eez-composer/src/composer/budget.rs`:
+    /// what each return-data word adds to that. Measured 2_705 (worst rung);
+    /// pinned at measured x 1.10 rounded up.
+    uint256 private constant READ_LOOKUP_WORD_GAS_PIN = 3_000;
+
     uint64 private constant ROLLUP_ID = 1;
     uint256 private constant PROVER_KEY = 0xA11CE;
     bytes32 private constant GENESIS_ROOT = keccak256("postbatch gas pin genesis");
@@ -99,8 +110,10 @@ contract PostBatchGasPinsTest is Test {
     /// L1-to-L2 reads every built batch carries, and each one's return-data words.
     uint256 private reads;
     uint256 private readWords;
-    /// When set, every read is this call, pinned to a root that is not live.
-    bytes32 private staleReadHash;
+    /// When set, every read is this call, pinned to a root that is not live
+    /// unless `readsLive`.
+    bytes32 private readHash;
+    bool private readsLive;
 
     function setUp() external {
         vm.roll(100);
@@ -237,23 +250,41 @@ contract PostBatchGasPinsTest is Test {
     /// at another root costs most: its root pin is read too.
     function testReadScanGasPinCoversEntriesAhead() external {
         uint256[3] memory rungs = [uint256(1), 10, 50];
-        uint256 none = _scanGas(0);
+        uint256 none = _lookupGas(0, false);
         for (uint256 i = 0; i < rungs.length; i++) {
-            uint256 marginal = (_scanGas(rungs[i]) - none) / rungs[i];
+            uint256 marginal = (_lookupGas(rungs[i], false) - none) / rungs[i];
             console.log("static entries ahead:", rungs[i]);
             console.log("  marginal per entry:", marginal);
             assertLe(marginal, READ_SCAN_GAS_PIN, "observed marginal exceeds READ_SCAN_GAS_PIN");
         }
     }
 
-    /// Gas of a read through its proxy that scans `ahead` entries and finds none.
-    function _scanGas(uint256 ahead) private returns (uint256 gasUsed) {
+    /// A read also loads its own static entry, return data included.
+    function testReadLookupGasPinsCoverReturnData() external {
+        uint256[4] memory wordRungs = [uint256(1), 32, 128, 600];
+        readWords = 0;
+        uint256 empty = _lookupGas(1, true);
+        console.log("lookup without return data:", empty);
+        assertLe(empty, READ_LOOKUP_GAS_PIN, "observed lookup exceeds READ_LOOKUP_GAS_PIN");
+        for (uint256 i = 0; i < wordRungs.length; i++) {
+            readWords = wordRungs[i];
+            uint256 marginal = (_lookupGas(1, true) - empty) / readWords;
+            console.log("return-data words:", readWords);
+            console.log("  marginal per word:", marginal);
+            assertLe(marginal, READ_LOOKUP_WORD_GAS_PIN, "observed marginal exceeds READ_LOOKUP_WORD_GAS_PIN");
+        }
+    }
+
+    /// Gas of a read through its proxy that finds the first of `entries` if they
+    /// are `live`, and scans them all otherwise.
+    function _lookupGas(uint256 entries, bool live) private returns (uint256 gasUsed) {
         delete touched;
         (EEZ eez, ECDSAProofSystem[] memory proofSystems) = _deployProtocol(1);
         address proxy = eez.createCrossChainProxy(address(0xBEEF), ROLLUP_ID);
         touched.push(proxy);
-        reads = ahead;
-        staleReadHash = eez.computeCrossChainCallHash(
+        reads = entries;
+        readsLive = live;
+        readHash = eez.computeCrossChainCallHash(
             true, address(this), eez.MAINNET_ROLLUP_ID(), address(0xBEEF), ROLLUP_ID, 0, 0, ""
         );
         (bool posted,) = address(eez).call(_postCall(eez, proofSystems, address(0), 0, 1, true, 0));
@@ -264,8 +295,8 @@ contract PostBatchGasPinsTest is Test {
         uint256 before = gasleft();
         (bool found, bytes memory reason) = proxy.staticcall("");
         gasUsed = before - gasleft();
-        assertFalse(found, "no entry matches");
-        assertEq(bytes4(reason), bytes4(keccak256("ExecutionNotFound()")), "lookup failure");
+        assertEq(found, live, "an entry matches when live");
+        if (!live) assertEq(bytes4(reason), bytes4(keccak256("ExecutionNotFound()")), "lookup failure");
     }
 
     /// A batch attested by M of N attesters carries one proof per proof system,
@@ -446,11 +477,11 @@ contract PostBatchGasPinsTest is Test {
             }
             ExpectedRootPerRollup[] memory roots = new ExpectedRootPerRollup[](1);
             roots[0] = ExpectedRootPerRollup({
-                rollupId: ROLLUP_ID, root: staleReadHash == 0 ? root : keccak256(abi.encode("stale", i))
+                rollupId: ROLLUP_ID, root: readHash == 0 || readsLive ? root : keccak256(abi.encode("stale", i))
             });
             entries[i] = StaticExecutionEntry({
                 expectedRoots: roots,
-                proxyEntryHash: staleReadHash == 0 ? keccak256(abi.encode("read", i)) : staleReadHash,
+                proxyEntryHash: readHash == 0 ? keccak256(abi.encode("read", i)) : readHash,
                 l2ToL1Calls: new L2ToL1Call[](0),
                 rollingHash: bytes32(0),
                 destinationRollupId: ROLLUP_ID,

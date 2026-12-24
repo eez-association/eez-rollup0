@@ -17,7 +17,7 @@ use tracing::{Level, event};
 
 use super::budget::{
     BatchBudget, BlockGasFit, PostBatchGasBudget, block_gas_fit, declared_gas_limit,
-    gas_limit_violation, read_scan_gas, tx_read_budget,
+    gas_limit_violation, read_lookup_gas, tx_read_budget,
 };
 use super::nonces::source_nonce;
 use super::post_batch::merged_outbound_entry;
@@ -2390,9 +2390,9 @@ impl CrossChainDrain {
 
                     // On L1 each read scans the static entries ahead of its own.
                     // With none of another tx's ahead, no slot is cheaper.
-                    let entries_ahead = self.read_positions.len();
-                    let scan_gas = read_scan_gas(read_positions.len(), entries_ahead);
-                    if gas_left < scan_gas && entries_ahead == 0 {
+                    let reads = &composition.source.batch.staticEntries;
+                    let least_lookup_gas = read_lookup_gas(reads, 0);
+                    if gas_left < least_lookup_gas {
                         event!(
                             name: "eez.composer.cc_compose.read_gas_unfittable",
                             Level::WARN,
@@ -2400,13 +2400,14 @@ impl CrossChainDrain {
                             tx_idx = idx,
                             tx_hash = %held.hash,
                             gas_left,
-                            scan_gas,
-                            "the tx's gas limit does not cover its reads' scans in any slot; evicting (resubmit with a higher gas limit)",
+                            lookup_gas = least_lookup_gas,
+                            "the tx's gas limit does not cover its reads' lookups in any slot; evicting (resubmit with a higher gas limit)",
                         );
                         push_poison_root(&mut self.poison, &mut self.poison_gaps, held);
                         continue;
                     }
-                    if gas_left < scan_gas {
+                    let lookup_gas = read_lookup_gas(reads, self.read_positions.len());
+                    if gas_left < lookup_gas {
                         event!(
                             name: "eez.composer.cc_compose.inbound_read_deferred",
                             Level::INFO,
@@ -2416,8 +2417,8 @@ impl CrossChainDrain {
                             sender = %held.sender,
                             nonce = held.nonce,
                             gas_left,
-                            scan_gas,
-                            "the tx's gas limit does not cover scanning the reads ahead of its own; holding it for a later slot",
+                            lookup_gas,
+                            "the tx's gas limit does not cover its reads' lookups behind the reads ahead of them; holding it for a later slot",
                         );
                         read_gaps.push((held.sender, held.direction, held.nonce));
                         continue;
@@ -2468,6 +2469,21 @@ impl CrossChainDrain {
                         &composition.source.batch.staticEntries,
                         &target_reads,
                     );
+                    // No slot is roomier; a cut would hold back the queue.
+                    if !candidate_budget.fits_alone(cost) {
+                        event!(
+                            name: "eez.composer.cc_compose.postbatch_gas_unfittable",
+                            Level::WARN,
+                            rollup_id,
+                            tx_idx = idx,
+                            tx_hash = %held.hash,
+                            cost = candidate_budget.standalone_cost(cost),
+                            budget = candidate_budget.cap,
+                            "the tx alone exceeds the postBatch gas budget; evicting (resubmit a cheaper call)",
+                        );
+                        push_poison_root(&mut self.poison, &mut self.poison_gaps, held);
+                        continue;
+                    }
                     if !candidate_budget.try_accept(cost) {
                         self.end = DrainEnd::Cut {
                             cut: BudgetCut::PostBatchGas {

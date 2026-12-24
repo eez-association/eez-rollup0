@@ -581,6 +581,78 @@ async fn used_up_reads_hold_back_only_reading_txs() {
     }
 }
 
+/// A read over the whole postBatch gas budget is evicted even behind an accepted
+/// tx, and the txs behind it still compose.
+#[tokio::test]
+async fn an_oversized_read_does_not_hold_back_the_queue() {
+    let fixture = Fixture::new();
+    let deliver = fixture.inbound_call();
+    // With calldata: return 20 KiB. None: increment.
+    fixture.l2.add_account(
+        Address::repeat_byte(0x24),
+        ExtendedAccount::new(0, U256::ZERO)
+            .with_bytecode(bytes!("366012575f54600101805f555f5260205ff35b6150005ff3")),
+    );
+    let oversized = read_wrapper(&fixture, 0x52, 1);
+    let txs = [(21, deliver), (22, oversized), (23, deliver)]
+        .map(|(key, to)| inbound_tx(&funded(&fixture, key), to, 0));
+    for tx in &txs {
+        fixture.pool.push_contiguous(tx.clone(), 0).unwrap();
+    }
+    let drain = fixture.compose(fixture.l1_parent, Ok(None)).await.unwrap();
+    let built = drain.block.expect("the deliveries compose").txs;
+    let built: Vec<_> = built.iter().map(|tx| tx.hash).collect();
+    assert_eq!(built, [txs[0].hash, txs[2].hash]);
+    assert_eq!(fixture.held().len(), 2, "the oversized read is evicted");
+}
+
+/// Reads of the L2 manager run nothing, but the read budget still bounds them.
+#[tokio::test]
+async fn reads_of_the_manager_are_bounded() {
+    for (reads, composes) in [(10u16, true), (400, false)] {
+        let fixture = Fixture::new();
+        fixture.inbound_call();
+        let proxies = [
+            (Address::repeat_byte(0x41), Address::repeat_byte(0x24)),
+            (Address::repeat_byte(0x42), eez_primitives::EEZL2_ADDRESS),
+        ];
+        let registrations = proxies.map(|(proxy, target)| {
+            let mut word = [0u8; 32];
+            word[3..11].copy_from_slice(&1u64.to_be_bytes());
+            word[11..31].copy_from_slice(target.as_ref());
+            word[31] = 1;
+            let slot = ChainDialect::EvmL1Style.proxy_lookup_slot();
+            (
+                eez_protocol::proxy_mapping_key(proxy, slot),
+                U256::from_be_bytes(word),
+            )
+        });
+        fixture.l1.add_account(
+            REGISTRY,
+            ExtendedAccount::new(0, U256::ZERO).extend_storage(registrations),
+        );
+        // Catch `reads` failed reads of the manager, then deliver.
+        let mut code = vec![0x61];
+        code.extend_from_slice(&reads.to_be_bytes());
+        code.extend_from_slice(&bytes!("5b5f5f5f5f73"));
+        code.extend_from_slice(proxies[1].0.as_ref());
+        code.extend_from_slice(&bytes!("5afa50600190038060035750"));
+        code.extend_from_slice(&bytes!("5f5f5f5f5f73"));
+        code.extend_from_slice(proxies[0].0.as_ref());
+        code.extend_from_slice(&bytes!("5af15000"));
+        let wrapper = Address::repeat_byte(0x52);
+        fixture.l1.add_account(
+            wrapper,
+            ExtendedAccount::new(0, U256::ZERO).with_bytecode(code.into()),
+        );
+        let tx = inbound_tx(&funded(&fixture, 21), wrapper, 0);
+        fixture.pool.push_contiguous(tx, 0).unwrap();
+        let drain = fixture.compose(fixture.l1_parent, Ok(None)).await.unwrap();
+        assert_eq!(drain.block.is_some(), composes, "{reads} reads");
+        assert_eq!(fixture.held().len(), usize::from(composes));
+    }
+}
+
 /// A read behind another tx's needs gas to scan that entry on L1, which the
 /// simulation does not charge.
 #[tokio::test]
@@ -593,7 +665,7 @@ async fn a_read_with_a_tight_gas_limit_is_not_put_behind_others() {
             ExtendedAccount::new(0, U256::ZERO).with_bytecode(bytes!("5f545f5260205ff3")),
         );
         let read = read_wrapper(&fixture, 0x52, 0);
-        let tight = inbound_tx_with_gas(&funded(&fixture, 21), read, 0, 30_000);
+        let tight = inbound_tx_with_gas(&funded(&fixture, 21), read, 0, 75_000);
         let roomy = inbound_tx(&funded(&fixture, 22), read, 0);
         let txs = if tight_first {
             [&tight, &roomy]
@@ -612,10 +684,10 @@ async fn a_read_with_a_tight_gas_limit_is_not_put_behind_others() {
 }
 
 /// A tx's own reads are ahead of each other in every slot, so one whose gas
-/// limit does not cover their scans is evicted.
+/// limit does not cover their lookups is evicted.
 #[tokio::test]
-async fn a_tx_without_gas_to_scan_its_own_reads_is_evicted() {
-    for (gas_limit, composes) in [(30_000, false), (60_000, true)] {
+async fn a_tx_without_gas_for_its_own_reads_is_evicted() {
+    for (gas_limit, composes) in [(60_000, false), (140_000, true)] {
         let fixture = Fixture::new();
         fixture.inbound_call();
         fixture.l2.add_account(

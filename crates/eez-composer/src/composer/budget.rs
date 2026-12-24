@@ -43,11 +43,29 @@ const POSTBATCH_READ_WORD_GAS_PIN: u64 = 25_000;
 /// test; measured 13,540 worst case, 10% slack.
 const READ_SCAN_GAS_PIN: u64 = 15_000;
 
-/// L1 gas a tx's `reads` reads cost it in scans of the static entries ahead of
-/// each: `ahead` of other txs, then its own earlier ones.
-pub(super) fn read_scan_gas(reads: usize, ahead: usize) -> u64 {
-    (ahead..ahead + reads)
-        .map(|entries| READ_SCAN_GAS_PIN.saturating_mul(entries as u64))
+/// A read's own proxy call and lookup on L1, which the simulation does not
+/// charge. Same pin test; measured 39,745 (`--isolate`), 10% slack.
+const READ_LOOKUP_GAS_PIN: u64 = 44_000;
+
+/// What each return-data word adds to that. Same pin test; measured 2,705 worst
+/// case, 10% slack.
+const READ_LOOKUP_WORD_GAS_PIN: u64 = 3_000;
+
+/// L1 gas a tx's `reads` cost it in lookups and in scans of the static entries
+/// ahead of each: `ahead` of other txs, then its own earlier ones.
+pub(super) fn read_lookup_gas(
+    reads: &[eez_protocol::abi::StaticExecutionEntrySol],
+    ahead: usize,
+) -> u64 {
+    reads
+        .iter()
+        .zip(ahead..)
+        .map(|(read, entries)| {
+            let words = read.returnData.len().div_ceil(32) as u64;
+            READ_LOOKUP_GAS_PIN
+                .saturating_add(READ_LOOKUP_WORD_GAS_PIN.saturating_mul(words))
+                .saturating_add(READ_SCAN_GAS_PIN.saturating_mul(entries as u64))
+        })
         .fold(0, u64::saturating_add)
 }
 
@@ -219,6 +237,15 @@ impl PostBatchGasBudget {
     pub(super) fn standalone_cost(&self, cost: TxL1Gas) -> u64 {
         projected_postbatch_gas(cost.entries, cost.calldata_gas, cost.target_gas)
             .saturating_add(self.attestation)
+    }
+
+    /// Whether `cost` fits a batch with no other held tx.
+    pub(super) fn fits_alone(&self, cost: TxL1Gas) -> bool {
+        Self {
+            projected: projected_postbatch_gas(1, 0, 0).saturating_add(self.attestation),
+            ..*self
+        }
+        .try_accept(cost)
     }
 
     /// L1 gas one accepted tx adds. Its DA copies cost calldata gas only when
