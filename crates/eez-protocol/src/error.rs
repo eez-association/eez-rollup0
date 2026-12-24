@@ -50,6 +50,9 @@ pub enum ExecutorError {
     /// The current L2 prefix lacks gas; retry this complete group on a fresh block.
     #[error("insufficient remaining L2 block gas")]
     Capacity,
+    /// The L1 transaction needs more L2 read gas than remains in this drain.
+    #[error("insufficient remaining L2 read gas")]
+    ReadCapacity,
     /// The target chain is not reachable or not configured for the
     /// requested operation.
     #[error("target chain unavailable: {0}")]

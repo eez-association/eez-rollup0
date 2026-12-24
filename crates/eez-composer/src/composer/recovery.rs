@@ -734,6 +734,10 @@ async fn pin_checked_verdict<F: std::future::Future<Output = bool>>(
 /// root) — the leading immediate advancing L1 partway doesn't count.
 /// `on_dispatch` runs when the bundle goes out. A bundle `sent_late` by the
 /// node charges nothing.
+///
+/// A read applies no entry, so the final root does not show that a tx with only
+/// reads ran: in a bundle that `has_reads`, holding such a tx, the nonces name
+/// the tx to charge once the cursor covers the height.
 pub(super) async fn observe_bundle_outcome(
     rollup_id: u64,
     sync_height: u64,
@@ -747,6 +751,7 @@ pub(super) async fn observe_bundle_outcome(
     target: BundleTarget,
     on_dispatch: impl FnOnce(),
     sent_late: bool,
+    has_reads: bool,
 ) {
     let sent = match submitter.send_bundle(&bundle, target, on_dispatch).await {
         Ok(sent) => sent,
@@ -774,6 +779,9 @@ pub(super) async fn observe_bundle_outcome(
     .await;
     log_bundle_verdict(rollup_id, sync_height, &sent, verdict);
     match verdict {
+        BundleVerdict::Settled if has_reads => {
+            optimistic.mark_settled_with_reads(sync_height, post_batch_hash)
+        }
         BundleVerdict::Settled => optimistic.mark_settled(sync_height, post_batch_hash),
         // L1 kept part of the batch, so this height stays canonical and
         // recovery owes only the tail disposition — no rollback.

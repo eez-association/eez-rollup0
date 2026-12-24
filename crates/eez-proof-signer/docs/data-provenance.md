@@ -102,10 +102,9 @@ DA passed the complete settlement job.
 ### `AttestablePublicInputsHash`
 
 The complete settlement job wraps the recomputed digest in this stronger type
-only after state-chain validation, effect binding and authorization, and exact
-DA verification all succeed. `Attester::sign` accepts only this type rather
-than `RecomputedPublicInputsHash` or an arbitrary `B256`, so a profile-only or
-Composer-supplied digest cannot cross the signing boundary by accident.
+only after state-chain validation, effect authorization, exact DA verification
+and replay of any L1-to-L2 reads succeed. `Attester::sign` accepts only this
+type, so a Composer-supplied digest cannot cross the signing boundary.
 
 ## Comment guidance
 

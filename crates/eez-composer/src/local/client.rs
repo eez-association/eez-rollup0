@@ -245,6 +245,8 @@ impl LocalChainClient {
     /// Entry-role only; the caller owns the env, which must already be derived
     /// from the fork's own header.
     ///
+    /// Returns the gas the tx had left, before any refund.
+    ///
     /// # Errors
     ///
     /// [`ExecutorError::Unavailable`] on a follower client,
@@ -257,7 +259,7 @@ impl LocalChainClient {
         dispatcher: &mut CompositionBuilder,
         state: &mut SimState,
         evm_env: &EvmEnvFor<EezEvmConfig>,
-    ) -> ExecutorResult<()> {
+    ) -> ExecutorResult<u64> {
         self.source_sim(raw_tx, dispatcher, state, evm_env)
     }
 
@@ -269,7 +271,7 @@ impl LocalChainClient {
         dispatcher: &mut CompositionBuilder,
         state: &mut SimState,
         evm_env: &EvmEnvFor<EezEvmConfig>,
-    ) -> ExecutorResult<()> {
+    ) -> ExecutorResult<u64> {
         use alloy_eips::eip2718::Decodable2718;
 
         // Only entry-role clients are authorized to simulate source
@@ -294,6 +296,7 @@ impl LocalChainClient {
             "simulating source tx for cross-chain call detection"
         );
 
+        let gas_limit = alloy_consensus::Transaction::gas_limit(&tx);
         let tx = Recovered::new_unchecked(EezEvmTx::from(tx), signer);
 
         // The source-simulation inspector dispatches every detected proxy CALL
@@ -306,12 +309,13 @@ impl LocalChainClient {
             &tx,
             Some(&mut inspector),
         );
-        let (gas_used, success, pending) = match outcome {
+        let (gas_spent, gas_used, success, pending) = match outcome {
             Ok(TxResultWithState {
                 result,
                 pending_state,
                 ..
             }) => (
+                result.total_gas_spent,
                 result.tx_gas_used(),
                 result.is_success(),
                 Some(pending_state),
@@ -324,11 +328,16 @@ impl LocalChainClient {
             // revert — no calls, so the drain evicts — but named for what it is.
             Err(e) => {
                 tracing::warn!(%e, "source tx rejected at validation; it records no cross-chain call");
-                (0, false, None)
+                (0, 0, false, None)
             }
         };
         if let Some(err) = inspector.take_error() {
             return Err(err);
+        }
+        if !success && dispatcher.read_gas_used().is_some() {
+            return Err(ExecutorError::Evm(
+                "L1 source transaction reverted after a read".into(),
+            ));
         }
         // Later simulations on the same fork must see this tx's writes.
         if let Some(pending) = pending {
@@ -336,7 +345,7 @@ impl LocalChainClient {
         }
 
         tracing::info!(gas_used, success, "source simulation complete");
-        Ok(())
+        Ok(gas_limit.saturating_sub(gas_spent))
     }
 }
 

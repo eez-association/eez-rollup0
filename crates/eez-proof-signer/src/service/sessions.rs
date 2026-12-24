@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use alloy_primitives::B256;
+use alloy_rpc_types_debug::ExecutionWitness;
 use eez_control_rpc::v1::prover_server::Prover;
 use eez_control_rpc::v1::{
     Cancelled, ClientFrame, Proof, Ready, Rejected, ServerFrame, Validated, client_frame,
@@ -54,6 +55,9 @@ struct SessionBlock {
     // Charge each session for its own submission, even on a shared cache hit.
     payload_bytes: usize,
     witness_items: usize,
+    // Finalize replays a batch's L1 reads from it; empty unless the block is a
+    // Sync candidate.
+    witness: Option<Arc<ExecutionWitness>>,
 }
 
 impl Session {
@@ -774,55 +778,63 @@ impl SessionRuntime {
         let submitted = block
             .data
             .ok_or_else(|| Status::invalid_argument("Block carries no block data"))?;
-        if submitted.witness.is_none() {
-            return Err(Status::invalid_argument(
-                "Block carries no execution witness",
-            ));
-        }
+        // Measure the complete wire submission before taking its witness.
+        let payload_bytes = submitted.encoded_len();
+        let wire_witness = submitted
+            .witness
+            .ok_or_else(|| Status::invalid_argument("Block carries no execution witness"))?;
+        let witness_items = wire_witness_item_count(&wire_witness);
         let session = self.session(bound.id).await?;
-        let session_guard = session.lock().await;
+        let mut session_guard = session.lock().await;
         require_epoch(&session_guard, bound.epoch)?;
 
-        if let Some(existing) = session_guard
-            .blocks
-            .iter()
-            .map(|block| &block.validated)
-            .find(|artifact| {
-                artifact.number() == submitted.number
-                    && artifact.hash().as_slice() == submitted.hash
-            })
-        {
-            if existing.parent_hash().as_slice() != submitted.parent_hash
-                || existing.rlp() != submitted.rlp
+        let duplicate = session_guard.blocks.iter().position(|block| {
+            block.validated.number() == submitted.number
+                && block.validated.hash().as_slice() == submitted.hash
+        });
+        if let Some(index) = duplicate {
+            let existing = &session_guard.blocks[index];
+            if existing.validated.parent_hash().as_slice() != submitted.parent_hash
+                || existing.validated.rlp() != submitted.rlp
             {
                 return Err(Status::invalid_argument(
                     "duplicate block number does not match its validated artifact",
                 ));
             }
-            return Ok(validated_response(existing, false));
+            if existing.witness.is_none() {
+                return Ok(validated_response(&existing.validated, false));
+            }
         }
 
-        let parent = session_guard.tip();
-        // Parse the wire fields; the shared validator checks the block's parent and number.
-        let payload_bytes = submitted.encoded_len();
         let claimed_hash = parse_b256("block hash", &submitted.hash)?;
         let claimed_parent_hash = parse_b256("block parent hash", &submitted.parent_hash)?;
-        let wire_witness = submitted
-            .witness
-            .ok_or_else(|| Status::invalid_argument("Block carries no execution witness"))?;
-        let witness_items = wire_witness_item_count(&wire_witness);
 
-        // Charge this session's submission before allocating the backend witness collections.
+        // A duplicate Sync block may carry different read accesses. Charge its
+        // replacement once, in the same retained or unproved window as before.
+        // Check quotas before allocating the backend witness collections.
+        let proved = duplicate.is_some() && submitted.number <= session_guard.proved_through;
         check_window_quota(
             self.limits,
             session_guard
                 .blocks
                 .iter()
-                .skip_while(|block| block.validated.number() <= session_guard.proved_through)
+                .filter(|block| {
+                    (block.validated.number() <= session_guard.proved_through) == proved
+                        && block.validated.number() != submitted.number
+                })
                 .map(|block| (block.payload_bytes, block.witness_items))
                 .chain(std::iter::once((payload_bytes, witness_items))),
         )?;
+        if let Some(index) = duplicate {
+            let block = &mut session_guard.blocks[index];
+            block.witness = Some(Arc::new(into_execution_witness(wire_witness)));
+            block.payload_bytes = payload_bytes;
+            block.witness_items = witness_items;
+            return Ok(validated_response(&block.validated, false));
+        }
 
+        // The shared validator checks the block's parent and number.
+        let parent = session_guard.tip();
         drop(session_guard);
         let mut admitted = AdmittedBlock {
             declared_number: submitted.number,
@@ -836,7 +848,12 @@ impl SessionRuntime {
         let (cached, reused) = self
             .state
             .backend
-            .validate_next(parent, &admitted, witness, self.limits.request_timeout())
+            .validate_next(
+                parent,
+                &admitted,
+                witness.clone(),
+                self.limits.request_timeout(),
+            )
             .await
             .map_err(validation_status)?;
 
@@ -853,6 +870,8 @@ impl SessionRuntime {
             validated: Arc::clone(&cached),
             payload_bytes,
             witness_items,
+            witness: (!cached.transaction_state_checkpoints().is_empty())
+                .then(|| Arc::new(witness)),
         });
         Ok(validated_response(&cached, reused))
     }
@@ -889,7 +908,7 @@ impl SessionRuntime {
             .transpose()?;
         let session = self.session(bound.id).await?;
         // Check the requested range and terminal identity, then snapshot its artifacts and anchor.
-        let (anchor, validated_window, start_index, cancellation) = {
+        let (anchor, validated_window, start_index, witness, cancellation) = {
             let mut session = session.lock().await;
             require_epoch(&session, bound.epoch)?;
             let (anchor, window, start_index) =
@@ -905,7 +924,10 @@ impl SessionRuntime {
             // Controls still cancel the currently installed token under this same lock.
             session.cancellation.cancel();
             session.cancellation = CancellationToken::default();
-            (anchor, window, start_index, session.cancellation.clone())
+            let terminal_index = start_index + window.preceding_blocks().len();
+            let witness = session.blocks[terminal_index].witness.clone();
+            let cancellation = session.cancellation.clone();
+            (anchor, Arc::new(window), start_index, witness, cancellation)
         };
         let state = Arc::clone(&self.state);
         match timeout(
@@ -934,11 +956,12 @@ impl SessionRuntime {
             ));
         }
         let worker_cancellation = cancellation.clone();
+        let worker_window = Arc::clone(&validated_window);
         let worker = tokio::task::spawn_blocking(move || {
             run_settlement(SettlementInput {
                 submitted_post_batch_calldata: settlement.abi_calldata,
                 l1_parent_hash,
-                validated_window: &validated_window,
+                validated_window: &worker_window,
                 expected_rollup_id: state.expected_rollup_id,
                 expected_l2_system_address: state.expected_l2_system_address,
                 proof_system_vkey: state.attester.proof_system_vkey(),
@@ -949,8 +972,8 @@ impl SessionRuntime {
             })
         });
 
-        let hash = match timeout(remaining, worker).await {
-            Ok(Ok(Ok(hash))) => hash,
+        let unreplayed = match timeout(remaining, worker).await {
+            Ok(Ok(Ok(unreplayed))) => unreplayed,
             Ok(Ok(Err(error))) => {
                 warn!(gate = error.gate(), %error, "session settlement rejected");
                 return Err(error.status());
@@ -959,6 +982,26 @@ impl SessionRuntime {
                 warn!(?error, "session finalization worker failed");
                 return Err(Status::internal("session finalization worker failed"));
             }
+            Err(_) => {
+                cancellation.cancel();
+                return Err(Status::deadline_exceeded(
+                    "ProveStream Finalize deadline exceeded",
+                ));
+            }
+        };
+        let remaining = self
+            .limits
+            .request_timeout()
+            .saturating_sub(started.elapsed());
+        let replay = unreplayed.replay_reads(
+            self.state.backend.as_ref(),
+            anchor,
+            &validated_window,
+            witness,
+        );
+        let hash = match timeout(remaining, replay).await {
+            Ok(Ok(hash)) => hash,
+            Ok(Err(status)) => return Err(status),
             Err(_) => {
                 cancellation.cancel();
                 return Err(Status::deadline_exceeded(
@@ -1181,7 +1224,6 @@ mod tests {
     use std::time::Duration;
 
     use alloy_primitives::{Address, Bytes, U256, b256};
-    use alloy_rpc_types_debug::ExecutionWitness;
     use alloy_sol_types::SolCall as _;
     use eez_control_rpc::v1::prover_client::ProverClient as StreamingClient;
     use eez_control_rpc::v1::{BlockWitness, ExecutionWitness as WireWitness};
@@ -1974,6 +2016,42 @@ mod tests {
                 .await
                 .unwrap()
                 .reused
+        );
+        assert_eq!(validations.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn duplicate_sync_block_refreshes_witness_and_replaces_its_charge() {
+        let validations = Arc::new(AtomicUsize::new(0));
+        let mut limits = limits();
+        limits.max_witness_items = 2;
+        let runtime = SessionRuntime::new(state(validations.clone()), limits);
+        let (bound, _) = runtime.begin(begin()).await.unwrap();
+        runtime.validate_block(bound, block()).await.unwrap();
+        let replacement = |codes| {
+            let mut block = block();
+            block.data.as_mut().unwrap().witness.as_mut().unwrap().codes = codes;
+            block
+        };
+        runtime
+            .validate_block(bound, replacement(vec![vec![42]]))
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime
+                .validate_block(bound, replacement(vec![vec![42], vec![43]]))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::ResourceExhausted
+        );
+        let session = runtime.session(bound.id).await.unwrap();
+        let guard = session.lock().await;
+        assert_eq!(guard.blocks.len(), 1);
+        assert_eq!(guard.blocks[0].witness_items, 2);
+        assert_eq!(
+            guard.blocks[0].witness.as_ref().unwrap().codes[0].as_ref(),
+            &[42]
         );
         assert_eq!(validations.load(Ordering::SeqCst), 1);
     }

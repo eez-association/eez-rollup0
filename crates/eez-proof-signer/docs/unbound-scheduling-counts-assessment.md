@@ -223,10 +223,9 @@ loaded transiently nor persisted, because static persistence starts after
 
 Current tests cover static-count bounds and successful transient static-entry
 use, but there is no strict canonical-versus-mutated public-input test
-equivalent to the execution-entry reproduction. The current proof-signer
-profile also rejects nonempty `staticEntries`, so this counterpart is a general
-protocol concern rather than an exploit through the presently admitted signer
-profile.
+equivalent to the execution-entry reproduction. The signer admits deferred
+L1-to-L2 reads. Raising the static count after signing can therefore prevent
+their publication even though the signature still verifies.
 
 ## Current specification intentionally permits the behavior
 
@@ -263,7 +262,7 @@ trust and liveness model is acceptable.
 
 The proof signer deliberately accepts only one scheduling profile:
 
-- `staticEntries` and `immediateStaticEntryCount` must be empty; and
+- `immediateStaticEntryCount` must be zero, including for batches with reads; and
 - `immediateEntryCount` must equal the complete leading zero-hash run.
 
 This is an admission policy, not a claim that either count is signed. It keeps

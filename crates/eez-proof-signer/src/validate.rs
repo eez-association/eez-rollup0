@@ -485,6 +485,13 @@ pub enum ValidationError {
     /// The backend rejected the input before claiming successful validation.
     #[error("{0}")]
     Rejected(String),
+    /// One L1-to-L2 read failed its replay or returned other data than claimed.
+    #[error("L1-to-L2 read {index}: {reason}")]
+    ReadRejected {
+        /// Position in the reads given to [`ValidationBackend::execute_reads`].
+        index: usize,
+        reason: String,
+    },
     /// A backend claimed success with output that violates its internal contract.
     #[error("{0}")]
     InvalidBackendOutput(String),
@@ -506,7 +513,9 @@ impl ValidationError {
             Self::Aborted(_) => {
                 Status::aborted("validation backend snapshot changed during validation")
             }
-            Self::Rejected(_) => Status::failed_precondition("window validation rejected"),
+            Self::Rejected(_) | Self::ReadRejected { .. } => {
+                Status::failed_precondition("window validation rejected")
+            }
             Self::InvalidBackendOutput(_) => {
                 Status::internal("validation backend returned invalid output")
             }
@@ -522,6 +531,20 @@ pub struct BlockAnchor {
     pub number: u64,
     pub hash: B256,
     pub state_root: B256,
+}
+
+/// One L1-to-L2 read a batch settles, pinned to a validated Sync candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboundRead {
+    /// Candidate of the settling block whose state the read observes.
+    pub at: CheckpointAt,
+    /// L1 caller. Its L2 proxy, deployed or not, calls the target.
+    pub source_address: alloy_primitives::Address,
+    pub source_rollup_id: u64,
+    pub target_address: alloy_primitives::Address,
+    pub data: alloy_primitives::Bytes,
+    /// Return data the batch claims.
+    pub return_data: alloy_primitives::Bytes,
 }
 
 /// Execution-evidence source used by the shared settlement and signing pipeline.
@@ -551,6 +574,22 @@ pub trait ValidationBackend: std::fmt::Debug + Send + Sync + 'static {
         witness: ExecutionWitness,
         request_timeout: Duration,
     ) -> Result<(Arc<ValidatedBlock>, bool), ValidationError>;
+
+    /// Replay each read at its checkpoint in the validated block. Return the
+    /// results in request order and name any failed read with
+    /// [`ValidationError::ReadRejected`]. Authenticate any witness data used for
+    /// replay, even when block validation was cached.
+    async fn execute_reads(
+        &self,
+        _parent: BlockAnchor,
+        _block: &ValidatedBlock,
+        _witness: ExecutionWitness,
+        _reads: &[InboundRead],
+    ) -> Result<Vec<alloy_primitives::Bytes>, ValidationError> {
+        Err(ValidationError::Rejected(
+            "validation backend does not support L1-to-L2 reads".to_owned(),
+        ))
+    }
 
     /// Prepare a selected, already-validated window for attestation. Stateful
     /// backends check retention and require Reth to accept the terminal forkchoice;

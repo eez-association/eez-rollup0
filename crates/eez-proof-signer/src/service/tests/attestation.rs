@@ -570,6 +570,132 @@ async fn a_static_entry_carrier_is_rejected() {
     assert_eq!(status.message(), "settlement validation rejected");
 }
 
+/// An L1 read is signed only if its sidecar rebuilds it, its pin is a settling
+/// candidate and the replay returns what it claims.
+#[tokio::test]
+async fn an_l1_read_is_signed_only_as_replayed() {
+    use eez_control_rpc::v1::{InboundReadFailure, ProveFailure};
+    use eez_payload_codec::Action;
+    type Mutate = fn(&mut eez_protocol::EvmBatch, &mut Vec<Vec<Action>>);
+    let cases: [(&str, Mutate, Option<&str>); 9] = [
+        ("replayed read", |_, _| {}, None),
+        (
+            "wrong return data",
+            |batch, actions| {
+                batch.staticEntries[0].returnData = Bytes::from_static(b"other");
+                actions[0][0].return_data = b"other".to_vec();
+            },
+            Some("window validation rejected"),
+        ),
+        (
+            "failed read",
+            |batch, actions| {
+                batch.staticEntries[0].success = false;
+                actions[0][0].success = false;
+            },
+            Some("settlement validation rejected"),
+        ),
+        (
+            "different call",
+            |_, actions| actions[0][0].data = b"other".to_vec(),
+            Some("settlement validation rejected"),
+        ),
+        (
+            "unknown root",
+            |batch, _| batch.staticEntries[0].expectedRoots[0].root = block_hash_of(6),
+            Some("settlement validation rejected"),
+        ),
+        (
+            "root of another rollup",
+            |batch, _| batch.staticEntries[0].expectedRoots[0].rollupId = 2,
+            Some("settlement validation rejected"),
+        ),
+        (
+            "no expected root",
+            |batch, _| batch.staticEntries[0].expectedRoots.clear(),
+            Some("settlement validation rejected"),
+        ),
+        (
+            "missing sidecar",
+            |_, actions| actions.clear(),
+            Some("settlement validation rejected"),
+        ),
+        (
+            "unclaimed sidecar",
+            |batch, _| batch.staticEntries.clear(),
+            Some("settlement validation rejected"),
+        ),
+    ];
+    for (name, mutate, rejection) in cases {
+        let action = Action {
+            source_rollup_id: 0,
+            target_rollup_id: 1,
+            source_address: [0x11; 20],
+            target_address: [0x22; 20],
+            value: [0; 32],
+            is_static: true,
+            gas: 0,
+            data: b"echo".to_vec(),
+            success: true,
+            return_data: b"echo".to_vec(),
+        };
+        let mut read = eez_protocol::entries::manifest::static_entry_from_action(
+            &action,
+            eez_protocol::RollupId(1),
+        )
+        .unwrap();
+        read.expectedRoots = vec![eez_protocol::abi::ExpectedRootPerRollupSol {
+            rollupId: 1,
+            root: block_hash_of(7),
+        }];
+        let mut batch = anchor_batch_spanning(5, 7);
+        batch.staticEntries.push(read);
+        let mut actions = vec![vec![action]];
+        mutate(&mut batch, &mut actions);
+        let span = vec![eez_payload_codec::SpanBlock::default(); 3];
+        batch.callData = eez_payload_codec::encode_container(1, &span, &actions)
+            .unwrap()
+            .into();
+        let expected_hash = recompute_test_public_inputs_hash(&batch);
+        let read_hash = batch
+            .staticEntries
+            .first()
+            .map(|entry| keccak256(entry.abi_encode()));
+        let mut window = happy_window();
+        replace_post_batch(&mut window, public_input_post_batch_for(batch));
+        let server = TestServer::new(one_accepting_validator()).await;
+
+        match rejection {
+            None => assert_attestation(
+                &server.attest(window).await,
+                expected_hash,
+                test_attester().address(),
+            ),
+            Some(message) => {
+                let status = server.prove(window).await;
+                assert_eq!(
+                    status.code(),
+                    Code::FailedPrecondition,
+                    "{name}: {status:?}"
+                );
+                assert_eq!(status.message(), message, "{name}");
+                // Only a failed replay names the read to remove.
+                let failure = (!status.details().is_empty())
+                    .then(|| eez_control_rpc::decode_prove_failure(status.details()).unwrap());
+                let expected = (name == "wrong return data").then(|| ProveFailure {
+                    actionable_failure: Some(prove_failure::ActionableFailure::InboundRead(
+                        InboundReadFailure {
+                            static_entry_index: 0,
+                            static_entry_hash: read_hash.unwrap().to_vec(),
+                        },
+                    )),
+                });
+                assert_eq!(failure, expected, "{name}");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn invalid_public_input_structure_is_failed_precondition_after_validation() {
     let inner = inner(StubBackend::new(vec![Ok(backend_output_for(
