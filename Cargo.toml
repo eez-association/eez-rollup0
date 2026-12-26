@@ -9,6 +9,7 @@ members = [
     "crates/eez-driver",
     "crates/eez-engine",
     "crates/eez-follower",
+    "crates/eez-gnosis-fork",
     "crates/eez-l1",
     "crates/eez-node",
     "crates/eez-node-common",
@@ -193,6 +194,7 @@ eez-deriver        = { path = "crates/eez-deriver" }
 eez-driver         = { path = "crates/eez-driver" }
 eez-engine         = { path = "crates/eez-engine" }
 eez-follower       = { path = "crates/eez-follower" }
+eez-gnosis-fork    = { path = "crates/eez-gnosis-fork" }
 eez-l1             = { path = "crates/eez-l1" }
 eez-node           = { path = "crates/eez-node" }
 eez-node-common    = { path = "crates/eez-node-common" }
