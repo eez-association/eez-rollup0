@@ -370,12 +370,13 @@ impl RollupTiming {
         } else {
             // Inside the Future region already — produce the remainder
             // of the slot suffix. Live ticks built up to the clock before a
-            // late trigger.
-            let in_future = head_block - live_region_end;
-            let remaining_future = future.saturating_sub(in_future);
+            // late trigger. The remainder is counted from the Sync block: a
+            // Sync block within `future` blocks of the chain's start, as the
+            // first block after a Gnosis fork block is, has a shorter Future
+            // region than `future`.
             SlotComposition::Slot {
                 live: 0,
-                future: remaining_future,
+                future: sync_slot_block - head_block - 1,
             }
         }
     }
@@ -860,6 +861,21 @@ mod tests {
         // Slot { live: 1, future: 0 } — 1 Live + 1 Sync.
         let c = chiado_slow().per_trigger_composition(0, 2, MAX_BLOCKS_PER_CATCHUP);
         assert_eq!(c, SlotComposition::Slot { live: 1, future: 0 });
+    }
+
+    #[test]
+    fn sync_block_right_after_the_chain_start_has_no_future_blocks() {
+        // future=2. The Sync block is the head's child: nothing goes before
+        // it. Two blocks out, one Future block does.
+        let c = mainnet().per_trigger_composition(0, 1, MAX_BLOCKS_PER_CATCHUP);
+        assert_eq!(c, SlotComposition::Slot { live: 0, future: 0 });
+        let c = mainnet().per_trigger_composition(0, 2, MAX_BLOCKS_PER_CATCHUP);
+        assert_eq!(c, SlotComposition::Slot { live: 0, future: 1 });
+        // Past the start the Future region is whole again.
+        let c = mainnet().per_trigger_composition(4, 7, MAX_BLOCKS_PER_CATCHUP);
+        assert_eq!(c, SlotComposition::Slot { live: 0, future: 2 });
+        let c = mainnet().per_trigger_composition(6, 7, MAX_BLOCKS_PER_CATCHUP);
+        assert_eq!(c, SlotComposition::Slot { live: 0, future: 0 });
     }
 
     #[test]
