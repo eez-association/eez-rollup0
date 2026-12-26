@@ -11,14 +11,19 @@
 //!
 //! The sequencer checks every block a composer hands it with
 //! [`check_next_header`]; `newPayload` also bounds extra data to 32 bytes.
+//!
+//! On a chain with a Gnosis fork, `prevRandao` of an EEZ-era block is hashed
+//! from its parent's, so the rule reads the [`Parent`].
 
 use core::fmt;
 
-use alloy_consensus::{BlockHeader as _, Header, proofs::calculate_withdrawals_root};
+use alloy_consensus::{BlockHeader, Header, proofs::calculate_withdrawals_root};
 use alloy_eips::{BlockNumHash, eip4895::Withdrawals};
-use alloy_primitives::{Address, B256, Bytes};
+use alloy_primitives::{Address, B256, Bytes, Sealable};
+use eez_gnosis_fork::GnosisFork;
 use reth_chainspec::{EthChainSpec, EthereumHardforks};
 use reth_evm::NextBlockEnvAttributes;
+use reth_primitives_traits::SealedHeader;
 
 /// The version of the rules that decide on our side whether an L2 block is
 /// valid: this header rule and the block builders that follow it. Bumped
@@ -32,21 +37,63 @@ pub const BLOCK_RULES_VERSION: u32 = 1;
 /// Another builder may write its own, up to 32 bytes.
 pub const BUILDER_EXTRA_DATA: &[u8] = &[];
 
-/// The attributes of the block at the caller's `timestamp` whose builder sends
-/// its fees to `fee_recipient` and writes [`BUILDER_EXTRA_DATA`], whatever its
-/// parent. The beneficiary and the extra data are the builder's choice, which
-/// the DA payload carries; the rule fixes the rest. Every block has the
-/// genesis block's gas limit. The rule sets no slot number, so an L2 chain
-/// spec that schedules Amsterdam is not supported.
+/// What the rule reads of the block a block follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Parent {
+    pub number: u64,
+    pub hash: B256,
+    /// Its `mixHash`.
+    pub prev_randao: B256,
+}
+
+impl Parent {
+    /// What the rule reads of `header`.
+    pub fn of<H: BlockHeader + Sealable>(header: &SealedHeader<H>) -> Self {
+        Self {
+            number: header.number(),
+            hash: header.hash(),
+            prev_randao: header.mix_hash().unwrap_or_default(),
+        }
+    }
+
+    pub const fn num_hash(&self) -> BlockNumHash {
+        BlockNumHash {
+            number: self.number,
+            hash: self.hash,
+        }
+    }
+}
+
+/// The attributes of the block after `parent` at the caller's `timestamp`
+/// whose builder sends its fees to `fee_recipient` and writes
+/// [`BUILDER_EXTRA_DATA`]. The beneficiary and the extra data are the
+/// builder's choice, which the DA payload carries; the rule fixes the rest.
+/// Every block has the genesis block's gas limit. The rule sets no slot
+/// number, so an L2 chain spec that schedules Amsterdam is not supported.
+///
+/// `gnosis` is the chain's Gnosis fork, if it has one: `prevRandao` of an
+/// EEZ-era block is then hashed from the value below and its parent's.
 pub fn next_block_attributes(
     chain_spec: &(impl EthChainSpec + EthereumHardforks),
+    gnosis: Option<&GnosisFork>,
+    parent: &Parent,
     timestamp: u64,
     fee_recipient: Address,
 ) -> NextBlockEnvAttributes {
+    // The Ethereum RANDAO the block reads. Nothing reads L1 for it yet.
+    let l1_randao = B256::ZERO;
+    let in_eez_era = |fork: &&GnosisFork| {
+        parent
+            .number
+            .checked_add(1)
+            .is_some_and(|number| fork.era_index(number).is_some())
+    };
     NextBlockEnvAttributes {
         timestamp,
         suggested_fee_recipient: fee_recipient,
-        prev_randao: B256::ZERO,
+        prev_randao: gnosis.filter(in_eez_era).map_or(l1_randao, |fork| {
+            fork.prev_randao(l1_randao, parent.prev_randao)
+        }),
         gas_limit: chain_spec.genesis_header().gas_limit(),
         parent_beacon_block_root: chain_spec
             .is_cancun_active_at_timestamp(timestamp)
@@ -113,11 +160,12 @@ pub struct HeaderMismatch {
 /// The first field that differs, with both values.
 pub fn check_next_header(
     chain_spec: &(impl EthChainSpec + EthereumHardforks),
-    parent: BlockNumHash,
+    gnosis: Option<&GnosisFork>,
+    parent: &Parent,
     timestamp: u64,
     header: &Header,
 ) -> Result<(), HeaderMismatch> {
-    let rule = next_block_attributes(chain_spec, timestamp, header.beneficiary);
+    let rule = next_block_attributes(chain_spec, gnosis, parent, timestamp, header.beneficiary);
     let withdrawals_root = rule
         .withdrawals
         .as_ref()
@@ -162,8 +210,8 @@ fn same<T: PartialEq + fmt::Debug>(
 #[cfg(test)]
 mod tests {
     use alloy_consensus::constants::EMPTY_WITHDRAWALS;
+    use eez_gnosis_fork::GnosisForkConfig;
     use reth_chainspec::{ChainSpec, ChainSpecBuilder, MAINNET};
-    use reth_primitives_traits::SealedHeader;
 
     use super::*;
 
@@ -190,8 +238,18 @@ mod tests {
     }
 
     /// The header fields the rule fixes, set by hand from the attributes.
-    fn ruled(chain_spec: &ChainSpec, parent: &SealedHeader<Header>) -> Header {
-        let rule = next_block_attributes(chain_spec, TIMESTAMP, FEE_RECIPIENT);
+    fn ruled(
+        chain_spec: &ChainSpec,
+        gnosis: Option<&GnosisFork>,
+        parent: &SealedHeader<Header>,
+    ) -> Header {
+        let rule = next_block_attributes(
+            chain_spec,
+            gnosis,
+            &Parent::of(parent),
+            TIMESTAMP,
+            FEE_RECIPIENT,
+        );
         Header {
             parent_hash: parent.hash(),
             number: parent.number + 1,
@@ -214,9 +272,10 @@ mod tests {
     fn a_header_off_the_rule_in_any_fixed_field_is_refused_naming_it() {
         let chain_spec = all_forks();
         let parent = parent();
-        let good = ruled(&chain_spec, &parent);
-        let check =
-            |header: &Header| check_next_header(&chain_spec, parent.num_hash(), TIMESTAMP, header);
+        let good = ruled(&chain_spec, None, &parent);
+        let check = |header: &Header| {
+            check_next_header(&chain_spec, None, &Parent::of(&parent), TIMESTAMP, header)
+        };
         assert_eq!(check(&good), Ok(()));
         let chosen = Header {
             beneficiary: Address::repeat_byte(1),
@@ -251,5 +310,78 @@ mod tests {
                 "{mismatch}"
             );
         }
+    }
+
+    /// A fork whose fork block is block `fork_block`.
+    fn gnosis_fork(fork_block: u64) -> GnosisFork {
+        let config = GnosisForkConfig {
+            fork_timestamp: 1_800_000_155,
+            exits_per_block: 16,
+            bls_claim_contract: Address::repeat_byte(0xc1),
+            deposit_contract: Address::repeat_byte(0xd0),
+            randao_domain: B256::repeat_byte(0xd0),
+        };
+        GnosisFork::new(config, fork_block, 1_800_000_150).unwrap()
+    }
+
+    /// From the fork block's child on, `prevRandao` is the hash of the
+    /// domain, the L1 value and the parent's `prevRandao`; a header carrying
+    /// anything else is refused.
+    #[test]
+    fn eez_era_prev_randao_chains_from_the_parent() {
+        let chain_spec = all_forks();
+        let fork = gnosis_fork(7);
+        let parent = SealedHeader::seal_slow(Header {
+            mix_hash: B256::repeat_byte(0x22),
+            ..parent().unseal()
+        });
+        let expected = fork.prev_randao(B256::ZERO, B256::repeat_byte(0x22));
+
+        let good = ruled(&chain_spec, Some(&fork), &parent);
+        assert_eq!(good.mix_hash, expected);
+        assert_ne!(expected, B256::ZERO);
+        let check = |header: &Header| {
+            check_next_header(
+                &chain_spec,
+                Some(&fork),
+                &Parent::of(&parent),
+                TIMESTAMP,
+                header,
+            )
+        };
+        assert_eq!(check(&good), Ok(()));
+
+        // The value of a chain without the fork is refused, and so is the
+        // hash from another parent.
+        let unchained = Header {
+            mix_hash: B256::ZERO,
+            ..good.clone()
+        };
+        assert_eq!(check(&unchained).unwrap_err().field, HeaderField::MixHash);
+        let other_parent = Header {
+            mix_hash: fork.prev_randao(B256::ZERO, B256::repeat_byte(0x23)),
+            ..good
+        };
+        assert_eq!(
+            check(&other_parent).unwrap_err().field,
+            HeaderField::MixHash
+        );
+    }
+
+    /// A block of the Gnosis era keeps the rule of a chain without the fork.
+    #[test]
+    fn gnosis_era_prev_randao_is_not_chained() {
+        let chain_spec = all_forks();
+        // The parent is block 7 and the fork block is block 8: the child is
+        // the fork block itself.
+        let fork = gnosis_fork(8);
+        let parent = SealedHeader::seal_slow(Header {
+            mix_hash: B256::repeat_byte(0x22),
+            ..parent().unseal()
+        });
+        assert_eq!(
+            ruled(&chain_spec, Some(&fork), &parent).mix_hash,
+            B256::ZERO
+        );
     }
 }

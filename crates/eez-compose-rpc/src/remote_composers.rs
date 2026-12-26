@@ -20,8 +20,8 @@ use eez_control_rpc::compose::v1::{
     self as wire, Frame, SubmitRefusal, answer::Kind as AnswerKind, frame, submit_reply,
 };
 use eez_driver::{
-    BlockBuilder, BlockCommitterHandle, BuiltBlock, DriverError, DriverResult, RefusedTxs,
-    RollupTiming, SharedClock, SlotKind, check_next_header,
+    BlockBuilder, BlockCommitterHandle, BuiltBlock, DriverError, DriverResult, GnosisFork, Parent,
+    RefusedTxs, RollupTiming, SharedClock, SlotKind, check_next_header,
 };
 use eez_engine::EezEngineTypes;
 use eez_primitives::{Block, SYSTEM_TX_TYPE};
@@ -129,6 +129,8 @@ pub(crate) struct Inner {
     instance: B128,
     pub(crate) rollup_id: u64,
     pub(crate) chain_spec: Arc<ChainSpec>,
+    /// The chain's Gnosis fork, if it has one.
+    pub(crate) gnosis_fork: Option<GnosisFork>,
     /// The chain id of the L1, which inbound L1 txs must name, if any.
     pub(crate) l1_chain_id: u64,
     pub(crate) committer: BlockCommitterHandle<EezEngineTypes>,
@@ -186,10 +188,12 @@ impl RemoteComposers {
     /// `timing` and `clock`. A rich Sync block's inbound L1 txs name no chain
     /// or `l1_chain_id`. Each block is imported through `committer` before it
     /// is taken; refused txs go to `refused`, this node's pool filter.
+    /// `gnosis_fork` is the chain's Gnosis fork, if it has one.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         rollup_id: u64,
         chain_spec: Arc<ChainSpec>,
+        gnosis_fork: Option<GnosisFork>,
         l1_chain_id: u64,
         committer: BlockCommitterHandle<EezEngineTypes>,
         timeout: Duration,
@@ -202,6 +206,7 @@ impl RemoteComposers {
                 instance: B128::random(),
                 rollup_id,
                 chain_spec,
+                gnosis_fork,
                 l1_chain_id,
                 committer,
                 timeout,
@@ -212,6 +217,27 @@ impl RemoteComposers {
                 composer_has_joined: Arc::default(),
             }),
         }
+    }
+
+    /// What the header rule reads of the parent of `ticket`. Only a chain
+    /// with a Gnosis fork reads more of it than the ticket names: there the
+    /// parent must still be the head, as it must be for the import.
+    fn rule_parent(&self, ticket: &Ticket) -> Result<Parent, String> {
+        let head = self.inner.committer.last_header();
+        if head.hash() == ticket.parent.hash {
+            return Ok(Parent::of(&head));
+        }
+        if self.inner.gnosis_fork.is_some() {
+            return Err(format!(
+                "the head moved off the ticket's parent {}",
+                ticket.parent.hash
+            ));
+        }
+        Ok(Parent {
+            number: ticket.parent.number,
+            hash: ticket.parent.hash,
+            prev_randao: B256::ZERO,
+        })
     }
 
     /// Set once a composer process has subscribed to this sequencer process.
@@ -425,13 +451,17 @@ impl RemoteComposers {
                 let bytes = message.block.len();
                 match RichSyncBlock::from_wire(&message) {
                     Err(error) => refuse(SubmitRefusal::Malformed, error.to_string()),
-                    Ok(rich) => match check_rich(
-                        &rich,
-                        ticket,
-                        slot,
-                        &self.inner.chain_spec,
-                        self.inner.l1_chain_id,
-                    ) {
+                    Ok(rich) => match self.rule_parent(ticket).and_then(|parent| {
+                        check_rich(
+                            &rich,
+                            ticket,
+                            slot,
+                            &self.inner.chain_spec,
+                            self.inner.gnosis_fork.as_ref(),
+                            &parent,
+                            self.inner.l1_chain_id,
+                        )
+                    }) {
                         Ok(()) => {
                             let digest = keccak256(message.encode_to_vec());
                             let rich = CheckedAnswer::Rich(Box::new(rich), bytes, digest);
@@ -481,9 +511,11 @@ impl RemoteComposers {
         })?;
         // The beneficiary and the extra data are the builder's choice; extra
         // data over 32 bytes fails the import.
+        let parent = self.rule_parent(ticket).map_err(invalid)?;
         check_next_header(
             self.inner.chain_spec.as_ref(),
-            ticket.parent,
+            self.inner.gnosis_fork.as_ref(),
+            &parent,
             ticket.timestamp,
             block.header(),
         )

@@ -15,7 +15,7 @@ use alloy_consensus::Transaction as _;
 use alloy_eips::Decodable2718;
 use alloy_primitives::{Address, B256, Bytes};
 use alloy_rpc_types_engine::ExecutionData;
-use eez_driver::next_block_attributes;
+use eez_driver::{Parent, next_block_attributes};
 use eez_engine::EezEngineTypes;
 use eez_evm::{EezEvmConfig, EezEvmTx, EezEvmTypes, ensure_supported_transaction};
 use eez_primitives::{Block, EezTxEnvelope as TransactionSigned};
@@ -141,6 +141,8 @@ where
 
     let attributes = next_block_attributes(
         evm_config.chain_spec().as_ref(),
+        evm_config.gnosis_fork(),
+        &Parent::of(parent),
         timestamp,
         suggested_fee_recipient,
     );
@@ -377,6 +379,8 @@ impl SyncBlockState {
         let mut state = open_draft_state(provider.as_ref(), parent_hash, Cache::default())?;
         let attributes = next_block_attributes(
             evm_config.chain_spec().as_ref(),
+            evm_config.gnosis_fork(),
+            &Parent::of(parent),
             timestamp,
             suggested_fee_recipient,
         );
@@ -989,6 +993,89 @@ mod tests {
             outcomes[1].gas_used,
             outcomes[3].gas_used,
         );
+    }
+
+    /// On a chain with a Gnosis fork, the Sync block built on the fork block
+    /// is the first EEZ-era block: its `prevRandao` is hashed from the fork
+    /// block's, and it pays the first exits when it closes, so no block is
+    /// built while the deposit contract refuses them.
+    #[test]
+    fn the_sync_block_on_the_fork_block_follows_the_gnosis_fork_rules() {
+        use eez_gnosis_fork::{
+            GnosisFork, GnosisForkConfig, Transition,
+            testing::{TestValidator, encode_state},
+        };
+
+        const FORK_TIMESTAMP: u64 = 1_800_000_155;
+        const DEPOSIT: Address = address!("0b98057ea310f4d31f2a452b414647007d1645d9");
+        const CLAIM: Address = address!("00000000000000000000000000000000000c1a13");
+
+        let config = GnosisForkConfig {
+            fork_timestamp: FORK_TIMESTAMP,
+            exits_per_block: 16,
+            bls_claim_contract: CLAIM,
+            deposit_contract: DEPOSIT,
+            randao_domain: B256::repeat_byte(0xd0),
+        };
+        let fork = GnosisFork::new(config, 0, FORK_TIMESTAMP - 5).unwrap();
+        // One validator, paid to Bob.
+        let mut to_bob = [0u8; 32];
+        to_bob[0] = 1;
+        to_bob[12..].copy_from_slice(BOB.as_slice());
+        let frozen_state = encode_state(16 * 1000 + 3, &[TestValidator::new(1, to_bob, 5)]);
+        let chain_spec = Arc::clone(fixture(GAS_LIMIT).evm_config.chain_spec());
+        let forked = EezEvmConfig::with_gnosis_transition(
+            Arc::clone(&chain_spec),
+            Some(Arc::new(Transition::new(fork, &frozen_state).unwrap())),
+        )
+        .unwrap();
+        let plain = EezEvmConfig::with_gnosis_transition(chain_spec, None).unwrap();
+
+        // The fork block, on the Gnosis grid.
+        let fork_block = SealedHeader::seal_slow(Header {
+            number: 0,
+            timestamp: FORK_TIMESTAMP - 5,
+            mix_hash: B256::repeat_byte(0x22),
+            gas_limit: GAS_LIMIT,
+            base_fee_per_gas: Some(0),
+            excess_blob_gas: Some(0),
+            blob_gas_used: Some(0),
+            ..Default::default()
+        });
+        let build = |evm_config: &EezEvmConfig, deposit_code: Bytes| {
+            let provider: MockEthProvider = MockEthProvider::new();
+            provider.add_account(
+                DEPOSIT,
+                ExtendedAccount::new(0, U256::ZERO).with_bytecode(deposit_code),
+            );
+            build_sync_block(
+                &provider,
+                evm_config,
+                &fork_block,
+                FORK_TIMESTAMP,
+                FEE_RECIPIENT,
+                &[],
+            )
+        };
+        // A deposit contract that accepts every call, and one that reverts.
+        let accepting = bytes!("00");
+        let refusing = bytes!("63deadbeef6000526004601cfd");
+
+        let first = build(&forked, accepting).expect("the exits are paid");
+        assert_eq!(first.header.number, 1);
+        assert_eq!(first.header.timestamp, FORK_TIMESTAMP);
+        assert_eq!(
+            first.header.mix_hash,
+            fork.prev_randao(B256::ZERO, B256::repeat_byte(0x22))
+        );
+
+        let error = build(&forked, refusing.clone()).expect_err("the exits are not paid");
+        assert!(error.to_string().contains(&DEPOSIT.to_string()), "{error}");
+
+        // A chain without the fork calls no deposit contract and chains no
+        // `prevRandao`.
+        let unforked = build(&plain, refusing).expect("no exits to pay");
+        assert_eq!(unforked.header.mix_hash, B256::ZERO);
     }
 
     /// The anchor's candidate is the Sync block sealed over NO transactions —

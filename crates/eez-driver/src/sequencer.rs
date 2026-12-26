@@ -37,6 +37,7 @@ use crate::block_builder::BlockBuilder;
 use crate::block_committer::{BlockCommitterHandle, BuiltBlock};
 use crate::error::{DriverError, DriverResult};
 use crate::slot::{SyncSlotBatcherHandle, SyncSlotMode};
+use eez_gnosis_fork::GnosisFork;
 use eez_timing::deadline::{block_time_share, misses_l1_slot};
 use eez_timing::{L1BlockRef, RollupTiming, SharedClock, SlotComposition, SlotEvent, SlotKind};
 
@@ -106,6 +107,9 @@ where
     composer: SyncSlotBatcherHandle,
     max_speculative_depth: u64,
     l1_head: Arc<eez_l1::L1CanonicalHead>,
+    /// The chain's Gnosis fork, if it has one: it fixes the timestamp of the
+    /// first EEZ-era block.
+    gnosis_fork: Option<GnosisFork>,
     /// Consecutive Sync blocks skipped for off-grid drift. A skip self-heals
     /// next trigger; a run of them is a stall and must be loud (invariant 7).
     off_grid_skips: u32,
@@ -154,6 +158,7 @@ where
         composer: SyncSlotBatcherHandle,
         max_speculative_depth: u64,
         l1_head: Arc<eez_l1::L1CanonicalHead>,
+        gnosis_fork: Option<GnosisFork>,
     ) -> Self {
         Self {
             builder,
@@ -165,6 +170,7 @@ where
             composer,
             max_speculative_depth,
             l1_head,
+            gnosis_fork,
             off_grid_skips: 0,
             latest_trigger: None,
         }
@@ -420,9 +426,7 @@ where
                     return Ok(());
                 }
                 let last_header = self.committer.last_header();
-                let sync_ts = last_header
-                    .timestamp()
-                    .saturating_add(self.timing.l2_block_time().as_secs());
+                let sync_ts = self.child_timestamp(&last_header);
 
                 let parent = crate::slot::ParentContext {
                     header: last_header.clone(),
@@ -495,9 +499,7 @@ where
                 if self.speculative_limit_paused(last_header.number()) {
                     return Ok(()); // Defer the Sync (postBatch terminal) to next trigger.
                 }
-                let expected_sync_ts = last_header
-                    .timestamp()
-                    .saturating_add(self.timing.l2_block_time().as_secs());
+                let expected_sync_ts = self.child_timestamp(&last_header);
                 if expected_sync_ts != sync_slot_timestamp {
                     // The head moved under us. This block would settle, and an
                     // off-grid root wedges the deriver. Skip; next trigger realigns.
@@ -665,11 +667,16 @@ where
         Ok(())
     }
 
-    /// The timestamp of `parent`'s child: one L2 block time after it.
+    /// The timestamp of `parent`'s child: one L2 block time after it, or the
+    /// fork timestamp for the first EEZ-era block of a chain with a Gnosis
+    /// fork.
     fn child_timestamp(&self, parent: &SealedHeader<Header>) -> u64 {
-        parent
-            .timestamp()
-            .saturating_add(self.timing.l2_block_time().as_secs())
+        eez_gnosis_fork::child_timestamp(
+            self.gnosis_fork.as_ref(),
+            parent.number(),
+            parent.timestamp(),
+            self.timing.l2_block_time().as_secs(),
+        )
     }
 
     /// Build one block of the given kind at
@@ -900,8 +907,20 @@ mod tests {
 
     impl Fixture {
         fn new(now_ms: u64, max_speculative_depth: u64, l1_head: L1CanonicalHead) -> Self {
+            Self::on(GENESIS_TS, None, now_ms, max_speculative_depth, l1_head)
+        }
+
+        /// A fixture whose genesis block is at `genesis_ts`, on a chain with
+        /// the Gnosis fork `gnosis_fork` if any.
+        fn on(
+            genesis_ts: u64,
+            gnosis_fork: Option<GnosisFork>,
+            now_ms: u64,
+            max_speculative_depth: u64,
+            l1_head: L1CanonicalHead,
+        ) -> Self {
             let genesis = SealedHeader::seal_slow(Header {
-                timestamp: GENESIS_TS,
+                timestamp: genesis_ts,
                 gas_limit: 30_000_000,
                 ..Default::default()
             });
@@ -916,7 +935,7 @@ mod tests {
             let chain_spec = Arc::new(ChainSpecBuilder::mainnet().build());
             let builder = Arc::new(RecordingBuilder {
                 local: LocalBlockBuilder::new(
-                    EthAttributesBuilder::new(chain_spec),
+                    EthAttributesBuilder::new(chain_spec, gnosis_fork),
                     committer.clone(),
                 ),
                 calls: Mutex::default(),
@@ -933,6 +952,7 @@ mod tests {
                 composer.clone(),
                 max_speculative_depth,
                 Arc::new(l1_head),
+                gnosis_fork,
             );
             Self {
                 engine,
@@ -1269,6 +1289,75 @@ mod tests {
             [(0, None), (1, None), (2, None)],
             "a live tick sets no limit"
         );
+    }
+
+    /// On a chain with a Gnosis fork the genesis block is the fork block,
+    /// off the L2 grid: its child is the Sync block at the fork timestamp,
+    /// and every later block follows its parent by one L2 block time.
+    #[tokio::test(start_paused = true)]
+    async fn the_first_eez_block_is_at_the_fork_timestamp_whatever_the_fork_blocks() {
+        const FORK_TS: u64 = 1_800_000_155;
+        let config = eez_gnosis_fork::GnosisForkConfig {
+            fork_timestamp: FORK_TS,
+            exits_per_block: 16,
+            bls_claim_contract: alloy_primitives::Address::repeat_byte(0xc1),
+            deposit_contract: alloy_primitives::Address::repeat_byte(0xd0),
+            randao_domain: B256::repeat_byte(0xd0),
+        };
+        // The fork block is five seconds before the fork, on the Gnosis grid.
+        let fork = GnosisFork::new(config, 0, FORK_TS - 5).unwrap();
+        // The scheduler as the node starts it: blocks are numbered from the
+        // fork's grid origin, not from the fork block's timestamp.
+        let mut scheduler = eez_timing::SlotScheduler::new(
+            TIMING,
+            fork.grid_origin(TIMING.l2_block_time().as_secs()),
+            (FORK_TS - 30) * 1_000,
+        );
+        let mut trigger = |l1_head_ts: u64| {
+            scheduler.on_l1_head(L1BlockRef {
+                number: 500,
+                hash: B256::repeat_byte(0x50),
+                timestamp: l1_head_ts,
+            });
+            scheduler.fire().expect("an armed trigger").event()
+        };
+        let mut f = Fixture::on(
+            FORK_TS - 5,
+            Some(fork),
+            (FORK_TS - 18) * 1_000,
+            DEFAULT_MAX_SPECULATIVE_DEPTH,
+            L1CanonicalHead::default(),
+        );
+
+        // The slot before the fork has no EEZ-era block.
+        f.sequencer.advance(trigger(FORK_TS - 24)).await.unwrap();
+        assert_eq!(f.head(), 0);
+
+        // The slot of the L1 block at the fork timestamp: its Sync block is
+        // the fork block's child.
+        tokio::time::advance(Duration::from_secs(12)).await;
+        f.sequencer.advance(trigger(FORK_TS - 12)).await.unwrap();
+        assert_eq!(f.head(), 1);
+        assert_eq!(f.sequencer.committer.last_header().timestamp(), FORK_TS);
+        assert_eq!(f.compose_calls().len(), 1);
+        assert_eq!(f.compose_calls()[0].parent, 0);
+        assert_eq!(f.compose_calls()[0].timestamp, FORK_TS);
+        // Its `prevRandao` is hashed from the fork block's.
+        assert_eq!(
+            f.sequencer.committer.last_header().mix_hash,
+            fork.prev_randao(B256::ZERO, B256::ZERO)
+        );
+
+        // The next slot: five blocks two seconds apart, then its Sync block.
+        tokio::time::advance(Duration::from_secs(12)).await;
+        f.sequencer.advance(trigger(FORK_TS)).await.unwrap();
+        assert_eq!(f.head(), 7);
+        assert_eq!(
+            f.sequencer.committer.last_header().timestamp(),
+            FORK_TS + 12
+        );
+        assert_eq!(f.compose_calls()[1].parent, 6);
+        assert_eq!(f.compose_calls()[1].timestamp, FORK_TS + 12);
     }
 
     #[tokio::test(start_paused = true)]

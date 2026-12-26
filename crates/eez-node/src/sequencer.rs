@@ -372,7 +372,13 @@ where
             task_executor,
         } = shared;
         let rollup_id = rollup_config.rollup_id;
-        let l2_genesis_timestamp = chain_spec.genesis().timestamp;
+        let gnosis_fork = evm_config.gnosis_fork().copied();
+        // The scheduler numbers blocks from this timestamp, one per L2 block
+        // time. On a chain with a Gnosis fork the genesis block is the fork
+        // block, off the L2 grid: the fork's grid origin stands in for it.
+        let l2_genesis_timestamp = gnosis_fork.map_or(chain_spec.genesis().timestamp, |fork| {
+            fork.grid_origin(timing.l2_block_time().as_secs())
+        });
 
         // Shared L1-confirmed L2 head. The Deriver is its sole writer.
         let l1_head = Arc::new(L1CanonicalHead::default());
@@ -529,6 +535,7 @@ where
             sync_slot_handle,
             depth,
             Arc::clone(&l1_head),
+            gnosis_fork,
         );
 
         // Deriver: drives BlockCommitter from L1Events (follower +

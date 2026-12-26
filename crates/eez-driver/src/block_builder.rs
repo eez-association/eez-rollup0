@@ -20,7 +20,8 @@ use reth_primitives_traits::{AlloyBlockHeader, NodePrimitives, SealedHeader};
 
 use crate::block_committer::{BlockCommitterHandle, BuiltBlock};
 use crate::error::DriverResult;
-use crate::header_rule::next_block_attributes;
+use crate::header_rule::{Parent, next_block_attributes};
+use eez_gnosis_fork::GnosisFork;
 use eez_timing::SlotKind;
 
 /// A builder that asks other processes for a block does not ask with less
@@ -60,15 +61,18 @@ pub trait BlockBuilder<T: PayloadTypes>: Send + Sync + 'static {
 #[derive(Debug, Clone)]
 pub struct EthAttributesBuilder<ChainSpec> {
     chain_spec: Arc<ChainSpec>,
+    gnosis_fork: Option<GnosisFork>,
     suggested_fee_recipient: Address,
 }
 
 impl<ChainSpec> EthAttributesBuilder<ChainSpec> {
-    /// Creates a builder using the given chainspec and a zero fee recipient.
+    /// Creates a builder using the given chainspec, the chain's Gnosis fork
+    /// if it has one, and a zero fee recipient.
     #[must_use]
-    pub const fn new(chain_spec: Arc<ChainSpec>) -> Self {
+    pub const fn new(chain_spec: Arc<ChainSpec>, gnosis_fork: Option<GnosisFork>) -> Self {
         Self {
             chain_spec,
+            gnosis_fork,
             suggested_fee_recipient: Address::ZERO,
         }
     }
@@ -96,6 +100,8 @@ where
         let timestamp = core::cmp::max(parent.timestamp().saturating_add(1), target_timestamp);
         let rule = next_block_attributes(
             self.chain_spec.as_ref(),
+            self.gnosis_fork.as_ref(),
+            &Parent::of(parent),
             timestamp,
             self.suggested_fee_recipient,
         );

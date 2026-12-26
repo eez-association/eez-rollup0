@@ -56,6 +56,7 @@ tracing.workspace      = true
 
 [dev-dependencies]
 alloy-transport = { version = "2", default-features = false }
+eez-gnosis-fork = { workspace = true, features = ["test-utils"] }
 jsonrpsee.workspace = true
 serde_json.workspace = true
 reth-engine-primitives.workspace = true

@@ -400,8 +400,11 @@ async fn launch_stack(builder: L2NodeBuilder, role: Role) -> eyre::Result<()> {
                 block_builder: Arc::new(FallbackBuilder::new(
                     remote.clone(),
                     LocalBlockBuilder::new(
-                        EthAttributesBuilder::new(Arc::clone(&shared.chain_spec))
-                            .with_fee_recipient(shared.rollup_config.fee_recipient),
+                        EthAttributesBuilder::new(
+                            Arc::clone(&shared.chain_spec),
+                            shared.evm_config.gnosis_fork().copied(),
+                        )
+                        .with_fee_recipient(shared.rollup_config.fee_recipient),
                         block_committer.clone(),
                     ),
                     Arc::new(shared.provider.clone()),

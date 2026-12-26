@@ -386,8 +386,22 @@ fn every_rich_block_check_refuses_its_block() {
         parent: BlockNumHash::new(80, B256::repeat_byte(0x80)),
         timestamp: 1_700_000_212,
     };
-    let check =
-        |rich: &RichSyncBlock| check_rich(rich, &ticket, &terms, &chain_spec(), L1_CHAIN_ID);
+    let parent = eez_driver::Parent {
+        number: ticket.parent.number,
+        hash: ticket.parent.hash,
+        prev_randao: B256::ZERO,
+    };
+    let check = |rich: &RichSyncBlock| {
+        check_rich(
+            rich,
+            &ticket,
+            &terms,
+            &chain_spec(),
+            None,
+            &parent,
+            L1_CHAIN_ID,
+        )
+    };
     assert_eq!(check(&rich_of(&ticket, 0xfe)), Ok(()));
     let rows: [(fn(&mut RichSyncBlock), &str); 16] = [
         // One field stands for every field of a listed tx: they are compared
