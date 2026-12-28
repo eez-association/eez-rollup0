@@ -23,7 +23,7 @@ use super::budget::{
 };
 use super::post_batch::{
     apply_attestations, attestation_error, batch_range, build_da_payload, build_settlement_batch,
-    encode_da, postbatch_gas_with_floor,
+    encode_da, pinned_reads, postbatch_gas_with_floor,
 };
 use super::recovery::observe_bundle_outcome;
 use super::{
@@ -551,6 +551,10 @@ where
             .iter()
             .map(|(composition, _)| composition.source.batch.entries.len())
             .sum();
+        let has_reads = rich.compositions.iter().any(|(composition, _)| {
+            let source = &composition.source;
+            source.rollup_id.is_mainnet() && source.batch.entries.is_empty()
+        });
 
         // ── Dispatch the rich L1 bundle and register the optimistic block. ──
         let sync_height = rich.header.number();
@@ -619,6 +623,7 @@ where
             bundle_target,
             Some(Staged {
                 released,
+                has_reads,
                 dispatched: Dispatched::Rich {
                     entry_count: total_entries,
                     evicted_poison: rich.evicted_poison,
@@ -811,6 +816,7 @@ where
             bundle_target,
             Some(Staged {
                 released,
+                has_reads: false,
                 dispatched: Dispatched::Minimal,
             }),
         );
@@ -1360,6 +1366,7 @@ where
             rollup_id,
             self.inner.quorum.proof_systems().collect(),
         );
+        let reads = pinned_reads(&batch, compositions, candidates)?;
         // Encode the full L2 block range this batch covers, not just the
         // Sync block: the composer accumulates intermediate live blocks between
         // Sync slots and the deriver must replay all of them. Range:
@@ -1446,8 +1453,14 @@ where
             .filter(|_| self.inner.witness_source.is_some())
             .map(eez_prover::PendingWitness::channel)
             .unzip();
-        let preparation =
-            self.window_witnesses(rollup_id, sync_block_number, sync_block, writers, ancestry);
+        let preparation = self.window_witnesses(
+            rollup_id,
+            sync_block_number,
+            sync_block,
+            reads,
+            writers,
+            ancestry,
+        );
         let attesting = async {
             let (sidecar, round) = tokio::join!(
                 start_blob_sidecar(&ctx.l1_provider, physical_blobs),
@@ -1549,12 +1562,14 @@ where
         .map(Some)?)
     }
 
-    /// Publish witnesses in settlement order as they become available.
+    /// Publish witnesses in settlement order as they become available. The
+    /// Sync block's also covers `reads`, which the block itself never runs.
     async fn window_witnesses(
         &self,
         rollup_id: u64,
         to: u64,
         sync_block: Option<&reth_primitives_traits::RecoveredBlock<eez_primitives::Block>>,
+        reads: Vec<(usize, eez_protocol::abi::L2ToL1CallSol)>,
         writers: Vec<tokio::sync::watch::Sender<Option<Arc<BlockWitness>>>>,
         ancestry: Vec<eez_prover::WitnessBlock>,
     ) -> Result<(), PreparePostBatchError> {
@@ -1590,13 +1605,32 @@ where
                     break;
                 }
                 let witness = match terminal_block.as_ref().filter(|_| number == to) {
-                    Some(block) => block_witness(
-                        l2_provider.as_ref(),
-                        &evm_config,
-                        block,
-                        ExecutionWitnessMode::Legacy,
-                    )
-                    .map_err(|e| format!("terminal-block witness (block {number}): {e}"))?,
+                    Some(block) => {
+                        let accesses = if reads.is_empty() {
+                            evm2::evm::Cache::default()
+                        } else {
+                            let parent = l2_provider
+                                .sealed_header_by_hash(block.header().parent_hash())
+                                .map_err(|e| format!("Sync block parent: {e}"))?
+                                .ok_or("Sync block parent header missing")?;
+                            crate::local::sync_block_read_accesses(
+                                l2_provider.clone(),
+                                &evm_config,
+                                &parent,
+                                block,
+                                &reads,
+                            )
+                            .map_err(|e| format!("Sync block read accesses: {e}"))?
+                        };
+                        block_witness(
+                            l2_provider.as_ref(),
+                            &evm_config,
+                            block,
+                            accesses,
+                            ExecutionWitnessMode::Legacy,
+                        )
+                        .map_err(|e| format!("terminal-block witness (block {number}): {e}"))?
+                    }
                     None => src
                         .block_witness(number)
                         .map_err(|e| format!("witness_source: {e}"))?,
@@ -1641,6 +1675,14 @@ pub(super) fn ensure_batch_registry_native(
             }
         }
     }
+    for (i, read) in batch.staticEntries.iter().enumerate() {
+        if read.destinationRollupId != expected_rollup_id {
+            return Err(format!(
+                "staticEntry[{i}].destinationRollupId = {} is not the configured registry id {expected_rollup_id}",
+                read.destinationRollupId,
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1649,6 +1691,9 @@ pub(super) struct Staged {
     /// Receives the hash of the block committed at the Sync height, or `None`
     /// when reth rejected the block.
     pub(super) released: tokio::sync::oneshot::Receiver<Option<B256>>,
+    /// The bundle carries a tx with only reads, whose nonce must be checked even
+    /// if the final root settled.
+    pub(super) has_reads: bool,
     /// The event the bundle logs when it is sent.
     pub(super) dispatched: Dispatched,
 }
@@ -1693,9 +1738,10 @@ async fn send_after_commit(
     clock: SharedClock,
 ) {
     let mut sent_late = false;
-    let dispatched = match staged {
+    let (dispatched, has_reads) = match staged {
         Some(Staged {
             released,
+            has_reads,
             dispatched,
         }) => {
             if let Err(charge_attempt) =
@@ -1736,10 +1782,10 @@ async fn send_after_commit(
                     "Sync block committed after the submission slack; sending its bundle, whose failure charges nothing",
                 );
             }
-            Some((dispatched, staged_at.elapsed()))
+            (Some((dispatched, staged_at.elapsed())), has_reads)
         }
         // A historical chunk is sent at once; `emit_historical_chunk` logged its one event.
-        None => None,
+        None => (None, false),
     };
     let tx_count = bundle.len();
     let on_dispatch = move || {
@@ -1765,6 +1811,7 @@ async fn send_after_commit(
         target,
         on_dispatch,
         sent_late,
+        has_reads,
     )
     .await;
 }
@@ -2097,6 +2144,7 @@ mod tests {
             },
             Some(Staged {
                 released,
+                has_reads: false,
                 dispatched: Dispatched::Minimal,
             }),
             tokio::time::Instant::now(),
@@ -2172,6 +2220,7 @@ mod tests {
             },
             Some(Staged {
                 released,
+                has_reads: false,
                 dispatched: Dispatched::Minimal,
             }),
             tokio::time::Instant::now(),
