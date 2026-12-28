@@ -1923,26 +1923,9 @@ where
                 // The DA publishes actions, not entries: an inbound entry's
                 // on-chain form binds its call only via `proxyEntryHash`, so
                 // this is the only published copy of what to deliver.
-                let groups = actions
-                    .iter()
-                    .enumerate()
-                    .map(|(i, bracket)| {
-                        bracket
-                            .iter()
-                            .map(|action| {
-                                eez_protocol::entries::manifest::entry_from_action(
-                                    action,
-                                    eez_protocol::RollupId(cfg.this_rollup_id),
-                                )
-                                .map_err(|e| {
-                                    DeriverError::L2Provider(format!(
-                                        "rebuild entry from DA action[{i}] for tx {tx_hash}: {e}"
-                                    ))
-                                })
-                            })
-                            .collect::<DeriverResult<Vec<_>>>()
-                    })
-                    .collect::<DeriverResult<Vec<_>>>()?;
+                let groups = rebuild_da_groups(actions, cfg.this_rollup_id).map_err(|detail| {
+                    DeriverError::L2Provider(format!("{detail} for tx {tx_hash}"))
+                })?;
                 event!(
                     name: "eez.deriver.reconcile.actions",
                     Level::INFO,
@@ -2744,6 +2727,32 @@ fn resume_replay_txs(
     Some(txs)
 }
 
+/// Rebuild the entries each DA bracket describes. An L1 read was never
+/// delivered, so its bracket rebuilds nothing.
+fn rebuild_da_groups(
+    actions: &[Vec<eez_payload_codec::Action>],
+    this_rollup_id: u64,
+) -> Result<Vec<Vec<eez_protocol::abi::ExecutionEntrySol>>, String> {
+    use eez_protocol::entries::manifest::{entry_from_action, is_inbound_read};
+    let local = eez_protocol::RollupId(this_rollup_id);
+    actions
+        .iter()
+        .enumerate()
+        .filter(|(_, bracket)| {
+            !matches!(bracket.as_slice(), [action] if is_inbound_read(action, local))
+        })
+        .map(|(i, bracket)| {
+            bracket
+                .iter()
+                .map(|action| {
+                    entry_from_action(action, local)
+                        .map_err(|e| format!("rebuild entry from DA action[{i}]: {e}"))
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// Split rebuilt DA brackets by direction: `proxyEntryHash == 0` groups are
 /// outbound settlements, the rest inbound deliveries. A delivery is one call,
 /// so an inbound bracket carrying more is divergence.
@@ -2917,6 +2926,68 @@ mod suffix_replay_tests {
     #[test]
     fn stale_boundary_replays_the_complete_batch() {
         assert_eq!(decisions(true, &[true, true, true]), [true, true, true]);
+    }
+}
+
+#[cfg(test)]
+mod da_read_tests {
+    use super::{rebuild_da_groups, split_da_groups};
+    use eez_payload_codec::Action;
+
+    const L2_RID: u64 = 1;
+
+    fn action(source: u64, is_static: bool, tag: u8) -> Action {
+        Action {
+            source_rollup_id: source,
+            target_rollup_id: L2_RID - source,
+            source_address: [0x11; 20],
+            target_address: [0x22; 20],
+            value: [0; 32],
+            is_static,
+            gas: 0,
+            data: vec![tag],
+            success: true,
+            return_data: vec![tag],
+        }
+    }
+
+    /// Reads leave the effects around them exactly as without reads: L1 names
+    /// each applied effect by its ordinal, which a counted read would shift.
+    #[test]
+    fn l1_reads_rebuild_nothing_and_shift_no_effect() {
+        let outbound = vec![action(L2_RID, false, 1), action(L2_RID, true, 2)];
+        let delivery = vec![action(0, false, 3)];
+        let read = vec![action(0, true, 4)];
+        let encode = |brackets: &[Vec<Action>]| {
+            let (outbound, inbound) =
+                split_da_groups(rebuild_da_groups(brackets, L2_RID).unwrap()).unwrap();
+            assert_eq!((outbound.len(), inbound.len()), (1, 1));
+            assert_eq!(
+                outbound[0].len(),
+                2,
+                "a static read of L1 stays in its group"
+            );
+            format!("{outbound:?}{inbound:?}")
+        };
+        assert_eq!(
+            encode(&[
+                outbound.clone(),
+                read.clone(),
+                delivery.clone(),
+                read.clone(),
+                read.clone(),
+            ]),
+            encode(&[outbound, delivery.clone()]),
+        );
+        assert!(
+            rebuild_da_groups(std::slice::from_ref(&read), L2_RID)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Only a bracket that is one read is skipped; a mixed one is malformed.
+        let mixed = [read, delivery].concat();
+        assert!(rebuild_da_groups(&[mixed], L2_RID).is_err());
     }
 }
 
