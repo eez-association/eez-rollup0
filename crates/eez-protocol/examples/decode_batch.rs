@@ -75,7 +75,9 @@ fn main() {
 
     // ── DA payload ──
     let eez_payload_codec::DecodedContainer {
-        span: d, actions, ..
+        span: d,
+        mut actions,
+        ..
     } = eez_payload_codec::decode_container(&b.callData).unwrap();
     println!("######## DA PAYLOAD ########");
     let from_block = 1u64;
@@ -98,6 +100,15 @@ fn main() {
     // ── DA actions (what the DERIVER rebuilds entries from) ──
     println!("######## DA actions (DERIVER input) ########");
     let rollup_id = eez_protocol::RollupId(1);
+    // A read has no entry to rebuild: the deriver skips it.
+    actions.retain(|bracket| {
+        let read = matches!(bracket.as_slice(), [action]
+            if eez_protocol::entries::manifest::is_inbound_read(action, rollup_id));
+        if read {
+            println!("L1 read: {:?}", bracket[0]);
+        }
+        !read
+    });
     let entries: Vec<ExecutionEntrySol> = actions
         .iter()
         .flatten()

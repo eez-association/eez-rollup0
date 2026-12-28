@@ -96,6 +96,9 @@ enum Resolution {
     /// Observer verdict: L1 settled the batch. The entry stays until the
     /// Deriver's cursor covers it.
     Settled,
+    /// [`Self::Settled`], but a tx with only reads applied no entry that shows it
+    /// ran. Goes to partial disposition once the cursor covers it.
+    SettledWithReads,
     /// Observer verdict: L1 kept nothing of the batch. Awaiting slot-context
     /// recovery (reorg + charges) via
     /// [`OptimisticallyIncluded::failed_for_recovery`]. The
@@ -236,8 +239,13 @@ impl OptimisticallyIncluded {
     #[must_use]
     pub fn awaits_l1_verdict(&self, cursor: u64) -> bool {
         let map = self.by_sync_height.lock().unwrap();
-        map.range(cursor + 1..)
-            .any(|(_, e)| !e.txs.is_empty() && e.resolution != Resolution::Settled)
+        map.range(cursor + 1..).any(|(_, e)| {
+            !e.txs.is_empty()
+                && !matches!(
+                    e.resolution,
+                    Resolution::Settled | Resolution::SettledWithReads
+                )
+        })
     }
 
     /// Resolve entries the Deriver's cursor covers; the cursor outranks any
@@ -253,7 +261,7 @@ impl OptimisticallyIncluded {
         for (&height, entry) in map.range_mut(..=cursor) {
             match entry.resolution {
                 Resolution::Settled => settled.push(height),
-                Resolution::Pending | Resolution::Failed => {
+                Resolution::Pending | Resolution::Failed | Resolution::SettledWithReads => {
                     entry.resolution = Resolution::SettledPartial;
                 }
                 Resolution::SettledPartial => {}
@@ -326,12 +334,26 @@ impl OptimisticallyIncluded {
     /// while an old observer still runs, and its verdict must not land on the
     /// new batch.
     pub fn mark_settled(&self, sync_height: u64, post_batch_hash: TxHash) {
+        self.settle(sync_height, post_batch_hash, Resolution::Settled);
+    }
+
+    /// [`Self::mark_settled`] for a batch holding a tx with only reads. The block
+    /// is as settled, but the nonces still have to show whether that tx ran.
+    pub fn mark_settled_with_reads(&self, sync_height: u64, post_batch_hash: TxHash) {
+        self.settle(sync_height, post_batch_hash, Resolution::SettledWithReads);
+    }
+
+    fn settle(&self, sync_height: u64, post_batch_hash: TxHash, resolution: Resolution) {
         let mut map = self.by_sync_height.lock().unwrap();
         if let Some(entry) = map.get_mut(&sync_height)
             && entry.post_batch_hash == post_batch_hash
         {
-            entry.resolution = Resolution::Settled;
-            entry.parent = None;
+            entry.resolution = resolution;
+            // A settlement with reads still goes to partial disposition,
+            // which names the parent.
+            if resolution == Resolution::Settled {
+                entry.parent = None;
+            }
         }
     }
 
@@ -412,7 +434,7 @@ impl OptimisticallyIncluded {
             .filter(|(_, e)| {
                 matches!(
                     e.resolution,
-                    Resolution::Settled | Resolution::SettledPartial
+                    Resolution::Settled | Resolution::SettledWithReads | Resolution::SettledPartial
                 )
             })
             .map(|(h, _)| *h)
@@ -434,7 +456,7 @@ impl OptimisticallyIncluded {
             .filter(|(_, e)| {
                 matches!(
                     e.resolution,
-                    Resolution::Settled | Resolution::SettledPartial
+                    Resolution::Settled | Resolution::SettledWithReads | Resolution::SettledPartial
                 )
             })
             .map(|(height, e)| (*height, e.post_batch_hash))
@@ -448,7 +470,7 @@ impl OptimisticallyIncluded {
             e.post_batch_hash == post
                 && matches!(
                     e.resolution,
-                    Resolution::Settled | Resolution::SettledPartial
+                    Resolution::Settled | Resolution::SettledWithReads | Resolution::SettledPartial
                 )
         }) {
             return None;
