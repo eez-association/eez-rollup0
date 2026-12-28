@@ -121,6 +121,10 @@ sol! {
 
     function staticCrossChainCall(address sourceAddress, bytes callData) external view returns (bytes);
 
+    /// L1 holds no entry for the call.
+    #[derive(Debug)]
+    error ExecutionNotFound();
+
     event BatchPosted(bytes32 sharedPublicInput, uint64[] rollupIds);
 
     event L2ExecutionPerformed(uint64 indexed rollupId, bytes32 newRoot, uint256 etherBalance);

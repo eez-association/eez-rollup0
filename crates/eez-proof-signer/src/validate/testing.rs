@@ -140,6 +140,16 @@ impl ValidationBackend for StubBackend {
         };
         Ok((check_test_output(block, output, parent.state_root)?, false))
     }
+    /// Every read target echoes its calldata.
+    async fn execute_reads(
+        &self,
+        _parent: BlockAnchor,
+        _block: &ValidatedBlock,
+        _witness: ExecutionWitness,
+        reads: &[InboundRead],
+    ) -> Result<Vec<alloy_primitives::Bytes>, ValidationError> {
+        Ok(reads.iter().map(|read| read.data.clone()).collect())
+    }
     fn remaining_test_actions(&self) -> Option<usize> {
         let state = self.state.lock().unwrap();
         Some(state.responses.len() + usize::from(!state.pending.is_empty()))
