@@ -10,7 +10,8 @@
 //! - [`InboundL2TargetSession`] executes the canonical delivery system tx on
 //!   a fork of the Sync block under construction and reads the claim off the
 //!   real `EEZL2 → proxy` frame (`EEZL2.sol:615-618`) captured by
-//!   [`ProbeInspector`].
+//!   [`ProbeInspector`]. A read has no delivery: [`execute_read`] runs it on
+//!   the same fork.
 //!
 //! Both reject a call that targets their own manager before running it, as
 //! `EEZBase._validateCallDestination` (`EEZBase.sol:404-406`) does on chain.
@@ -18,7 +19,7 @@
 use std::sync::Arc;
 
 use alloy_consensus::Header;
-use alloy_eips::BlockNumHash;
+use alloy_eips::{BlockNumHash, eip2718::Encodable2718 as _};
 use alloy_primitives::{Address, Bytes, U256};
 use alloy_sol_types::SolCall;
 use eez_evm::{EezEvmConfig, EezEvmTypes};
@@ -31,11 +32,11 @@ use evm2::{
     registry::HandlerError,
 };
 use reth_evm::{ConfigureEvm, EvmEnvFor, NextBlockEnvAttributes};
-use reth_primitives_traits::SealedHeader;
+use reth_primitives_traits::{RecoveredBlock, SealedHeader};
 
 use eez_protocol::abi::{
-    authorizedProxiesCall, computeCrossChainProxyAddressCall, createCrossChainProxyCall,
-    executeOnBehalfCall,
+    L2ToL1CallSol, authorizedProxiesCall, computeCrossChainProxyAddressCall,
+    createCrossChainProxyCall, executeOnBehalfCall,
 };
 use eez_protocol::entries::{InboundSidecar, IncomingEntry};
 use eez_protocol::system_tx::{SystemTxContext, build_inbound_system_txs};
@@ -44,10 +45,13 @@ use eez_protocol::{
     ExecutorResult, RollupId, SessionSnapshot, TargetExecutionSession,
 };
 
-use super::build::{BuildError, ForkSnapshot, SyncBlockFork};
+use super::build::{BuildError, ForkSnapshot, SyncBlockFork, SyncBlockState};
 use super::client::LocalChainClient;
+use super::provider::StateSnapshotProvider;
 use super::session::{DIRECT_CALL_GAS_LIMIT, evm_err, provider_err};
-use super::sim::{SimState, disable_tx_gas_caps, reset_frame_caller_nonce, synthetic_call};
+use super::sim::{
+    SimState, disable_checks, disable_tx_gas_caps, reset_frame_caller_nonce, synthetic_call,
+};
 
 /// The concrete local clients slot-scoped composition needs, alongside the
 /// type-erased `ChainClient` views on the wiring. `l1_entry` is the same
@@ -653,6 +657,158 @@ impl InboundL2TargetSession {
     }
 }
 
+/// Keeps a whole transaction in static context.
+struct StaticFrames;
+
+impl Inspector<EezEvmTypes> for StaticFrames {
+    fn initialize_interp(&mut self, interp: &mut Interpreter<'_, '_, EezEvmTypes>) {
+        interp.set_static(true);
+    }
+
+    fn inspector_config(&self) -> InspectorConfig {
+        InspectorConfig::without_steps()
+    }
+}
+
+/// Intrinsic gas, the least a read that runs costs.
+const MIN_READ_GAS: u64 = 21_000;
+
+/// Run one L1-to-L2 read on `fork`, keeping none of its writes.
+///
+/// The target is called in static context by the L2 proxy of the L1 source,
+/// deployed or not, with [`DIRECT_CALL_GAS_LIMIT`] gas under the Sync block's
+/// env. The proof signer replays the same call at this checkpoint.
+fn execute_read(
+    fork: &mut SyncBlockFork,
+    manager: Address,
+    source: Address,
+    source_rollup: RollupId,
+    target: Address,
+    data: Bytes,
+) -> ExecutorResult<ExecutionOutcome> {
+    // No entry can be posted for the manager. Let the L1 proxy's
+    // lookup fail so the caller can catch it like any failed read.
+    if target == manager {
+        return Ok(ExecutionOutcome::Resolved {
+            return_data: Vec::new(),
+            gas_used: MIN_READ_GAS,
+            success: false,
+        });
+    }
+    let evm_config = fork.evm_config().clone();
+    let (state, env) = fork.state_and_env();
+    let mut env = env.clone();
+    disable_checks(&mut env);
+    let chain_id = env.version.chain_id;
+
+    let proxy_call = synthetic_call(
+        chain_id,
+        Address::ZERO,
+        manager,
+        computeCrossChainProxyAddressCall {
+            originalAddress: source,
+            originalRollupId: source_rollup.0,
+        }
+        .abi_encode()
+        .into(),
+        U256::ZERO,
+        VIEW_CALL_GAS_LIMIT,
+    );
+    let proxy = state
+        .transact(&evm_config, &env, &proxy_call, None)
+        .map_err(transact_err)?
+        .result;
+    let proxy = computeCrossChainProxyAddressCall::abi_decode_returns(&proxy.output)
+        .map_err(|e| encoding_err(format!("decode computeCrossChainProxyAddress: {e}")))?;
+
+    let read = synthetic_call(
+        chain_id,
+        proxy,
+        target,
+        data,
+        U256::ZERO,
+        DIRECT_CALL_GAS_LIMIT,
+    );
+    let result = state
+        .transact(&evm_config, &env, &read, Some(&mut StaticFrames))
+        .map_err(transact_err)?
+        .result;
+    Ok(ExecutionOutcome::Resolved {
+        return_data: result.output.to_vec(),
+        gas_used: result.tx_gas_used(),
+        success: result.is_success(),
+    })
+}
+
+/// Everything the Sync block `block` and its L1-to-L2 `reads` touch, for the
+/// witness the proof signer replays the reads from. Each read names how many of
+/// the block's effects precede it, in ascending order.
+///
+/// # Errors
+///
+/// Returns an error when the block or a read does not execute on `parent`.
+pub(crate) fn sync_block_read_accesses(
+    provider: Arc<dyn StateSnapshotProvider>,
+    evm_config: &EezEvmConfig,
+    parent: &SealedHeader<Header>,
+    block: &RecoveredBlock<eez_primitives::Block>,
+    reads: &[(usize, L2ToL1CallSol)],
+) -> ExecutorResult<Cache> {
+    let mut fork = SyncBlockState::open(
+        provider,
+        evm_config,
+        parent,
+        block.header().timestamp,
+        block.header().beneficiary,
+        &[],
+    )
+    .and_then(|mut prefix| prefix.fork())
+    .map_err(fork_err)?;
+    let transactions = &block.body().transactions;
+    let effect_ends =
+        eez_protocol::settlement::pair_end_positions(transactions).map_err(encoding_err)?;
+    let mut applied = 0;
+    // Remote compositions have not passed this node's read budget check.
+    let mut remaining = block.header().gas_limit;
+    for (effects_before, call) in reads {
+        if remaining == 0 {
+            return Err(ExecutorError::ReadCapacity);
+        }
+        let prefix = match effects_before.checked_sub(1) {
+            None => 0,
+            Some(last) => effect_ends
+                .get(last)
+                .map(|end| end + 1)
+                .ok_or_else(|| encoding_err(format!("read after missing effect {last}")))?,
+        };
+        while applied < prefix {
+            let raw = transactions[applied].encoded_2718().into();
+            fork.execute_tx(&raw).map_err(fork_err)?;
+            applied += 1;
+        }
+        let outcome = execute_read(
+            &mut fork,
+            eez_primitives::EEZL2_ADDRESS,
+            call.sourceAddress,
+            RollupId(call.sourceRollupId),
+            call.targetAddress,
+            call.data.clone(),
+        )?;
+        let ExecutionOutcome::Resolved {
+            success: true,
+            gas_used,
+            ..
+        } = outcome
+        else {
+            return Err(encoding_err("Sync block read failed"));
+        };
+        remaining = remaining
+            .checked_sub(gas_used)
+            .ok_or(ExecutorError::ReadCapacity)?;
+    }
+    Ok(fork.into_cache())
+}
+
 impl TargetExecutionSession for InboundL2TargetSession {
     fn execute(
         &mut self,
@@ -660,11 +816,16 @@ impl TargetExecutionSession for InboundL2TargetSession {
         _dispatcher: &mut CompositionBuilder,
     ) -> ExecutorResult<ExecutionOutcome> {
         if req.call_mode == CallMode::Static {
-            return Err(ExecutorError::Encoding(
-                "static target execution is not supported".into(),
-            ));
+            return execute_read(
+                &mut self.fork,
+                self.cfg.eezl2_address,
+                req.source_address,
+                req.source_rollup_id,
+                req.target_address,
+                req.data,
+            );
         }
-        // EEZL2 rejects it too, but before the probed frame: name the cause.
+
         reject_manager_destination(req.target_address, self.cfg.eezl2_address)?;
 
         // ── PROBE ────────────────────────────────────────────────

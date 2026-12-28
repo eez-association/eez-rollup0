@@ -26,7 +26,7 @@ use alloy_rpc_types_debug::ExecutionWitness;
 use eez_primitives::{Block, EezPrimitives};
 use eez_prover::BlockWitness;
 use evm2::block::bundle_state::{AccountStatus, BundleAccount};
-use evm2::evm::{CacheDB, Db};
+use evm2::evm::{Cache, CacheDB, Db};
 use reth_evm::{
     BundleState, ConfigureEvm, database::StateProviderDatabase, execute::Executor,
     witness::ExecutionWitnessRecord,
@@ -66,7 +66,9 @@ pub use reth_trie::ExecutionWitnessMode;
 /// The caller supplies the block — freshly built (the composer's Sync block, not
 /// yet committed) or fetched from the provider (the node's commit-time capture) —
 /// and this re-executes it on its parent's state to record the witness. Single
-/// source of truth for turning a block into prover input.
+/// source of truth for turning a block into prover input. `extra` is state the
+/// prover reads beyond the block's own execution; only a legacy witness carries
+/// its code.
 ///
 /// # Errors
 ///
@@ -75,13 +77,14 @@ pub fn block_witness<P, E>(
     provider: &P,
     evm_config: &E,
     block: &RecoveredBlock<Block>,
+    extra: Cache,
     mode: ExecutionWitnessMode,
 ) -> eyre::Result<BlockWitness>
 where
     P: StateProviderFactory + HeaderProvider<Header = Header>,
     E: ConfigureEvm<Primitives = EezPrimitives>,
 {
-    let witness = block_execution_witness(provider, evm_config, block, mode)?;
+    let witness = block_execution_witness(provider, evm_config, block, extra, mode)?;
     Ok(BlockWitness {
         number: block.header().number(),
         hash: block.hash(),
@@ -95,6 +98,7 @@ pub fn block_execution_witness<P, E>(
     provider: &P,
     evm_config: &E,
     block: &RecoveredBlock<Block>,
+    extra: Cache,
     mode: ExecutionWitnessMode,
 ) -> eyre::Result<ExecutionWitness>
 where
@@ -121,6 +125,9 @@ where
     )));
     let output = evm_config.executor(&mut db).execute(block)?;
     let codes = ExecutionWitnessRecord::commit_execution(&mut db, &output.state);
+    // The block's own values win: `extra` only adds what it never touched.
+    let block_cache = std::mem::replace(&mut db.cache, extra);
+    db.cache.merge(block_cache);
 
     // 2. Record the access set (cheap: cache walk, no trie).
     let state_provider = provider.state_by_block_hash(parent_hash)?;

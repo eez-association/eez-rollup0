@@ -195,6 +195,7 @@ message ProveFailure {
   oneof actionable_failure {
     OutboundFailure outbound = 1;
     InboundFailure inbound   = 2;
+    InboundReadFailure inbound_read = 3;
   }
 }
 
@@ -216,4 +217,12 @@ message InboundFailure {
   uint32 entry_index = 1;  // zero-based position in PostBatch.entries
   // 32B — keccak256 of the canonical ExecutionEntrySol ABI encoding.
   bytes entry_hash = 2;
+}
+
+// An L1-to-L2 read that failed its replay or returned other data than claimed.
+// As for InboundFailure, the Composer resolves the static entry to its HeldTx.
+message InboundReadFailure {
+  uint32 static_entry_index = 1;  // zero-based position in PostBatch.staticEntries
+  // 32B — keccak256 of the canonical StaticExecutionEntrySol ABI encoding.
+  bytes static_entry_hash = 2;
 }

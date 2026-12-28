@@ -43,6 +43,15 @@ impl CanonicalPostBatch {
             .map(|entry| keccak256(entry.abi_encode()))
     }
 
+    /// Hash every canonical static entry for request-local Composer correlation.
+    pub(crate) fn static_entry_hashes(&self) -> Vec<B256> {
+        self.0
+            .staticEntries
+            .iter()
+            .map(|entry| keccak256(entry.abi_encode()))
+            .collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn from_decoded_for_test(batch: EvmBatch) -> Self {
         Self(batch)
@@ -247,11 +256,13 @@ fn validate_public_input_structure(
         }
     }
 
-    if !batch.staticEntries.is_empty() {
-        return Err(invalid_structure(format!(
-            "staticEntries must be empty in the supported profile, got {}",
-            batch.staticEntries.len()
-        )));
+    for (entry_index, entry) in batch.staticEntries.iter().enumerate() {
+        if entry.destinationRollupId != expected_rollup {
+            return Err(invalid_structure(format!(
+                "static entry {entry_index} destination rollup {} does not match expected rollup id {expected_rollup_id}",
+                entry.destinationRollupId,
+            )));
+        }
     }
     if !batch.immediateStaticEntryCount.is_zero() {
         return Err(invalid_structure(format!(
