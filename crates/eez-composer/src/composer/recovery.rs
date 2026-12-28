@@ -738,6 +738,10 @@ async fn pin_checked_verdict<F: std::future::Future<Output = bool>>(
 /// root) — the leading immediate advancing L1 partway doesn't count.
 /// `on_dispatch` runs when the bundle goes out. A bundle `sent_late` by the
 /// node charges nothing.
+///
+/// A read applies no entry, so the final root does not show that a tx with only
+/// reads ran: in a bundle that `has_reads`, holding such a tx, the nonces name
+/// the tx to charge once the cursor covers the height.
 pub(super) async fn observe_bundle_outcome(
     rollup_id: u64,
     sync_height: u64,
@@ -751,6 +755,7 @@ pub(super) async fn observe_bundle_outcome(
     target: BundleTarget,
     on_dispatch: impl FnOnce(),
     sent_late: bool,
+    has_reads: bool,
     tip_budget: std::time::Duration,
     authority: Option<DeliveryAuthority>,
 ) {
@@ -842,6 +847,7 @@ pub(super) async fn observe_bundle_outcome(
             sync_height,
             post_batch_hash,
             Some(verdict),
+            has_reads,
             authority.as_ref(),
         )
         .await;
@@ -912,6 +918,7 @@ pub(super) async fn watch_unresolved(
                 Some(BundleVerdict::Failed {
                     charge: AttemptCharge::None,
                 }),
+                false,
                 authority,
             )
             .await;
@@ -919,7 +926,15 @@ pub(super) async fn watch_unresolved(
         }
         tokio::time::sleep(UNRESOLVED_POLL_INTERVAL).await;
     }
-    record_verdict(optimistic, sync_height, post_batch_hash, None, authority).await;
+    record_verdict(
+        optimistic,
+        sync_height,
+        post_batch_hash,
+        None,
+        false,
+        authority,
+    )
+    .await;
 }
 
 fn log_bundle_verdict(rollup_id: u64, sync_height: u64, sent: &SentBundle, verdict: BundleVerdict) {
@@ -1006,6 +1021,7 @@ pub(super) async fn record_verdict(
     height: u64,
     post: B256,
     verdict: Option<BundleVerdict>,
+    has_reads: bool,
     authority: Option<&DeliveryAuthority>,
 ) {
     let _operation = if let Some(a) = authority {
@@ -1065,6 +1081,9 @@ pub(super) async fn record_verdict(
         return;
     }
     match verdict {
+        Some(BundleVerdict::Settled) if has_reads => {
+            optimistic.mark_settled_with_reads(height, post);
+        }
         Some(BundleVerdict::Settled) => optimistic.mark_settled(height, post),
         Some(BundleVerdict::SettledPartial) => optimistic.mark_settled_partial(height, post),
         Some(BundleVerdict::Failed { charge }) => optimistic.mark_failed(height, post, charge),

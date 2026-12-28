@@ -33,6 +33,59 @@ const POSTBATCH_CALL_GAS_PIN: u64 = 17_000;
 /// 10% slack.
 const POSTBATCH_PROXY_GAS_PIN: u64 = 317_000;
 
+/// One stored return-data word of a static entry: a cold SSTORE from zero, plus
+/// its hashing and memory. [`POSTBATCH_ENTRY_GAS_PIN`] covers the entry's other
+/// slots. Same pin test; measured 22,207 worst case, 10% slack.
+const POSTBATCH_READ_WORD_GAS_PIN: u64 = 25_000;
+
+/// What each static entry ahead of a read's own adds to the L1 tx making it:
+/// EEZ.sol scans them in order, which the simulation does not charge. Same pin
+/// test; measured 13,540 worst case, 10% slack.
+const READ_SCAN_GAS_PIN: u64 = 15_000;
+
+/// A read's own proxy call and lookup on L1, which the simulation does not
+/// charge. Same pin test; measured 39,745 (`--isolate`), 10% slack.
+const READ_LOOKUP_GAS_PIN: u64 = 44_000;
+
+/// What each return-data word adds to that. Same pin test; measured 2,705 worst
+/// case, 10% slack.
+const READ_LOOKUP_WORD_GAS_PIN: u64 = 3_000;
+
+/// L1 gas a tx's `reads` cost it in lookups and in scans of the static entries
+/// ahead of each: `ahead` of other txs, then its own earlier ones.
+pub(super) fn read_lookup_gas(
+    reads: &[eez_protocol::abi::StaticExecutionEntrySol],
+    ahead: usize,
+) -> u64 {
+    reads
+        .iter()
+        .zip(ahead..)
+        .map(|(read, entries)| {
+            let words = read.returnData.len().div_ceil(32) as u64;
+            READ_LOOKUP_GAS_PIN
+                .saturating_add(READ_LOOKUP_WORD_GAS_PIN.saturating_mul(words))
+                .saturating_add(READ_SCAN_GAS_PIN.saturating_mul(entries as u64))
+        })
+        .fold(0, u64::saturating_add)
+}
+
+/// One tx's share of the L2 gas a slot's reads may use. A tx over it is evicted
+/// and charged no more than it, so its sender cannot use up the slot's reads.
+pub(super) const fn tx_read_budget(slot_budget: u64) -> u64 {
+    slot_budget / 4
+}
+
+/// What storing the return data of `reads` adds past their entry pins.
+pub(super) fn read_storage_gas(reads: &[eez_protocol::abi::StaticExecutionEntrySol]) -> u64 {
+    reads
+        .iter()
+        .map(|read| {
+            let words = read.returnData.len().div_ceil(32) as u64;
+            POSTBATCH_READ_WORD_GAS_PIN.saturating_mul(words)
+        })
+        .fold(0, u64::saturating_add)
+}
+
 /// What the calls of `entries` add past each entry's first, which
 /// [`POSTBATCH_ENTRY_GAS_PIN`] already covers with its source's proxy deploy.
 /// A group whose calls share one source pays one proxy deploy. Only immediate
@@ -105,12 +158,14 @@ pub(super) const fn projected_postbatch_gas(
 /// What one accepted held tx adds to the postBatch projection, per term.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct TxL1Gas {
-    /// `batch.entries` rows it contributes, each costing [`POSTBATCH_ENTRY_GAS_PIN`].
+    /// `batch.entries` and `batch.staticEntries` rows it contributes, each
+    /// costing [`POSTBATCH_ENTRY_GAS_PIN`].
     pub(super) entries: u64,
     /// Standard-rate gas for every byte it puts in the postBatch calldata.
     pub(super) calldata_gas: u64,
     /// Probed cost of the target calls EEZ.sol runs inline (outbound only),
-    /// plus [`extra_call_gas`] for a group's calls past the first.
+    /// plus [`extra_call_gas`] for a group's calls past the first and
+    /// [`read_storage_gas`] for reads.
     pub(super) target_gas: u64,
 }
 
@@ -184,6 +239,15 @@ impl PostBatchGasBudget {
             .saturating_add(self.attestation)
     }
 
+    /// Whether `cost` fits a batch with no other held tx.
+    pub(super) fn fits_alone(&self, cost: TxL1Gas) -> bool {
+        Self {
+            projected: projected_postbatch_gas(1, 0, 0).saturating_add(self.attestation),
+            ..*self
+        }
+        .try_accept(cost)
+    }
+
     /// L1 gas one accepted tx adds. Its DA copies cost calldata gas only when
     /// the batch carries its DA in calldata, not in blobs.
     pub(super) fn tx_cost(
@@ -200,11 +264,34 @@ impl PostBatchGasBudget {
         }
     }
 
+    /// `cost` plus the static entries of an inbound tx's reads, and their DA
+    /// sidecars when the batch carries its DA in calldata.
+    pub(super) fn with_reads(
+        &self,
+        mut cost: TxL1Gas,
+        batch_reads: &[eez_protocol::abi::StaticExecutionEntrySol],
+        da_reads: &[eez_protocol::abi::StaticExecutionEntrySol],
+    ) -> TxL1Gas {
+        use alloy_sol_types::SolValue as _;
+        let da_reads = if self.blob.is_some() { &[] } else { da_reads };
+        cost.entries += batch_reads.len() as u64;
+        for read in batch_reads.iter().chain(da_reads) {
+            cost.calldata_gas = cost
+                .calldata_gas
+                .saturating_add(calldata_gas(&read.abi_encode()));
+        }
+        cost.target_gas = cost
+            .target_gas
+            .saturating_add(read_storage_gas(batch_reads));
+        cost
+    }
+
     /// Charge the blob bytes one held tx adds; only `Accept` charges them.
     pub(super) fn try_accept_da(
         &mut self,
         rollup_id: u64,
         entries: &[eez_protocol::abi::ExecutionEntrySol],
+        reads: &[eez_protocol::abi::StaticExecutionEntrySol],
         user: Option<&Bytes>,
     ) -> Result<BlockGasFit, String> {
         let Some(blob) = &mut self.blob else {
@@ -226,11 +313,20 @@ impl PostBatchGasBudget {
             .collect::<Result<Vec<_>, _>>()?;
         // An outbound tx's group shares one bracket; each inbound delivery has
         // its own.
-        let actions = if user.is_some() && !actions.is_empty() {
+        let mut actions: Vec<_> = if user.is_some() && !actions.is_empty() {
             vec![actions]
         } else {
             actions.into_iter().map(|action| vec![action]).collect()
         };
+        for read in reads {
+            actions.push(vec![
+                eez_protocol::entries::manifest::action_from_static_entry(
+                    read,
+                    eez_protocol::RollupId(rollup_id),
+                )
+                .map_err(|e| format!("DA action for drain: {e}"))?,
+            ]);
+        }
         // Outbound users travel in blob DA; inbound users are already on L1.
         let block = eez_payload_codec::SpanBlock {
             extra_data: eez_driver::BUILDER_EXTRA_DATA.to_vec(),
@@ -409,7 +505,7 @@ mod tests {
         let limit = 4096;
         let fit = |used, size| {
             blob_budget(BlobBytes { limit, used, floor })
-                .try_accept_da(1, &[], Some(&Bytes::from(vec![0x42; size])))
+                .try_accept_da(1, &[], &[], Some(&Bytes::from(vec![0x42; size])))
                 .unwrap()
         };
         assert_eq!(fit(floor, 3500), BlockGasFit::Accept);
@@ -439,7 +535,7 @@ mod tests {
         let mut budget = blob_budget(ONE_EMPTY_BLOB);
         assert_eq!(
             budget
-                .try_accept_da(1, &[entry.clone(), entry], Some(&user))
+                .try_accept_da(1, &[entry.clone(), entry], &[], Some(&user))
                 .unwrap(),
             BlockGasFit::Accept
         );
@@ -465,7 +561,7 @@ mod tests {
                 <= 1;
             let mut budget = blob_budget(ONE_EMPTY_BLOB);
             assert_eq!(
-                budget.try_accept_da(1, &[], Some(&user)).unwrap(),
+                budget.try_accept_da(1, &[], &[], Some(&user)).unwrap(),
                 if fits {
                     BlockGasFit::Accept
                 } else {
@@ -501,7 +597,12 @@ mod tests {
             });
             let mut actions = Vec::new();
             while budget
-                .try_accept_da(1, std::slice::from_ref(&entry), outbound.then_some(&user))
+                .try_accept_da(
+                    1,
+                    std::slice::from_ref(&entry),
+                    &[],
+                    outbound.then_some(&user),
+                )
                 .unwrap()
                 == BlockGasFit::Accept
             {
@@ -541,6 +642,7 @@ mod tests {
             ("POSTBATCH_ENTRY_GAS_PIN", POSTBATCH_ENTRY_GAS_PIN),
             ("POSTBATCH_CALL_GAS_PIN", POSTBATCH_CALL_GAS_PIN),
             ("POSTBATCH_PROXY_GAS_PIN", POSTBATCH_PROXY_GAS_PIN),
+            ("POSTBATCH_READ_WORD_GAS_PIN", POSTBATCH_READ_WORD_GAS_PIN),
             (
                 "POSTBATCH_ECDSA_PROOF_SYSTEM_GAS_PIN",
                 POSTBATCH_ECDSA_PROOF_SYSTEM_GAS_PIN,

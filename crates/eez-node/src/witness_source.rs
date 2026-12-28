@@ -283,8 +283,14 @@ where
         .ok_or_else(|| format!("witness for block {id:?} not captured yet"))?;
     // Legacy + removal-closure augmentation: the intermediate-per-tx-root nodes
     // the prover's re-execution needs (MPT completeness fix).
-    block_witness(provider, evm_config, &block, ExecutionWitnessMode::Legacy)
-        .map_err(|e| format!("witness for block {id:?}: {e}"))
+    block_witness(
+        provider,
+        evm_config,
+        &block,
+        Default::default(),
+        ExecutionWitnessMode::Legacy,
+    )
+    .map_err(|e| format!("witness for block {id:?}: {e}"))
 }
 
 /// Drain committed-block hashes, capture each block's witness at commit (parent

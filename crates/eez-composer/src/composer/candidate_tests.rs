@@ -268,11 +268,20 @@ impl Fixture {
 
 /// `signer`'s call to `to` at `nonce`, held as an inbound tx.
 fn inbound_tx(signer: &PrivateKeySigner, to: Address, nonce: u64) -> HeldTx {
+    inbound_tx_with_gas(signer, to, nonce, 1_000_000)
+}
+
+fn inbound_tx_with_gas(
+    signer: &PrivateKeySigner,
+    to: Address,
+    nonce: u64,
+    gas_limit: u64,
+) -> HeldTx {
     let mut call = TxLegacy {
         chain_id: Some(1),
         nonce,
         gas_price: 1,
-        gas_limit: 1_000_000,
+        gas_limit,
         to: TxKind::Call(to),
         ..Default::default()
     };
@@ -470,6 +479,235 @@ async fn a_tx_whose_block_left_the_chain_is_usable_again() {
     let rich = again.block.expect("the tx is composed again");
     assert_eq!(rich.txs[0].hash, tx.hash);
     assert_eq!(fixture.held(), vec![(tx.hash, 0)], "nothing left the store");
+}
+
+/// A tx that only reads L2 is composed again while the block it was built into
+/// stands, since its nonce shows that it did not land.
+#[tokio::test]
+async fn a_read_only_tx_that_did_not_land_is_usable_though_its_block_stands() {
+    let fixture = Fixture::new();
+    let wrapper = fixture.inbound_call();
+    // The wrapper reads the proxy, and the target only loads its storage.
+    let mut read_proxy = bytes!("5f5f5f5f73").to_vec();
+    read_proxy.extend_from_slice(Address::repeat_byte(0x41).as_ref());
+    read_proxy.extend_from_slice(&bytes!("5afa5000"));
+    fixture.l1.add_account(
+        wrapper,
+        ExtendedAccount::new(0, U256::ZERO).with_bytecode(read_proxy.into()),
+    );
+    fixture.l2.add_account(
+        Address::repeat_byte(0x24),
+        ExtendedAccount::new(0, U256::ZERO).with_bytecode(bytes!("5f545f5260205ff3")),
+    );
+    let tx = inbound_tx(&fixture.sender(0), wrapper, 0);
+    fixture.pool.push_contiguous(tx.clone(), 0).unwrap();
+    let first = fixture.compose(fixture.l1_parent, Ok(None)).await.unwrap();
+    let rich = first.block.expect("the read is composed");
+    let batch = &rich.compositions[0].0.source.batch;
+    assert_eq!((batch.entries.len(), batch.staticEntries.len()), (0, 1));
+    let built = rich.header;
+    fixture.l2.add_header(built.hash(), built.header().clone());
+
+    let again = fixture
+        .compose_on(&built, fixture.l1_parent, Ok(None))
+        .await
+        .unwrap();
+    let rich = again.block.expect("the read is composed again");
+    assert_eq!(rich.txs[0].hash, tx.hash);
+}
+
+/// An L1 contract that reads the proxy with `args` bytes of calldata.
+fn read_wrapper(fixture: &Fixture, at: u8, args: u8) -> Address {
+    let mut code = vec![0x5f, 0x5f, 0x60, args, 0x5f, 0x73];
+    code.extend_from_slice(Address::repeat_byte(0x41).as_ref());
+    code.extend_from_slice(&bytes!("5afa5000"));
+    let wrapper = Address::repeat_byte(at);
+    fixture.l1.add_account(
+        wrapper,
+        ExtendedAccount::new(0, U256::ZERO).with_bytecode(code.into()),
+    );
+    wrapper
+}
+
+/// The L1 sender with key `key`, funded, at nonce 0.
+fn funded(fixture: &Fixture, key: u8) -> PrivateKeySigner {
+    let signer = PrivateKeySigner::from_bytes(&B256::with_last_byte(key)).unwrap();
+    fixture.l1.add_account(
+        signer.address(),
+        ExtendedAccount::new(0, U256::from(10u64.pow(18))),
+    );
+    signer
+}
+
+/// Txs over their share of the read budget are evicted. Once they used the
+/// slot's up, a reading tx waits with its sender's later nonces, and the other
+/// txs still compose.
+#[tokio::test]
+async fn used_up_reads_hold_back_only_reading_txs() {
+    let fixture = Fixture::new();
+    let deliver = fixture.inbound_call();
+    // One byte of calldata: load storage. More: burn all gas. None: increment.
+    fixture.l2.add_account(
+        Address::repeat_byte(0x24),
+        ExtendedAccount::new(0, U256::ZERO).with_bytecode(bytes!(
+            "36600114601957366022575f54600101805f555f5260205ff35b5f545f5260205ff35bfe"
+        )),
+    );
+    let (read, burn) = (
+        read_wrapper(&fixture, 0x52, 1),
+        read_wrapper(&fixture, 0x53, 2),
+    );
+    for key in 21..25 {
+        let tx = inbound_tx(&funded(&fixture, key), burn, 0);
+        fixture.pool.push_contiguous(tx, 0).unwrap();
+    }
+    let reader = funded(&fixture, 25);
+    let txs = [
+        inbound_tx(&reader, read, 0),
+        inbound_tx(&reader, deliver, 1),
+        inbound_tx(&funded(&fixture, 26), deliver, 0),
+    ];
+    for tx in &txs {
+        fixture.pool.push_contiguous(tx.clone(), 0).unwrap();
+    }
+    let hashes = txs.each_ref().map(|tx| tx.hash);
+
+    for expected in [&hashes[2..], &hashes[..]] {
+        let drain = fixture.compose(fixture.l1_parent, Ok(None)).await.unwrap();
+        let rich = drain.block.expect("something composes");
+        let built: Vec<_> = rich.txs.iter().map(|tx| tx.hash).collect();
+        assert_eq!(built, expected);
+        assert_eq!(fixture.held(), hashes.map(|hash| (hash, 0)));
+    }
+}
+
+/// A read over the whole postBatch gas budget is evicted even behind an accepted
+/// tx, and the txs behind it still compose.
+#[tokio::test]
+async fn an_oversized_read_does_not_hold_back_the_queue() {
+    let fixture = Fixture::new();
+    let deliver = fixture.inbound_call();
+    // With calldata: return 20 KiB. None: increment.
+    fixture.l2.add_account(
+        Address::repeat_byte(0x24),
+        ExtendedAccount::new(0, U256::ZERO)
+            .with_bytecode(bytes!("366012575f54600101805f555f5260205ff35b6150005ff3")),
+    );
+    let oversized = read_wrapper(&fixture, 0x52, 1);
+    let txs = [(21, deliver), (22, oversized), (23, deliver)]
+        .map(|(key, to)| inbound_tx(&funded(&fixture, key), to, 0));
+    for tx in &txs {
+        fixture.pool.push_contiguous(tx.clone(), 0).unwrap();
+    }
+    let drain = fixture.compose(fixture.l1_parent, Ok(None)).await.unwrap();
+    let built = drain.block.expect("the deliveries compose").txs;
+    let built: Vec<_> = built.iter().map(|tx| tx.hash).collect();
+    assert_eq!(built, [txs[0].hash, txs[2].hash]);
+    assert_eq!(fixture.held().len(), 2, "the oversized read is evicted");
+}
+
+/// Reads of the L2 manager run nothing, but the read budget still bounds them.
+#[tokio::test]
+async fn reads_of_the_manager_are_bounded() {
+    for (reads, composes) in [(10u16, true), (400, false)] {
+        let fixture = Fixture::new();
+        fixture.inbound_call();
+        let proxies = [
+            (Address::repeat_byte(0x41), Address::repeat_byte(0x24)),
+            (Address::repeat_byte(0x42), eez_primitives::EEZL2_ADDRESS),
+        ];
+        let registrations = proxies.map(|(proxy, target)| {
+            let mut word = [0u8; 32];
+            word[3..11].copy_from_slice(&1u64.to_be_bytes());
+            word[11..31].copy_from_slice(target.as_ref());
+            word[31] = 1;
+            let slot = ChainDialect::EvmL1Style.proxy_lookup_slot();
+            (
+                eez_protocol::proxy_mapping_key(proxy, slot),
+                U256::from_be_bytes(word),
+            )
+        });
+        fixture.l1.add_account(
+            REGISTRY,
+            ExtendedAccount::new(0, U256::ZERO).extend_storage(registrations),
+        );
+        // Catch `reads` failed reads of the manager, then deliver.
+        let mut code = vec![0x61];
+        code.extend_from_slice(&reads.to_be_bytes());
+        code.extend_from_slice(&bytes!("5b5f5f5f5f73"));
+        code.extend_from_slice(proxies[1].0.as_ref());
+        code.extend_from_slice(&bytes!("5afa50600190038060035750"));
+        code.extend_from_slice(&bytes!("5f5f5f5f5f73"));
+        code.extend_from_slice(proxies[0].0.as_ref());
+        code.extend_from_slice(&bytes!("5af15000"));
+        let wrapper = Address::repeat_byte(0x52);
+        fixture.l1.add_account(
+            wrapper,
+            ExtendedAccount::new(0, U256::ZERO).with_bytecode(code.into()),
+        );
+        let tx = inbound_tx(&funded(&fixture, 21), wrapper, 0);
+        fixture.pool.push_contiguous(tx, 0).unwrap();
+        let drain = fixture.compose(fixture.l1_parent, Ok(None)).await.unwrap();
+        assert_eq!(drain.block.is_some(), composes, "{reads} reads");
+        assert_eq!(fixture.held().len(), usize::from(composes));
+    }
+}
+
+/// A read behind another tx's needs gas to scan that entry on L1, which the
+/// simulation does not charge.
+#[tokio::test]
+async fn a_read_with_a_tight_gas_limit_is_not_put_behind_others() {
+    for tight_first in [true, false] {
+        let fixture = Fixture::new();
+        fixture.inbound_call();
+        fixture.l2.add_account(
+            Address::repeat_byte(0x24),
+            ExtendedAccount::new(0, U256::ZERO).with_bytecode(bytes!("5f545f5260205ff3")),
+        );
+        let read = read_wrapper(&fixture, 0x52, 0);
+        let tight = inbound_tx_with_gas(&funded(&fixture, 21), read, 0, 75_000);
+        let roomy = inbound_tx(&funded(&fixture, 22), read, 0);
+        let txs = if tight_first {
+            [&tight, &roomy]
+        } else {
+            [&roomy, &tight]
+        };
+        for tx in txs {
+            fixture.pool.push_contiguous(tx.clone(), 0).unwrap();
+        }
+        let drain = fixture.compose(fixture.l1_parent, Ok(None)).await.unwrap();
+        let built = drain.block.expect("a read composes").txs;
+        assert_eq!(built.len(), if tight_first { 2 } else { 1 });
+        assert_eq!(built[0].hash, txs[0].hash);
+        assert_eq!(fixture.held().len(), 2, "the tight read stays held");
+    }
+}
+
+/// A tx's own reads are ahead of each other in every slot, so one whose gas
+/// limit does not cover their lookups is evicted.
+#[tokio::test]
+async fn a_tx_without_gas_for_its_own_reads_is_evicted() {
+    for (gas_limit, composes) in [(60_000, false), (140_000, true)] {
+        let fixture = Fixture::new();
+        fixture.inbound_call();
+        fixture.l2.add_account(
+            Address::repeat_byte(0x24),
+            ExtendedAccount::new(0, U256::ZERO).with_bytecode(bytes!("5f545f5260205ff3")),
+        );
+        let mut read = bytes!("5f5f5f5f73").to_vec();
+        read.extend_from_slice(Address::repeat_byte(0x41).as_ref());
+        read.extend_from_slice(&bytes!("5afa50"));
+        let twice = Address::repeat_byte(0x52);
+        fixture.l1.add_account(
+            twice,
+            ExtendedAccount::new(0, U256::ZERO).with_bytecode(read.repeat(2).into()),
+        );
+        let tx = inbound_tx_with_gas(&funded(&fixture, 21), twice, 0, gas_limit);
+        fixture.pool.push_contiguous(tx, 0).unwrap();
+        let drain = fixture.compose(fixture.l1_parent, Ok(None)).await.unwrap();
+        assert_eq!(drain.block.is_some(), composes);
+        assert_eq!(fixture.held().len(), usize::from(composes));
+    }
 }
 
 /// A ticket whose L1 parent is not this L1 node's best block drains nothing:

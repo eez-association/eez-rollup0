@@ -38,15 +38,16 @@ where:
 - the anchor commits the validated L2 state transition before settlement
   effects;
 - each outbound effect represents one L2 transaction's successful L2-to-L1
-  calls, each mutable or a top-level static read, settled as one entry; and
-- each inbound effect represents one successful mutable L1-to-L2 delivery.
+  calls, each mutable or a top-level static read, settled as one entry;
+- each inbound effect represents one successful mutable L1-to-L2 delivery; and
+- each L1 static entry represents one successful top-level L1-to-L2 read, which
+  changes no L2 state and is no effect.
 
 The profile supports exactly one nonzero rollup ID, one nonzero proof-system
-address, and one nonzero proof-system verification key. It does not support L1
-static entries, L1-to-L2 static calls, failed static reads, nested calls,
-explicit call gas, force-revert spans, historical L1 block selectors, sender
-binding, or multiple proof systems. Live batches can bind the intended L1
-parent and inclusion time.
+address, and one nonzero proof-system verification key. It does not support
+failed static reads, nested calls, explicit call gas, force-revert spans,
+historical L1 block selectors, sender binding, or multiple proof systems. Live
+batches can bind the intended L1 parent and inclusion time.
 
 The profile carries DA in `callData` or, through streaming `Finalize` only, in
 physical blobs, using the stock protocol `Rollup.sol`. Calldata settlement is
@@ -239,6 +240,9 @@ Begin checks the configured rollup ID, exact hash/root widths and backend
 anchor policy. Block requires a witness and exact-width hash claims. The
 backend binds the claimed identity to RLP and checks the exact parent; the
 session appends the checked result only if its epoch and parent are unchanged.
+Resubmitting the same validated Sync block with a new witness replaces its
+read witness and quota charge. The block hash alone does not identify the
+reads in a settlement.
 
 The stateful backend may ignore witness contents, but presence and accounting
 rules still apply. Finalize must name a retained range and its exact checked
@@ -379,7 +383,8 @@ The decoded batch MUST satisfy all of these profile rules:
    rollup ID and `proofSystemIndexes == [0]`.
 3. `expectedRootPerRollup` is empty.
 4. Every mutable entry has `destinationRollupId == expected_rollup_id`.
-5. `staticEntries` is empty.
+5. Every static entry has `destinationRollupId == expected_rollup_id` and
+   satisfies section 11.1.
 6. `immediateStaticEntryCount == 0`.
 7. `immediateEntryCount` equals the complete leading run of mutable entries
    whose `proxyEntryHash == 0`.
@@ -638,7 +643,8 @@ For the terminal block, the DA projection omits:
 Outbound user transactions remain. Counts and retained transaction bytes MUST
 match this projection exactly.
 
-There MUST be one decoded action bracket per effect, in effect order:
+There MUST be one decoded action bracket per effect, in effect order, then one
+per static entry (§11.1):
 
 - an outbound bracket holds one sidecar per `l2ToL1Call`, in call order; sidecar
   `i` is the authorized batch entry with `rollupUpdates` cleared, `rollingHash`
@@ -689,6 +695,35 @@ transaction byte MUST equal the validated terminal block.
 With no authorized effects, no transactions are omitted and no Sync sequence
 is reconstructed.
 
+### 11.1 L1-to-L2 reads
+
+The bracket of static entry `i` MUST hold exactly one `StaticCall` from rollup
+`0` to the expected rollup, with zero value, zero gas, and a target other than
+`EEZL2_ADDRESS`. The entry rebuilt from it MUST equal the batch entry in full
+apart from `expectedRoots`: the recomputed static proxy hash, empty
+`l2ToL1Calls`, zero `rollingHash`, the expected destination rollup,
+`success == true`, and the action's return data.
+
+`expectedRoots` MUST hold exactly one item, for the expected rollup, whose root
+is the block hash of a local checkpoint of the terminal block (§6.2).
+
+As the last gate before signing, the backend MUST replay each read on the state
+at that checkpoint and the signer MUST compare the return data with the entry's.
+The replay is one call that:
+
+- is sent by `computeCrossChainProxyAddress(sourceAddress, 0)` of
+  `EEZL2_ADDRESS`, whether or not that proxy is deployed, which is also
+  `tx.origin`;
+- runs in static context with 30,000,000 gas, zero value and zero gas price,
+  without balance, nonce, sender-code, base-fee or gas-cap checks;
+- uses the terminal block's environment; and
+- MUST succeed. None of its state is kept.
+
+Replay state from the terminal block's submitted witness MUST be authenticated
+against the validated parent state root. Witness headers used for `BLOCKHASH`
+MUST form a hash-linked chain ending at the validated parent block hash.
+A backend that cannot replay reads MUST reject the batch.
+
 ## 12. Public-input recomputation
 
 Let `H = keccak256`. Solidity ABI rules are normative.
@@ -702,7 +737,7 @@ entryHash[i] = H(abi.encode(batch.entries[i]))
 For the supported profile:
 
 ```text
-staticEntryHashes = []
+staticEntryHashes = [H(abi.encode(entry)) for entry in batch.staticEntries]
 blobHashes        = versioned hashes the signer derives from the submitted
                     blobs after DA verification; [] for calldata settlement
 customData        = bytes("") for blockNumber == 0
@@ -749,8 +784,8 @@ not participate.
 
 ### 12.1 Fields not bound by the digest
 
-The full mutable entries and DA payload are bound as above. The following batch
-carriers are not directly included in the digest:
+The digest binds the full mutable and static entries and the DA payload as
+described above. It does not directly include the following batch carriers:
 
 - `expectedRootPerRollup`;
 - `immediateEntryCount` and `immediateStaticEntryCount`;
@@ -815,7 +850,7 @@ in `Rejected.details` when the validated execution identifies one
 cross-chain candidate that the Composer can safely remove. The status code,
 not the details payload, remains authoritative for retry classification.
 
-`ProveFailure.actionable_failure` has exactly two supported variants:
+`ProveFailure.actionable_failure` has exactly three supported variants:
 
 - `OutboundFailure` identifies the original signed L2 user transaction by its
   zero-based index in the terminal Sync block and its canonical 32-byte
@@ -827,12 +862,18 @@ not the details payload, remains authoritative for retry classification.
   encoding. The original signed L1 transaction is not present in the proof
   request, so the Composer MUST resolve it through the request-local
   entry-to-held-transaction mapping retained during composition.
+- `InboundReadFailure` identifies an L1-to-L2 read by its zero-based index in
+  `PostBatch.staticEntries` and the 32-byte keccak hash of that static entry's
+  canonical ABI encoding. The Composer resolves it as it does an
+  `InboundFailure`.
 
 The signer MUST attach an outbound detail only when validated terminal-block
 execution safely identifies the original user transaction: a reverted
 canonical synthetic load/user pair, or a positioned outbound observation
 failure attributable to the user transaction. It MUST attach an inbound detail
-only for a positioned inbound delivery transaction that reverted. Structural,
+only for a positioned inbound delivery transaction that reverted, and an
+inbound-read detail only for a read whose replay (§11.1) failed or returned
+other data than its entry claims. Structural,
 ordering, envelope, claim-only, missing-candidate, extra-observation, DA, and
 state-chain failures MUST remain non-actionable even when their diagnostic
 contains an index. A mismatch between a claimed entry's call hash and an
@@ -841,7 +882,7 @@ non-actionable.
 
 Before changing pool state, the Composer MUST verify both fields against the
 exact rejected request: index and transaction hash for outbound, or index and
-canonical entry hash for inbound. Empty, malformed, unknown, wrong-width, or
+canonical entry hash for inbound and inbound reads. Empty, malformed, unknown, wrong-width, or
 mismatched details MUST be handled as an ordinary non-actionable rejection.
 The Composer MUST NOT retry an unchanged request after an actionable failure.
 It MAY remove the resolved held transaction and its same-sender,

@@ -16,7 +16,7 @@
 use alloy_primitives::{Address, Bytes, U256};
 use eez_payload_codec::Action;
 
-use crate::abi::{ExecutionEntrySol, L2ToL1CallSol};
+use crate::abi::{ExecutionEntrySol, L2ToL1CallSol, StaticExecutionEntrySol};
 use crate::action::{CallHashInput, CallMode, common_cross_chain_call_hash};
 use crate::rolling_hash::EntryRollingHash;
 use crate::{ProtocolResult, RollupId};
@@ -77,6 +77,82 @@ pub fn action_from_entry(entry: &ExecutionEntrySol, local: RollupId) -> Protocol
         data: call.data.to_vec(),
         success: entry.success,
         return_data: entry.returnData.to_vec(),
+    })
+}
+
+/// Whether `action` is an L1 read of `local`. It has no delivery, so derivation
+/// skips it.
+#[must_use]
+pub fn is_inbound_read(action: &Action, local: RollupId) -> bool {
+    action.is_static
+        && RollupId(action.source_rollup_id).is_mainnet()
+        && action.target_rollup_id == local.0
+}
+
+/// Describe an L1 read's sidecar `entry` as the action it was built from.
+///
+/// # Errors
+///
+/// Returns an error when the entry is not one static call from L1 to `local`.
+pub fn action_from_static_entry(
+    entry: &StaticExecutionEntrySol,
+    local: RollupId,
+) -> ProtocolResult<Action> {
+    let [call] = entry.l2ToL1Calls.as_slice() else {
+        return Err(crate::ProtocolError::InvalidEncoding(
+            "a DA action needs exactly one call on its static entry".to_string(),
+        ));
+    };
+    let action = Action {
+        source_rollup_id: call.sourceRollupId,
+        target_rollup_id: entry.destinationRollupId,
+        source_address: call.sourceAddress.into(),
+        target_address: call.targetAddress.into(),
+        value: call.value.to_be_bytes(),
+        is_static: call.isStatic,
+        gas: call.gas,
+        data: call.data.to_vec(),
+        success: entry.success,
+        return_data: entry.returnData.to_vec(),
+    };
+    if !is_inbound_read(&action, local) || call.revertNextNCalls != 0 {
+        return Err(crate::ProtocolError::InvalidEncoding(
+            "a static entry's DA action must be a flat read from L1".to_string(),
+        ));
+    }
+    Ok(action)
+}
+
+/// Rebuild the L1 static entry `action` describes, without its expected root:
+/// the DA does not say which root the read ran on.
+///
+/// # Errors
+///
+/// Returns an error when the action is not a plain read of `local` from L1.
+pub fn static_entry_from_action(
+    action: &Action,
+    local: RollupId,
+) -> ProtocolResult<StaticExecutionEntrySol> {
+    let value = U256::from_be_bytes(action.value);
+    if !is_inbound_read(action, local) || !value.is_zero() || action.gas != 0 {
+        return Err(crate::ProtocolError::InvalidEncoding(
+            "a DA read must be a static call from L1 with no value or gas limit".to_string(),
+        ));
+    }
+    Ok(StaticExecutionEntrySol {
+        proxyEntryHash: common_cross_chain_call_hash(CallHashInput {
+            call_mode: CallMode::Static,
+            source_address: Address::from(action.source_address),
+            source_rollup_id: RollupId(action.source_rollup_id),
+            target_address: Address::from(action.target_address),
+            target_rollup_id: local,
+            value,
+            data: &action.data,
+        }),
+        destinationRollupId: local.0,
+        success: action.success,
+        returnData: Bytes::copy_from_slice(&action.return_data),
+        ..Default::default()
     })
 }
 
@@ -152,7 +228,7 @@ pub fn entry_from_action(action: &Action, local: RollupId) -> ProtocolResult<Exe
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entries::{build_inbound_target_entries, build_l1_postbatch};
+    use crate::entries::{build_batch, build_inbound_target_entries, build_l1_postbatch};
     use crate::types::{ExecutedAction, ExecutionOutcome};
     use alloy_primitives::address;
     use alloy_sol_types::SolValue as _;
@@ -233,6 +309,43 @@ mod tests {
         let rebuilt = entry_from_action(&tampered, LOCAL).unwrap();
         assert_ne!(rebuilt.proxyEntryHash, batch.entries[0].proxyEntryHash);
         assert_ne!(rebuilt.rollingHash, batch.entries[0].rollingHash);
+    }
+
+    /// The L1 entry is rebuilt from the sidecar's action, so the signer can bind
+    /// what L1 stores to the call the DA publishes.
+    #[test]
+    fn an_inbound_read_rebuilds_its_l1_static_entry() {
+        let mut read = call(RollupId::MAINNET, LOCAL, U256::ZERO, &[0x44]);
+        read.call_mode = CallMode::Static;
+        let write = call(RollupId::MAINNET, LOCAL, U256::ZERO, &[0x11]);
+        let calls = [read, write];
+        let source = build_batch(&calls, RollupId::MAINNET).unwrap();
+        let target = build_inbound_target_entries(&calls, LOCAL).unwrap();
+        assert_eq!((source.entries.len(), source.staticEntries.len()), (1, 1));
+        assert_eq!((target.entries.len(), target.staticEntries.len()), (1, 1));
+
+        let action = action_from_static_entry(&target.staticEntries[0], LOCAL).unwrap();
+        assert!(is_inbound_read(&action, LOCAL));
+        assert_eq!(
+            static_entry_from_action(&action, LOCAL)
+                .unwrap()
+                .abi_encode(),
+            source.staticEntries[0].abi_encode(),
+        );
+        // The lean L1 entry names no call, so it has no action of its own.
+        assert!(action_from_static_entry(&source.staticEntries[0], LOCAL).is_err());
+
+        let mutations: [fn(&mut Action); 4] = [
+            |a| a.is_static = false,
+            |a| a.source_rollup_id = 2,
+            |a| a.value[31] = 1,
+            |a| a.gas = 1,
+        ];
+        for mutate in mutations {
+            let mut invalid = action.clone();
+            mutate(&mut invalid);
+            assert!(static_entry_from_action(&invalid, LOCAL).is_err());
+        }
     }
 
     #[test]

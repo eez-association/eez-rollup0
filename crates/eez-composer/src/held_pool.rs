@@ -111,6 +111,9 @@ struct HeldEntry {
     /// The block this composer built the tx into, until a drain finds that
     /// block off its ticket's chain.
     block: Option<BlockNumHash>,
+    /// The tx only reads L2: it has no entry in `block`, which then stands
+    /// whether or not the tx landed on L1. Only its nonce tells.
+    reads_only: bool,
     /// The last drain that read the tx's nonce found it passed.
     waiting: bool,
 }
@@ -120,8 +123,14 @@ impl HeldEntry {
         Self {
             tx,
             block: None,
+            reads_only: false,
             waiting: false,
         }
+    }
+
+    /// The block whose standing settles the tx's fate, if any.
+    fn deciding_block(&self) -> Option<BlockNumHash> {
+        self.block.filter(|_| !self.reads_only)
     }
 
     fn in_chain(&self, sender: Address, direction: Direction) -> bool {
@@ -320,9 +329,10 @@ impl HeldPool {
 
     /// Classifies every held tx for a Sync ticket and takes up to `max` usable
     /// ones, in admission order. A tx whose block `stands` on the chain of the
-    /// ticket's L2 parent is not usable. Of the others, `nonce` reads the
-    /// sender's next nonce on the tx's source chain at the ticket's parent
-    /// (inbound: the pinned L1 parent; outbound: the L2 parent): a nonce it has
+    /// ticket's L2 parent is not usable, unless it only reads: a ticket comes
+    /// once every earlier batch is resolved, so its nonce tells whether it
+    /// landed. Of the others, `nonce` reads the sender's next nonce on the tx's
+    /// source chain at the ticket's parent (inbound: the pinned L1 parent; outbound: the L2 parent): a nonce it has
     /// not passed is usable, a passed one waits, and a failed read (`None`)
     /// skips the sender for this drain. A tx whose block left the chain forgets
     /// it once its nonce is read. A usable tx above a lower nonce of its sender,
@@ -346,7 +356,7 @@ impl HeldPool {
         let mut found: HashMap<TxHash, (Option<BlockNumHash>, Found)> =
             HashMap::with_capacity(held.len());
         for entry in held {
-            let standing = entry.block.is_some_and(|block| {
+            let standing = entry.deciding_block().is_some_and(|block| {
                 *standing_blocks
                     .entry(block)
                     .or_insert_with(|| stands(block))
@@ -432,7 +442,7 @@ impl HeldPool {
                             nonce = entry.tx.nonce,
                             block.number = left.number,
                             block.hash = %left.hash,
-                            "held tx {{tx_hash}} is usable again: block {{block.number}}, which carried it, is not on the ticket's chain",
+                            "held tx {{tx_hash}} is usable again: block {{block.number}}, which carried it, is not on the ticket's chain, or the tx only reads and did not land",
                         );
                     }
                     if taken {
@@ -447,12 +457,22 @@ impl HeldPool {
     /// Records `block` as the block this composer built each of `hashes`
     /// into, in place of any block recorded before.
     pub fn record_block(&self, hashes: &[TxHash], block: BlockNumHash) {
+        self.record(hashes, block, false);
+    }
+
+    /// [`Self::record_block`] for txs that only read L2 in `block`.
+    pub fn record_reads_only(&self, hashes: &[TxHash], block: BlockNumHash) {
+        self.record(hashes, block, true);
+    }
+
+    fn record(&self, hashes: &[TxHash], block: BlockNumHash, reads_only: bool) {
         let mut entries = self.entries();
         for entry in entries
             .iter_mut()
             .filter(|entry| hashes.contains(&entry.tx.hash))
         {
             entry.block = Some(block);
+            entry.reads_only = reads_only;
             entry.waiting = false;
         }
     }
@@ -568,22 +588,25 @@ impl HeldPool {
     }
 
     /// Whether a tx is held that is built into no block, or into one that
-    /// `stands` finds off the chain: a tx a drain on that chain classifies by
-    /// its nonce, a waiting one included. `stands` runs without the held pool's
-    /// lock.
+    /// `stands` finds off the chain, or that only reads: a tx a drain on that
+    /// chain classifies by its nonce, a waiting one included. `stands` runs
+    /// without the held pool's lock.
     pub fn holds_tx_outside_standing_blocks(
         &self,
         mut stands: impl FnMut(BlockNumHash) -> bool,
     ) -> bool {
         // `None` when some held tx is built into no block.
-        let blocks: Option<HashSet<BlockNumHash>> =
-            self.entries().iter().map(|entry| entry.block).collect();
+        let blocks: Option<HashSet<BlockNumHash>> = self
+            .entries()
+            .iter()
+            .map(HeldEntry::deciding_block)
+            .collect();
         blocks.is_none_or(|blocks| blocks.into_iter().any(|block| !stands(block)))
     }
 
     /// Whether a tx is held, inbound or outbound, that a drain may take: it is
-    /// built into no block on the canonical chain and does not wait for its
-    /// passed nonce. The blocks are read without the held pool's lock.
+    /// built into no block on the canonical chain, or only reads, and does not
+    /// wait for its passed nonce. The blocks are read without the held pool's lock.
     #[must_use]
     pub fn holds_tx_a_drain_may_take(&self) -> bool {
         // `None` when some such tx is built into no block.
@@ -591,7 +614,7 @@ impl HeldPool {
             .entries()
             .iter()
             .filter(|entry| !entry.waiting)
-            .map(|entry| entry.block)
+            .map(HeldEntry::deciding_block)
             .collect();
         blocks.is_none_or(|blocks| blocks.into_iter().any(|block| !self.stands(block)))
     }
@@ -600,9 +623,9 @@ impl HeldPool {
     /// finalized state of its source chain, as `finalized_nonce` reads it,
     /// has passed it, or the block it is built into stands on the canonical
     /// L2 chain at or below `finalized_l2`, the finalized L2 block's number,
-    /// also when that nonce never passes it. `None` from `finalized_nonce`
-    /// drops nothing of that sender by its nonce; `finalized_l2` `None`
-    /// drops no tx by its block.
+    /// also when that nonce never passes it, unless it only reads. `None` from
+    /// `finalized_nonce` drops nothing of that sender by its nonce;
+    /// `finalized_l2` `None` drops no tx by its block.
     ///
     /// The chains are read without the held pool's lock. A finalized nonce past
     /// a tx's stays past it, so that drop applies as well to a tx of a sender
@@ -622,7 +645,7 @@ impl HeldPool {
                 .collect();
             let built = entries
                 .iter()
-                .filter_map(|entry| Some((entry.tx.hash, entry.block?)))
+                .filter_map(|entry| Some((entry.tx.hash, entry.deciding_block()?)))
                 .filter(|(_, block)| {
                     finalized_l2.is_some_and(|finalized| block.number <= finalized)
                 })
@@ -648,7 +671,7 @@ impl HeldPool {
         self.entries().retain(|entry| {
             let (sender, direction) = (entry.tx.sender, entry.tx.direction);
             let final_block = entry
-                .block
+                .deciding_block()
                 .filter(|block| in_final_block.contains(&(entry.tx.hash, *block)));
             let nonce_passed = finalized
                 .get(&(sender, direction))
@@ -1118,6 +1141,35 @@ mod tests {
         assert_eq!(hashes(&swept.dropped), vec![in_final_block.hash]);
         assert_eq!(swept.in_final_block, 1);
         assert_eq!(hashes(&pool.txs()), vec![above_final.hash, off_chain.hash]);
+    }
+
+    /// A tx that only reads has no entry in its block, so the block standing,
+    /// or being final, does not show that the tx landed: its nonce decides.
+    /// Building it into a block again with an entry lets the block decide.
+    #[test]
+    fn a_read_only_tx_is_decided_by_its_nonce() {
+        let pool = pool_on(&[(5, 0x55)]);
+        let read = held(A, Direction::Inbound, 0, 1);
+        pool.push_contiguous(read.clone(), 0).unwrap();
+        let standing = block(5, 0x55);
+        pool.record_reads_only(&[read.hash], standing);
+
+        let swept = pool.drop_finalized(1, Some(5), |_, _| Some(0));
+        assert!(swept.dropped.is_empty(), "{swept:?}");
+        assert!(pool.holds_tx_a_drain_may_take());
+        assert!(pool.holds_tx_outside_standing_blocks(|_| true));
+        let drained = pool.drain(1, usize::MAX, |_| true, |_, _| Some(0));
+        assert_eq!(hashes(&drained.usable), vec![read.hash]);
+
+        pool.record_block(&[read.hash], standing);
+        let drained = pool.drain(1, usize::MAX, |_| true, |_, _| Some(0));
+        assert_eq!(drained.standing, 1, "{drained:?}");
+
+        pool.record_reads_only(&[read.hash], standing);
+        let drained = pool.drain(1, usize::MAX, |_| true, |_, _| Some(1));
+        assert_eq!(drained.waiting, 1, "{drained:?}");
+        let swept = pool.drop_finalized(1, Some(5), |_, _| Some(1));
+        assert_eq!(hashes(&swept.dropped), vec![read.hash]);
     }
 
     /// An outbound tx in no standing block makes the composition wait for
