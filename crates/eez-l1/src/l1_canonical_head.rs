@@ -7,9 +7,26 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use alloy_primitives::B256;
+use tokio::sync::watch;
 use tracing::{Level, event};
 
 use crate::scan::PostId;
+
+/// The highest L2 block L1 confirmed, and the latest post that confirmed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Confirmed {
+    pub l2_number: u64,
+    pub post: PostId,
+}
+
+impl Confirmed {
+    const fn of(record: &BatchRecord) -> Self {
+        Self {
+            l2_number: record.last_l2_block,
+            post: record.post,
+        }
+    }
+}
 
 /// One winning `BatchPosted` event in the per-post index. Walked by the
 /// L1-reorg and L1-finality handlers. Losers aren't recorded.
@@ -42,8 +59,10 @@ impl BatchRecord {
 /// Shared canonical-head state. See module docs.
 #[derive(Debug, Default)]
 pub struct L1CanonicalHead {
-    /// Highest L2 block any L1-landed batch confirmed.
-    cursor: AtomicU64,
+    /// The cursor (highest L2 block any L1-landed batch confirmed) and the
+    /// post that set it, as one value: written under the `batches` lock, so
+    /// the two never come from different posts. `None` while the index is empty.
+    confirmed: watch::Sender<Option<Confirmed>>,
     /// L2 block number reth's `finalized` head was last advanced to via
     /// `BlockCommitterHandle::advance_safe_finalized`. Used to bound
     /// subsequent advance/retreat calls so finalized never crosses safe.
@@ -61,7 +80,32 @@ pub struct L1CanonicalHead {
 impl L1CanonicalHead {
     /// Highest L2 block confirmed on L1 so far.
     pub fn cursor(&self) -> u64 {
-        self.cursor.load(Ordering::Acquire)
+        self.confirmed().map_or(0, |confirmed| confirmed.l2_number)
+    }
+
+    /// The cursor and the post that set it, read together.
+    pub fn confirmed(&self) -> Option<Confirmed> {
+        *self.confirmed.borrow()
+    }
+
+    /// Wakes when [`Self::confirmed`] changes.
+    pub fn subscribe(&self) -> watch::Receiver<Option<Confirmed>> {
+        self.confirmed.subscribe()
+    }
+
+    /// Raise the cursor to `record` when it confirms a higher L2 block, or the
+    /// same one again (a resumed post rewrites the block at the cursor), or
+    /// when it is the first record. Records come in L1 order, so the cursor
+    /// names the latest post that confirmed its block. Called with the
+    /// `batches` lock held.
+    fn raise_cursor(&self, record: &BatchRecord) {
+        self.confirmed.send_if_modified(|confirmed| {
+            if confirmed.is_some_and(|c| record.last_l2_block < c.l2_number) {
+                return false;
+            }
+            *confirmed = Some(Confirmed::of(record));
+            true
+        });
     }
 
     /// L2 block number currently mirrored as reth's `finalized` head.
@@ -79,7 +123,7 @@ impl L1CanonicalHead {
         let mut batches = self.batches.lock().unwrap();
         assert!(batches.is_empty(), "seed requires an empty index");
         batches.push(record);
-        self.cursor.store(record.last_l2_block, Ordering::Release);
+        self.confirmed.send_replace(Some(Confirmed::of(&record)));
         self.finalized_l2.store(finalized_l2, Ordering::Release);
         *self.floor.lock().unwrap() = Some(record.post);
     }
@@ -151,11 +195,8 @@ impl L1CanonicalHead {
     /// If the `batches` mutex is poisoned.
     pub fn append(&self, record: BatchRecord) {
         let mut batches = self.batches.lock().unwrap();
-        if !push_in_order(&mut batches, record) {
-            return;
-        }
-        if record.last_l2_block > self.cursor.load(Ordering::Acquire) {
-            self.cursor.store(record.last_l2_block, Ordering::Release);
+        if push_in_order(&mut batches, record) {
+            self.raise_cursor(&record);
         }
     }
 
@@ -167,13 +208,11 @@ impl L1CanonicalHead {
     /// If the `batches` mutex is poisoned.
     pub fn append_many(&self, records: impl IntoIterator<Item = BatchRecord>) {
         let mut batches = self.batches.lock().unwrap();
-        let mut max_l2 = self.cursor.load(Ordering::Acquire);
         for record in records {
             if push_in_order(&mut batches, record) {
-                max_l2 = max_l2.max(record.last_l2_block);
+                self.raise_cursor(&record);
             }
         }
-        self.cursor.store(max_l2, Ordering::Release);
     }
 
     /// Drop indexed batches above `common_ancestor_number`; retreat
@@ -201,8 +240,13 @@ impl L1CanonicalHead {
         let original_len = batches.len();
         batches.retain(|b| b.post.l1_block <= common_ancestor_number);
         let dropped = original_len - batches.len();
-        let new_cursor = batches.last().map_or(0, |b| b.last_l2_block);
-        self.cursor.store(new_cursor, Ordering::Release);
+        let confirmed = batches.last().map(Confirmed::of);
+        let new_cursor = confirmed.map_or(0, |c| c.l2_number);
+        self.confirmed.send_if_modified(|current| {
+            let changed = *current != confirmed;
+            *current = confirmed;
+            changed
+        });
         let old_finalized = self.finalized_l2.load(Ordering::Acquire);
         let new_finalized = old_finalized.min(new_cursor);
         if new_finalized != old_finalized {
@@ -278,6 +322,45 @@ mod tests {
             tx_hash: B256::ZERO,
             last_l2_block,
         }
+    }
+
+    /// A reader racing appends and reorg retreats always gets an L2 number
+    /// and a post from the same record; a subscriber wakes on each change.
+    #[test]
+    fn confirmed_reads_the_cursor_and_its_post_together() {
+        // Block `n` confirms L2 block `3n`, so a mixed read is visible.
+        let confirms = |post: &PostId| post.l1_block * 3;
+        let head = L1CanonicalHead::default();
+        assert_eq!(head.confirmed(), None);
+        let mut changes = head.subscribe();
+        head.append(record(1, 0, 3));
+        assert!(changes.has_changed().unwrap());
+        assert_eq!(*changes.borrow_and_update(), head.confirmed());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for n in 2..20_000u64 {
+                    let l1_block = n % 200 + 1;
+                    if l1_block == 1 {
+                        head.retreat_on_l1_reorg(1).unwrap();
+                        continue;
+                    }
+                    head.append(BatchRecord {
+                        post: PostId {
+                            l1_block,
+                            l1_block_hash: B256::ZERO,
+                            log_index: 0,
+                        },
+                        tx_hash: B256::ZERO,
+                        last_l2_block: l1_block * 3,
+                    });
+                }
+            });
+            for _ in 0..20_000 {
+                let confirmed = head.confirmed().unwrap();
+                assert_eq!(confirmed.l2_number, confirms(&confirmed.post));
+            }
+        });
+        assert!(changes.has_changed().unwrap());
     }
 
     #[test]

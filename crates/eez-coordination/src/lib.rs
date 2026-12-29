@@ -1,6 +1,6 @@
 //! The production fence shared by the block driver and batch observers.
 //! The standalone sequencer supplies the authority when it installs a journal.
-use std::{collections::BTreeMap, sync::RwLock, time::Duration};
+use std::{collections::BTreeMap, pin::Pin, sync::RwLock, time::Duration};
 
 use alloy_primitives::B256;
 use eyre::Result;
@@ -71,6 +71,10 @@ pub trait Authority: Send + Sync {
     async fn session(&self) -> Result<Session>;
     /// Signing epoch and the committed hash eligible for public gossip.
     fn published_head(&self) -> (u64, Option<B256>);
+    /// Resolves at the first publication of the committed state after this
+    /// call: each applied log entry publishes it, whether or not it changed,
+    /// so callers compare [`Self::published_head`]; never, once that state is gone.
+    fn committed_changed(&self) -> Pin<Box<dyn Future<Output = ()> + Send>>;
     fn checkpoint_changed(&self) -> bool;
     async fn save_checkpoint(&self, session: Session) -> Result<()>;
     fn deliveries(&self) -> BTreeMap<String, Vec<u8>>;

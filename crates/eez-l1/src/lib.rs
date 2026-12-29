@@ -31,7 +31,7 @@ pub use config::{L1ReaderConfig, SubmitterConfig};
 #[doc(inline)]
 pub use error::{L1Error, L1Result};
 #[doc(inline)]
-pub use l1_canonical_head::{BatchRecord, L1CanonicalHead};
+pub use l1_canonical_head::{BatchRecord, Confirmed, L1CanonicalHead};
 #[doc(inline)]
 pub use l1_head_stream::{L1HeadInfo, L1HeadStream};
 #[doc(inline)]
