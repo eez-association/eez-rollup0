@@ -37,6 +37,7 @@ url.workspace         = true
 jsonrpsee.workspace = true
 alloy-json-rpc  = { version = "2", default-features = false }
 alloy-transport = { version = "2", default-features = false }
+tokio           = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

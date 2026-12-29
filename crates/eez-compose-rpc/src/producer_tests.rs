@@ -231,7 +231,8 @@ impl HeldReplyProducer {
                 .add_service(service)
                 .serve_with_incoming(TcpIncoming::from(listener)),
         );
-        let client = SequencerClient::new(&plaintext(&url), Address::ZERO, config());
+        let client = SequencerClient::new(&[plaintext(&url)], Address::ZERO, config());
+        client.welcomed_by(SEQUENCER);
         let (head, head_rx) = watch::channel(blocks[1].clone_sealed_header());
         let composition = Arc::new(ScriptedComposition::default());
         let (requests, request_rx) = mpsc::channel(64);

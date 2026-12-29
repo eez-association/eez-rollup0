@@ -106,17 +106,33 @@ async fn restart_with_datadir_ahead_of_l1_retreats_before_production() {
         "the dropped staged transaction is not reported: {:?}",
         dropped.fields
     );
-    // The signal saw the transfer on the restarted chain; reth no longer holding
-    // its block shows the unwind. The transfer itself may land again: a composer
-    // process that leaves the dropped blocks by a reorg returns it to its pool.
-    let (number, hash) = staged_block;
-    let sequencer_rpc = restarted.sequencer_rpc_url();
+    // Waits until reth serves the transfer from the restarted chain: no
+    // receipt while the dropped block is gone from its height, or a receipt
+    // naming the canonical block at its height. The boot drop is a reorg, on the composer of a pair too, which returns
+    // the transfer to the pool, so it can be mined again, even in a block that
+    // matches the dropped one, as the restarted chain is rebuilt on the same
+    // slot grid; the test does not wait for that.
+    let url = restarted.sequencer_rpc_url();
+    let l2 = ProviderBuilder::new().connect_http(url.parse().unwrap());
+    let canonical_hash = async |number| {
+        block_number_and_hash_at(&url, BlockNumberOrTag::Number(number))
+            .await
+            .map(|block| block.map(|(_, hash)| hash))
+    };
     wait_for(Duration::from_mins(1), || async {
-        let at = block_number_and_hash_at(&sequencer_rpc, BlockNumberOrTag::Number(number)).await?;
-        Ok((at != Some((number, hash))).then_some(()))
+        let served = match l2.get_transaction_receipt(staged_tx).await? {
+            None => canonical_hash(staged_block.0).await? != Some(staged_block.1),
+            Some(receipt) => {
+                let number = receipt
+                    .block_number
+                    .expect("a mined receipt names its block");
+                canonical_hash(number).await? == receipt.block_hash
+            }
+        };
+        Ok(served.then_some(()))
     })
     .await
-    .expect("reth still serves the dropped block of the staged transfer");
+    .expect("reth serves the dropped staged transfer from a block off the canonical chain");
     // Catchup ignores the speculative cap, so the restarted chain's height says nothing;
     // the order does: the tail goes before the first Sync slot.
     let order: Vec<_> = restarted

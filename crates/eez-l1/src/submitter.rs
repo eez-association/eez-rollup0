@@ -23,7 +23,9 @@ use crate::config::SubmitterConfig;
 use crate::error::{L1Error, L1Result};
 use crate::l1_reader::L1Reader;
 
-/// Wall-clock cap on the target-block + inclusion check.
+/// How long a target block may stay unreadable after the head passed it
+/// before the observation ends without a receipt; also when a slow
+/// observation is logged.
 const TARGET_WAIT_BUDGET: Duration = Duration::from_secs(30);
 /// Reads of the `NextBlock` target before giving up without sending.
 const TARGET_READ_ATTEMPTS: u32 = 3;
@@ -95,6 +97,10 @@ pub enum DropReason {
     PinnedSlotExcluded,
     /// The chain passed the target block without the post.
     TargetPassed,
+    /// The head passed the target, but the target block stayed unreadable and
+    /// the post had no receipt for [`TARGET_WAIT_BUDGET`]. L1 may hold the
+    /// post, so this is never charged.
+    TargetUnreadable,
 }
 
 impl DropReason {
@@ -103,6 +109,7 @@ impl DropReason {
             Self::PinnedSlotSkipped => "pinned slot skipped",
             Self::PinnedSlotExcluded => "pinned slot built without inclusion",
             Self::TargetPassed => "target block passed without inclusion",
+            Self::TargetUnreadable => "target block unreadable after the head passed it",
         }
     }
 }
@@ -614,13 +621,20 @@ impl Inner {
         //
         // `pinned` buys a slot without weakening that: min == max timestamp
         // leaves one satisfiable height, so the block there decides it.
+        //
+        // One bounded exception: a target block that stays unreadable for
+        // TARGET_WAIT_BUDGET after the head passed it, with no receipt, ends
+        // the wait as `TargetUnreadable`, which is never charged. If the post
+        // did land, recovery's cursor re-check keeps its block.
         let start = tokio::time::Instant::now();
         let mut slow_logged = false;
         let mut settlement_read_warned: Option<tokio::time::Instant> = None;
+        // Since when every head read has shown the head past the target.
+        let mut target_passed_at: Option<tokio::time::Instant> = None;
         loop {
-            // Transient RPC failures are retried, never escalated to a
-            // failure verdict — while polling, the ledger stays Pending
-            // and the composer's gate stays closed.
+            // Transient RPC failures are retried — while polling, the ledger
+            // stays Pending and the composer's gate stays closed — except a
+            // target block unreadable past the budget, above.
             match target_provider.get_transaction_receipt(tx_hash).await {
                 // A receipt without a block number is read again, like a failed read.
                 Ok(Some(receipt)) if receipt.block_number.is_none() => event!(
@@ -682,33 +696,55 @@ impl Inner {
                         PinnedVerdict::Included => {}
                         PinnedVerdict::Pending => match target_provider.get_block_number().await {
                             Ok(head) if head > target_block => {
+                                let passed_at =
+                                    *target_passed_at.get_or_insert_with(tokio::time::Instant::now);
                                 // The receipt may lag a block that landed between
                                 // these reads. Only a readable target without us
-                                // proves exclusion; unread blocks stay pending.
-                                // An unpinned post (mempool fallback) can also land
-                                // after the target, so read its receipt again
-                                // before calling it dropped.
-                                if target_block_check(
+                                // proves exclusion; an unread one stays pending
+                                // until the budget runs out. An unpinned post
+                                // (mempool fallback) can also land after the
+                                // target, so read its receipt again before calling
+                                // it dropped.
+                                let reason = match target_block_check(
                                     target_provider,
                                     target_block,
                                     tx_hash,
                                     pin_timestamp,
                                 )
                                 .await
-                                    == PinnedVerdict::Excluded
+                                {
+                                    PinnedVerdict::Excluded => Some(DropReason::TargetPassed),
+                                    PinnedVerdict::Pending
+                                        if passed_at.elapsed() >= TARGET_WAIT_BUDGET =>
+                                    {
+                                        Some(DropReason::TargetUnreadable)
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(reason) = reason
                                     && matches!(
                                         target_provider.get_transaction_receipt(tx_hash).await,
                                         Ok(None)
                                     )
                                 {
-                                    return dropped(
-                                        tx_hash,
-                                        target_block,
-                                        DropReason::TargetPassed,
-                                    );
+                                    if reason == DropReason::TargetUnreadable {
+                                        event!(
+                                            name: "eez.submitter.observe.target_unreadable",
+                                            Level::ERROR,
+                                            event_name = "eez.submitter.observe.target_unreadable",
+                                            tx_hash = %tx_hash,
+                                            target_block,
+                                            head,
+                                            waited_ms = passed_at.elapsed().as_millis() as u64,
+                                            "target block {{target_block}} stayed unreadable for {{waited_ms}} ms after the head passed it, and the post has no receipt; the bundle counts as dropped",
+                                        );
+                                    }
+                                    return dropped(tx_hash, target_block, reason);
                                 }
                             }
-                            Ok(_) => {}
+                            // The head is at or below the target again, after an
+                            // L1 reorg: the budget counts only time past it.
+                            Ok(_) => target_passed_at = None,
                             Err(err) => event!(
                                 name: "eez.submitter.observe.head_read_failed",
                                 Level::WARN,
@@ -730,8 +766,8 @@ impl Inner {
             if !slow_logged && start.elapsed() >= TARGET_WAIT_BUDGET {
                 slow_logged = true;
                 // Sanity breadcrumb only — NOT a verdict. The loop
-                // keeps going; death is decided solely by the chain
-                // passing the target block.
+                // keeps going; only the chain passing the target block
+                // ends it without a receipt.
                 event!(
                     name: "eez.submitter.observe.slow",
                     Level::WARN,
@@ -1299,9 +1335,12 @@ mod tests {
         assert_eq!(target(1_030_000), 12);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn observe_returns_the_reason_for_each_drop_path() {
-        use super::{DropReason, SendOutcome, Submitter, SubmitterConfig};
+        use super::{
+            DropReason, SendOutcome, Submitter, SubmitterConfig, TARGET_POLL_INTERVAL,
+            TARGET_WAIT_BUDGET,
+        };
         use crate::L1ReaderConfig;
         use alloy_provider::{ProviderBuilder, mock::Asserter};
         use alloy_rpc_types_eth::{Block, Transaction};
@@ -1330,10 +1369,25 @@ mod tests {
             (Some(PIN), Some(PIN + 5), DropReason::PinnedSlotSkipped),
             (None, None, DropReason::TargetPassed),
             (Some(PIN), None, DropReason::TargetPassed),
+            (Some(PIN), None, DropReason::TargetUnreadable),
         ] {
             let rpc = Asserter::new();
             rpc.push_success(&serde_json::Value::Null); // receipt
-            if let Some(timestamp) = timestamp {
+            if expected == DropReason::TargetUnreadable {
+                // Every poll reads no receipt, the head past TARGET and no
+                // target block, until the budget since the head first passed
+                // it runs out; then the receipt is read once more.
+                let polls = TARGET_WAIT_BUDGET.as_millis() / TARGET_POLL_INTERVAL.as_millis();
+                for poll in 0..=polls {
+                    if poll > 0 {
+                        rpc.push_success(&serde_json::Value::Null); // receipt
+                    }
+                    rpc.push_failure_msg("block unavailable"); // pinned height
+                    rpc.push_success(&"0xb"); // head passed TARGET
+                    rpc.push_failure_msg("block unavailable"); // target height
+                }
+                rpc.push_success(&serde_json::Value::Null); // still no receipt
+            } else if let Some(timestamp) = timestamp {
                 let mut block = Block::<Transaction>::default();
                 block.header.inner.timestamp = timestamp;
                 rpc.push_success(&block);
@@ -1350,7 +1404,7 @@ mod tests {
             }
             let provider = ProviderBuilder::default().connect_mocked_client(rpc);
             let outcome = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
+                TARGET_WAIT_BUDGET * 2,
                 submitter
                     .inner
                     .observe_with_provider(&provider, TxHash::ZERO, TARGET, pin),

@@ -55,7 +55,7 @@ pub use header_rule::{
 #[doc(inline)]
 pub use refused::{REFUSED_BLOCKS, RefuseTxs, RefusedTxs, cross_chain_user_txs};
 #[doc(inline)]
-pub use sequencer::{DEFAULT_MAX_SPECULATIVE_DEPTH, Sequencer};
+pub use sequencer::{DEFAULT_MAX_SPECULATIVE_DEPTH, MAX_RUN_BLOCKS, MAX_RUN_BYTES, Sequencer};
 #[doc(inline)]
 pub use slot::{
     BundleRelease, ParentContext, SyncSlotBatcher, SyncSlotBatcherHandle, SyncSlotBlock,

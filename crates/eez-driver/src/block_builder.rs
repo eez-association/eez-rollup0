@@ -1,7 +1,8 @@
 //! The blocks the Sequencer commits without composing them itself.
 //!
 //! The Sequencer asks a [`BlockBuilder`] for every Live, Future and plain Sync
-//! block, then commits the result itself: parent check under the reconcile
+//! block, through [`BlockBuilder::build_locally`] for the blocks of a
+//! catch-up, then commits the result itself: parent check under the reconcile
 //! lock, import, adopt. [`LocalBlockBuilder`] builds through the shared
 //! committer's `Build` command, on the attributes [`EthAttributesBuilder`]
 //! sets.
@@ -52,6 +53,22 @@ pub trait BlockBuilder<T: PayloadTypes>: Send + Sync + 'static {
         timestamp: u64,
         within: Option<Duration>,
     ) -> DriverResult<BuiltBlock<T>>;
+
+    /// Builds the block in this process, asking no other process: the `kind`
+    /// child of `parent` at `timestamp`. The default is [`Self::build`] with
+    /// no time limit, which is that for a builder that asks no other process.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::build`].
+    async fn build_locally(
+        &self,
+        kind: SlotKind,
+        parent: SealedHeader<Header>,
+        timestamp: u64,
+    ) -> DriverResult<BuiltBlock<T>> {
+        self.build(kind, parent, timestamp, None).await
+    }
 }
 
 /// Builds [`EthPayloadAttributes`] for the next block from

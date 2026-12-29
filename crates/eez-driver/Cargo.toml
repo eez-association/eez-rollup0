@@ -51,13 +51,13 @@ alloy-rpc-types-engine.workspace = true
 # async + diagnostics
 async-trait.workspace = true
 eyre = { workspace = true, optional = true }
+serde_json.workspace  = true
 thiserror.workspace   = true
 tokio.workspace       = true
 tracing.workspace     = true
 
 [dev-dependencies]
 eez-conductor = { workspace = true, features = ["test-utils"] }
-serde_json.workspace = true
 tempfile = "3"
 reth-ethereum-primitives.workspace = true
 reth-provider = { workspace = true, features = ["test-utils"] }

@@ -10,18 +10,21 @@ use alloy_primitives::B256;
 use alloy_rpc_types_engine::ExecutionData;
 use eez_composer::{Batcher, OptimisticallyIncluded};
 use eez_conductor::{
-    Authority, Conductor,
-    state::{Base, Branch, Change, Head, Session},
+    Authority, Conductor, MAX_ENTRY_BYTES,
+    state::{Base, Branch, Change, Command, Head, Session},
 };
+use eez_deriver::Deriver;
 use eez_driver::{
-    BlockCommitterHandle, DriverError, DriverResult, block_committer::PayloadJournal,
+    BlockCommitterHandle, DriverError, DriverResult, MAX_RUN_BLOCKS, MAX_RUN_BYTES,
+    block_committer::PayloadJournal, millis,
 };
 use eez_engine::EezEngineTypes;
 use eez_l1::{Confirmed, L1CanonicalHead, L1Reader, PostId};
 use eez_node::{Replication, SequencerContext, Shutdown};
 use eyre::{Result, WrapErr as _, bail, eyre};
 use reth_primitives_traits::SealedHeader;
-use reth_storage_api::{BlockReader, StateProviderFactory};
+use reth_storage_api::{BlockReader, HeaderProvider as _, ReceiptProvider, StateProviderFactory};
+use tokio::time::MissedTickBehavior;
 use tracing::{Level, event};
 
 /// Launch the standalone sequencer, optionally with a replicated journal.
@@ -46,12 +49,16 @@ impl Replication for Replicated {
             "{}:{}:{}:{}:{}",
             config.cluster, ctx.chain_id, ctx.registry, ctx.rollup_id, ctx.genesis_hash
         );
+        let genesis = ctx
+            .provider
+            .sealed_header(0)?
+            .ok_or_else(|| eyre!("L2 genesis header unavailable"))?;
+        check_sync_write_fits_entry(genesis.gas_limit, ctx.batcher.max_postbatch_gas())?;
         let hour_of_blocks = hour_of_blocks(eez_timing::RollupTiming::from_env()?.l2_block_time());
         ctx.composers.stand_by();
         let conductor = Arc::new(Conductor::start(config).await?);
         let recovery = RecoveryState {
-            rollup_id: ctx.rollup_id,
-            ledger: ctx.ledger,
+            ledgers: ctx.batcher.ledgers(),
             refused: ctx.refused,
         };
         let source = recovery.clone();
@@ -61,20 +68,22 @@ impl Replication for Replicated {
             ctx.l1_head.clone(),
             ctx.provider.clone(),
         )))?;
-        ctx.executor.spawn_critical_task(
-            "sequencer replication",
-            control(
-                conductor.clone(),
-                ctx.committer,
-                ctx.provider,
-                ctx.batcher,
-                recovery,
-                ctx.l1_head,
-                ctx.reader,
-                ctx.composers,
-                LogSize::new(hour_of_blocks),
-            ),
-        );
+        let control = Control {
+            conductor: conductor.clone(),
+            committer: ctx.committer,
+            deriver: ctx.deriver,
+            provider: ctx.provider,
+            batcher: ctx.batcher,
+            recovery,
+            l1_head: ctx.l1_head,
+            reader: ctx.reader,
+            remote: ctx.composers,
+            serving: None,
+            log_size: LogSize::new(hour_of_blocks),
+            waiting: RateLimited::default(),
+        };
+        ctx.executor
+            .spawn_critical_task("sequencer replication", control.run());
         Ok(Box::pin(async move { conductor.shutdown().await }))
     }
 }
@@ -83,14 +92,13 @@ impl Replication for Replicated {
 // queues and transaction bodies belong to the remote composers.
 #[derive(Clone)]
 struct RecoveryState {
-    rollup_id: u64,
-    ledger: Arc<OptimisticallyIncluded>,
+    /// Each rollup's ledger, by rollup ID.
+    ledgers: BTreeMap<u64, Arc<OptimisticallyIncluded>>,
     refused: eez_driver::RefusedTxs,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Checkpoint<L> {
-    // Keep the v3 checkpoint keyed by rollup, even with one ledger per node.
     ledgers: BTreeMap<u64, L>,
     refused: Vec<(B256, u64)>,
 }
@@ -98,28 +106,86 @@ struct Checkpoint<L> {
 impl RecoveryState {
     fn checkpoint(&self) -> Result<Vec<u8>, String> {
         serde_json::to_vec(&Checkpoint {
-            ledgers: BTreeMap::from([(self.rollup_id, self.ledger.as_ref())]),
+            ledgers: self
+                .ledgers
+                .iter()
+                .map(|(&id, ledger)| (id, ledger.as_ref()))
+                .collect(),
             refused: self.refused.checkpoint(),
         })
         .map_err(|e| e.to_string())
     }
 
+    /// Restores every rollup's ledger and merges the refusals, or changes
+    /// nothing when the checkpoint's rollups differ from this member's.
     fn restore(&self, bytes: &[u8]) -> Result<(), String> {
         if bytes.is_empty() {
             return Ok(());
         }
-        let mut saved: Checkpoint<OptimisticallyIncluded> =
+        let saved: Checkpoint<OptimisticallyIncluded> =
             serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-        let Some(ledger) = saved.ledgers.remove(&self.rollup_id) else {
-            return Err("checkpoint missing the sequencer rollup".into());
-        };
-        if !saved.ledgers.is_empty() {
-            return Err("checkpoint contains an unexpected rollup".into());
+        if !saved.ledgers.keys().eq(self.ledgers.keys()) {
+            return Err(format!(
+                "the checkpoint holds rollups {:?}, but this member runs rollups {:?}",
+                saved.ledgers.keys().collect::<Vec<_>>(),
+                self.ledgers.keys().collect::<Vec<_>>(),
+            ));
         }
         self.refused.merge(saved.refused);
-        self.ledger.replace(ledger);
+        for ((_, ledger), (_, saved)) in self.ledgers.iter().zip(saved.ledgers) {
+            ledger.replace(saved);
+        }
         Ok(())
     }
+}
+
+/// EIP-7623's floor: the least gas one byte of calldata costs.
+const CALLDATA_FLOOR_GAS_PER_BYTE: u64 = 10;
+
+/// Refuse an L2 gas limit and postBatch gas that allow a Sync delivery whose
+/// encoding could exceed a log entry: one block at the gas limit and a
+/// postBatch at `max_postbatch_gas`, each zero-byte calldata at the floor
+/// price, hex-encoded at two characters a byte. A run below the Sync block is
+/// written ahead of it when carrying it would pass a run bound.
+fn check_sync_write_fits_entry(gas_limit: u64, max_postbatch_gas: u64) -> Result<()> {
+    let block = gas_limit / CALLDATA_FLOOR_GAS_PER_BYTE * 2;
+    let post_batch = max_postbatch_gas / CALLDATA_FLOOR_GAS_PER_BYTE * 2;
+    let largest = block.saturating_add(post_batch);
+    if largest > MAX_ENTRY_BYTES as u64 {
+        bail!(
+            "the L2 gas limit {gas_limit} and EEZ_MAX_POSTBATCH_GAS {max_postbatch_gas} allow a \
+             Sync delivery whose encoding could reach {largest} bytes (a {block}-byte block and \
+             a {post_batch}-byte postBatch), above the {MAX_ENTRY_BYTES}-byte conductor log \
+             entry limit"
+        );
+    }
+    Ok(())
+}
+
+/// Takes the blocks of `branch` below its newest block, for a write ahead of
+/// it, when the newest block and `bundle` bytes beside it, counted as one more
+/// block of that run, would take the run past [`MAX_RUN_BLOCKS`] or
+/// [`MAX_RUN_BYTES`]. `branch` keeps the newest block.
+fn run_ahead(branch: &mut Branch, bundle: usize) -> Option<Branch> {
+    let run = branch.blocks.len().checked_sub(1)?;
+    if run == 0 {
+        return None;
+    }
+    let bytes = branch
+        .blocks
+        .iter()
+        .map(|block| block.payload.len())
+        .sum::<usize>()
+        .saturating_add(bundle);
+    if run < MAX_RUN_BLOCKS && bytes <= MAX_RUN_BYTES {
+        return None;
+    }
+    let newest = branch.blocks.pop()?;
+    let run = std::mem::replace(&mut branch.blocks, vec![newest]);
+    Some(Branch {
+        base: branch.base.clone(),
+        blocks: run,
+    })
 }
 
 /// How many L2 blocks one hour holds.
@@ -234,6 +300,113 @@ where
     }
 }
 
+impl<P> Journal<P>
+where
+    P: BlockReader<Block = eez_primitives::Block, Header = Header> + Send + Sync + 'static,
+{
+    /// Writes `header` as the committed head, with the ancestors the log does
+    /// not hold, and logs the write as `kind`. Pauses on failure.
+    async fn write_head(
+        &self,
+        session: Session,
+        payload: &ExecutionData,
+        header: &SealedHeader<Header>,
+        kind: &'static str,
+    ) -> DriverResult<()> {
+        // No quorum read first: the term-fenced write below is the fence.
+        let result: Result<()> = async {
+            let previous = self.0.state().head.map(|h| h.hash);
+            if previous.as_deref() == Some(header.hash().to_string().as_str()) {
+                event!(
+                    name: "eez.sequencer.journal.already_committed",
+                    Level::DEBUG,
+                    kind,
+                    number = header.number,
+                    hash = %header.hash(),
+                    "{{kind}} write skipped: block {{number}} is already the committed head",
+                );
+                return Ok(());
+            }
+            let mut branch = self.branch(payload, header).await?;
+            let mut expected = previous;
+            if let Some(run) = run_ahead(&mut branch, 0) {
+                expected = Some(self.write_run_ahead(session, expected, run).await?);
+            }
+            self.0.check_head_write(&branch).await?;
+            let blocks = branch.blocks.len();
+            let change = Change::Head {
+                expected,
+                branch,
+                checkpoint: self.0.checkpoint_data()?,
+            };
+            self.write_logged(session, change, kind, blocks).await
+        }
+        .await;
+        if result.is_err() {
+            self.0.pause();
+        }
+        result.map_err(coordination)
+    }
+
+    /// Writes `run`, the blocks below a write's newest block, ahead of that
+    /// write, on the committed head `expected`, and returns the run's newest
+    /// hash. It keeps the committed checkpoint: the newest block's write
+    /// carries the current one, which can hold a batch staged for that block.
+    async fn write_run_ahead(
+        &self,
+        session: Session,
+        expected: Option<String>,
+        run: Branch,
+    ) -> Result<String> {
+        self.0.check_head_write(&run).await?;
+        let newest = run
+            .blocks
+            .last()
+            .map(|block| block.hash.clone())
+            .ok_or_else(|| eyre!("a run written ahead holds no block"))?;
+        let blocks = run.blocks.len();
+        let change = Change::Head {
+            expected,
+            branch: run,
+            checkpoint: self.0.state().checkpoint,
+        };
+        self.write_logged(session, change, "run", blocks).await?;
+        Ok(newest)
+    }
+
+    /// Writes `change`, which carries `blocks` blocks, and logs the write as
+    /// `kind` with the entry's size as the conductor measures it.
+    async fn write_logged(
+        &self,
+        session: Session,
+        change: Change,
+        kind: &'static str,
+        blocks: usize,
+    ) -> Result<()> {
+        let command = Command { session, change };
+        let bytes = serde_json::to_vec(&command)?.len();
+        let started = Instant::now();
+        self.0.write(session, command.change).await?;
+        log_written(kind, blocks, bytes, started);
+        Ok(())
+    }
+}
+
+/// Logs a committed write of `kind` (head, run or delivery) that carried
+/// `blocks` blocks and `bytes` bytes, proposed at `started`.
+fn log_written(kind: &str, blocks: usize, bytes: usize, started: Instant) {
+    event!(
+        name: "eez.sequencer.journal.written",
+        Level::INFO,
+        event_name = "eez.sequencer.journal.written",
+        kind,
+        blocks,
+        bytes,
+        elapsed_ms = millis(started.elapsed()),
+        "{{kind}} write of {{blocks}} blocks and {{bytes}} bytes committed in {{elapsed_ms}} ms",
+    );
+}
+
 fn coordination(error: impl std::fmt::Display) -> DriverError {
     DriverError::Coordination(error.to_string())
 }
@@ -276,30 +449,16 @@ where
         payload: &ExecutionData,
         header: &SealedHeader<Header>,
     ) -> DriverResult<()> {
-        // No quorum read first: the term-fenced write below is the fence.
-        let result = async {
-            let previous = self.0.state().head.map(|h| h.hash);
-            if previous.as_deref() == Some(header.hash().to_string().as_str()) {
-                return Ok(());
-            }
-            let branch = self.branch(payload, header).await?;
-            self.0.check_head_write(&branch).await?;
-            self.0
-                .write(
-                    session,
-                    Change::Head {
-                        expected: previous,
-                        branch,
-                        checkpoint: self.0.checkpoint_data()?,
-                    },
-                )
-                .await
-        }
-        .await;
-        if result.is_err() {
-            self.0.pause();
-        }
-        result.map_err(coordination)
+        self.write_head(session, payload, header, "head").await
+    }
+
+    async fn commit_run(
+        &self,
+        session: Session,
+        payload: &ExecutionData,
+        header: &SealedHeader<Header>,
+    ) -> DriverResult<()> {
+        self.write_head(session, payload, header, "run").await
     }
 
     async fn checkpoint(&self, session: Session) -> DriverResult<()> {
@@ -313,9 +472,18 @@ where
         data: Vec<u8>,
         block: Option<(&ExecutionData, &SealedHeader<Header>)>,
     ) -> DriverResult<()> {
+        let mut run_head = None;
         let branch = match block {
             Some((payload, header)) => {
-                let branch = self.branch(payload, header).await.map_err(coordination)?;
+                let mut branch = self.branch(payload, header).await.map_err(coordination)?;
+                if let Some(run) = run_ahead(&mut branch, data.len()) {
+                    let expected = self.0.state().head.map(|h| h.hash);
+                    run_head = Some(
+                        self.write_run_ahead(session, expected, run)
+                            .await
+                            .map_err(coordination)?,
+                    );
+                }
                 self.0
                     .check_head_write(&branch)
                     .await
@@ -324,155 +492,435 @@ where
             }
             None => None,
         };
-        self.0
-            .write(
-                session,
-                Change::Delivery {
-                    id,
-                    data,
-                    checkpoint: self.0.checkpoint_data().map_err(coordination)?,
-                    branch,
-                    expected: self.0.state().head.map(|h| h.hash),
-                },
-            )
+        let blocks = branch.as_ref().map_or(0, |branch| branch.blocks.len());
+        let change = Change::Delivery {
+            id,
+            data,
+            checkpoint: self.0.checkpoint_data().map_err(coordination)?,
+            branch,
+            expected: run_head.or_else(|| self.0.state().head.map(|h| h.hash)),
+        };
+        self.write_logged(session, change, "delivery", blocks)
             .await
             .map_err(coordination)
     }
 }
 
-/// Keep replicas warm and promote only after importing the committed branch and
-/// restoring its ledger. Never replace an L1-settled block with a Raft block.
-#[allow(clippy::too_many_arguments)]
-async fn control<P>(
+/// How long a member goes without a pass when nothing it watches changes.
+const BACKSTOP_INTERVAL: Duration = Duration::from_secs(5);
+/// How soon a member passes again after a pass that failed.
+const RETRY_AFTER_FAILURE: Duration = Duration::from_millis(500);
+/// How often the watchdog checks this member's progress.
+const WATCHDOG_INTERVAL: Duration = Duration::from_millis(500);
+/// Tries of the leader's quorum read within one RPC timeout.
+const QUORUM_TRIES: u32 = 3;
+
+/// What the control loop waits for before its next pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    /// A change it watches, or the backstop.
+    Change,
+    /// Production releasing the operations lock, which made this pass skip.
+    Release,
+    /// [`RETRY_AFTER_FAILURE`]: the pass failed and this member paused.
+    Retry,
+}
+
+/// Keeps replicas warm and promotes only after importing the committed branch
+/// and restoring its ledger. Never replaces an L1-settled block with a Raft
+/// block.
+struct Control<P: BlockReader> {
     conductor: Arc<Conductor>,
     committer: BlockCommitterHandle<EezEngineTypes>,
+    deriver: Deriver<P>,
     provider: P,
     batcher: Batcher<P>,
     recovery: RecoveryState,
     l1_head: Arc<L1CanonicalHead>,
     reader: L1Reader,
     remote: eez_compose_rpc::RemoteComposers,
-    mut log_size: LogSize,
-) where
+    /// The session composers are served under.
+    serving: Option<Session>,
+    log_size: LogSize,
+    waiting: RateLimited,
+}
+
+impl<P> Control<P>
+where
     P: BlockReader<Block = eez_primitives::Block, Header = Header>
         + StateProviderFactory
         + Clone
         + Send
         + Sync
         + 'static,
+    <P as ReceiptProvider>::Receipt: alloy_consensus::TxReceipt<Log = alloy_primitives::Log>,
 {
-    let mut ticks = tokio::time::interval(Duration::from_millis(100));
-    let mut last_candidate = None;
-    let mut serving = None;
-    let mut waiting = RateLimited::default();
-    loop {
-        ticks.tick().await;
-        log_size.check(&conductor).await;
-        let candidate = conductor.candidate();
-        if candidate != last_candidate {
-            last_candidate = candidate;
-            conductor.progress().await;
+    /// Runs the passes beside the watchdog until a watched channel closes.
+    async fn run(mut self) {
+        let conductor = self.conductor.clone();
+        tokio::select! {
+            () = watchdog(&conductor) => {}
+            () = self.passes() => {}
         }
-        let stalled = conductor.stalled().await;
-        if candidate.is_some() && stalled {
-            conductor.quarantine();
-            tracing::warn!(
-                ?candidate,
-                "sequencer stalled or unable to reconcile; quarantined pending recovery"
-            );
+    }
+
+    /// One pass for each wake, however many changes it covers: a change of
+    /// the committed state, the leadership, the head or the L1 confirmations,
+    /// production releasing the operations lock after a pass skipped for it,
+    /// [`RETRY_AFTER_FAILURE`] after a failed pass, and at least every
+    /// [`BACKSTOP_INTERVAL`].
+    async fn passes(&mut self) {
+        let mut state = self.conductor.subscribe();
+        let mut leadership = self.conductor.subscribe_leadership();
+        let mut heads = self.committer.subscribe_head();
+        let mut confirmed = self.l1_head.subscribe();
+        let mut backstop = tokio::time::interval(BACKSTOP_INTERVAL);
+        backstop.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut next = Next::Change;
+        loop {
+            if next == Next::Retry {
+                tokio::time::sleep(RETRY_AFTER_FAILURE).await;
+            } else {
+                // While production holds the operations lock, its own head
+                // and state changes wait for it to release the lock.
+                let busy = next == Next::Release;
+                let closed = tokio::select! {
+                    _ = backstop.tick() => None,
+                    () = released(&self.conductor), if busy => None,
+                    changed = leadership.changed() => changed.err().map(|_| "leadership"),
+                    changed = state.changed(), if !busy => changed.err().map(|_| "committed state"),
+                    changed = heads.changed(), if !busy => changed.err().map(|_| "head"),
+                    changed = confirmed.changed(), if !busy => changed.err().map(|_| "L1 confirmation"),
+                };
+                if let Some(watch) = closed {
+                    event!(
+                        name: "eez.sequencer.control.stopped",
+                        Level::INFO,
+                        watch,
+                        "the {{watch}} watch closed; the control loop stops",
+                    );
+                    return;
+                }
+            }
+            state.mark_unchanged();
+            leadership.mark_seen();
+            heads.mark_unchanged();
+            confirmed.mark_unchanged();
+            backstop.reset();
+            next = self.pass().await;
         }
-        let candidate = conductor.candidate();
-        if serving.is_some_and(|s| !conductor.is_current(s)) {
-            remote.stand_by();
-            serving = None;
+    }
+
+    async fn pass(&mut self) -> Next {
+        let conductor = self.conductor.clone();
+        self.log_size.check(&conductor).await;
+        if self.serving.is_some_and(|s| !self.conductor.is_current(s)) {
+            self.remote.stand_by();
+            self.serving = None;
         }
-        // The controller must keep checking health while a stuck operation owns
-        // this lock. A stale operation cannot publish in the successor's term.
+        // The leader confirms quorum before it takes either lock, so a slow
+        // read never holds up production.
+        let ready = if self.conductor.is_ready() {
+            match confirm_quorum(&self.conductor).await {
+                Ok(session) => Some(session),
+                Err(error) => {
+                    event!(
+                        name: "eez.sequencer.control.quorum_failed",
+                        Level::WARN,
+                        %error,
+                        "the leader could not confirm quorum; it pauses",
+                    );
+                    self.fail();
+                    return Next::Retry;
+                }
+            }
+        } else {
+            None
+        };
+        // A stale operation cannot publish in the successor's term.
         let Ok(_operation) = conductor.operations().try_lock() else {
-            continue;
+            event!(
+                name: "eez.sequencer.control.busy",
+                Level::DEBUG,
+                "production holds the operations lock; the pass waits for it to finish",
+            );
+            return Next::Release;
         };
         // Rewinds may be initiated by L1 or existing optimistic recovery:
         // serialize them into the same log before signing or producing. The
         // Deriver can hold this lock for a whole catch-up, so waiting for it is
         // not charged to the RPC budget below; that would pause a healthy leader.
-        // Bounded, though: the health check above must still run if it hangs.
+        let health_timeout = self.conductor.health_timeout();
         let Ok(reconcile) =
-            tokio::time::timeout(conductor.health_timeout(), committer.begin_reconcile()).await
+            tokio::time::timeout(health_timeout, self.committer.begin_reconcile()).await
         else {
-            continue;
+            event!(
+                name: "eez.sequencer.control.reconcile_wait",
+                Level::WARN,
+                waited_ms = millis(health_timeout),
+                "the reconcile lock stayed held past the health timeout; the pass is skipped",
+            );
+            return Next::Change;
         };
-        let result = tokio::time::timeout(conductor.timeout() * 3, async {
-            if conductor.is_ready() {
-                let session = conductor.session().await?;
-                commit_local_head(&conductor, session, &committer, &provider, &l1_head).await?;
-                batcher.resume_deliveries().map_err(eyre::Report::msg)?;
-                return Ok::<_, eyre::Report>(());
+        let result = tokio::time::timeout(self.conductor.timeout() * 3, async {
+            match ready {
+                Some(session) if self.conductor.is_current(session) => self.lead(session).await,
+                _ => self.follow().await,
             }
-            if let Some(session) = candidate { conductor.confirm(session).await?; }
-            let expected_revision = conductor.state().revision;
-            let restoration = restore(&conductor, &committer, &batcher, &provider, &recovery, &l1_head, &reader).await?;
-            if let Restoration::Waiting { base, own } = restoration {
-                if waiting.due() {
-                    event!(
-                        name: "eez.sequencer.restore.waiting",
-                        Level::WARN,
-                        base = base.l2_number,
-                        base_l1 = base.l1_number,
-                        own,
-                        candidate = candidate.is_some(),
-                        "this member's L1 view is behind the log's base; it waits and cannot activate",
-                    );
-                }
-                return Ok(());
-            }
-            if conductor.is_quarantined() && conductor.resume_campaigning(expected_revision).await {
-                tracing::info!("application reconciled; sequencer eligible for leadership again");
-            }
-            if let Some(session) = candidate {
-                // The checkpoint can predate an L1 reorg this node already consumed.
-                // Removed settlements leave a restored block L1 no longer backs:
-                // retreat to the cursor as the Deriver did, then journal that head.
-                let rolled_out = batcher
-                    .reconcile_restored_settlements(conductor.timeout())
-                    .await
-                    .map_err(eyre::Report::msg)?;
-                if rolled_out {
-                    let safe = provider
-                        .sealed_header(l1_head.cursor())?
-                        .ok_or_else(|| eyre!("L1-confirmed local header unavailable"))?;
-                    batcher.retreat_to(safe).await.map_err(eyre::Report::msg)?;
-                }
-                conductor.activate(session, u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?, expected_revision).await?;
-                commit_local_head(&conductor, session, &committer, &provider, &l1_head).await?;
-                // Commit what restore produced (merged local refusals, reconciled
-                // settlements), so the first failed slot compares against it
-                // instead of pausing for a mismatch it did not cause. Best
-                // effort: promotion must still reach resume_deliveries.
-                if conductor.checkpoint_data().ok() != Some(conductor.state().checkpoint)
-                    && let Err(error) = conductor.save_checkpoint(session).await
-                {
-                    tracing::warn!(%error, "could not commit the restored checkpoint after activation");
-                }
-                batcher.resume_deliveries().map_err(eyre::Report::msg)?;
-                tracing::info!(?session, hash = %committer.last_header().hash(), "conductor sequencer ready");
-            }
-            Ok(())
-        }).await.unwrap_or_else(|error| Err(error.into()));
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.into()));
         drop(reconcile);
         if let Err(error) = result {
-            conductor.pause();
-            if serving.take().is_some() {
-                remote.stand_by();
-            }
-            tracing::warn!(%error, "conductor waiting for application reconciliation");
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        } else if serving.is_none()
-            && let Ok(session) = conductor.local_session()
+            event!(
+                name: "eez.sequencer.control.failed",
+                Level::WARN,
+                %error,
+                "the pass failed; this member pauses until a pass restores it",
+            );
+            self.fail();
+            return Next::Retry;
+        }
+        if self.serving.is_none()
+            && let Ok(session) = self.conductor.local_session()
         {
-            remote.resume();
-            serving = Some(session);
+            self.remote.resume();
+            self.serving = Some(session);
+        }
+        Next::Change
+    }
+
+    /// Pauses this member and stops serving composers.
+    fn fail(&mut self) {
+        self.conductor.pause();
+        if self.serving.take().is_some() {
+            self.remote.stand_by();
         }
     }
+
+    /// Drops this member's blocks above the committed head when its head
+    /// descends from that head, such as a run whose write failed: a local
+    /// step, before a quorum or L1 read can fail, so a member never stays on a
+    /// block it built that the log does not name. Blocks at or below its own
+    /// L1-confirmed block are left to [`restore`].
+    async fn drop_unwritten(&self) -> Result<()> {
+        let Some(committed) = self.conductor.state().head else {
+            return Ok(());
+        };
+        if self.committer.last_header().number() <= committed.number
+            || committed.number < self.l1_head.cursor()
+        {
+            return Ok(());
+        }
+        let Some(header) = self
+            .provider
+            .sealed_header(committed.number)?
+            .filter(|header| header.hash().to_string() == committed.hash)
+        else {
+            return Ok(());
+        };
+        self.deriver.drop_above(header).await?;
+        Ok(())
+    }
+
+    /// The leader's pass, under both locks: it writes its head when that head
+    /// differs from the committed head and resumes deliveries. It does not
+    /// renew the watchdog: only the slot loop's finished ticks do.
+    async fn lead(&self, session: Session) -> Result<()> {
+        commit_local_head(
+            &self.conductor,
+            session,
+            &self.committer,
+            &self.provider,
+            &self.l1_head,
+        )
+        .await?;
+        self.batcher
+            .resume_deliveries()
+            .map_err(eyre::Report::msg)?;
+        Ok(())
+    }
+
+    /// The pass of a member that is not ready, under both locks: drop the
+    /// blocks the log does not name above the committed head, restore by the
+    /// log's base, then activate if Raft elected this member.
+    async fn follow(&mut self) -> Result<()> {
+        self.drop_unwritten().await?;
+        let conductor = &self.conductor;
+        let candidate = conductor.candidate();
+        if let Some(session) = candidate {
+            conductor.confirm(session).await?;
+        }
+        let expected_revision = conductor.state().revision;
+        let restoration = restore(
+            conductor,
+            &self.committer,
+            &self.deriver,
+            &self.provider,
+            &self.recovery,
+            &self.l1_head,
+            &self.reader,
+        )
+        .await?;
+        if let Restoration::Waiting { base, own } = restoration {
+            if self.waiting.due() {
+                event!(
+                    name: "eez.sequencer.restore.waiting",
+                    Level::WARN,
+                    base = base.l2_number,
+                    base_l1 = base.l1_number,
+                    own,
+                    candidate = candidate.is_some(),
+                    "this member's L1 view is behind the log's base; it waits and cannot activate",
+                );
+            }
+            return Ok(());
+        }
+        if conductor.is_quarantined() && conductor.resume_campaigning(expected_revision).await {
+            event!(
+                name: "eez.sequencer.control.eligible",
+                Level::INFO,
+                "application reconciled; this member may lead again",
+            );
+        }
+        let Some(session) = candidate else {
+            return Ok(());
+        };
+        // The checkpoint can predate an L1 reorg this node already consumed.
+        // Removed settlements leave a restored block L1 no longer backs:
+        // retreat to the cursor as the Deriver did, then journal that head.
+        let rolled_out = self
+            .batcher
+            .reconcile_restored_settlements(conductor.timeout())
+            .await
+            .map_err(eyre::Report::msg)?;
+        if rolled_out {
+            let safe = self
+                .provider
+                .sealed_header(self.l1_head.cursor())?
+                .ok_or_else(|| eyre!("L1-confirmed local header unavailable"))?;
+            self.deriver.drop_above(safe).await?;
+        }
+        let clock_ms = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+        conductor
+            .activate(session, clock_ms, expected_revision)
+            .await?;
+        commit_local_head(
+            conductor,
+            session,
+            &self.committer,
+            &self.provider,
+            &self.l1_head,
+        )
+        .await?;
+        // Commit what restore produced (merged local refusals, reconciled
+        // settlements), so the first failed slot compares against it
+        // instead of pausing for a mismatch it did not cause. Best
+        // effort: promotion must still reach resume_deliveries.
+        if conductor.checkpoint_data().ok() != Some(conductor.state().checkpoint)
+            && let Err(error) = conductor.save_checkpoint(session).await
+        {
+            event!(
+                name: "eez.sequencer.activation.checkpoint_failed",
+                Level::WARN,
+                %error,
+                "could not commit the restored checkpoint after activation",
+            );
+        }
+        self.batcher
+            .resume_deliveries()
+            .map_err(eyre::Report::msg)?;
+        event!(
+            name: "eez.sequencer.activated",
+            Level::INFO,
+            term = session.term,
+            node = session.node,
+            hash = %self.committer.last_header().hash(),
+            "this member leads and is ready",
+        );
+        Ok(())
+    }
+}
+
+/// Completes once production has released the operations lock.
+async fn released(conductor: &Conductor) {
+    let _released = conductor.operations().lock().await;
+}
+
+/// Quarantines this member when Raft elected it and it has made no progress
+/// within its budget. It runs on its own timer and takes neither the
+/// operations nor the reconcile lock, so a production or a pass that hangs
+/// cannot keep it from firing. A new candidate starts with fresh progress.
+async fn watchdog(conductor: &Conductor) {
+    let mut ticks = tokio::time::interval(WATCHDOG_INTERVAL);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut last_candidate = None;
+    loop {
+        ticks.tick().await;
+        let candidate = conductor.candidate();
+        if candidate != last_candidate {
+            last_candidate = candidate;
+            conductor.progress().await;
+        } else if let Some(session) = candidate
+            && conductor.stalled().await
+        {
+            conductor.quarantine();
+            event!(
+                name: "eez.sequencer.watchdog.quarantined",
+                Level::WARN,
+                term = session.term,
+                node = session.node,
+                "this member made no progress within its budget; it is quarantined so another member can lead",
+            );
+        }
+    }
+}
+
+/// The leader's quorum read, taken before the pass takes either lock: up to
+/// [`QUORUM_TRIES`] tries within one RPC timeout.
+async fn confirm_quorum(conductor: &Conductor) -> Result<Session> {
+    let budget = conductor.timeout();
+    let started = Instant::now();
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let left = budget.saturating_sub(started.elapsed());
+        let error = match tokio::time::timeout(left, conductor.session()).await {
+            Ok(Ok(session)) => return Ok(session),
+            Ok(Err(error)) => error,
+            Err(_) => eyre!("quorum read timed out"),
+        };
+        let leads = conductor.is_ready();
+        let Some(wait) = next_quorum_try(tries, leads, started.elapsed(), budget) else {
+            return Err(error.wrap_err(format!("quorum read failed after {tries} tries")));
+        };
+        event!(
+            name: "eez.sequencer.control.quorum_retry",
+            Level::DEBUG,
+            tries,
+            %error,
+            wait_ms = millis(wait),
+            "the leader's quorum read failed; it tries again in {{wait_ms}} ms",
+        );
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// How long the leader's quorum read waits before trying again, after try
+/// `tries` failed `elapsed` into its `budget`: until the next third of the
+/// budget begins. `None` gives up: Raft says this member no longer leads
+/// (`leads` is false), it tried [`QUORUM_TRIES`] times, or the budget is
+/// spent.
+fn next_quorum_try(
+    tries: u32,
+    leads: bool,
+    elapsed: Duration,
+    budget: Duration,
+) -> Option<Duration> {
+    if !leads || tries >= QUORUM_TRIES || elapsed >= budget {
+        return None;
+    }
+    Some((budget / QUORUM_TRIES * tries).saturating_sub(elapsed))
 }
 
 async fn commit_local_head<P>(
@@ -486,11 +934,8 @@ where
     P: BlockReader<Block = eez_primitives::Block, Header = Header> + Clone + Send + Sync + 'static,
 {
     let header = committer.last_header();
-    if conductor
-        .state()
-        .head
-        .is_some_and(|h| h.hash == header.hash().to_string())
-    {
+    let replaced = conductor.state().head.map(|h| h.hash);
+    if replaced.as_deref() == Some(header.hash().to_string().as_str()) {
         return Ok(());
     }
     let block = provider
@@ -500,6 +945,14 @@ where
     Journal(conductor.clone(), l1_head.clone(), provider.clone())
         .commit(session, &payload, &header)
         .await?;
+    event!(
+        name: "eez.sequencer.head.written",
+        Level::INFO,
+        replaced = replaced.as_deref().unwrap_or("none"),
+        written = %header.hash(),
+        number = header.number,
+        "wrote this member's head over the committed head",
+    );
     Ok(())
 }
 
@@ -642,12 +1095,15 @@ enum Restoration {
 /// while its L1 view is behind; its own L1-confirmed block when L1 reorged the
 /// base; otherwise the committed head when it descends from its own
 /// L1-confirmed block, and its own L1-confirmed block when it does not. Moves
-/// up or across replay the committed blocks above its own L1-confirmed block,
-/// under the reconcile lock the caller holds.
+/// down use [`Deriver::drop_above`] and moves up or across replay the committed
+/// blocks above its own L1-confirmed block, under the reconcile lock the caller
+/// holds. It runs only while this member is not ready, and the head signer
+/// signs only for a ready session, so it never signs the empty block a move
+/// down commits and unwinds.
 async fn restore<P>(
     conductor: &Conductor,
     committer: &BlockCommitterHandle<EezEngineTypes>,
-    batcher: &Batcher<P>,
+    deriver: &Deriver<P>,
     provider: &P,
     recovery: &RecoveryState,
     l1_head: &L1CanonicalHead,
@@ -659,6 +1115,7 @@ where
         + Send
         + Sync
         + 'static,
+    <P as ReceiptProvider>::Receipt: alloy_consensus::TxReceipt<Log = alloy_primitives::Log>,
 {
     // A cursor from a stale/offline L1 view cannot veto the committed branch.
     // Let the Deriver catch up before attempting either replay or promotion.
@@ -700,7 +1157,7 @@ where
             });
         }
         BaseCheck::Reorged => {
-            batcher.retreat_to(own).await.map_err(eyre::Report::msg)?;
+            deriver.drop_above(own).await?;
             return Ok(Restoration::Restored);
         }
         BaseCheck::Same => {}
@@ -729,13 +1186,7 @@ where
     };
     if !descends {
         // L1 wins locally.
-        batcher.retreat_to(own).await.map_err(eyre::Report::msg)?;
-        return Ok(Restoration::Restored);
-    }
-    if path.is_empty() {
-        if committer.last_header().hash() != own.hash() {
-            batcher.retreat_to(own).await.map_err(eyre::Report::msg)?;
-        }
+        deriver.drop_above(own).await?;
         return Ok(Restoration::Restored);
     }
     // Replaying above the L1-confirmed block also replaces same-height forks.
@@ -755,13 +1206,11 @@ where
         committer.commit_derived(payload, header, false).await?;
         conductor.progress().await;
     }
-    if committer.last_header().hash().to_string() != committed.hash {
-        let header = provider
-            .sealed_header(committed.number)?
-            .filter(|h| h.hash().to_string() == committed.hash)
-            .ok_or_else(|| eyre!("committed head not canonical after its replay"))?;
-        committer.reorg_to(header).await?;
-    }
+    let header = provider
+        .sealed_header(committed.number)?
+        .filter(|h| h.hash().to_string() == committed.hash)
+        .ok_or_else(|| eyre!("committed head not canonical after its replay"))?;
+    deriver.drop_above(header).await?;
     Ok(Restoration::Restored)
 }
 
@@ -774,42 +1223,59 @@ mod tests {
     #[test]
     fn takeover_restores_recovery_charge_and_merges_local_refusals() {
         use eez_composer::{BatchTx, Direction, optimistic::AttemptCharge};
-        let fresh = || RecoveryState {
-            rollup_id: 19,
-            ledger: Arc::default(),
+        let fresh = |rollups: &[u64]| RecoveryState {
+            ledgers: rollups.iter().map(|&id| (id, Arc::default())).collect(),
             refused: Default::default(),
         };
-        let leader = fresh();
-        let post = B256::repeat_byte(1);
+        let leader = fresh(&[19, 20]);
         let parent = SealedHeader::seal_slow(Header::default());
-        let tx = BatchTx {
-            hash: B256::repeat_byte(2),
+        let tx = |byte, nonce| BatchTx {
+            hash: B256::repeat_byte(byte),
             sender: Default::default(),
             direction: Direction::Outbound,
-            nonce: 9,
+            nonce,
         };
-        assert!(
-            leader
-                .ledger
-                .begin(1, post, parent.clone(), B256::repeat_byte(3), vec![tx])
-                .is_none()
-        );
-        leader.ledger.mark_failed(1, post, AttemptCharge::Excluded);
+        // One failed batch in each rollup's ledger, each with its own charge.
+        let batches = [
+            (19, B256::repeat_byte(1), tx(2, 9), AttemptCharge::Excluded),
+            (
+                20,
+                B256::repeat_byte(5),
+                tx(6, 4),
+                AttemptCharge::Settlement,
+            ),
+        ];
+        for (rollup, post, tx, charge) in batches {
+            let ledger = &leader.ledgers[&rollup];
+            assert!(
+                ledger
+                    .begin(1, post, parent.clone(), B256::repeat_byte(3), vec![tx])
+                    .is_none()
+            );
+            ledger.mark_failed(1, post, charge);
+        }
+        let tx = batches[0].2;
         leader.refused.refuse([tx.hash], 1);
-        let wrong = RecoveryState {
-            rollup_id: 20,
-            ..fresh()
-        };
-        assert!(wrong.restore(&leader.checkpoint().unwrap()).is_err());
-        assert!(!wrong.refused.refuses(&tx.hash));
-        let successor = fresh();
+        for rollups in [&[19][..], &[19, 21][..], &[19, 20, 21][..]] {
+            let wrong = fresh(rollups);
+            let error = wrong.restore(&leader.checkpoint().unwrap()).unwrap_err();
+            assert!(
+                error.contains("[19, 20]") && error.contains(&format!("{rollups:?}")),
+                "{error}"
+            );
+            assert!(!wrong.refused.refuses(&tx.hash));
+            assert!(wrong.ledgers[&19].failed_for_recovery(0).is_none());
+        }
+        let successor = fresh(&[19, 20]);
         let local = B256::repeat_byte(4);
         successor.refused.refuse([local], 1);
         successor.restore(&leader.checkpoint().unwrap()).unwrap();
-        let recovered = successor.ledger.failed_for_recovery(0).unwrap();
-        assert_eq!(recovered.charge, AttemptCharge::Excluded);
-        assert_eq!(recovered.txs, [tx]);
-        assert_eq!(recovered.parent, parent);
+        for (rollup, _, tx, charge) in batches {
+            let recovered = successor.ledgers[&rollup].failed_for_recovery(0).unwrap();
+            assert_eq!(recovered.charge, charge);
+            assert_eq!(recovered.txs, [tx]);
+            assert_eq!(recovered.parent, parent);
+        }
         assert!(successor.refused.refuses(&tx.hash));
         assert!(successor.refused.refuses(&local));
         let merged = successor.checkpoint().unwrap();
@@ -983,5 +1449,100 @@ mod tests {
             check_base(&genesis, None, None, B256::ZERO),
             BaseCheck::Same
         );
+    }
+
+    /// The leader's quorum read tries again at each third of one RPC
+    /// timeout, and gives up after three tries or when it no longer leads.
+    #[test]
+    fn quorum_read_retries_within_one_rpc_timeout() {
+        let ms = Duration::from_millis;
+        let budget = ms(1500);
+        for (tries, leads, elapsed, expected) in [
+            (1, true, ms(10), Some(ms(490))),
+            (1, true, ms(700), Some(ms(0))),
+            (2, true, ms(600), Some(ms(400))),
+            (2, true, ms(1500), None),
+            (3, true, ms(1100), None),
+            (1, false, ms(10), None),
+        ] {
+            assert_eq!(
+                next_quorum_try(tries, leads, elapsed, budget),
+                expected,
+                "{tries} {leads} {elapsed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn largest_sync_delivery_must_fit_an_entry() {
+        check_sync_write_fits_entry(60_000_000, 16_777_216).unwrap();
+        // The block alone fits; with the postBatch it does not.
+        let error = check_sync_write_fits_entry(70_000_000, 16_777_216)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("70000000") && error.contains("EEZ_MAX_POSTBATCH_GAS 16777216"),
+            "{error}"
+        );
+    }
+
+    /// A write that ends a run carries the run unless its block and bundle,
+    /// counted as one more block of the run, would pass a run bound.
+    #[test]
+    fn run_is_written_ahead_of_a_block_that_would_pass_a_bound() {
+        const MIB: usize = 1024 * 1024;
+        // The payload bytes of the run's blocks, of the newest block and of its
+        // bundle, and whether the run is written ahead.
+        let rows = [
+            (vec![], 12 * MIB, 3 * MIB, false),
+            (vec![3 * MIB; 2], MIB, MIB, false),
+            (vec![3 * MIB; 2], MIB, 2 * MIB, true),
+            (vec![3 * MIB; 2], 3 * MIB, 0, true),
+            (vec![1_000; MAX_RUN_BLOCKS - 1], 1_000, 0, false),
+            (vec![1_000; MAX_RUN_BLOCKS], 1_000, 0, true),
+        ];
+        for (row, (run, newest, bundle, ahead)) in rows.into_iter().enumerate() {
+            let blocks: Vec<Head> = run
+                .iter()
+                .chain([&newest])
+                .zip(1_u64..)
+                .map(|(&bytes, number)| Head {
+                    hash: number.to_string(),
+                    parent: (number - 1).to_string(),
+                    number,
+                    payload: vec![0; bytes],
+                    header: Vec::new(),
+                })
+                .collect();
+            let base = Base {
+                l2_number: 0,
+                l2_hash: "0".into(),
+                l1_number: 0,
+                l1_hash: "0".into(),
+                l1_log_index: 0,
+            };
+            let mut branch = Branch {
+                base: base.clone(),
+                blocks: blocks.clone(),
+            };
+            let hashes =
+                |blocks: &[Head]| blocks.iter().map(|b| b.hash.clone()).collect::<Vec<_>>();
+            let written = run_ahead(&mut branch, bundle);
+            let (expected_run, expected_rest) = if ahead {
+                (
+                    Some(hashes(&blocks[..run.len()])),
+                    hashes(&blocks[run.len()..]),
+                )
+            } else {
+                (None, hashes(&blocks))
+            };
+            assert_eq!(
+                written.as_ref().map(|run| hashes(&run.blocks)),
+                expected_run,
+                "row {row}"
+            );
+            assert!(written.is_none_or(|run| run.base == base), "row {row}");
+            assert_eq!(hashes(&branch.blocks), expected_rest, "row {row}");
+        }
     }
 }

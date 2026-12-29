@@ -65,6 +65,17 @@ pub trait PayloadJournal<T: PayloadTypes>: Send + Sync {
         payload: &T::ExecutionData,
         header: &SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>,
     ) -> DriverResult<()>;
+    /// Writes a run, blocks adopted before their write, by writing its newest
+    /// block `header`, which carries the others as ancestors. The default is
+    /// [`Self::commit`].
+    async fn commit_run(
+        &self,
+        session: Session,
+        payload: &T::ExecutionData,
+        header: &SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>,
+    ) -> DriverResult<()> {
+        self.commit(session, payload, header).await
+    }
     async fn checkpoint(&self, session: Session) -> DriverResult<()>;
     async fn delivery(
         &self,
@@ -144,7 +155,7 @@ enum CommitCommand<T: PayloadTypes> {
     Derive {
         session: Option<Session>,
         /// Journal this block now. False defers it to the next journaled
-        /// descendant, whose branch carries it atomically (a Sync-slot burst).
+        /// descendant, whose branch carries it atomically (a run).
         journal: bool,
         payload: <T as PayloadTypes>::ExecutionData,
         header: SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>,
@@ -627,9 +638,8 @@ where
 
     /// Like [`Self::commit_produced`], but leaves journaling to the next
     /// journaled descendant: its Raft write carries this block in its branch.
-    /// Saves one quorum write per block in a burst. The block is adopted
-    /// locally. It can be a provisional parent on compose.v1, but no public
-    /// signature can be issued for it before that write commits.
+    /// Saves one quorum write per block of a run. The block is adopted
+    /// locally; no signature is issued for it before that write commits.
     pub async fn commit_produced_deferred(
         &self,
         payload: <T as PayloadTypes>::ExecutionData,

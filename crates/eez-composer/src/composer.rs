@@ -20,7 +20,7 @@
 //! Each batch is attested by the shared [`AttestationQuorum`] and sent via the shared
 //! [`Submitter`] bundle relay.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use alloy_consensus::Header;
@@ -445,6 +445,20 @@ where
                 clock,
             }),
         })
+    }
+
+    /// The gas limit every postBatch is signed with (`EEZ_MAX_POSTBATCH_GAS`).
+    pub fn max_postbatch_gas(&self) -> u64 {
+        self.inner.emission.max_gas
+    }
+
+    /// Each rollup's optimistic batch ledger, by rollup ID.
+    pub fn ledgers(&self) -> BTreeMap<u64, Arc<crate::OptimisticallyIncluded>> {
+        self.inner
+            .rollups
+            .iter()
+            .map(|(&id, rollup)| (id, rollup.optimistic.clone()))
+            .collect()
     }
 
     /// Resume exact, already-authorized submissions after application replay.

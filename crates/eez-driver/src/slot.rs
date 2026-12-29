@@ -156,7 +156,7 @@ pub type SyncSlotBatcherHandle = Arc<dyn SyncSlotBatcher>;
 /// Spawn the L1-anchored scheduler. Returns the receiver side of the
 /// channel.
 ///
-/// A tokio shell over [`SlotScheduler`]. On
+/// A tokio shell over [`SlotScheduler`], which holds every decision. On
 /// each L1 head from `source`:
 ///
 /// 1. Compute the deterministic sync-slot block height + timestamp
@@ -180,10 +180,6 @@ pub type SyncSlotBatcherHandle = Arc<dyn SyncSlotBatcher>;
 /// ticks. A tick builds every block that has come due, so the next tick
 /// makes a dropped tick's block.
 ///
-/// With replication, suppress the Live tick within half a block of an
-/// armed trigger. Its quorum write would compete with the upcoming Sync
-/// burst, which can produce that block itself.
-///
 /// Every wall-clock read goes through `clock`.
 ///
 /// Exits when the source closes or the receiver is dropped.
@@ -193,7 +189,6 @@ pub fn spawn_l1_anchored(
     timing: RollupTiming,
     l2_genesis_timestamp: u64,
     clock: SharedClock,
-    replicated: bool,
 ) -> mpsc::Receiver<SlotEvent> {
     let (tx, rx) = mpsc::channel(8);
     tokio::spawn(async move {
@@ -264,14 +259,7 @@ pub fn spawn_l1_anchored(
                     // No tick when none is due yet, before the first
                     // trigger, or when the due trigger makes this instant's
                     // Live block.
-                    let now_ms = clock.now_unix_ms();
-                    if !scheduler.take_live_tick(now_ms) {
-                        continue;
-                    }
-                    // Use the time at wakeup. The wait computed before select
-                    // may have included an entire Live interval.
-                    if replicated && scheduler.wait(now_ms)
-                        .is_some_and(|left| left < timing.l2_block_time()/2) {
+                    if !scheduler.take_live_tick(clock.now_unix_ms()) {
                         continue;
                     }
                     match tx.try_send(SlotEvent::LiveTick) {
@@ -332,7 +320,6 @@ mod tests {
             timing,
             genesis_ts,
             clock.clone(),
-            false,
         );
         l1_tx
             .send(L1Event::NewHead {
@@ -348,54 +335,5 @@ mod tests {
             seen.push((clock.now_unix_ms() - head_ms, event));
         }
         assert_eq!(seen, [(6_000, sync), (8_000, tick), (10_000, tick)]);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn only_replicated_ticks_inside_the_guard_wait_for_sync() {
-        // 3 s L2 blocks and L1 heads 1 s past the L2 grid: each trigger fires
-        // 6 s after its head, 1 s after a grid instant, less than half a
-        // block. Ordinary nodes keep every tick.
-        let timing = RollupTiming::new(12_000, 3_000, 4_000, 1_500);
-        let genesis = 1_700_000_000;
-        let anchor = genesis + 121;
-        for (replicated, second_slot) in [
-            (false, vec![14_000, 17_000, 18_000]),
-            (true, vec![14_000, 18_000]),
-        ] {
-            let clock = Arc::new(TokioClock::starting_at(anchor * 1_000 + 500));
-            let (tx, events) = broadcast::channel(4);
-            let mut rx = spawn_l1_anchored(
-                L1HeadStream::from_receiver(events),
-                timing,
-                genesis,
-                clock.clone(),
-                replicated,
-            );
-            for (number, sent_at, expected) in [
-                (9, 500, vec![6_000, 8_000, 11_000]),
-                (10, 12_000, second_slot),
-            ] {
-                let now = clock.now_unix_ms() - anchor * 1_000;
-                tokio::time::sleep(std::time::Duration::from_millis(sent_at - now)).await;
-                tx.send(L1Event::NewHead {
-                    block_number: number,
-                    block_hash: B256::ZERO,
-                    timestamp: anchor + sent_at / 1_000,
-                })
-                .unwrap();
-                for when in expected {
-                    let event = rx.recv().await.unwrap();
-                    assert_eq!(
-                        clock.now_unix_ms() - anchor * 1_000,
-                        when,
-                        "replicated={replicated}"
-                    );
-                    assert_eq!(
-                        matches!(event, SlotEvent::SyncSlot { .. }),
-                        when % 12_000 == 6_000
-                    );
-                }
-            }
-        }
     }
 }
