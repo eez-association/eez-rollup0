@@ -186,7 +186,8 @@ pub struct RichSyncBlock {
     pub outbound_entries: Vec<Vec<ExecutionEntrySol>>,
     /// The user halves of the block's outbound pairs, carried in DA.
     pub outbound_user_txs: Vec<Bytes>,
-    /// Probed gas of the outbound target calls the postBatch runs inline.
+    /// Probed gas of the outbound target calls the postBatch runs inline, plus
+    /// what clearing the queues' stale return data costs it.
     pub outbound_target_gas: u64,
     /// The inbound survivors' L1 txs in pool order: the bundle's tail.
     pub inbound_l1_txs: Vec<Bytes>,

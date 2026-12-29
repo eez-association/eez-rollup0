@@ -581,6 +581,225 @@ async fn used_up_reads_hold_back_only_reading_txs() {
     }
 }
 
+/// A delivery whose stored return data is over the whole postBatch gas budget is
+/// evicted even behind an accepted tx, and the txs behind it still compose.
+#[tokio::test]
+async fn an_oversized_delivery_does_not_hold_back_the_queue() {
+    let fixture = Fixture::new();
+    let deliver = fixture.inbound_call();
+    // With calldata: return 20 KiB. None: increment.
+    fixture.l2.add_account(
+        Address::repeat_byte(0x24),
+        ExtendedAccount::new(0, U256::ZERO)
+            .with_bytecode(bytes!("366012575f54600101805f555f5260205ff35b6150005ff3")),
+    );
+    // Calls the proxy with one byte of calldata.
+    let mut code = bytes!("5f5f60015f5f73").to_vec();
+    code.extend_from_slice(Address::repeat_byte(0x41).as_ref());
+    code.extend_from_slice(&bytes!("5af15000"));
+    let oversized = Address::repeat_byte(0x52);
+    fixture.l1.add_account(
+        oversized,
+        ExtendedAccount::new(0, U256::ZERO).with_bytecode(code.into()),
+    );
+    let txs = [(21, deliver), (22, oversized), (23, deliver)]
+        .map(|(key, to)| inbound_tx(&funded(&fixture, key), to, 0));
+    for tx in &txs {
+        fixture.pool.push_contiguous(tx.clone(), 0).unwrap();
+    }
+    let drain = fixture.compose(fixture.l1_parent, Ok(None)).await.unwrap();
+    let built = drain.block.expect("the deliveries compose").txs;
+    let built: Vec<_> = built.iter().map(|tx| tx.hash).collect();
+    assert_eq!(built, [txs[0].hash, txs[2].hash]);
+    assert_eq!(fixture.held().len(), 2, "the oversized delivery is evicted");
+}
+
+/// An outbound tx over the whole postBatch gas budget is evicted, and the inbound
+/// tx behind it still composes.
+#[tokio::test]
+async fn an_oversized_outbound_does_not_hold_back_the_queue() {
+    let mut fixture = Fixture::new();
+    let l1_entry = fixture.composer.cross_chain.local.l1_entry.clone();
+    fixture.composer.cross_chain.rollups.insert(
+        eez_protocol::RollupId::MAINNET,
+        (
+            l1_entry,
+            eez_protocol::TargetConfig {
+                proxy_lookup: eez_protocol::ProxyLookupConfig {
+                    contract_address: REGISTRY,
+                    authorized_proxies_slot: ChainDialect::EvmL1Style.proxy_lookup_slot(),
+                },
+                dialect: ChainDialect::EvmL1Style,
+            },
+        ),
+    );
+    let deliver = fixture.inbound_call();
+    let (l2_proxy, l2_wrapper, l1_proxy) = (
+        Address::repeat_byte(0x61),
+        Address::repeat_byte(0x62),
+        Address::repeat_byte(0x63),
+    );
+    // The L2 proxy's registration: L1, its target, authorized.
+    let mut registration = [0u8; 32];
+    registration[11..31].copy_from_slice(Address::repeat_byte(0x64).as_ref());
+    registration[31] = 1;
+    let eezl2 = fixture.l2.accounts.lock()[&eez_primitives::EEZL2_ADDRESS].clone();
+    fixture.l2.add_account(
+        eez_primitives::EEZL2_ADDRESS,
+        eezl2.extend_storage([(
+            eez_protocol::proxy_mapping_key(l2_proxy, ChainDialect::EvmL2Style.proxy_lookup_slot()),
+            U256::from_be_bytes(registration),
+        )]),
+    );
+    let mut code = bytes!("5f5f5f5f5f73").to_vec();
+    code.extend_from_slice(l2_proxy.as_ref());
+    code.extend_from_slice(&bytes!("5af15000"));
+    fixture.l2.add_account(
+        l2_wrapper,
+        ExtendedAccount::new(0, U256::ZERO).with_bytecode(code.into()),
+    );
+    // `authorizedProxies` takes one word and returns 1; the longer
+    // `computeCrossChainProxyAddress` returns the L1 proxy.
+    let mut code = bytes!("60243614602257").to_vec();
+    code.push(0x73);
+    code.extend_from_slice(l1_proxy.as_ref());
+    code.extend_from_slice(&bytes!("5f5260605ff35b60015f5260605ff3"));
+    let registry = fixture.l1.accounts.lock()[&REGISTRY].clone();
+    fixture
+        .l1
+        .add_account(REGISTRY, registry.with_bytecode(code.into()));
+    // Burn until less than 500k gas remains.
+    fixture.l1.add_account(
+        l1_proxy,
+        ExtendedAccount::new(0, U256::ZERO).with_bytecode(bytes!("5b6207a1205a1160005700")),
+    );
+
+    let sender = PrivateKeySigner::from_bytes(&B256::with_last_byte(21)).unwrap();
+    fixture.l2.add_account(
+        sender.address(),
+        ExtendedAccount::new(0, U256::from(10u64.pow(18))),
+    );
+    let oversized = HeldTx {
+        direction: Direction::Outbound,
+        ..inbound_tx(&sender, l2_wrapper, 0)
+    };
+    let delivery = inbound_tx(&funded(&fixture, 22), deliver, 0);
+    for tx in [&oversized, &delivery] {
+        fixture.pool.push_contiguous(tx.clone(), 0).unwrap();
+    }
+    let drain = fixture.compose(fixture.l1_parent, Ok(None)).await.unwrap();
+    let built = drain.block.expect("the delivery composes").txs;
+    let built: Vec<_> = built.iter().map(|tx| tx.hash).collect();
+    assert_eq!(built, [delivery.hash]);
+    assert_eq!(fixture.held(), [(delivery.hash, 0)]);
+}
+
+/// Stores `words` of return data at each `(queue, index)` on L1.
+fn store_stale(fixture: &Fixture, stale: &[(L1Queue, usize, u64)]) {
+    let slots = stale.iter().map(|&(queue, index, words)| {
+        (
+            queued_return_data_slot(1, queue, index).into(),
+            U256::from(2 * 32 * words + 1),
+        )
+    });
+    let registry = fixture.l1.accounts.lock()[&REGISTRY].clone();
+    fixture
+        .l1
+        .add_account(REGISTRY, registry.extend_storage(slots));
+}
+
+/// Clearing the longer return data its L1 queue slot holds is charged to a
+/// delivery. One that does not fit behind others waits, uncharged.
+#[tokio::test]
+async fn stale_return_data_on_l1_is_charged() {
+    let fixture = Fixture::new();
+    let deliver = fixture.inbound_call();
+    // 10 words at index 0 and 3,000 at index 1, over a one-word return each.
+    store_stale(
+        &fixture,
+        &[(L1Queue::Entries, 0, 10), (L1Queue::Entries, 1, 3_000)],
+    );
+    let txs = [21, 22].map(|key| inbound_tx(&funded(&fixture, key), deliver, 0));
+    for tx in &txs {
+        fixture.pool.push_contiguous(tx.clone(), 0).unwrap();
+    }
+    let drain = fixture.compose(fixture.l1_parent, Ok(None)).await.unwrap();
+    let rich = drain.block.expect("the first delivery composes");
+    let built: Vec<_> = rich.txs.iter().map(|tx| tx.hash).collect();
+    assert_eq!(built, [txs[0].hash]);
+    assert_eq!(rich.outbound_target_gas, 9 * 5_600);
+    assert_eq!(fixture.held(), txs.map(|tx| (tx.hash, 0)));
+}
+
+/// Each L1 queue has its own positions, counted over the accepted txs.
+#[tokio::test]
+async fn stale_return_data_is_charged_at_each_queues_position() {
+    let fixture = Fixture::new();
+    let deliver = fixture.inbound_call();
+    // With calldata: load storage. None: increment. Both return one word.
+    fixture.l2.add_account(
+        Address::repeat_byte(0x24),
+        ExtendedAccount::new(0, U256::ZERO).with_bytecode(bytes!(
+            "366012575f54600101805f555f5260205ff35b5f545f5260205ff3"
+        )),
+    );
+    let read = read_wrapper(&fixture, 0x52, 1);
+    store_stale(
+        &fixture,
+        &[
+            (L1Queue::Entries, 0, 2),
+            (L1Queue::Entries, 1, 11),
+            (L1Queue::StaticEntries, 0, 101),
+            (L1Queue::StaticEntries, 1, 1_001),
+        ],
+    );
+    for (key, to) in [(21, read), (22, deliver), (23, read), (24, deliver)] {
+        let tx = inbound_tx(&funded(&fixture, key), to, 0);
+        fixture.pool.push_contiguous(tx, 0).unwrap();
+    }
+    let drain = fixture.compose(fixture.l1_parent, Ok(None)).await.unwrap();
+    let rich = drain.block.expect("every tx composes");
+    assert_eq!(rich.txs.len(), 4);
+    assert_eq!(rich.outbound_target_gas, 1_111 * 5_600);
+}
+
+/// A tx over the budget only for the stale return data it would clear stays held
+/// while the txs behind it compose, up to its attempts. Its sender's later nonce
+/// waits, uncharged, and leaves with it.
+#[tokio::test]
+async fn a_tx_over_stale_return_data_does_not_hold_back_the_queue() {
+    let fixture = Fixture::new();
+    let deliver = fixture.inbound_call();
+    // Calls the proxy twice, so it also takes the queue's index 1.
+    let mut call = bytes!("5f5f5f5f5f73").to_vec();
+    call.extend_from_slice(Address::repeat_byte(0x41).as_ref());
+    call.extend_from_slice(&bytes!("5af150"));
+    let twice = Address::repeat_byte(0x52);
+    fixture.l1.add_account(
+        twice,
+        ExtendedAccount::new(0, U256::ZERO).with_bytecode(call.repeat(2).into()),
+    );
+    store_stale(&fixture, &[(L1Queue::Entries, 1, 3_000)]);
+    let sender = funded(&fixture, 21);
+    let blocked = inbound_tx(&sender, twice, 0);
+    let later = inbound_tx(&sender, deliver, 1);
+    let behind = inbound_tx(&funded(&fixture, 22), deliver, 0);
+    for tx in [&blocked, &later, &behind] {
+        fixture.pool.push_contiguous(tx.clone(), 0).unwrap();
+    }
+    for attempts in 1..=MAX_BUNDLE_ATTEMPTS {
+        let drain = fixture.compose(fixture.l1_parent, Ok(None)).await.unwrap();
+        let built = drain.block.expect("the tx behind composes").txs;
+        let built: Vec<_> = built.iter().map(|tx| tx.hash).collect();
+        assert_eq!(built, [behind.hash]);
+        let mut held = vec![(blocked.hash, attempts), (later.hash, 0), (behind.hash, 0)];
+        if attempts == MAX_BUNDLE_ATTEMPTS {
+            held.drain(..2);
+        }
+        assert_eq!(fixture.held(), held);
+    }
+}
+
 /// A read over the whole postBatch gas budget is evicted even behind an accepted
 /// tx, and the txs behind it still compose.
 #[tokio::test]

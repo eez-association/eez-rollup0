@@ -1,6 +1,6 @@
 //! L1 post budget arithmetic: postBatch gas pins and projections, blob bytes, block-gas fit.
 
-use alloy_primitives::Bytes;
+use alloy_primitives::{B256, Bytes, U256, keccak256};
 
 /// Stand-in for each proof when sizing before the attesters run. Sized for an
 /// ECDSA proof (65 B), the only kind the prover client accepts.
@@ -33,10 +33,18 @@ const POSTBATCH_CALL_GAS_PIN: u64 = 17_000;
 /// 10% slack.
 const POSTBATCH_PROXY_GAS_PIN: u64 = 317_000;
 
-/// One stored return-data word of a static entry: a cold SSTORE from zero, plus
+/// One stored return-data word of a queued entry: a cold SSTORE from zero, plus
 /// its hashing and memory. [`POSTBATCH_ENTRY_GAS_PIN`] covers the entry's other
 /// slots. Same pin test; measured 22,207 worst case, 10% slack.
 const POSTBATCH_READ_WORD_GAS_PIN: u64 = 25_000;
+
+/// Each word a queue slot's old return data has past the new one's: EEZ.sol
+/// reuses the slot, which clears it. Same pin test; measured 5,075 worst case,
+/// 10% slack.
+const POSTBATCH_STALE_WORD_GAS_PIN: u64 = 5_600;
+
+/// Storage slot of `verificationByRollup` on `EEZ.sol`.
+const VERIFICATION_BY_ROLLUP_SLOT: u64 = 3;
 
 /// What each static entry ahead of a read's own adds to the L1 tx making it:
 /// EEZ.sol scans them in order, which the simulation does not charge. Same pin
@@ -77,13 +85,64 @@ pub(super) const fn tx_read_budget(slot_budget: u64) -> u64 {
 
 /// What storing the return data of `reads` adds past their entry pins.
 pub(super) fn read_storage_gas(reads: &[eez_protocol::abi::StaticExecutionEntrySol]) -> u64 {
-    reads
-        .iter()
-        .map(|read| {
-            let words = read.returnData.len().div_ceil(32) as u64;
+    return_storage_gas(reads.iter().map(|read| &read.returnData))
+}
+
+/// What storing the return data of `entries` adds past their entry pins. Only
+/// deferred entries are stored; immediate ones run from calldata.
+pub(super) fn deferred_storage_gas(entries: &[eez_protocol::abi::ExecutionEntrySol]) -> u64 {
+    return_storage_gas(
+        entries
+            .iter()
+            .filter(|entry| !entry.proxyEntryHash.is_zero())
+            .map(|entry| &entry.returnData),
+    )
+}
+
+fn return_storage_gas<'a>(return_data: impl Iterator<Item = &'a Bytes>) -> u64 {
+    return_data
+        .map(|data| {
+            let words = data.len().div_ceil(32) as u64;
             POSTBATCH_READ_WORD_GAS_PIN.saturating_mul(words)
         })
         .fold(0, u64::saturating_add)
+}
+
+/// The per-rollup queues of `EEZ.sol`'s `RollupVerification`.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum L1Queue {
+    Entries,
+    StaticEntries,
+}
+
+/// Storage slot of the `returnData` that `queue` holds at `index`.
+pub(super) fn queued_return_data_slot(rollup_id: u64, queue: L1Queue, index: usize) -> U256 {
+    let mapping = |key: U256, slot: U256| {
+        U256::from_be_bytes(keccak256([B256::from(key), B256::from(slot)].concat()).0)
+    };
+    // The queue's place in the record, and `returnData`'s in the queue's entry.
+    let (queue_offset, data_offset) = match queue {
+        L1Queue::Entries => (1, 6),
+        L1Queue::StaticEntries => (2, 5),
+    };
+    let record = mapping(
+        U256::from(rollup_id),
+        U256::from(VERIFICATION_BY_ROLLUP_SLOT),
+    );
+    mapping(U256::from(index), record + U256::from(queue_offset)) + U256::from(data_offset)
+}
+
+/// What storing `return_data` over the `bytes` value at slot value `stored`
+/// adds to clear the words it leaves.
+pub(super) fn stale_storage_gas(stored: U256, return_data: &Bytes) -> u64 {
+    // Solidity packs up to 31 bytes in the slot itself; past that, the slot
+    // holds `2 * length + 1`.
+    if !stored.bit(0) {
+        return 0;
+    }
+    let stored_words = stored.wrapping_shr(1).saturating_to::<u64>().div_ceil(32);
+    let words = return_data.len().div_ceil(32) as u64;
+    POSTBATCH_STALE_WORD_GAS_PIN.saturating_mul(stored_words.saturating_sub(words))
 }
 
 /// What the calls of `entries` add past each entry's first, which
@@ -164,8 +223,9 @@ pub(super) struct TxL1Gas {
     /// Standard-rate gas for every byte it puts in the postBatch calldata.
     pub(super) calldata_gas: u64,
     /// Probed cost of the target calls EEZ.sol runs inline (outbound only),
-    /// plus [`extra_call_gas`] for a group's calls past the first and
-    /// [`read_storage_gas`] for reads.
+    /// plus [`extra_call_gas`] for a group's calls past the first,
+    /// [`deferred_storage_gas`] for deferred entries, and [`read_storage_gas`]
+    /// for reads.
     pub(super) target_gas: u64,
 }
 
@@ -189,7 +249,9 @@ fn projected_tx_l1_gas(
         calldata_gas: encoded(batch_entries)
             .saturating_add(encoded(da_entries))
             .saturating_add(calldata_gas(da_tx)),
-        target_gas: target_gas.saturating_add(extra_call_gas(batch_entries)),
+        target_gas: target_gas
+            .saturating_add(extra_call_gas(batch_entries))
+            .saturating_add(deferred_storage_gas(batch_entries)),
     }
 }
 
@@ -451,7 +513,7 @@ impl TryFrom<BatchBudget> for PostBatchGasBudget {
 mod tests {
     use super::*;
     use crate::composer::tests::{BLOCK_GAS_LIMIT, signed_user_tx};
-    use alloy_primitives::{Address, U256};
+    use alloy_primitives::Address;
 
     #[test]
     fn eip7623_floor_matches_hand_computed_vector() {
@@ -643,6 +705,7 @@ mod tests {
             ("POSTBATCH_CALL_GAS_PIN", POSTBATCH_CALL_GAS_PIN),
             ("POSTBATCH_PROXY_GAS_PIN", POSTBATCH_PROXY_GAS_PIN),
             ("POSTBATCH_READ_WORD_GAS_PIN", POSTBATCH_READ_WORD_GAS_PIN),
+            ("POSTBATCH_STALE_WORD_GAS_PIN", POSTBATCH_STALE_WORD_GAS_PIN),
             (
                 "POSTBATCH_ECDSA_PROOF_SYSTEM_GAS_PIN",
                 POSTBATCH_ECDSA_PROOF_SYSTEM_GAS_PIN,
@@ -664,6 +727,40 @@ mod tests {
             assert_eq!(
                 sol_value, rust,
                 "{name} drifted: Solidity pins {sol_value}, Rust projects {rust}",
+            );
+        }
+    }
+
+    /// The forge pin test reads real queues at these slots.
+    #[test]
+    fn solidity_pin_test_mirrors_the_return_data_slots() {
+        let sol = include_str!("../../../../contracts/test/PostBatchGasPins.t.sol");
+        for (name, queue) in [
+            ("ENTRY_RETURN_DATA_SLOT", L1Queue::Entries),
+            ("STATIC_ENTRY_RETURN_DATA_SLOT", L1Queue::StaticEntries),
+        ] {
+            let slot = B256::from(queued_return_data_slot(1, queue, 1));
+            let decl = format!("bytes32 private constant {name} =\n        {slot};");
+            assert!(sol.contains(&decl), "{name} is not {slot}");
+        }
+    }
+
+    #[test]
+    fn stale_storage_gas_charges_only_the_words_left_over() {
+        let long = |bytes: u64| U256::from(2 * bytes + 1);
+        let pin = POSTBATCH_STALE_WORD_GAS_PIN;
+        for (stored, new, expected) in [
+            (U256::ZERO, 0, 0),
+            // 31 bytes, packed in the slot itself.
+            (U256::from(62), 0, 0),
+            (long(33), 0, 2 * pin),
+            (long(33), 32, pin),
+            (long(64), 96, 0),
+        ] {
+            assert_eq!(
+                stale_storage_gas(stored, &Bytes::from(vec![1; new])),
+                expected,
+                "{stored} under {new} bytes"
             );
         }
     }
@@ -740,9 +837,16 @@ mod tests {
             extra_call_gas(std::slice::from_ref(&group)),
             3 * POSTBATCH_CALL_GAS_PIN + POSTBATCH_PROXY_GAS_PIN
         );
-        // A deferred (inbound) entry's calls run at consumption, not here.
+        // A deferred (inbound) entry's calls run at consumption, not here, but
+        // its return data is stored.
+        group.returnData = Bytes::from(vec![1; 33]);
+        assert_eq!(deferred_storage_gas(std::slice::from_ref(&group)), 0);
         group.proxyEntryHash = alloy_primitives::B256::repeat_byte(0x01);
         assert_eq!(extra_call_gas(std::slice::from_ref(&group)), 0);
+        assert_eq!(
+            projected_tx_l1_gas(std::slice::from_ref(&group), &[], &[], 0).target_gas,
+            2 * POSTBATCH_READ_WORD_GAS_PIN
+        );
     }
 
     #[test]
@@ -766,6 +870,41 @@ mod tests {
         assert!(
             projected_postbatch_gas(51, 0, 50 * MEASURED_TARGET_GAS) > DEFAULT_MAX_POSTBATCH_GAS,
             "50 outbound entries must be recognised as unpostable",
+        );
+    }
+
+    /// The drain and the final check price a batch's queued return data alike, or
+    /// every drain takes the same refused set again.
+    #[test]
+    fn drain_and_final_check_agree_on_queued_return_data() {
+        let return_data = Bytes::from(vec![0x11; 200 * 32]);
+        let deferred = eez_protocol::abi::ExecutionEntrySol {
+            proxyEntryHash: B256::repeat_byte(0x01),
+            returnData: return_data.clone(),
+            ..Default::default()
+        };
+        let read = eez_protocol::abi::StaticExecutionEntrySol {
+            returnData: return_data,
+            ..Default::default()
+        };
+        let stale_gas = 1_000_000;
+        let mut budget = blob_budget(ONE_EMPTY_BLOB);
+        let cost = budget.tx_cost(std::slice::from_ref(&deferred), &[], &[], stale_gas);
+        let cost = budget.with_reads(cost, std::slice::from_ref(&read), &[]);
+        assert!(budget.try_accept(cost));
+
+        let batch = eez_protocol::EvmBatch {
+            entries: vec![Default::default(), deferred],
+            staticEntries: vec![read],
+            ..Default::default()
+        };
+        let (checked, _) =
+            crate::composer::post_batch::postbatch_gas_with_floor(&batch, 1, stale_gas, 1);
+        // The check also prices the ABI framing and the proof.
+        assert!(
+            (budget.projected..budget.projected + POSTBATCH_DRAIN_MARGIN).contains(&checked),
+            "drain {} against check {checked}",
+            budget.projected
         );
     }
 
