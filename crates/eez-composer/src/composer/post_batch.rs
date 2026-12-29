@@ -16,8 +16,8 @@ use super::L1Posting;
 use super::batcher::{PreparePostBatchError, ensure_batch_registry_native};
 use super::blob::{PendingSidecar, PhysicalBlobs, finish_blob_carrier, target_blob_limit};
 use super::budget::{
-    MAX_PROOF_BYTES, attestation_gas, calldata_floor_gas, calldata_gas, extra_call_gas,
-    projected_postbatch_gas, read_storage_gas,
+    MAX_PROOF_BYTES, attestation_gas, calldata_floor_gas, calldata_gas, deferred_storage_gas,
+    extra_call_gas, projected_postbatch_gas, read_storage_gas,
 };
 use crate::attestation_quorum::{Attestation, assign_proof_systems};
 use crate::local::SyncCandidates;
@@ -519,6 +519,7 @@ pub(super) fn postbatch_gas_with_floor(
         calldata_gas(&projected),
         outbound_target_gas
             .saturating_add(extra_call_gas(&batch.entries))
+            .saturating_add(deferred_storage_gas(&batch.entries))
             .saturating_add(read_storage_gas(&batch.staticEntries)),
     )
     .saturating_add(attestation_gas(attesters))

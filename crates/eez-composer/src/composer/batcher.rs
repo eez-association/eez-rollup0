@@ -1308,7 +1308,8 @@ where
     /// (historical chunk) takes its witness from the store like the rest.
     ///
     /// `outbound_target_gas`: probed cost of the target calls EEZ.sol runs
-    /// inline, which calldata size cannot predict.
+    /// inline and of the stale return data it clears, which calldata size
+    /// cannot predict.
     /// # Errors
     ///
     /// Returns an error for missing chain data, inconsistent IDs or roots,

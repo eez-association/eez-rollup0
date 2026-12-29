@@ -16,8 +16,9 @@ use reth_storage_api::{BlockReader, StateProviderFactory, TransactionsProvider};
 use tracing::{Level, event};
 
 use super::budget::{
-    BatchBudget, BlockGasFit, PostBatchGasBudget, block_gas_fit, declared_gas_limit,
-    gas_limit_violation, read_lookup_gas, tx_read_budget,
+    BatchBudget, BlockGasFit, L1Queue, PostBatchGasBudget, TxL1Gas, block_gas_fit,
+    declared_gas_limit, gas_limit_violation, queued_return_data_slot, read_lookup_gas,
+    stale_storage_gas, tx_read_budget,
 };
 use super::nonces::source_nonce;
 use super::post_batch::merged_outbound_entry;
@@ -557,6 +558,36 @@ fn append_and_execute(
     Ok(logs)
 }
 
+/// L1 gas `batch`'s queued entries add by overwriting longer return data,
+/// queued behind `entries` and `reads` others.
+fn stale_return_gas(
+    l1_state: &mut crate::local::sim::SimState,
+    eez_registry: Address,
+    rollup_id: u64,
+    batch: &eez_protocol::EvmBatch,
+    entries: usize,
+    reads: usize,
+) -> Result<u64, String> {
+    use evm2::evm::DynDatabase as _;
+
+    let entries = (entries..)
+        .zip(&batch.entries)
+        .map(|(index, entry)| (L1Queue::Entries, index, &entry.returnData));
+    let reads = (reads..)
+        .zip(&batch.staticEntries)
+        .map(|(index, read)| (L1Queue::StaticEntries, index, &read.returnData));
+    entries
+        .chain(reads)
+        .try_fold(0_u64, |gas, (queue, index, return_data)| {
+            let slot = queued_return_data_slot(rollup_id, queue, index);
+            let stored = l1_state
+                .database_mut()
+                .get_storage(&eez_registry, &slot)
+                .map_err(|e| format!("queued return data at {slot}: {e}"))?;
+            Ok(gas.saturating_add(stale_storage_gas(stored, return_data)))
+        })
+}
+
 /// Take the L1 session's accumulated effects for commit into the slot's state.
 /// The payload shape is pinned by `L1TargetSession::checkpoint`: a boxed
 /// `Cache` and nothing else.
@@ -1031,7 +1062,7 @@ where
         rollup: &RollupPool<L2>,
         slot: SlotTarget<'_>,
         stf_cfg: &eez_protocol::system_tx::SystemTxContext,
-        mut drain: CrossChainDrain,
+        drain: CrossChainDrain,
     ) -> Option<RichSyncBlock> {
         let SlotTarget {
             parent_header,
@@ -1111,7 +1142,7 @@ where
                 );
             }
         }
-        // A funding deferral charged its root an attempt.
+        // A funding or stale return data deferral charged its root an attempt.
         let funding_deferred: Vec<HeldTx> =
             funding_deferred.into_iter().map(|(_, tx)| tx).collect();
         pool.keep_counts(&funding_deferred);
@@ -1638,7 +1669,8 @@ struct CrossChainDrain {
     pending_in: Vec<eez_protocol::abi::ExecutionEntrySol>,
     outbound_entries: Vec<Vec<eez_protocol::abi::ExecutionEntrySol>>,
     /// Probed gas of the accepted outbound target calls; they re-execute
-    /// inside postAndVerifyBatch, so its gas limit must cover them.
+    /// inside postAndVerifyBatch, so its gas limit must cover them. Also the
+    /// [`stale_return_gas`] of the accepted inbounds.
     outbound_target_gas: u64,
     /// Escrow drawn down per outbound withdrawal (read once, lazily) so several
     /// in one slot can't collectively over-drain. `None` = not yet read.
@@ -1647,7 +1679,8 @@ struct CrossChainDrain {
     poison_gaps: Vec<(Address, Direction, u64)>,
     /// A temporarily underfunded outbound root and its same-sender nonce
     /// suffix stay held, while unrelated outbounds and all inbounds may
-    /// still settle and change the balance for the next slot.
+    /// still settle and change the balance for the next slot. Also inbounds
+    /// held for the stale return data they would clear.
     funding_deferred: Vec<(usize, HeldTx)>,
     funding_gaps: Vec<(Address, Direction, u64)>,
     /// Gas and bytes, not the tx cap, bound this bundle; overflow stays
@@ -1658,44 +1691,25 @@ struct CrossChainDrain {
 }
 
 impl CrossChainDrain {
-    /// Log the budget cut that ended the drain, if any, evicting the first
-    /// held transaction when it alone exceeds the postBatch gas budget.
-    fn handle_budget_cut(&mut self) {
+    /// Log the budget cut that ended the drain, if any.
+    fn handle_budget_cut(&self) {
         let rollup_id = self.rollup_id;
         // ── Budget cut: settle what fits, keep the rest held. ─────────
-        // Normal under load. Before the poison sweep, so an eviction here rides
-        // the same nonce cascade.
-        if let DrainEnd::Cut { cut, rest } = &mut self.end {
+        // Normal under load.
+        if let DrainEnd::Cut { cut, rest } = &self.end {
             let deferred_count = rest.len();
             let accepted_count = self.survivors.len();
-            // A block-gas cut needs gas on the block, which needs an accepted tx,
-            // so the eviction branch below can only ever be an L1-budget cut.
+            // A block-gas cut needs gas on the block, which needs an accepted tx.
+            // A tx over the postBatch gas budget alone is evicted, not cut.
             debug_assert!(
-                accepted_count > 0 || !matches!(cut, BudgetCut::BlockGas(_)),
-                "a block-gas cut cannot happen with nothing accepted"
+                accepted_count > 0 || matches!(cut, BudgetCut::Blob),
+                "a gas cut cannot happen with nothing accepted"
             );
             let rejected_cost = match cut {
                 BudgetCut::PostBatchGas { rejected_cost } => *rejected_cost,
                 BudgetCut::BlockGas(_) | BudgetCut::Blob => 0,
             };
-            if accepted_count == 0 && !matches!(cut, BudgetCut::Blob) {
-                // It lost against the whole budget, so no slot is roomier and
-                // keeping it would block the queue forever. It sits first.
-                let (_, head) = rest.remove(0);
-                event!(
-                    name: "eez.composer.sync_slot.gas_budget_cut",
-                    Level::WARN,
-                    rollup_id,
-                    accepted_count,
-                    deferred_count,
-                    projected_gas = self.budget.projected,
-                    rejected_cost,
-                    budget = self.budget.cap,
-                    tx_hash = %head.hash,
-                    "the first held tx alone exceeds the postBatch gas budget; it can never settle — evicting it (resubmit a cheaper call)",
-                );
-                push_poison_root(&mut self.poison, &mut self.poison_gaps, head);
-            } else if matches!(cut, BudgetCut::Blob) {
+            if matches!(cut, BudgetCut::Blob) {
                 event!(
                     name: "eez.composer.sync_slot.blob_budget_cut",
                     Level::INFO,
@@ -1928,6 +1942,30 @@ impl CrossChainDrain {
                             );
                         }
                     }
+                    // One merged entry in `batch.entries`, as the final check
+                    // counts it; DA still carries each call with its result.
+                    let settled = merged_outbound_entry(rollup_id, &l1_entries);
+                    let cost = self.budget.tx_cost(
+                        std::slice::from_ref(&settled),
+                        &l1_entries,
+                        &held.raw_tx,
+                        target_gas,
+                    );
+                    // No slot is roomier; a cut would hold back the queue.
+                    if !self.budget.fits_alone(cost) {
+                        event!(
+                            name: "eez.composer.cc_compose.postbatch_gas_unfittable",
+                            Level::WARN,
+                            rollup_id,
+                            tx_idx = idx,
+                            tx_hash = %held.hash,
+                            cost = self.budget.standalone_cost(cost),
+                            budget = self.budget.cap,
+                            "the tx alone exceeds the postBatch gas budget; evicting (resubmit a cheaper call)",
+                        );
+                        push_poison_root(&mut self.poison, &mut self.poison_gaps, held);
+                        continue;
+                    }
                     // `[load, user]` must fit the Sync block or `build_sync_block`
                     // hard-errors. Before the L1 budget, so a refusal costs nothing.
                     // Native loads use the remaining budget. The append below
@@ -1994,15 +2032,6 @@ impl CrossChainDrain {
                     }
                     // Gate before accept: this entry settles inline, so over
                     // the cap the whole bundle dies silently (invariant 7).
-                    // One merged entry in `batch.entries`, as the final check
-                    // counts it; DA still carries each call with its result.
-                    let settled = merged_outbound_entry(rollup_id, &l1_entries);
-                    let cost = candidate_budget.tx_cost(
-                        std::slice::from_ref(&settled),
-                        &l1_entries,
-                        &held.raw_tx,
-                        target_gas,
-                    );
                     if !candidate_budget.try_accept(cost) {
                         self.end = DrainEnd::Cut {
                             cut: BudgetCut::PostBatchGas {
@@ -2231,7 +2260,8 @@ impl CrossChainDrain {
         // share.
         let mut read_budget = self.draft.gas_limit();
         let tx_read_budget = tx_read_budget(read_budget);
-        // Reading txs left held for a later slot, whose later nonces wait too.
+        // Txs left held for a later slot, whose later nonces wait too: reading
+        // ones, and ones with too much stale return data to clear.
         let mut read_gaps = Vec::new();
         let mut in_iter = inbounds.into_iter();
         while let Some((idx, held)) = in_iter.next() {
@@ -2260,7 +2290,7 @@ impl CrossChainDrain {
                     sender = %held.sender,
                     nonce = held.nonce,
                     gap_at,
-                    "same-sender tx above a deferred reading nonce; holding for a later slot",
+                    "same-sender tx above a deferred nonce; holding for a later slot",
                 );
                 continue;
             }
@@ -2484,6 +2514,68 @@ impl CrossChainDrain {
                         push_poison_root(&mut self.poison, &mut self.poison_gaps, held);
                         continue;
                     }
+                    // Past `fits_alone`: later posts change what the queues hold.
+                    let queued_entries = self
+                        .survivor_comps
+                        .iter()
+                        .map(|(accepted, _)| accepted.source.batch.entries.len())
+                        .sum::<usize>();
+                    let stale_gas = match stale_return_gas(
+                        &mut l1_fork,
+                        cc.exec_ctx.eez_registry,
+                        rollup_id,
+                        &composition.source.batch,
+                        queued_entries,
+                        self.read_positions.len(),
+                    ) {
+                        Ok(gas) => gas,
+                        Err(e) => {
+                            self.end = DrainEnd::Transient {
+                                error: format!("inbound stale return data tx#{idx}: {e}"),
+                            };
+                            break;
+                        }
+                    };
+                    let cost = TxL1Gas {
+                        target_gas: cost.target_gas.saturating_add(stale_gas),
+                        ..cost
+                    };
+                    // The return data to clear, not the tx, is over the budget:
+                    // hold it, and let the txs behind it compose and clear some.
+                    if !candidate_budget.fits_alone(cost) {
+                        let mut held = held;
+                        // Behind others, its place in the queues still changes.
+                        if queued_entries == 0 && self.read_positions.is_empty() {
+                            held.attempts = held.attempts.saturating_add(1);
+                        }
+                        let exhausted = held.attempts >= MAX_BUNDLE_ATTEMPTS;
+                        event!(
+                            name: "eez.composer.cc_compose.stale_return_data",
+                            Level::WARN,
+                            rollup_id,
+                            tx_idx = idx,
+                            tx_hash = %held.hash,
+                            sender = %held.sender,
+                            nonce = held.nonce,
+                            attempts = held.attempts,
+                            stale_gas,
+                            cost = candidate_budget.standalone_cost(cost),
+                            budget = candidate_budget.cap,
+                            exhausted,
+                            "clearing the L1 queues' old return data puts the tx over the postBatch gas budget; held for a later slot, or evicted once MAX_BUNDLE_ATTEMPTS is exhausted",
+                        );
+                        if exhausted {
+                            push_poison_root(&mut self.poison, &mut self.poison_gaps, held);
+                        } else {
+                            push_deferred_root(
+                                &mut self.funding_deferred,
+                                &mut read_gaps,
+                                idx,
+                                held,
+                            );
+                        }
+                        continue;
+                    }
                     if !candidate_budget.try_accept(cost) {
                         self.end = DrainEnd::Cut {
                             cut: BudgetCut::PostBatchGas {
@@ -2609,6 +2701,7 @@ impl CrossChainDrain {
                         "composition produced {{target_count}} target(s) for held tx #{{tx_idx}}",
                     );
                     self.budget = candidate_budget;
+                    self.outbound_target_gas = self.outbound_target_gas.saturating_add(stale_gas);
                     self.survivor_comps.push((composition, held.hash));
                     self.survivors.push((idx, held));
                 }

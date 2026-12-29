@@ -77,9 +77,22 @@ contract PostBatchGasPinsTest is Test {
     uint256 private constant POSTBATCH_ECDSA_PROOF_SYSTEM_GAS_PIN = 14_000;
 
     /// Mirrors `POSTBATCH_READ_WORD_GAS_PIN` in `crates/eez-composer/src/composer/budget.rs`:
-    /// what each stored return-data word of an L1-to-L2 read adds. Measured
+    /// what each stored return-data word of an L1-to-L2 read or call adds. Measured
     /// 22_207 (worst rung); pinned at measured x 1.10 rounded up.
     uint256 private constant POSTBATCH_READ_WORD_GAS_PIN = 25_000;
+
+    /// Mirrors `POSTBATCH_STALE_WORD_GAS_PIN` in `crates/eez-composer/src/composer/budget.rs`:
+    /// what each word of longer return data left in a reused queue slot adds.
+    /// Measured 5_075; pinned at measured x 1.10 rounded up.
+    uint256 private constant POSTBATCH_STALE_WORD_GAS_PIN = 5_600;
+
+    /// Storage slots of the `returnData` queued at index 1 for `ROLLUP_ID`, as
+    /// `queued_return_data_slot` in `crates/eez-composer/src/composer/budget.rs`
+    /// computes them.
+    bytes32 private constant ENTRY_RETURN_DATA_SLOT =
+        0xe892ac04930c61e7e70906a735351f5cb61416eefa4c23e40f14a05e7e1c7a27;
+    bytes32 private constant STATIC_ENTRY_RETURN_DATA_SLOT =
+        0xfb5607fdc666111a5d908842880238ab1a0c05dc0ec7579567d105da574e741a;
 
     /// Mirrors `READ_SCAN_GAS_PIN` in `crates/eez-composer/src/composer/budget.rs`:
     /// what each static entry ahead of a read's own adds to the L1 tx making it.
@@ -107,8 +120,10 @@ contract PostBatchGasPinsTest is Test {
     /// call, because EIP-2929 warm access is far cheaper and a real batch is cold.
     address[] private touched;
 
-    /// L1-to-L2 reads every built batch carries, and each one's return-data words.
+    /// L1-to-L2 reads and calls every built batch carries, and each one's
+    /// return-data words.
     uint256 private reads;
+    uint256 private deferredCalls;
     uint256 private readWords;
     /// When set, every read is this call, pinned to a root that is not live
     /// unless `readsLive`.
@@ -209,25 +224,35 @@ contract PostBatchGasPinsTest is Test {
     /// An L1-to-L2 read is stored as a static entry, return data included. Its
     /// fixed part fits the entry pin and its return data the word pin.
     function testPostBatchGasPinsCoverReads() external {
-        _checkReadGasPins(0);
+        _checkQueuedGasPins(0, false);
     }
 
     function testLivePostBatchGasPinsCoverReads() external {
-        _checkReadGasPins(type(uint64).max);
+        _checkQueuedGasPins(type(uint64).max, false);
     }
 
-    function _checkReadGasPins(uint64 blockNumber) private {
+    /// An L1-to-L2 call is stored as a deferred entry, under the same pins.
+    function testPostBatchGasPinsCoverDeferredCalls() external {
+        _checkQueuedGasPins(0, true);
+    }
+
+    function testLivePostBatchGasPinsCoverDeferredCalls() external {
+        _checkQueuedGasPins(type(uint64).max, true);
+    }
+
+    function _checkQueuedGasPins(uint64 blockNumber, bool calls) private {
         uint256[2] memory readRungs = [uint256(1), 10];
         uint256[4] memory wordRungs = [uint256(0), 1, 32, 128];
         uint256 base = _rung(0, 1, true, 1, blockNumber);
         uint256 worstWord;
         for (uint256 r = 0; r < readRungs.length; r++) {
-            reads = readRungs[r];
+            if (calls) deferredCalls = readRungs[r];
+            else reads = readRungs[r];
             uint256 oneWord;
             for (uint256 w = 0; w < wordRungs.length; w++) {
                 readWords = wordRungs[w];
-                uint256 marginal = (_rung(0, 1, true, 1, blockNumber) - base) / reads;
-                console.log("reads:", reads);
+                uint256 marginal = (_rung(0, 1, true, 1, blockNumber) - base) / readRungs[r];
+                console.log(calls ? "calls:" : "reads:", readRungs[r]);
                 console.log("  return-data words:", readWords);
                 console.log("  marginal per read:", marginal);
                 assertLe(
@@ -244,6 +269,36 @@ contract PostBatchGasPinsTest is Test {
         }
         console.log("worst marginal per return-data word:", worstWord);
         assertLe(worstWord, POSTBATCH_READ_WORD_GAS_PIN, "observed marginal exceeds POSTBATCH_READ_WORD_GAS_PIN");
+    }
+
+    /// EEZ.sol reuses queue slots, so an entry clears what longer return data the
+    /// slot holds. The composer reads that length from the slots pinned here.
+    function testStaleWordGasPinCoversReusedQueueSlots() external {
+        _checkStaleWordGasPin(true, ENTRY_RETURN_DATA_SLOT);
+        _checkStaleWordGasPin(false, STATIC_ENTRY_RETURN_DATA_SLOT);
+    }
+
+    function _checkStaleWordGasPin(bool calls, bytes32 returnDataSlot) private {
+        delete touched;
+        (EEZ eez, ECDSAProofSystem[] memory proofSystems) = _deployProtocol(1);
+        (deferredCalls, reads) = calls ? (uint256(2), uint256(0)) : (uint256(0), uint256(2));
+        uint256 words = 128;
+        readWords = words;
+        _measurePost(eez, proofSystems);
+        assertEq(uint256(vm.load(address(eez), returnDataSlot)), 2 * 32 * words + 1, "return data slot moved");
+        readWords = 0;
+        uint256 stale = _measurePost(eez, proofSystems);
+        uint256 marginal = (stale - _measurePost(eez, proofSystems)) / (2 * words);
+        console.log(calls ? "calls: marginal per stale word:" : "reads: marginal per stale word:", marginal);
+        assertLe(marginal, POSTBATCH_STALE_WORD_GAS_PIN, "observed marginal exceeds POSTBATCH_STALE_WORD_GAS_PIN");
+    }
+
+    function _measurePost(EEZ eez, ECDSAProofSystem[] memory proofSystems) private returns (uint256) {
+        bytes memory postCall = _postCall(eez, proofSystems, address(0), 0, 1, true, 0);
+        for (uint256 i = 0; i < touched.length; i++) {
+            vm.cool(touched[i]);
+        }
+        return probe.measure(address(eez), postCall);
     }
 
     /// A read scans the static entries ahead of its own. One for the same call
@@ -395,7 +450,8 @@ contract PostBatchGasPinsTest is Test {
     }
 
     /// A composer-shaped call: the leading anchor plus `outboundEntries` entries,
-    /// all immediate, with state deltas chained from the live root.
+    /// all immediate, then the configured calls, with state deltas chained from
+    /// the live root.
     function _postCall(
         EEZ eez,
         ECDSAProofSystem[] memory attesters,
@@ -406,7 +462,7 @@ contract PostBatchGasPinsTest is Test {
         uint64 blockNumber
     ) private returns (bytes memory) {
         (, bytes32 root,) = eez.rollups(ROLLUP_ID);
-        ExecutionEntry[] memory entries = new ExecutionEntry[](1 + outboundEntries);
+        ExecutionEntry[] memory entries = new ExecutionEntry[](1 + outboundEntries + deferredCalls);
 
         bytes32 next = keccak256(abi.encodePacked(root));
         entries[0] = _entry(eez, root, next, new L2ToL1Call[](0));
@@ -436,6 +492,14 @@ contract PostBatchGasPinsTest is Test {
             entries[1 + i] = _entry(eez, root, next, calls);
             root = next;
         }
+        for (uint256 i = 0; i < deferredCalls; i++) {
+            next = keccak256(abi.encodePacked(root));
+            ExecutionEntry memory entry = _entry(eez, root, next, new L2ToL1Call[](0));
+            entry.proxyEntryHash = keccak256(abi.encode("call", i));
+            entry.returnData = _returnData(i);
+            entries[1 + outboundEntries + i] = entry;
+            root = next;
+        }
 
         address[] memory proofSystems = new address[](attesters.length);
         uint64[] memory indexes = new uint64[](attesters.length);
@@ -451,7 +515,7 @@ contract PostBatchGasPinsTest is Test {
             expectedRootPerRollup: new ExpectedRootPerRollup[](0),
             entries: entries,
             staticEntries: _readEntries(root),
-            immediateEntryCount: entries.length,
+            immediateEntryCount: 1 + outboundEntries,
             immediateStaticEntryCount: 0,
             proofSystems: proofSystems,
             rollupIdsWithProofSystems: rollupIds,
@@ -471,10 +535,6 @@ contract PostBatchGasPinsTest is Test {
     function _readEntries(bytes32 root) private view returns (StaticExecutionEntry[] memory entries) {
         entries = new StaticExecutionEntry[](reads);
         for (uint256 i = 0; i < reads; i++) {
-            bytes32[] memory words = new bytes32[](readWords);
-            for (uint256 w = 0; w < readWords; w++) {
-                words[w] = keccak256(abi.encode(i, w));
-            }
             ExpectedRootPerRollup[] memory roots = new ExpectedRootPerRollup[](1);
             roots[0] = ExpectedRootPerRollup({
                 rollupId: ROLLUP_ID, root: readHash == 0 || readsLive ? root : keccak256(abi.encode("stale", i))
@@ -486,9 +546,18 @@ contract PostBatchGasPinsTest is Test {
                 rollingHash: bytes32(0),
                 destinationRollupId: ROLLUP_ID,
                 success: true,
-                returnData: abi.encodePacked(words)
+                returnData: _returnData(i)
             });
         }
+    }
+
+    /// `readWords` nonzero words, distinct per queued entry `i`.
+    function _returnData(uint256 i) private view returns (bytes memory) {
+        bytes32[] memory words = new bytes32[](readWords);
+        for (uint256 w = 0; w < readWords; w++) {
+            words[w] = keccak256(abi.encode(i, w));
+        }
+        return abi.encodePacked(words);
     }
 
     /// An outbound settlement entry: `proxyEntryHash == 0` so EEZ.sol drains it

@@ -216,7 +216,8 @@ message RichSyncBlock {
   repeated bytes outbound_entries = 5;
   // The block's outbound user txs, in block order, EIP-2718 encoded.
   repeated bytes outbound_user_txs = 6;
-  // Probed gas of the outbound target calls the postBatch runs.
+  // Probed gas of the outbound target calls the postBatch runs, plus what
+  // clearing the queues' stale return data costs it.
   optional uint64 outbound_target_gas = 7;
   // The inbound txs' L1 txs, EIP-2718 encoded: the bundle's tail.
   repeated bytes inbound_l1_txs = 8;
