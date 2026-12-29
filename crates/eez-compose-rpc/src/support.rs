@@ -57,8 +57,8 @@ use tonic::{Streaming, transport::Channel};
 use crate::secret::Secret;
 use crate::sessions::Standing;
 use crate::{
-    BlockProducer, ComposeConfig, ComposeServer, HeldPoolComposer, NewestTicket, Refused,
-    RemoteComposers, Request, SequencerClient, SequencerEndpoint, ServerTls, Ticket,
+    BlockProducer, ComposeConfig, ComposeServer, DataLimitCheck, HeldPoolComposer, NewestTicket,
+    Refused, RemoteComposers, Request, SequencerClient, SequencerEndpoint, ServerTls, Ticket,
 };
 
 pub(crate) const WAIT: Duration = Duration::from_secs(10);
@@ -284,6 +284,7 @@ fn sync_ticket_at(parent: &SealedBlock<Block>, timestamp: u64) -> SyncTicket {
             max_gas: 4_000_000,
             attesters: 1,
             blob: Ok(None),
+            call: Default::default(),
         },
         cursor: 7,
     }
@@ -526,6 +527,10 @@ impl Sequencer {
         clock: eez_driver::SharedClock,
         tls: Option<ServerTls>,
     ) -> Self {
+        let over_data_limit: DataLimitCheck = Arc::new(|_, _, txs| {
+            let over = txs.iter().any(|tx| tx.len() > 1_000);
+            Ok(over.then(|| "over 1,000 bytes".to_owned()))
+        });
         let signer = signer(key(1), config().head_domain());
         let (heads, receiver) = watch::channel(None);
         let (engine, committer) = Engine::committer(&chain(2)[1].clone_sealed_header());
@@ -538,6 +543,7 @@ impl Sequencer {
             timing(),
             clock,
             eez_driver::RefusedTxs::default(),
+            over_data_limit,
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let scheme = if tls.is_some() { "https" } else { "http" };

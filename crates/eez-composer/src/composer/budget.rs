@@ -1,6 +1,14 @@
 //! L1 post budget arithmetic: postBatch gas pins and projections, blob bytes, block-gas fit.
 
-use alloy_primitives::Bytes;
+use alloy_primitives::{Address, B256, Bytes};
+use eez_driver::{IntervalDataLimit, RollupTiming};
+use reth_chainspec::ChainSpec;
+
+use super::batcher::{clamp_max_postbatch_gas, read_var};
+use super::blob::blob_limits;
+use super::post_batch::build_settlement_batch;
+use crate::attestation_quorum::{MAX_ATTESTERS, assign_proof_systems};
+use crate::local::SyncCandidates;
 
 /// Stand-in for each proof when sizing before the attesters run. Sized for an
 /// ECDSA proof (65 B), the only kind the prover client accepts.
@@ -14,6 +22,10 @@ pub(super) const DEFAULT_MAX_POSTBATCH_GAS: u64 = 16_777_216;
 /// the drain must stop earlier or every drain takes the same set again. Gap
 /// seen: 230k.
 const POSTBATCH_DRAIN_MARGIN: u64 = 600_000;
+
+/// Most bytes of a postBatch call: L1 pools refuse a tx over 128 KiB, of which
+/// 256 bytes are left for the signed envelope.
+pub(super) const MAX_POSTBATCH_CALL_BYTES: usize = 128 * 1024 - 256;
 
 /// Execution for a batch with just the leading immediate entry, calldata aside.
 /// Measured 139k, 10% slack; pinned by `contracts/test/PostBatchGasPins.t.sol`.
@@ -193,8 +205,9 @@ fn projected_tx_l1_gas(
     }
 }
 
-/// Running gas and blob-byte projections, so the drain stops before building
-/// a batch that exceeds the L1 transaction gas cap or blob capacity.
+/// Running gas, call-byte and blob-byte projections, so the drain stops before
+/// building a batch that exceeds the L1 transaction gas cap, the L1 pools' tx
+/// size or blob capacity.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PostBatchGasBudget {
     pub(super) cap: u64,
@@ -203,6 +216,7 @@ pub(super) struct PostBatchGasBudget {
     pub(super) projected: u64,
     /// `None` when the batch carries its DA in calldata.
     pub(super) blob: Option<BlobBytes>,
+    pub(super) call: CallBytes,
     /// Attestation gas for the configured attesters, priced into every
     /// postBatch projection.
     pub(super) attestation: u64,
@@ -220,6 +234,48 @@ pub struct BlobBytes {
     pub floor: usize,
 }
 
+/// Bytes of the postBatch call, at most [`MAX_POSTBATCH_CALL_BYTES`]: those
+/// reserved so far, and those of a minimal batch over an empty interval, the
+/// least any later slot reserves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CallBytes {
+    /// Call bytes reserved so far.
+    pub used: usize,
+    /// Call bytes of a minimal batch over an empty interval.
+    pub floor: usize,
+}
+
+/// Adds `bytes` to `used` if they fit under `limit`; `floor` is the least any
+/// slot has used.
+fn fit_bytes(used: &mut usize, floor: usize, limit: usize, bytes: usize) -> BlockGasFit {
+    let next = used.saturating_add(bytes);
+    if next <= limit {
+        *used = next;
+        BlockGasFit::Accept
+    } else if floor.saturating_add(bytes) > limit {
+        // Not even a range holding one empty interval could take it.
+        BlockGasFit::Unfittable
+    } else {
+        BlockGasFit::Defer
+    }
+}
+
+/// Call bytes the entries of one held tx take in the batch, with the one
+/// rollup update that settlement attaches to each of `entries`.
+pub(super) fn entry_call_bytes(
+    entries: &[eez_protocol::abi::ExecutionEntrySol],
+    static_entries: &[eez_protocol::abi::StaticExecutionEntrySol],
+) -> usize {
+    use alloy_sol_types::SolValue as _;
+    // Its four words.
+    let update = 4 * 32;
+    let entries = entries
+        .iter()
+        .map(|entry| entry.abi_encode().len() + update);
+    let static_entries = static_entries.iter().map(|entry| entry.abi_encode().len());
+    entries.chain(static_entries).sum()
+}
+
 impl PostBatchGasBudget {
     /// A budget for a batch that may carry a proof from each of
     /// `proof_systems` attesters.
@@ -229,6 +285,7 @@ impl PostBatchGasBudget {
             cap: max_gas.saturating_sub(POSTBATCH_DRAIN_MARGIN),
             projected: projected_postbatch_gas(1, 0, 0).saturating_add(attestation),
             blob: None,
+            call: CallBytes::default(),
             attestation,
         }
     }
@@ -286,19 +343,25 @@ impl PostBatchGasBudget {
         cost
     }
 
-    /// Charge the blob bytes one held tx adds; only `Accept` charges them.
+    /// Whether the call or the blobs have no byte left for any held tx.
+    pub(super) fn bytes_full(&self) -> bool {
+        self.call.used >= MAX_POSTBATCH_CALL_BYTES
+            || self.blob.is_some_and(|blob| blob.used >= blob.limit)
+    }
+
+    /// Charge the bytes one held tx adds: `entry_bytes`, its
+    /// [`entry_call_bytes`], to the call, and its DA to the blobs, or to the
+    /// call when there are none. Only `Accept` charges them.
     pub(super) fn try_accept_da(
         &mut self,
         rollup_id: u64,
+        entry_bytes: usize,
         entries: &[eez_protocol::abi::ExecutionEntrySol],
         reads: &[eez_protocol::abi::StaticExecutionEntrySol],
         user: Option<&Bytes>,
     ) -> Result<BlockGasFit, String> {
-        let Some(blob) = &mut self.blob else {
-            return Ok(BlockGasFit::Accept);
-        };
         // A full range cannot admit another held tx; defer it to a later slot.
-        if blob.used >= blob.limit {
+        if self.blob.is_some_and(|blob| blob.used >= blob.limit) {
             return Ok(BlockGasFit::Defer);
         }
         let actions = entries
@@ -335,16 +398,28 @@ impl PostBatchGasBudget {
         };
         // One envelope per candidate conservatively covers aggregate prefix growth.
         let contribution = blob_stream_len(rollup_id, &[block], &actions)?;
-        let next = blob.used.saturating_add(contribution);
-        Ok(if next <= blob.limit {
-            blob.used = next;
-            BlockGasFit::Accept
-        } else if blob.floor.saturating_add(contribution) > blob.limit {
-            // Not even a range holding one empty interval could take it.
-            BlockGasFit::Unfittable
-        } else {
-            BlockGasFit::Defer
-        })
+        let mut next = *self;
+        let (in_blobs, in_call) = match &mut next.blob {
+            Some(blob) => (
+                fit_bytes(&mut blob.used, blob.floor, blob.limit, contribution),
+                entry_bytes,
+            ),
+            None => (
+                BlockGasFit::Accept,
+                entry_bytes.saturating_add(contribution),
+            ),
+        };
+        let call = &mut next.call;
+        let fit = in_blobs.max(fit_bytes(
+            &mut call.used,
+            call.floor,
+            MAX_POSTBATCH_CALL_BYTES,
+            in_call,
+        ));
+        if fit == BlockGasFit::Accept {
+            *self = next;
+        }
+        Ok(fit)
     }
 
     /// Charge `cost` if it fits. `false` leaves the projection untouched, so the
@@ -364,8 +439,9 @@ impl PostBatchGasBudget {
 }
 
 /// What the drain can do with a pair wanting `declared` gas on a Sync block
-/// that already holds `gas_used`, or with a tx against the batch's blob bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// that already holds `gas_used`, or with a tx against the batch's bytes. The
+/// strictest is the greatest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum BlockGasFit {
     /// Room in this block — accept.
     Accept,
@@ -420,6 +496,101 @@ pub(super) fn blob_stream_len(
         .map_err(|e| format!("encode blob DA: {e}"))
 }
 
+/// The data one Sync interval's L2 txs may carry so that a minimal postBatch
+/// can settle it: in blobs under the forks of `blob_spec`, or in calldata when
+/// it is `None`, under `EEZ_MAX_POSTBATCH_GAS` and the L1 pools' tx size.
+///
+/// # Errors
+///
+/// `blob_spec` has no blob fork, or its blobs cannot hold an empty interval.
+pub fn interval_data_limit(
+    timing: RollupTiming,
+    l2_genesis_timestamp: u64,
+    blob_spec: Option<&ChainSpec>,
+) -> Result<IntervalDataLimit, String> {
+    // An interval the Sync grid moves in has up to 2K - 1 blocks.
+    let stream = empty_interval_stream_len(2 * timing.k())?;
+    let capacities = if let Some(spec) = blob_spec {
+        blob_limits(spec)
+            .into_iter()
+            .map(|(from, blobs)| {
+                (blobs * eez_payload_codec::LOGICAL_BYTES_PER_BLOB)
+                    .checked_sub(stream)
+                    .map(|bytes| (from, bytes as u64))
+                    .ok_or_else(|| format!("{blobs} blobs cannot hold an empty Sync interval"))
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        // A sequencer's composers do not know its attesters, so this reserves
+        // for the most, and clamps for the fewest: never over the batcher's.
+        let max_gas = clamp_max_postbatch_gas(
+            read_var("EEZ_MAX_POSTBATCH_GAS").unwrap_or(DEFAULT_MAX_POSTBATCH_GAS),
+            1,
+        );
+        vec![(0, interval_calldata_bytes(max_gas, stream)?)]
+    };
+    if capacities.is_empty() {
+        return Err("the L1 chain spec has no blob fork".to_owned());
+    }
+    Ok(IntervalDataLimit::new(
+        timing,
+        l2_genesis_timestamp,
+        capacities,
+    ))
+}
+
+/// The most stream bytes an interval of `k` blocks takes beside its txs. No two
+/// neighbours share a beneficiary or extra data, and each block's tx count and
+/// the operations length may grow from one byte to a varint's five.
+fn empty_interval_stream_len(k: u32) -> Result<usize, String> {
+    let blocks: Vec<_> = (0..k)
+        .map(|i| eez_payload_codec::SpanBlock {
+            beneficiary: [0xff - (i % 2) as u8; 20],
+            extra_data: vec![0xff - (i % 2) as u8; eez_payload_codec::MAX_EXTRA_DATA],
+            transactions: Vec::new(),
+        })
+        .collect();
+    Ok(blob_stream_len(u64::MAX, &blocks, &[])? + 4 * (blocks.len() + 1))
+}
+
+/// The call of a minimal postBatch that carries `stream` bytes of DA in
+/// calldata, `blobs` blobs and a proof from each of `attesters`, no byte of
+/// them zero.
+pub(super) fn minimal_call(
+    stream: usize,
+    blobs: usize,
+    attesters: usize,
+) -> Result<Vec<u8>, String> {
+    use alloy_sol_types::SolCall as _;
+    let hash = B256::repeat_byte(0xff);
+    let candidates = SyncCandidates {
+        anchor: hash,
+        per_effect: Vec::new(),
+    };
+    let mut batch = build_settlement_batch(u64::MAX, &[], &[], hash, &candidates, hash, false)?;
+    assign_proof_systems(
+        &mut batch,
+        u64::MAX,
+        vec![Address::repeat_byte(0xff); attesters],
+    );
+    batch.proofs = vec![Bytes::from(vec![0xff; MAX_PROOF_BYTES]); attesters];
+    batch.blobIndices = vec![alloy_primitives::U256::MAX; blobs];
+    // Two more words cover the padding and the longer ABI offsets and length.
+    batch.callData = Bytes::from(vec![0xff; stream + 64]);
+    Ok(eez_protocol::abi::postAndVerifyBatchCall { batch }.abi_encode())
+}
+
+/// Bytes a minimal postBatch has left for an interval's txs beside `stream`
+/// others, each at a non-zero byte's 16 gas or EIP-7623's floor of 40.
+fn interval_calldata_bytes(max_gas: u64, stream: usize) -> Result<u64, String> {
+    let calldata = minimal_call(stream, 0, MAX_ATTESTERS)?;
+    let fixed = projected_postbatch_gas(1, calldata_gas(&calldata), 0)
+        .saturating_add(attestation_gas(MAX_ATTESTERS as u64));
+    Ok((max_gas.saturating_sub(fixed) / 16)
+        .min(max_gas.saturating_sub(calldata_floor_gas(&calldata)) / 40)
+        .min(MAX_POSTBATCH_CALL_BYTES.saturating_sub(calldata.len()) as u64))
+}
+
 /// The L1 post limits a Sync block's drain charges against.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchBudget {
@@ -430,8 +601,10 @@ pub struct BatchBudget {
     /// Configured attesters: a batch may carry a proof from each.
     pub attesters: u64,
     /// Blob bytes the post can carry; `Ok(None)` when it carries its DA in
-    /// calldata, `Err` when they could not be sized.
+    /// calldata, `Err` when they or `call` could not be sized.
     pub blob: Result<Option<BlobBytes>, String>,
+    /// Bytes the postBatch call carries.
+    pub call: CallBytes,
 }
 
 /// Seeds the drain's running budget. A blob budget that could not be sized
@@ -442,6 +615,7 @@ impl TryFrom<BatchBudget> for PostBatchGasBudget {
     fn try_from(budget: BatchBudget) -> Result<Self, String> {
         Ok(Self {
             blob: budget.blob?,
+            call: budget.call,
             ..Self::new(budget.max_gas, budget.attesters)
         })
     }
@@ -451,7 +625,7 @@ impl TryFrom<BatchBudget> for PostBatchGasBudget {
 mod tests {
     use super::*;
     use crate::composer::tests::{BLOCK_GAS_LIMIT, signed_user_tx};
-    use alloy_primitives::{Address, U256};
+    use alloy_primitives::U256;
 
     #[test]
     fn eip7623_floor_matches_hand_computed_vector() {
@@ -505,7 +679,7 @@ mod tests {
         let limit = 4096;
         let fit = |used, size| {
             blob_budget(BlobBytes { limit, used, floor })
-                .try_accept_da(1, &[], &[], Some(&Bytes::from(vec![0x42; size])))
+                .try_accept_da(1, 0, &[], &[], Some(&Bytes::from(vec![0x42; size])))
                 .unwrap()
         };
         assert_eq!(fit(floor, 3500), BlockGasFit::Accept);
@@ -535,7 +709,7 @@ mod tests {
         let mut budget = blob_budget(ONE_EMPTY_BLOB);
         assert_eq!(
             budget
-                .try_accept_da(1, &[entry.clone(), entry], &[], Some(&user))
+                .try_accept_da(1, 0, &[entry.clone(), entry], &[], Some(&user))
                 .unwrap(),
             BlockGasFit::Accept
         );
@@ -543,6 +717,83 @@ mod tests {
             budget.blob.unwrap().used,
             blob_stream_len(1, &[block], &[vec![action.clone(), action]]).unwrap(),
         );
+    }
+
+    /// In either mode a tx that does not fit beside the committed range waits,
+    /// and one no range could take is evicted.
+    #[test]
+    fn call_budget_defers_behind_interval_traffic_and_evicts_only_the_oversized() {
+        let floor = 2_000;
+        for blob in [None, Some(ONE_EMPTY_BLOB)] {
+            let fit = |used, bytes| {
+                let mut budget = PostBatchGasBudget {
+                    blob,
+                    call: CallBytes { used, floor },
+                    ..PostBatchGasBudget::new(DEFAULT_MAX_POSTBATCH_GAS, 1)
+                };
+                let fit = budget.try_accept_da(1, bytes, &[], &[], None).unwrap();
+                let charged = budget.call.used > used;
+                assert_eq!(charged, fit == BlockGasFit::Accept);
+                fit
+            };
+            assert_eq!(fit(floor, 100_000), BlockGasFit::Accept);
+            assert_eq!(fit(60_000, 100_000), BlockGasFit::Defer);
+            assert_eq!(
+                fit(floor, MAX_POSTBATCH_CALL_BYTES),
+                BlockGasFit::Unfittable
+            );
+        }
+    }
+
+    /// What the drain counts is never under the call the final check measures.
+    #[test]
+    fn call_budget_projection_covers_the_real_call() {
+        const TXS: usize = 3;
+        let hash = B256::repeat_byte(0xff);
+        for size in [0, 68, 20_000] {
+            let mut entry = outbound_entry();
+            entry.l2ToL1Calls[0].data = vec![0x55; size].into();
+            let user = Bytes::from(vec![0x77; size + 180]);
+            let blocks = drain_budget_range(true);
+            let stream = blob_stream_len(1, &blocks, &[]).unwrap();
+            let used = minimal_call(stream, 0, 2).unwrap().len();
+            let mut budget = PostBatchGasBudget::new(DEFAULT_MAX_POSTBATCH_GAS, 2);
+            budget.call = CallBytes { used, floor: used };
+            let entry_bytes = entry_call_bytes(std::slice::from_ref(&entry), &[]);
+            for _ in 0..TXS {
+                let entries = std::slice::from_ref(&entry);
+                budget
+                    .try_accept_da(1, entry_bytes, entries, &[], Some(&user))
+                    .unwrap();
+            }
+
+            let groups = vec![vec![entry.clone()]; TXS];
+            let candidates = SyncCandidates {
+                anchor: hash,
+                per_effect: vec![hash; TXS],
+            };
+            let mut batch =
+                build_settlement_batch(1, &[], &groups, hash, &candidates, hash, false).unwrap();
+            assign_proof_systems(&mut batch, 1, vec![Address::repeat_byte(1); 2]);
+            let action = eez_protocol::entries::manifest::action_from_entry(
+                &entry,
+                eez_protocol::RollupId(1),
+            )
+            .unwrap();
+            let mut blocks = blocks;
+            blocks.last_mut().unwrap().transactions = vec![user.to_vec(); TXS];
+            let stream =
+                eez_payload_codec::encode_container(1, &blocks, &vec![vec![action]; TXS]).unwrap();
+            batch.callData = stream.into();
+            let (_, bytes) = crate::composer::post_batch::postbatch_gas_with_floor(&batch, 2, 0, 2);
+            let counted = budget.call.used;
+            assert!(counted > used, "{size} bytes of data are charged");
+            if bytes <= MAX_POSTBATCH_CALL_BYTES {
+                assert!(counted >= bytes, "{counted} < {bytes}");
+            } else {
+                assert!(counted < bytes, "the drain stops before {bytes}");
+            }
+        }
     }
 
     #[test]
@@ -561,7 +812,7 @@ mod tests {
                 <= 1;
             let mut budget = blob_budget(ONE_EMPTY_BLOB);
             assert_eq!(
-                budget.try_accept_da(1, &[], &[], Some(&user)).unwrap(),
+                budget.try_accept_da(1, 0, &[], &[], Some(&user)).unwrap(),
                 if fits {
                     BlockGasFit::Accept
                 } else {
@@ -599,6 +850,7 @@ mod tests {
             while budget
                 .try_accept_da(
                     1,
+                    0,
                     std::slice::from_ref(&entry),
                     &[],
                     outbound.then_some(&user),
@@ -629,6 +881,62 @@ mod tests {
                     .len(),
                 1
             );
+        }
+    }
+
+    #[test]
+    fn an_interval_at_its_calldata_limit_settles() {
+        const K: usize = 6;
+        let hash = B256::repeat_byte(0xff);
+        let candidates = SyncCandidates {
+            anchor: hash,
+            per_effect: Vec::new(),
+        };
+        let stream = empty_interval_stream_len(K as u32).unwrap();
+        for max_gas in [min_viable_postbatch_gas(1), DEFAULT_MAX_POSTBATCH_GAS] {
+            let capacity = interval_calldata_bytes(max_gas, stream).unwrap();
+            for size in [110, 30_000] {
+                let tx = vec![0xff; size];
+                let txs = (capacity / IntervalDataLimit::tx_cost(size)) as usize;
+                assert!(txs > 0, "{size} bytes in {max_gas} gas");
+                let mut blocks = drain_budget_range(false);
+                for i in 0..txs {
+                    blocks[i % (K - 1)].transactions.push(tx.clone());
+                }
+                let mut batch =
+                    build_settlement_batch(1, &[], &[], hash, &candidates, hash, false).unwrap();
+                assign_proof_systems(&mut batch, 1, vec![Address::repeat_byte(1); MAX_ATTESTERS]);
+                let payload = eez_payload_codec::encode_container(1, &blocks, &[]).unwrap();
+                batch.callData = payload.into();
+                let (gas, bytes) = crate::composer::post_batch::postbatch_gas_with_floor(
+                    &batch,
+                    MAX_ATTESTERS,
+                    0,
+                    MAX_ATTESTERS as u64,
+                );
+                assert!(gas <= max_gas, "{gas} over {max_gas}: {txs} txs of {size}");
+                assert!(bytes <= MAX_POSTBATCH_CALL_BYTES, "{bytes} bytes");
+            }
+        }
+    }
+
+    #[test]
+    fn an_interval_at_its_blob_limit_settles() {
+        let spec = reth_chainspec::MAINNET.clone();
+        let timing = RollupTiming::new(12_000, 2_000, 4_000, 1_500);
+        let limit = interval_data_limit(timing, 0, Some(&spec)).unwrap();
+        let capacity = limit.capacity(u64::MAX);
+        let blobs = blob_limits(&spec).into_iter().max().unwrap().1;
+        let bytes = (blobs * eez_payload_codec::LOGICAL_BYTES_PER_BLOB) as u64;
+        assert!(capacity > bytes - bytes / 100, "{capacity} of {bytes}");
+        for size in [110, 100_000] {
+            let tx = vec![0xff; size];
+            let mut blocks = drain_budget_range(false);
+            for i in 0..(capacity / IntervalDataLimit::tx_cost(size)) as usize {
+                blocks[i % 5].transactions.push(tx.clone());
+            }
+            let packed = eez_payload_codec::encode_blob_container(1, &blocks, &[]).unwrap();
+            assert!(packed.len() <= blobs, "{} blobs of {size}", packed.len());
         }
     }
 

@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, B128, B256, TxHash};
-use eez_composer::{BatchBudget, BatchDisposition, BlobBytes, RichSyncBlock, TxDisposition};
+use eez_composer::{
+    BatchBudget, BatchDisposition, BlobBytes, CallBytes, RichSyncBlock, TxDisposition,
+};
 use eez_control_rpc::compose::v1 as wire;
 use eez_l1::BundleTarget;
 
@@ -68,6 +70,10 @@ fn every_sync_path_value_round_trips() {
                     max_gas: 4_000_000,
                     attesters: 2,
                     blob,
+                    call: CallBytes {
+                        used: 900,
+                        floor: 700,
+                    },
                 },
                 cursor: 77,
             };

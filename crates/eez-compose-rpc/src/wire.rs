@@ -6,8 +6,8 @@ use alloy_primitives::{Bytes, TxHash};
 use alloy_sol_types::SolValue;
 use eez_composer::local::SyncCandidates;
 use eez_composer::{
-    BatchBudget, BatchDisposition, BatchTx, BlobBytes, CandidateOutcome, Direction, RichSyncBlock,
-    TxDisposition,
+    BatchBudget, BatchDisposition, BatchTx, BlobBytes, CallBytes, CandidateOutcome, Direction,
+    RichSyncBlock, TxDisposition,
 };
 use eez_control_rpc::compose::v1::{
     self as wire, batch_budget, bundle_target, outcome::Kind as OutcomeKind,
@@ -110,6 +110,7 @@ pub(crate) const NO_BUDGET: BatchBudget = BatchBudget {
     max_gas: 0,
     attesters: 0,
     blob: Ok(None),
+    call: CallBytes { used: 0, floor: 0 },
 };
 
 /// The outcome's kind, for the logs.
@@ -225,6 +226,10 @@ impl Wire for BatchBudget {
             max_gas: Some(self.max_gas),
             attesters: Some(self.attesters),
             blob: Some(blob),
+            call: Some(wire::CallBytes {
+                used: Some(u64_of(self.call.used)),
+                floor: Some(u64_of(self.call.floor)),
+            }),
         }
     }
 
@@ -242,11 +247,16 @@ impl Wire for BatchBudget {
             })),
             batch_budget::Blob::BlobUnsized(error) => Err(error.clone()),
         };
+        let call = present(message.call.as_ref(), "budget.call")?;
         Ok(Self {
             max_user_txs: count(message.max_user_txs, "budget.max_user_txs")?,
             max_gas: required(message.max_gas, "budget.max_gas")?,
             attesters: required(message.attesters, "budget.attesters")?,
             blob,
+            call: CallBytes {
+                used: count(call.used, "budget.call.used")?,
+                floor: count(call.floor, "budget.call.floor")?,
+            },
         })
     }
 }

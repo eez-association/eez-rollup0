@@ -26,6 +26,7 @@
 
 pub mod block_builder;
 pub mod block_committer;
+pub mod data_limit;
 pub mod error;
 pub mod header_rule;
 pub mod refused;
@@ -40,6 +41,8 @@ pub mod witness;
 pub use block_builder::{BlockBuilder, EthAttributesBuilder, LocalBlockBuilder, MIN_TICKET_TIME};
 #[doc(inline)]
 pub use block_committer::{BlockCommitterHandle, BuiltBlock, DeriveOutcome, ForkchoiceOutcome};
+#[doc(inline)]
+pub use data_limit::IntervalDataLimit;
 #[doc(inline)]
 pub use eez_timing::{
     Clock, L1BlockRef, MAX_BLOCKS_PER_BATCH, MAX_BLOCKS_PER_CATCHUP, RollupTiming, SharedClock,

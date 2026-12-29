@@ -1,12 +1,14 @@
-//! Each rollup's held cross-chain txs, in admission order.
+//! Each rollup's held cross-chain txs, in admission order but for those sent
+//! to the back.
 //!
 //! A tx keeps its place in the held pool from admission until an eviction or
-//! the finality sweep removes it. A drain for a Sync ticket reads the chains
-//! and picks the usable txs in order ([`HeldPool::drain`]); the held pool
-//! records the block this composer built each into, so that a later drain can
-//! tell whether that block still stands. What a drain or the sweep decides on
-//! is read from a chain; a message can only charge a tx or name it as the
-//! prover's culprit, which may evict it.
+//! the finality sweep removes it, but one too large for the bytes a Sync slot
+//! has left goes behind the others ([`HeldPool::send_to_back`]). A drain for a
+//! Sync ticket reads the chains and picks the usable txs in order
+//! ([`HeldPool::drain`]); the held pool records the block this composer built
+//! each into, so that a later drain can tell whether that block still stands.
+//! What a drain or the sweep decides on is read from a chain; a message can
+//! only charge a tx or name it as the prover's culprit, which may evict it.
 //!
 //! Concurrency: one `Mutex` over the entries, which the L2 pool's validator
 //! also takes for each tx it checks. A drain and the sweep copy what they
@@ -51,9 +53,9 @@ pub struct HeldTx {
     /// Cross-chain axis. Inbound and outbound txs of the same EOA keep
     /// independent nonce chains, keyed on `(sender, direction)`.
     pub direction: Direction,
-    /// Declared `max_fee_per_gas` (legacy: `gas_price`). The held pool is in
-    /// admission order, so this buys no priority — it only enforces the
-    /// replacement bump.
+    /// Declared `max_fee_per_gas` (legacy: `gas_price`). The held pool's order
+    /// ignores it, so this buys no priority — it only enforces the replacement
+    /// bump.
     pub max_fee_per_gas: u128,
     /// Effective priority fee (legacy/2930: `gas_price`, which is both cap
     /// and tip). Replacements must bump it alongside the cap (geth rule).
@@ -174,7 +176,7 @@ enum Found {
 /// What a drain found among the held txs.
 #[derive(Debug, Default)]
 pub struct Drained {
-    /// The usable txs it took, at most the drain's `max`, in admission order.
+    /// The usable txs it took, at most the drain's `max`, in the pool's order.
     pub usable: Vec<HeldTx>,
     /// Txs whose block stands on the ticket's chain.
     pub standing: usize,
@@ -187,7 +189,7 @@ pub struct Drained {
 /// What a sweep dropped.
 #[derive(Debug, Default)]
 pub struct Swept {
-    /// The dropped txs, in admission order.
+    /// The dropped txs, in the pool's order.
     pub dropped: Vec<HeldTx>,
     /// How many of them were built into a block that stands at or below the
     /// finalized L2 block.
@@ -328,7 +330,7 @@ impl HeldPool {
     }
 
     /// Classifies every held tx for a Sync ticket and takes up to `max` usable
-    /// ones, in admission order. A tx whose block `stands` on the chain of the
+    /// ones, in the pool's order. A tx whose block `stands` on the chain of the
     /// ticket's L2 parent is not usable, unless it only reads: a ticket comes
     /// once every earlier batch is resolved, so its nonce tells whether it
     /// landed. Of the others, `nonce` reads the sender's next nonce on the tx's
@@ -477,7 +479,7 @@ impl HeldPool {
         }
     }
 
-    /// The held txs this composer built into `block`, in admission order.
+    /// The held txs this composer built into `block`, in the pool's order.
     #[must_use]
     pub fn built_into(&self, block: BlockNumHash) -> Vec<HeldTx> {
         self.entries()
@@ -496,6 +498,21 @@ impl HeldPool {
                 entry.tx.attempts = tx.attempts;
                 entry.tx.exclusions = tx.exclusions;
             }
+        }
+    }
+
+    /// Moves each of `hashes` still held, with its sender's later nonces in that
+    /// direction, behind the other held txs, each sender's in their order.
+    pub(crate) fn send_to_back(&self, hashes: &[TxHash]) {
+        let mut entries = self.entries();
+        for hash in hashes {
+            let Some(root) = entries.iter().find(|entry| entry.tx.hash == *hash) else {
+                continue;
+            };
+            let (sender, direction, nonce) = (root.tx.sender, root.tx.direction, root.tx.nonce);
+            // A stable sort: `false` comes first.
+            entries
+                .sort_by_key(|entry| entry.in_chain(sender, direction) && entry.tx.nonce >= nonce);
         }
     }
 
@@ -732,7 +749,7 @@ impl HeldPool {
         self.refused.refuse(hashes, last_dropped);
     }
 
-    /// The held txs, in admission order.
+    /// The held txs, in the pool's order.
     #[must_use]
     pub fn txs(&self) -> Vec<HeldTx> {
         self.entries()

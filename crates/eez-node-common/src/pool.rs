@@ -17,7 +17,7 @@ use std::{
 use crate::pool_transaction::EezPooledTransaction;
 use alloy_consensus::transaction::TxHashRef as _;
 use alloy_primitives::{Address, TxHash};
-use eez_driver::RefusedTxs;
+use eez_driver::{Clock as _, IntervalDataLimit, RefusedTxs, SystemClock};
 use eez_primitives::EezTxEnvelope;
 use reth_chainspec::EthereumHardforks;
 use reth_evm::ConfigureEvm;
@@ -114,6 +114,8 @@ enum Refused {
     SystemSender,
     #[error("held or refused cross-chain transactions are included only by a composer")]
     CrossChain,
+    #[error("the transaction's data exceeds what one L1 settlement can carry")]
+    OverDataLimit,
 }
 
 impl PoolTransactionError for Refused {
@@ -128,20 +130,27 @@ impl PoolTransactionError for Refused {
 }
 
 /// Prevents RPC, gossip, and reorg reinjection from admitting the reserved
-/// sender or a tx the [`PoolRefusals`] name.
+/// sender, a tx the [`PoolRefusals`] name or one no Sync interval could carry.
 #[derive(Debug)]
 pub struct SystemAddressGate<V> {
     inner: V,
     system_address: Address,
     refusals: PoolRefusals,
+    data_limit: Option<IntervalDataLimit>,
 }
 
 impl<V> SystemAddressGate<V> {
-    pub const fn new(inner: V, system_address: Address, refusals: PoolRefusals) -> Self {
+    pub const fn new(
+        inner: V,
+        system_address: Address,
+        refusals: PoolRefusals,
+        data_limit: Option<IntervalDataLimit>,
+    ) -> Self {
         Self {
             inner,
             system_address,
             refusals,
+            data_limit,
         }
     }
 }
@@ -154,9 +163,12 @@ where
         if self.system_address == tx.sender() {
             return Some(Refused::SystemSender);
         }
-        self.refusals
-            .refuses(tx.hash())
-            .then_some(Refused::CrossChain)
+        if self.refusals.refuses(tx.hash()) {
+            return Some(Refused::CrossChain);
+        }
+        let limit = self.data_limit.as_ref()?;
+        let cost = IntervalDataLimit::tx_cost(tx.encoded_length());
+        (cost > limit.capacity(SystemClock.now_unix_ms() / 1_000)).then_some(Refused::OverDataLimit)
     }
 
     /// Turns away a tx the inner validator found valid if it is refused by
@@ -262,13 +274,19 @@ where
 pub struct EezPoolBuilder {
     system_address: Address,
     refusals: PoolRefusals,
+    data_limit: Option<IntervalDataLimit>,
 }
 
 impl EezPoolBuilder {
-    pub const fn new(system_address: Address, refusals: PoolRefusals) -> Self {
+    pub const fn new(
+        system_address: Address,
+        refusals: PoolRefusals,
+        data_limit: Option<IntervalDataLimit>,
+    ) -> Self {
         Self {
             system_address,
             refusals,
+            data_limit,
         }
     }
 }
@@ -307,8 +325,14 @@ where
                     .build_with_tasks(ctx.task_executor().clone(), blob_store);
 
             let system_address = self.system_address;
-            let validator = eth_validator
-                .map(|inner| SystemAddressGate::new(inner, system_address, self.refusals.clone()));
+            let validator = eth_validator.map(|inner| {
+                SystemAddressGate::new(
+                    inner,
+                    system_address,
+                    self.refusals.clone(),
+                    self.data_limit.clone(),
+                )
+            });
 
             let transaction_pool = TxPoolBuilder::new(ctx)
                 .with_validator(validator)
@@ -472,8 +496,12 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_system_sender_and_admits_others() {
-        let gate =
-            SystemAddressGate::new(AcceptAll, SYSTEM, PoolRefusals::new(RefusedTxs::default()));
+        let gate = SystemAddressGate::new(
+            AcceptAll,
+            SYSTEM,
+            PoolRefusals::new(RefusedTxs::default()),
+            None,
+        );
 
         let out = gate
             .validate_transaction(TransactionOrigin::External, pooled_tx(SYSTEM, 0))
@@ -489,11 +517,28 @@ mod tests {
         assert!(out.is_valid());
     }
 
+    #[tokio::test]
+    async fn a_tx_over_the_data_limit_is_turned_away() {
+        let tx = pooled_tx(USER, 0);
+        let timing = eez_driver::RollupTiming::new(12_000, 2_000, 4_000, 1_500);
+        let limit = |capacity| IntervalDataLimit::new(timing, 0, vec![(0, capacity)]);
+        let cost = IntervalDataLimit::tx_cost(tx.encoded_length());
+        for (capacity, admitted) in [(cost, true), (cost - 1, false)] {
+            let refusals = PoolRefusals::new(RefusedTxs::default());
+            let gate = SystemAddressGate::new(AcceptAll, SYSTEM, refusals, Some(limit(capacity)));
+            let out = gate
+                .validate_transaction(TransactionOrigin::External, tx.clone())
+                .await;
+            assert_eq!(out.is_valid(), admitted);
+        }
+    }
+
     /// A refused tx is turned away until the pool's head passes its window.
     #[tokio::test]
     async fn a_refused_tx_is_turned_away_until_its_window_closes() {
         let refused = RefusedTxs::default();
-        let gate = SystemAddressGate::new(AcceptAll, SYSTEM, PoolRefusals::new(refused.clone()));
+        let gate =
+            SystemAddressGate::new(AcceptAll, SYSTEM, PoolRefusals::new(refused.clone()), None);
         let tx = pooled_tx(USER, 0);
         refused.refuse([*tx.hash()], 10);
         let head = |number| {
@@ -544,6 +589,7 @@ mod tests {
             RefusedDuringValidation(refused.clone()),
             SYSTEM,
             PoolRefusals::new(refused),
+            None,
         );
 
         let out = gate
@@ -557,8 +603,12 @@ mod tests {
 
     #[tokio::test]
     async fn batch_keeps_input_order() {
-        let gate =
-            SystemAddressGate::new(AcceptAll, SYSTEM, PoolRefusals::new(RefusedTxs::default()));
+        let gate = SystemAddressGate::new(
+            AcceptAll,
+            SYSTEM,
+            PoolRefusals::new(RefusedTxs::default()),
+            None,
+        );
         let batch = vec![
             (TransactionOrigin::External, pooled_tx(USER, 0)),
             (TransactionOrigin::External, pooled_tx(SYSTEM, 1)),

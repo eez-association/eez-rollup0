@@ -6,7 +6,9 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use alloy_primitives::Address;
 use alloy_signer_local::PrivateKeySigner;
 use eez_compose_rpc::{ComposeConfig, ComposeServer, LinkSecurity, RemoteComposers, ServerTls};
-use eez_driver::{BlockCommitterHandle, MIN_TICKET_TIME, RefusedTxs, RollupTiming, SystemClock};
+use eez_driver::{
+    BlockCommitterHandle, IntervalDataLimit, MIN_TICKET_TIME, RefusedTxs, RollupTiming, SystemClock,
+};
 use eez_engine::EezEngineTypes;
 use eez_seq_sig::Envelope;
 use reth_storage_api::BlockReader;
@@ -126,13 +128,19 @@ impl ComposeListener {
 
     /// The composers this sequencer asks for its blocks, whose answers it
     /// imports through `block_committer`. Their inbound L1 txs must name no
-    /// chain or the one the readiness gate holds `EEZ_L1_RPC_URL` to.
+    /// chain or the one the readiness gate holds `EEZ_L1_RPC_URL` to, and
+    /// their blocks must be within `data_limit`.
     pub(crate) fn remote_composers<P>(
         &self,
         shared: &Shared<P>,
         block_committer: &BlockCommitterHandle<EezEngineTypes>,
         timing: RollupTiming,
-    ) -> RemoteComposers {
+        data_limit: IntervalDataLimit,
+    ) -> RemoteComposers
+    where
+        P: BlockReader + Clone + Send + Sync + 'static,
+    {
+        let provider = shared.provider.clone();
         RemoteComposers::new(
             shared.rollup_config.rollup_id,
             Arc::clone(&shared.chain_spec),
@@ -142,6 +150,9 @@ impl ComposeListener {
             timing,
             Arc::new(SystemClock),
             self.refused.clone(),
+            Arc::new(move |parent, timestamp, txs| {
+                data_limit.excess(&provider, parent, timestamp, txs)
+            }),
         )
     }
 

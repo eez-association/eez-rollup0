@@ -378,6 +378,10 @@ fn inbound_drain_rejects_full_cap_failures_but_defers_capacity_under_load() {
             poison_gaps: Vec::new(),
             funding_deferred: Vec::new(),
             funding_gaps: Vec::new(),
+            bytes_gaps: Vec::new(),
+            sent_to_back: Vec::new(),
+            set_aside_gas: 0,
+            range_budget: PostBatchGasBudget::new(DEFAULT_MAX_POSTBATCH_GAS, 1),
             budget: PostBatchGasBudget::new(DEFAULT_MAX_POSTBATCH_GAS, 1),
             end: DrainEnd::Complete,
         };

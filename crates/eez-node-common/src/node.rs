@@ -7,6 +7,7 @@
 
 use crate::{EezNetworkBuilder, EezPayloadBuilder, EezPoolBuilder, PoolRefusals};
 use alloy_rpc_types_engine::{ExecutionData, PayloadAttributes};
+use eez_driver::IntervalDataLimit;
 use eez_engine::EezEngineTypes;
 use eez_evm::EezEvmConfig;
 use eez_primitives::{Block, EezPrimitives, EezTxEnvelope};
@@ -37,13 +38,25 @@ use std::{future::ready, sync::Arc};
 #[derive(Debug, Clone)]
 pub struct EezNode {
     refusals: PoolRefusals,
+    data_limit: Option<IntervalDataLimit>,
 }
 
 impl EezNode {
     /// The node whose pool turns away what `refusals` name.
     #[must_use]
     pub const fn new(refusals: PoolRefusals) -> Self {
-        Self { refusals }
+        Self {
+            refusals,
+            data_limit: None,
+        }
+    }
+
+    /// Keeps the blocks this node builds within `limit`, and turns away the
+    /// txs no Sync interval could carry.
+    #[must_use]
+    pub fn with_data_limit(mut self, limit: IntervalDataLimit) -> Self {
+        self.data_limit = Some(limit);
+        self
     }
 }
 
@@ -70,9 +83,12 @@ impl EezNode {
             .pool(EezPoolBuilder::new(
                 eez_primitives::SYSTEM_ADDRESS,
                 self.refusals.clone(),
+                self.data_limit.clone(),
             ))
             .executor(EezExecutorBuilder)
-            .payload(BasicPayloadServiceBuilder::new(EezPayloadBuilder::default()))
+            .payload(BasicPayloadServiceBuilder::new(EezPayloadBuilder {
+                data_limit: self.data_limit.clone(),
+            }))
             .network(EezNetworkBuilder)
             .consensus(EezConsensusBuilder)
     }

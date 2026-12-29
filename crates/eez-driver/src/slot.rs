@@ -98,9 +98,8 @@ pub enum SyncSlotMode {
     /// waits for the next [`Steady`](Self::Steady) slot.
     Catchup,
     /// Deterministic EMPTY block, no emission: a deferred-late slot, or a
-    /// Sync height a Live tick reaches before any trigger made it. Unlike the
-    /// mempool-fed `commit_one` fallback it keeps grid heights
-    /// batch-boundary-eligible.
+    /// Sync height a Live tick reaches before any trigger made it. Keeps
+    /// grid heights batch-boundary-eligible.
     Empty,
 }
 

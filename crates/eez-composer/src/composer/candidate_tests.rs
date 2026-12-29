@@ -11,8 +11,9 @@ use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
 use reth_storage_api::BlockHashReader as _;
 
 use super::*;
+use crate::composer::budget::MAX_POSTBATCH_CALL_BYTES;
 use crate::composer::tests::{BLOCK_GAS_LIMIT, chain_spec, held};
-use crate::composer::{BlobBytes, CrossChainExecCtx};
+use crate::composer::{BlobBytes, CallBytes, CrossChainExecCtx};
 use crate::local::LocalComposeClients;
 use crate::rollup::RollupConfig;
 
@@ -86,6 +87,18 @@ impl Fixture {
         pool.read_canonical_chain(Box::new(move |number| {
             canonical.block_hash(number).map_err(|_| ())
         }));
+        let target =
+            |rollup_id, client: &Arc<crate::LocalChainClient>, manager, dialect: ChainDialect| {
+                let config = eez_protocol::TargetConfig {
+                    proxy_lookup: eez_protocol::ProxyLookupConfig {
+                        contract_address: manager,
+                        authorized_proxies_slot: dialect.proxy_lookup_slot(),
+                    },
+                    dialect,
+                };
+                let client = Arc::clone(client) as Arc<dyn eez_protocol::ChainClient + Send + Sync>;
+                (rollup_id, (client, config))
+            };
         let composer = LocalComposer::new(
             HashMap::from([(
                 1,
@@ -102,20 +115,20 @@ impl Fixture {
             evm_config,
             CrossChainWiring {
                 entry_rollup_id: eez_protocol::RollupId::MAINNET,
-                rollups: HashMap::from([(
-                    eez_protocol::RollupId(1),
-                    (
-                        client.clone() as Arc<dyn eez_protocol::ChainClient + Send + Sync>,
-                        eez_protocol::TargetConfig {
-                            proxy_lookup: eez_protocol::ProxyLookupConfig {
-                                contract_address: eez_primitives::EEZL2_ADDRESS,
-                                authorized_proxies_slot: ChainDialect::EvmL2Style
-                                    .proxy_lookup_slot(),
-                            },
-                            dialect: ChainDialect::EvmL2Style,
-                        },
+                rollups: HashMap::from([
+                    target(
+                        eez_protocol::RollupId::MAINNET,
+                        &l1_client,
+                        REGISTRY,
+                        ChainDialect::EvmL1Style,
                     ),
-                )]),
+                    target(
+                        eez_protocol::RollupId(1),
+                        &client,
+                        eez_primitives::EEZL2_ADDRESS,
+                        ChainDialect::EvmL2Style,
+                    ),
+                ]),
                 exec_ctx: Arc::new(CrossChainExecCtx {
                     eezl2_address: eez_primitives::EEZL2_ADDRESS,
                     l2_chain_id: 1,
@@ -221,13 +234,17 @@ impl Fixture {
         registration[31] = 1;
         self.l1.add_account(
             REGISTRY,
-            ExtendedAccount::new(0, U256::ZERO).extend_storage([(
-                eez_protocol::proxy_mapping_key(
-                    proxy,
-                    ChainDialect::EvmL1Style.proxy_lookup_slot(),
-                ),
-                U256::from_be_bytes(registration),
-            )]),
+            ExtendedAccount::new(0, U256::ZERO)
+                .extend_storage([(
+                    eez_protocol::proxy_mapping_key(
+                        proxy,
+                        ChainDialect::EvmL1Style.proxy_lookup_slot(),
+                    ),
+                    U256::from_be_bytes(registration),
+                )])
+                // Three words of 1 to any call: an outbound sender's proxy is
+                // the precompile at address 1, authorized.
+                .with_bytecode(bytes!("60015f526001602052600160405260605ff3")),
         );
         let mut call_proxy = bytes!("5f5f5f5f5f73").to_vec();
         call_proxy.extend_from_slice(proxy.as_ref());
@@ -236,16 +253,9 @@ impl Fixture {
             wrapper,
             ExtendedAccount::new(0, U256::ZERO).with_bytecode(call_proxy.into()),
         );
-        let genesis: serde_json::Value =
-            serde_json::from_str(include_str!("../../../../genesis.json")).unwrap();
-        let eezl2_code = genesis["alloc"][eez_primitives::EEZL2_ADDRESS.to_string()]["code"]
-            .as_str()
-            .unwrap()
-            .parse::<Bytes>()
-            .unwrap();
         self.l2.add_account(
             eez_primitives::EEZL2_ADDRESS,
-            ExtendedAccount::new(0, U256::ZERO).with_bytecode(eezl2_code),
+            ExtendedAccount::new(0, U256::ZERO).with_bytecode(eezl2_code()),
         );
         self.l2.add_account(
             target,
@@ -253,6 +263,76 @@ impl Fixture {
                 .with_bytecode(bytes!("5f54600101805f555f5260205ff3")),
         );
         wrapper
+    }
+
+    /// As [`Self::inbound_call`], whose accounts it needs, with `bytes` of
+    /// calldata for the L2 target.
+    fn large_inbound_call(&self, bytes: u16) -> Address {
+        let wrapper = Address::repeat_byte(0x52);
+        self.l1.add_account(
+            wrapper,
+            ExtendedAccount::new(0, U256::ZERO)
+                .with_bytecode(call_with_data(Address::repeat_byte(0x41), bytes)),
+        );
+        wrapper
+    }
+
+    /// An L2 contract that calls a proxy for an L1 target with `bytes` of
+    /// calldata. It needs the accounts of [`Self::inbound_call`].
+    fn large_outbound_call(&self, bytes: u16) -> Address {
+        let (proxy, wrapper) = (Address::repeat_byte(0x42), Address::repeat_byte(0x53));
+        // The proxy's registration: rollup 0, its target, authorized.
+        let mut registration = [0u8; 32];
+        registration[11..31].copy_from_slice(&[0x25; 20]);
+        registration[31] = 1;
+        self.l2.add_account(
+            eez_primitives::EEZL2_ADDRESS,
+            ExtendedAccount::new(0, U256::ZERO)
+                .with_bytecode(eezl2_code())
+                .extend_storage([(
+                    eez_protocol::proxy_mapping_key(
+                        proxy,
+                        ChainDialect::EvmL2Style.proxy_lookup_slot(),
+                    ),
+                    U256::from_be_bytes(registration),
+                )]),
+        );
+        self.l2.add_account(
+            wrapper,
+            ExtendedAccount::new(0, U256::ZERO).with_bytecode(call_with_data(proxy, bytes)),
+        );
+        wrapper
+    }
+
+    /// Composes a Sync ticket of at most `max_user_txs` held txs whose
+    /// postBatch call has `left` bytes free; the hashes of the block's txs.
+    async fn compose_with_call_bytes(&self, left: usize, max_user_txs: usize) -> Vec<TxHash> {
+        let drain = self
+            .composer
+            .compose_sync(SyncTicket {
+                rollup_id: 1,
+                parent: self.parent.clone(),
+                timestamp: self.parent.timestamp + 12,
+                l1_parent: self.l1_parent,
+                target: BundleTarget::Exact {
+                    block: self.l1_parent.number + 1,
+                    timestamp: self.parent.timestamp + 12,
+                },
+                budget: BatchBudget {
+                    max_user_txs,
+                    call: CallBytes {
+                        used: MAX_POSTBATCH_CALL_BYTES - left,
+                        floor: 0,
+                    },
+                    ..budget(Ok(None))
+                },
+                cursor: 0,
+            })
+            .await
+            .unwrap();
+        drain
+            .block
+            .map_or_else(Vec::new, |rich| rich.txs.iter().map(|tx| tx.hash).collect())
     }
 
     /// A funded L1 sender whose next nonce is `nonce`.
@@ -264,6 +344,39 @@ impl Fixture {
         );
         signer
     }
+
+    /// The sender with secret key `key`, funded on both chains.
+    fn funded(&self, key: u8) -> PrivateKeySigner {
+        let signer = PrivateKeySigner::from_bytes(&B256::with_last_byte(key)).unwrap();
+        for provider in [&self.l1, self.l2.as_ref()] {
+            provider.add_account(
+                signer.address(),
+                ExtendedAccount::new(0, U256::from(10u64.pow(18))),
+            );
+        }
+        signer
+    }
+}
+
+/// The genesis code of EEZL2.
+fn eezl2_code() -> Bytes {
+    let genesis: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../genesis.json")).unwrap();
+    genesis["alloc"][eez_primitives::EEZL2_ADDRESS.to_string()]["code"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// Code that calls `to` with `bytes` of calldata.
+fn call_with_data(to: Address, bytes: u16) -> Bytes {
+    let mut code = bytes!("5f5f61").to_vec();
+    code.extend_from_slice(&bytes.to_be_bytes());
+    code.extend_from_slice(&bytes!("5f5f73"));
+    code.extend_from_slice(to.as_ref());
+    code.extend_from_slice(&bytes!("5af15000"));
+    code.into()
 }
 
 /// `signer`'s call to `to` at `nonce`, held as an inbound tx.
@@ -271,11 +384,18 @@ fn inbound_tx(signer: &PrivateKeySigner, to: Address, nonce: u64) -> HeldTx {
     inbound_tx_with_gas(signer, to, nonce, 1_000_000)
 }
 
-fn inbound_tx_with_gas(
+fn inbound_tx_with_gas(signer: &PrivateKeySigner, to: Address, nonce: u64, gas: u64) -> HeldTx {
+    held_call(signer, to, nonce, gas, Bytes::new(), Direction::Inbound)
+}
+
+/// `signer`'s call to `to`, held as a tx in `direction`.
+fn held_call(
     signer: &PrivateKeySigner,
     to: Address,
     nonce: u64,
     gas_limit: u64,
+    input: Bytes,
+    direction: Direction,
 ) -> HeldTx {
     let mut call = TxLegacy {
         chain_id: Some(1),
@@ -283,6 +403,7 @@ fn inbound_tx_with_gas(
         gas_price: 1,
         gas_limit,
         to: TxKind::Call(to),
+        input,
         ..Default::default()
     };
     let signature = signer.sign_transaction_sync(&mut call).unwrap();
@@ -298,7 +419,7 @@ fn inbound_tx_with_gas(
         priority_fee_per_gas: 1,
         sender: signer.address(),
         nonce,
-        direction: Direction::Inbound,
+        direction,
     }
 }
 
@@ -308,6 +429,7 @@ fn budget(blob: Result<Option<BlobBytes>, String>) -> BatchBudget {
         max_gas: 16_777_216,
         attesters: 1,
         blob,
+        call: Default::default(),
     }
 }
 
@@ -529,16 +651,6 @@ fn read_wrapper(fixture: &Fixture, at: u8, args: u8) -> Address {
     wrapper
 }
 
-/// The L1 sender with key `key`, funded, at nonce 0.
-fn funded(fixture: &Fixture, key: u8) -> PrivateKeySigner {
-    let signer = PrivateKeySigner::from_bytes(&B256::with_last_byte(key)).unwrap();
-    fixture.l1.add_account(
-        signer.address(),
-        ExtendedAccount::new(0, U256::from(10u64.pow(18))),
-    );
-    signer
-}
-
 /// Txs over their share of the read budget are evicted. Once they used the
 /// slot's up, a reading tx waits with its sender's later nonces, and the other
 /// txs still compose.
@@ -558,14 +670,14 @@ async fn used_up_reads_hold_back_only_reading_txs() {
         read_wrapper(&fixture, 0x53, 2),
     );
     for key in 21..25 {
-        let tx = inbound_tx(&funded(&fixture, key), burn, 0);
+        let tx = inbound_tx(&fixture.funded(key), burn, 0);
         fixture.pool.push_contiguous(tx, 0).unwrap();
     }
-    let reader = funded(&fixture, 25);
+    let reader = fixture.funded(25);
     let txs = [
         inbound_tx(&reader, read, 0),
         inbound_tx(&reader, deliver, 1),
-        inbound_tx(&funded(&fixture, 26), deliver, 0),
+        inbound_tx(&fixture.funded(26), deliver, 0),
     ];
     for tx in &txs {
         fixture.pool.push_contiguous(tx.clone(), 0).unwrap();
@@ -595,7 +707,7 @@ async fn an_oversized_read_does_not_hold_back_the_queue() {
     );
     let oversized = read_wrapper(&fixture, 0x52, 1);
     let txs = [(21, deliver), (22, oversized), (23, deliver)]
-        .map(|(key, to)| inbound_tx(&funded(&fixture, key), to, 0));
+        .map(|(key, to)| inbound_tx(&fixture.funded(key), to, 0));
     for tx in &txs {
         fixture.pool.push_contiguous(tx.clone(), 0).unwrap();
     }
@@ -645,7 +757,7 @@ async fn reads_of_the_manager_are_bounded() {
             wrapper,
             ExtendedAccount::new(0, U256::ZERO).with_bytecode(code.into()),
         );
-        let tx = inbound_tx(&funded(&fixture, 21), wrapper, 0);
+        let tx = inbound_tx(&fixture.funded(21), wrapper, 0);
         fixture.pool.push_contiguous(tx, 0).unwrap();
         let drain = fixture.compose(fixture.l1_parent, Ok(None)).await.unwrap();
         assert_eq!(drain.block.is_some(), composes, "{reads} reads");
@@ -665,8 +777,8 @@ async fn a_read_with_a_tight_gas_limit_is_not_put_behind_others() {
             ExtendedAccount::new(0, U256::ZERO).with_bytecode(bytes!("5f545f5260205ff3")),
         );
         let read = read_wrapper(&fixture, 0x52, 0);
-        let tight = inbound_tx_with_gas(&funded(&fixture, 21), read, 0, 75_000);
-        let roomy = inbound_tx(&funded(&fixture, 22), read, 0);
+        let tight = inbound_tx_with_gas(&fixture.funded(21), read, 0, 75_000);
+        let roomy = inbound_tx(&fixture.funded(22), read, 0);
         let txs = if tight_first {
             [&tight, &roomy]
         } else {
@@ -702,7 +814,7 @@ async fn a_tx_without_gas_for_its_own_reads_is_evicted() {
             twice,
             ExtendedAccount::new(0, U256::ZERO).with_bytecode(read.repeat(2).into()),
         );
-        let tx = inbound_tx_with_gas(&funded(&fixture, 21), twice, 0, gas_limit);
+        let tx = inbound_tx_with_gas(&fixture.funded(21), twice, 0, gas_limit);
         fixture.pool.push_contiguous(tx, 0).unwrap();
         let drain = fixture.compose(fixture.l1_parent, Ok(None)).await.unwrap();
         assert_eq!(drain.block.is_some(), composes);
@@ -753,4 +865,111 @@ async fn a_culprit_applied_without_recomposing_leaves_the_rest_held() {
         },
     );
     assert_eq!(fixture.held(), vec![(survivor.hash, 0)]);
+}
+
+/// A tx too large for the bytes the L2 txs leave waits with its sender's later
+/// nonces, uncharged, while the txs behind it settle, also when a drain takes
+/// only one tx. It settles once there is room.
+#[tokio::test]
+async fn a_tx_over_the_bytes_left_does_not_hold_up_the_others() {
+    for max_user_txs in [50, 1] {
+        let fixture = Fixture::new();
+        let small = fixture.inbound_call();
+        let (signer, other) = (fixture.funded(8), fixture.funded(9));
+        let large = inbound_tx(&signer, fixture.large_inbound_call(30_000), 0);
+        let after_large = inbound_tx(&signer, small, 1);
+        let behind = inbound_tx(&other, small, 0);
+        for tx in [&large, &after_large, &behind] {
+            fixture.pool.push_contiguous(tx.clone(), 0).unwrap();
+        }
+
+        let mut composed = fixture.compose_with_call_bytes(20_000, max_user_txs).await;
+        if max_user_txs == 1 {
+            assert!(composed.is_empty(), "the drain took only the large tx");
+            composed = fixture.compose_with_call_bytes(20_000, max_user_txs).await;
+        }
+        assert_eq!(composed, vec![behind.hash], "at most {max_user_txs}");
+        assert_eq!(
+            fixture.held(),
+            vec![(behind.hash, 0), (large.hash, 0), (after_large.hash, 0)]
+        );
+
+        let composed = fixture.compose_with_call_bytes(100_000, 50).await;
+        assert!(composed.contains(&large.hash) && composed.contains(&after_large.hash));
+    }
+}
+
+/// A tx that only the txs before it leave no room for keeps its place, so the
+/// next drain takes it first.
+#[tokio::test]
+async fn a_tx_that_fits_the_next_slot_keeps_its_place() {
+    let fixture = Fixture::new();
+    fixture.inbound_call();
+    let to = fixture.large_inbound_call(30_000);
+    let txs = [8, 9, 10].map(|key| {
+        let tx = inbound_tx(&fixture.funded(key), to, 0);
+        fixture.pool.push_contiguous(tx.clone(), 0).unwrap();
+        (tx.hash, 0)
+    });
+
+    let composed = fixture.compose_with_call_bytes(50_000, 50).await;
+    assert_eq!(composed, vec![txs[0].0]);
+    assert_eq!(fixture.held(), txs);
+}
+
+/// The txs of each direction that do not fit are simulated for at most about a
+/// block's gas per drain. Those go behind the others, so the next drain reaches
+/// the inbound tx that inbounds held up; outbounds do not hold it up.
+#[tokio::test]
+async fn a_drain_simulates_a_bounded_gas_of_txs_that_do_not_fit() {
+    for direction in [Direction::Inbound, Direction::Outbound] {
+        let fixture = Fixture::new();
+        let small = fixture.inbound_call();
+        let to = match direction {
+            Direction::Inbound => fixture.large_inbound_call(30_000),
+            Direction::Outbound => fixture.large_outbound_call(30_000),
+        };
+        let large = [8, 9, 10, 11].map(|key| {
+            let gas_limit = BLOCK_GAS_LIMIT / 3;
+            let signer = fixture.funded(key);
+            held_call(&signer, to, 0, gas_limit, Bytes::new(), direction)
+        });
+        let behind = inbound_tx(&fixture.funded(12), small, 0);
+        for tx in large.iter().chain([&behind]) {
+            fixture.pool.push_contiguous(tx.clone(), 0).unwrap();
+        }
+
+        let mut composed = fixture.compose_with_call_bytes(20_000, 50).await;
+        let order = [&large[3], &behind, &large[0], &large[1], &large[2]];
+        assert_eq!(fixture.held(), order.map(|tx| (tx.hash, 0)));
+        if direction == Direction::Inbound {
+            assert!(composed.is_empty(), "the large txs spent the gas");
+            composed = fixture.compose_with_call_bytes(20_000, 50).await;
+        }
+        assert_eq!(composed, vec![behind.hash], "{direction:?}");
+    }
+}
+
+/// An outbound tx whose raw bytes alone do not fit is set aside unsimulated:
+/// this one calls no contract, which a simulation evicts, as it does once
+/// there is room. The inbound tx behind it settles.
+#[tokio::test]
+async fn an_outbound_tx_too_large_unsimulated_waits_and_the_inbound_settles() {
+    let fixture = Fixture::new();
+    let small = fixture.inbound_call();
+    let signer = fixture.funded(8);
+    let input = Bytes::from(vec![1; 30_000]);
+    let to = Address::repeat_byte(0x77);
+    let large = held_call(&signer, to, 0, 2_000_000, input, Direction::Outbound);
+    let inbound = inbound_tx(&signer, small, 0);
+    for tx in [&large, &inbound] {
+        fixture.pool.push_contiguous(tx.clone(), 0).unwrap();
+    }
+
+    let composed = fixture.compose_with_call_bytes(20_000, 50).await;
+    assert_eq!(composed, vec![inbound.hash]);
+    assert_eq!(fixture.held(), vec![(inbound.hash, 0), (large.hash, 0)]);
+
+    fixture.compose_with_call_bytes(100_000, 50).await;
+    assert!(!fixture.held().contains(&(large.hash, 0)));
 }

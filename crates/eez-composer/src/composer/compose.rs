@@ -17,7 +17,7 @@ use tracing::{Level, event};
 
 use super::budget::{
     BatchBudget, BlockGasFit, PostBatchGasBudget, block_gas_fit, declared_gas_limit,
-    gas_limit_violation, read_lookup_gas, tx_read_budget,
+    entry_call_bytes, gas_limit_violation, read_lookup_gas, tx_read_budget,
 };
 use super::nonces::source_nonce;
 use super::post_batch::merged_outbound_entry;
@@ -347,13 +347,13 @@ enum BudgetCut {
     PostBatchGas { rejected_cost: u64 },
     /// The L2 block's gas, not the postBatch's.
     BlockGas(BlockGasCut),
-    /// The blob byte budget.
-    Blob,
+    /// The call or blob byte budget.
+    Bytes,
 }
 
-/// How the cross-chain drain ended. The first refusal or failure ends it, so
-/// at most one of a cut or a transient abort can happen. Every tx it did not
-/// accept or evict stays held, uncharged.
+/// How the cross-chain drain ended. The first cut or failure ends it, so at
+/// most one of a cut or a transient abort can happen. A tx set aside for its
+/// bytes is no cut. Every tx it did not accept or evict stays held, uncharged.
 enum DrainEnd {
     /// No cut or transient abort ended the drain early.
     Complete,
@@ -993,6 +993,10 @@ where
             poison_gaps: Vec::new(),
             funding_deferred: Vec::new(),
             funding_gaps: Vec::new(),
+            bytes_gaps: Vec::new(),
+            sent_to_back: Vec::new(),
+            set_aside_gas: 0,
+            range_budget: budget,
             budget,
             end: DrainEnd::Complete,
         };
@@ -1056,6 +1060,7 @@ where
             outbound_target_gas,
             poison,
             funding_deferred,
+            sent_to_back,
             end,
             ..
         } = drain;
@@ -1115,6 +1120,8 @@ where
         let funding_deferred: Vec<HeldTx> =
             funding_deferred.into_iter().map(|(_, tx)| tx).collect();
         pool.keep_counts(&funding_deferred);
+        // Left in front, enough of them would be all that each drain takes.
+        pool.send_to_back(&sent_to_back);
 
         // ── Transient abort: the drained txs stay held; minimal. ──
         if let DrainEnd::Transient { error } = end {
@@ -1650,6 +1657,16 @@ struct CrossChainDrain {
     /// still settle and change the balance for the next slot.
     funding_deferred: Vec<(usize, HeldTx)>,
     funding_gaps: Vec<(Address, Direction, u64)>,
+    /// The txs set aside for their bytes; their senders' later nonces wait
+    /// with them, and the other held txs still settle.
+    bytes_gaps: Vec<(Address, Direction, u64)>,
+    /// Those of them that do not fit beside the committed range alone.
+    sent_to_back: Vec<TxHash>,
+    /// Gas limits of the txs this phase simulated only to set them aside; see
+    /// [`Self::defer_for_bytes`].
+    set_aside_gas: u64,
+    /// `budget` before any held tx.
+    range_budget: PostBatchGasBudget,
     /// Gas and bytes, not the tx cap, bound this bundle; overflow stays
     /// held for later slots.
     budget: PostBatchGasBudget,
@@ -1658,6 +1675,63 @@ struct CrossChainDrain {
 }
 
 impl CrossChainDrain {
+    /// Sets `held` aside for a later slot, uncharged, as `entry_bytes` and the
+    /// DA of `entries` and `reads` do not fit now. It keeps its place in the held pool if
+    /// they fit beside the committed range alone, so a later drain takes it
+    /// first. Counts `simulated_gas`, its gas limit if it was simulated, and
+    /// returns whether its phase ends: the txs so set aside declare a whole L2
+    /// block's gas, and more would use up the slot's time.
+    fn defer_for_bytes(
+        &mut self,
+        idx: usize,
+        held: &HeldTx,
+        entry_bytes: usize,
+        entries: &[eez_protocol::abi::ExecutionEntrySol],
+        reads: &[eez_protocol::abi::StaticExecutionEntrySol],
+        simulated_gas: u64,
+    ) -> bool {
+        let user = (held.direction == Direction::Outbound).then_some(&held.raw_tx);
+        let mut range = self.range_budget;
+        let fits_alone = matches!(
+            range.try_accept_da(self.rollup_id, entry_bytes, entries, reads, user),
+            Ok(BlockGasFit::Accept)
+        );
+        self.set_aside_gas = self.set_aside_gas.saturating_add(simulated_gas);
+        event!(
+            name: "eez.composer.cc_compose.bytes_deferred",
+            Level::INFO,
+            rollup_id = self.rollup_id,
+            tx_idx = idx,
+            tx_hash = %held.hash,
+            sender = %held.sender,
+            nonce = held.nonce,
+            fits_alone,
+            blob = ?self.budget.blob,
+            call = ?self.budget.call,
+            set_aside_gas = self.set_aside_gas,
+            "held transaction does not fit the calldata or blob bytes left; it waits with its sender's later nonces",
+        );
+        self.bytes_gaps
+            .push((held.sender, held.direction, held.nonce));
+        if !fits_alone {
+            self.sent_to_back.push(held.hash);
+        }
+        self.set_aside_gas >= self.draft.gas_limit()
+    }
+
+    /// Whether the bytes left cannot take even the raw tx of an outbound
+    /// `held`, which its batch carries beside its entries: simulating it is no
+    /// use. False when they are full or no slot could take it, which its
+    /// simulation decides.
+    fn raw_tx_waits(&self, held: &HeldTx) -> bool {
+        let mut least = self.budget;
+        !least.bytes_full()
+            && matches!(
+                least.try_accept_da(self.rollup_id, 0, &[], &[], Some(&held.raw_tx)),
+                Ok(BlockGasFit::Defer)
+            )
+    }
+
     /// Log the budget cut that ended the drain, if any, evicting the first
     /// held transaction when it alone exceeds the postBatch gas budget.
     fn handle_budget_cut(&mut self) {
@@ -1676,9 +1750,9 @@ impl CrossChainDrain {
             );
             let rejected_cost = match cut {
                 BudgetCut::PostBatchGas { rejected_cost } => *rejected_cost,
-                BudgetCut::BlockGas(_) | BudgetCut::Blob => 0,
+                BudgetCut::BlockGas(_) | BudgetCut::Bytes => 0,
             };
-            if accepted_count == 0 && !matches!(cut, BudgetCut::Blob) {
+            if accepted_count == 0 && !matches!(cut, BudgetCut::Bytes) {
                 // It lost against the whole budget, so no slot is roomier and
                 // keeping it would block the queue forever. It sits first.
                 let (_, head) = rest.remove(0);
@@ -1695,7 +1769,7 @@ impl CrossChainDrain {
                     "the first held tx alone exceeds the postBatch gas budget; it can never settle — evicting it (resubmit a cheaper call)",
                 );
                 push_poison_root(&mut self.poison, &mut self.poison_gaps, head);
-            } else if matches!(cut, BudgetCut::Blob) {
+            } else if matches!(cut, BudgetCut::Bytes) {
                 event!(
                     name: "eez.composer.sync_slot.blob_budget_cut",
                     Level::INFO,
@@ -1703,7 +1777,8 @@ impl CrossChainDrain {
                     accepted_count,
                     deferred_count,
                     blob = ?self.budget.blob,
-                    "blob byte budget reached; remaining held transactions stay queued",
+                    call = ?self.budget.call,
+                    "calldata or blob byte budget reached; remaining held transactions stay queued",
                 );
             } else if let BudgetCut::BlockGas(BlockGasCut { gas_used, declared }) = *cut {
                 event!(
@@ -1768,6 +1843,10 @@ impl CrossChainDrain {
                 self.poison.push(held);
                 continue;
             }
+            if poison_gap_for(&self.bytes_gaps, &held).is_some() {
+                // It waits, held, behind the tx that was set aside.
+                continue;
+            }
             if let Some(gap_at) = poison_gap_for(&self.funding_gaps, &held) {
                 event!(
                     name: "eez.composer.cc_compose.outbound_funding_chain_deferred",
@@ -1798,6 +1877,11 @@ impl CrossChainDrain {
                     &mut self.poison,
                     &mut self.poison_gaps,
                 );
+                continue;
+            }
+
+            if self.raw_tx_waits(&held) {
+                self.defer_for_bytes(idx, &held, 0, &[], &[], 0);
                 continue;
             }
 
@@ -1962,8 +2046,13 @@ impl CrossChainDrain {
                     }
                     // Commit both projections only after the block append succeeds.
                     let mut candidate_budget = self.budget;
+                    // One merged entry in `batch.entries`, as the final check
+                    // counts it; DA still carries each call with its result.
+                    let settled = merged_outbound_entry(rollup_id, &l1_entries);
+                    let entry_bytes = entry_call_bytes(std::slice::from_ref(&settled), &[]);
                     match candidate_budget.try_accept_da(
                         rollup_id,
+                        entry_bytes,
                         &l1_entries,
                         &[],
                         Some(&held.raw_tx),
@@ -1975,17 +2064,30 @@ impl CrossChainDrain {
                                 Level::WARN,
                                 rollup_id,
                                 tx_hash = %held.hash,
-                                "held transaction alone exceeds blob capacity; evicting its nonce suffix",
+                                "held transaction alone exceeds the postBatch's calldata or blob capacity; evicting its nonce suffix",
                             );
                             push_poison_root(&mut self.poison, &mut self.poison_gaps, held);
                             continue;
                         }
-                        Ok(BlockGasFit::Defer) => {
+                        Ok(BlockGasFit::Defer) if self.budget.bytes_full() => {
                             self.end = DrainEnd::Cut {
-                                cut: BudgetCut::Blob,
+                                cut: BudgetCut::Bytes,
                                 rest: cut_rest((idx, held), &mut out_iter),
                             };
                             break;
+                        }
+                        Ok(BlockGasFit::Defer) => {
+                            if self.defer_for_bytes(
+                                idx,
+                                &held,
+                                entry_bytes,
+                                &l1_entries,
+                                &[],
+                                user_declared,
+                            ) {
+                                break;
+                            }
+                            continue;
                         }
                         Err(error) => {
                             self.end = DrainEnd::Transient { error };
@@ -1994,9 +2096,6 @@ impl CrossChainDrain {
                     }
                     // Gate before accept: this entry settles inline, so over
                     // the cap the whole bundle dies silently (invariant 7).
-                    // One merged entry in `batch.entries`, as the final check
-                    // counts it; DA still carries each call with its result.
-                    let settled = merged_outbound_entry(rollup_id, &l1_entries);
                     let cost = candidate_budget.tx_cost(
                         std::slice::from_ref(&settled),
                         &l1_entries,
@@ -2220,6 +2319,8 @@ impl CrossChainDrain {
     ) {
         let rollup_id = self.rollup_id;
         let local = &cc.local;
+        // Its own: outbounds that do not fit must not hold up the inbounds.
+        self.set_aside_gas = 0;
         // ── PHASE 2 — INBOUND (L1→L2) ────────────────────────────────
         // Source-sim runs the L1 user tx on a fork of the state; the L2 side
         // probes the canonical delivery on a fork of the block and reads the
@@ -2262,6 +2363,11 @@ impl CrossChainDrain {
                     gap_at,
                     "same-sender tx above a deferred reading nonce; holding for a later slot",
                 );
+                continue;
+            }
+
+            if poison_gap_for(&self.bytes_gaps, &held).is_some() {
+                // It waits, held, behind the tx that was set aside.
                 continue;
             }
 
@@ -2426,8 +2532,11 @@ impl CrossChainDrain {
 
                     // Commit both projections only after the block append succeeds.
                     let mut candidate_budget = self.budget;
+                    let source = &composition.source.batch;
+                    let entry_bytes = entry_call_bytes(&source.entries, &source.staticEntries);
                     match candidate_budget.try_accept_da(
                         rollup_id,
+                        entry_bytes,
                         &target_entries,
                         &target_reads,
                         None,
@@ -2439,17 +2548,30 @@ impl CrossChainDrain {
                                 Level::WARN,
                                 rollup_id,
                                 tx_hash = %held.hash,
-                                "held transaction alone exceeds blob capacity; evicting its nonce suffix",
+                                "held transaction alone exceeds the postBatch's calldata or blob capacity; evicting its nonce suffix",
                             );
                             push_poison_root(&mut self.poison, &mut self.poison_gaps, held);
                             continue;
                         }
-                        Ok(BlockGasFit::Defer) => {
+                        Ok(BlockGasFit::Defer) if self.budget.bytes_full() => {
                             self.end = DrainEnd::Cut {
-                                cut: BudgetCut::Blob,
+                                cut: BudgetCut::Bytes,
                                 rest: cut_rest((idx, held), &mut in_iter),
                             };
                             break;
+                        }
+                        Ok(BlockGasFit::Defer) => {
+                            if self.defer_for_bytes(
+                                idx,
+                                &held,
+                                entry_bytes,
+                                &target_entries,
+                                &target_reads,
+                                user_declared,
+                            ) {
+                                break;
+                            }
+                            continue;
                         }
                         Err(error) => {
                             self.end = DrainEnd::Transient { error };

@@ -35,6 +35,7 @@ use tokio::sync::mpsc;
 
 use crate::block_builder::BlockBuilder;
 use crate::block_committer::{BlockCommitterHandle, BuiltBlock};
+use crate::data_limit::IntervalDataLimit;
 use crate::error::{DriverError, DriverResult};
 use crate::slot::{SyncSlotBatcherHandle, SyncSlotMode};
 use eez_timing::deadline::{block_time_share, misses_l1_slot};
@@ -112,6 +113,7 @@ where
     /// The Sync height and L1 head of the latest trigger: ticks read the
     /// Sync grid from it.
     latest_trigger: Option<(u64, L1BlockRef)>,
+    data_limit: Option<IntervalDataLimit>,
 }
 
 impl<T> fmt::Debug for Sequencer<T>
@@ -167,7 +169,15 @@ where
             l1_head,
             off_grid_skips: 0,
             latest_trigger: None,
+            data_limit: None,
         }
+    }
+
+    /// Moves the Sync grid of `limit` to each trigger's.
+    #[must_use]
+    pub fn with_data_limit(mut self, limit: IntervalDataLimit) -> Self {
+        self.data_limit = Some(limit);
+        self
     }
 
     /// Runs the sequencer loop until cancellation. Errors during advance
@@ -359,6 +369,9 @@ where
         l1_head: L1BlockRef,
     ) -> DriverResult<()> {
         self.latest_trigger = Some((sync_slot_block_height, l1_head));
+        if let Some(limit) = &self.data_limit {
+            limit.set_sync_height(sync_slot_block_height);
+        }
         let rollup_id = self.rollup_id;
         let composer = Arc::clone(&self.composer);
         // Before the composition: a pending verdict would seed the whole burst
@@ -532,7 +545,7 @@ where
                     );
                     // Empty mode keeps this grid height batch-boundary-eligible
                     // (a tx-bearing block is not). If the empty build fails,
-                    // control falls through to the mempool-fed commit below.
+                    // control falls through to the plain commit below.
                     let parent = crate::slot::ParentContext {
                         header: last_header.clone(),
                     };
@@ -1107,6 +1120,20 @@ mod tests {
             cursor,
         );
         l1_head
+    }
+
+    /// Height 1 is on the data limit's first Sync grid, not on the trigger's.
+    #[tokio::test(start_paused = true)]
+    async fn a_trigger_moves_the_grid_of_the_data_limit() {
+        let mut f = Fixture::new(TRIGGER_MS, 3, l1_head_at(1));
+        let limit = IntervalDataLimit::new(TIMING, GENESIS_TS, vec![(0, 9)]);
+        limit.set_sync_height(1);
+        f.sequencer = f.sequencer.with_data_limit(limit.clone());
+        let provider = reth_provider::test_utils::MockEthProvider::default();
+        let left = || limit.remaining(&provider, Default::default(), 0).unwrap();
+        assert_eq!(left(), 0);
+        f.sync_slot(SYNC_TS).await;
+        assert_eq!(left(), 9);
     }
 
     #[tokio::test(start_paused = true)]

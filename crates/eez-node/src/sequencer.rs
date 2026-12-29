@@ -14,8 +14,8 @@ use alloy_signer_local::PrivateKeySigner;
 use eez_composer::{Batcher, RollupState};
 use eez_deriver::Deriver;
 use eez_driver::{
-    BlockCommitterHandle, Clock as _, DEFAULT_MAX_SPECULATIVE_DEPTH, RollupTiming, Sequencer,
-    SharedClock, SyncSlotBatcherHandle, SystemClock, spawn_l1_anchored,
+    BlockCommitterHandle, Clock as _, DEFAULT_MAX_SPECULATIVE_DEPTH, IntervalDataLimit,
+    RollupTiming, Sequencer, SharedClock, SyncSlotBatcherHandle, SystemClock, spawn_l1_anchored,
 };
 use eez_engine::EezEngineTypes;
 use eez_l1::{
@@ -341,6 +341,7 @@ where
         handles: ComposerHandles,
         settings: Settings,
         l1_chain_spec: Arc<reth_chainspec::ChainSpec>,
+        data_limit: IntervalDataLimit,
         sync_mode: SyncMode,
     ) -> eyre::Result<Self> {
         let Settings {
@@ -529,7 +530,8 @@ where
             sync_slot_handle,
             depth,
             Arc::clone(&l1_head),
-        );
+        )
+        .with_data_limit(data_limit);
 
         // Deriver: drives BlockCommitter from L1Events (follower +
         // composer). A wired `SystemTxContext` makes it reconstruct the

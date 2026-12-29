@@ -20,13 +20,15 @@
 
 use std::{str::FromStr, sync::Arc};
 
+use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::Address;
+use alloy_provider::Provider as _;
 use eez_compose_rpc::{
     BlockProducer, ClientTls, ComposeConfig, EndpointError, HeldPoolComposer, NewestTicket,
     SequencerClient, SequencerEndpoint,
 };
 use eez_composer::RollupConfig;
-use eez_driver::RefuseTxs;
+use eez_driver::{IntervalDataLimit, RefuseTxs, RollupTiming};
 use eez_follower::{HeadFeed, HeadFeedContext, LaunchedNode, NodeParts};
 use eez_node_common::{EezNode, L2NodeBuilder};
 use reth_chainspec::EthChainSpec as _;
@@ -35,7 +37,8 @@ use tracing::{Level, event};
 
 use crate::composer::{ComposerSide, ComposerStart};
 use crate::{
-    Shared, composer_rpc, contracts_from_env, l1_provider_from_env, link_tls, optional_env,
+    Shared, composer_rpc, contracts_from_env, l1_embedded, l1_provider_from_env, link_tls,
+    optional_env,
 };
 
 /// Heads queued between the stream and the unsafe-head follower; past it the
@@ -93,6 +96,13 @@ pub(crate) async fn launch(builder: L2NodeBuilder, url: String) -> eyre::Result<
     let rollup_config = RollupConfig::from_env(
         eez_evm::fee_collector(&builder.config().chain.genesis.config)?.unwrap_or_default(),
     )?;
+    let l1_chain_spec = l1_embedded::chain_spec_from_env()?;
+    let data_limit = eez_composer::interval_data_limit(
+        RollupTiming::from_env()?,
+        builder.config().chain.genesis().timestamp,
+        eez_l1::config::blob_da_enabled()?.then_some(&*l1_chain_spec),
+    )
+    .map_err(|e| eyre::eyre!("settlement data limit: {e}"))?;
     let (embedded_l1, start) =
         ComposerStart::launch(eez_registry, eezl2_address, l2_chain_id).await?;
     embedded_l1.stop_with(builder.task_executor());
@@ -100,7 +110,7 @@ pub(crate) async fn launch(builder: L2NodeBuilder, url: String) -> eyre::Result<
     // The pool filter and the hook share the held pool's refused set.
     let refusals = start.pool_refusals();
     let parts = NodeParts {
-        node: EezNode::new(refusals.clone()),
+        node: EezNode::new(refusals.clone()).with_data_limit(data_limit.clone()),
         refuse_txs: start.held_pool.refused().hook(),
         rpc: Some(rpc.into()),
     };
@@ -129,6 +139,11 @@ pub(crate) async fn launch(builder: L2NodeBuilder, url: String) -> eyre::Result<
     let feed = move |context: &HeadFeedContext, (shared, side): (Shared<_>, ComposerSide)| {
         let node = &context.node;
         let (composer, block_builder) = side.build(&shared, &node.committer)?;
+        // Until the grid is set, each ticket is answered that the build failed.
+        node.task_executor.spawn_critical_task(
+            "eez-sync-grid",
+            follow_sync_grid(data_limit, shared.l1_provider, context.timing),
+        );
         // The fronts take submissions once their upstreams answer for the
         // chains they front.
         node.task_executor
@@ -187,6 +202,31 @@ pub(crate) async fn launch(builder: L2NodeBuilder, url: String) -> eyre::Result<
         builder, parts, bind, feed,
     ))
     .await
+}
+
+/// Moves the Sync grid of `limit` to the L1 head's, read once an L2 block. A
+/// read that fails or takes over an L1 block keeps the grid until the next.
+async fn follow_sync_grid(
+    limit: IntervalDataLimit,
+    l1_provider: alloy_provider::RootProvider,
+    timing: RollupTiming,
+) {
+    loop {
+        let read = l1_provider
+            .get_block_by_number(BlockNumberOrTag::Latest)
+            .into_future();
+        match tokio::time::timeout(timing.l1_block_time(), read).await {
+            Ok(Ok(Some(head))) => limit.set_sync_grid(head.header.timestamp),
+            head => event!(
+                name: "eez.composer.sync_grid.l1_head_unread",
+                Level::WARN,
+                event_name = "eez.composer.sync_grid.l1_head_unread",
+                error = ?head,
+                "L1 gave no head to place the Sync grid by; reading it again",
+            ),
+        }
+        tokio::time::sleep(timing.l2_block_time()).await;
+    }
 }
 
 /// The sequencer at `url`: plaintext for `http`, mutual TLS for `https`

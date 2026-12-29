@@ -13,7 +13,7 @@ use std::{
 
 use alloy_consensus::{Header, transaction::TxHashRef as _};
 use alloy_eips::{BlockNumHash, Typed2718};
-use alloy_primitives::{B128, B256, TxHash, keccak256};
+use alloy_primitives::{B128, B256, Bytes, TxHash, keccak256};
 use async_trait::async_trait;
 use eez_composer::RichSyncBlock;
 use eez_control_rpc::compose::v1::{
@@ -65,6 +65,11 @@ pub(crate) struct BlockRefusal {
     detail: String,
     txs: Vec<TxHash>,
 }
+
+/// Why a block with these txs, the child of a parent at a timestamp, is over
+/// the settlement data its Sync interval has left; `None` when it is not.
+pub type DataLimitCheck =
+    Arc<dyn Fn(BlockNumHash, u64, &[Bytes]) -> DriverResult<Option<String>> + Send + Sync>;
 
 /// A block's engine payload.
 pub(crate) type Payload = <EezEngineTypes as PayloadTypes>::ExecutionData;
@@ -139,6 +144,7 @@ pub(crate) struct Inner {
     pub(crate) clock: SharedClock,
     /// This node's L2 pool filter.
     pub(crate) refused: RefusedTxs,
+    pub(crate) over_data_limit: DataLimitCheck,
     state: Mutex<State>,
     /// See [`RemoteComposers::composer_has_joined`].
     composer_has_joined: Arc<AtomicBool>,
@@ -196,6 +202,7 @@ impl RemoteComposers {
         timing: RollupTiming,
         clock: SharedClock,
         refused: RefusedTxs,
+        over_data_limit: DataLimitCheck,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -208,6 +215,7 @@ impl RemoteComposers {
                 timing,
                 clock,
                 refused,
+                over_data_limit,
                 state: Mutex::default(),
                 composer_has_joined: Arc::default(),
             }),

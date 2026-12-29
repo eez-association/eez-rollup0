@@ -63,7 +63,7 @@ use batcher::{
 };
 pub use blob::BlobPostingConfig;
 use blob::blob_fee;
-pub use budget::{BatchBudget, BlobBytes};
+pub use budget::{BatchBudget, BlobBytes, CallBytes, interval_data_limit};
 pub use compose::LocalComposer;
 use recovery::RecoveryOutcome;
 
@@ -541,8 +541,7 @@ where
         if let Some(outcome) = self.reconcile_slot_batches(rollup_id, rollup, cursor).await {
             // A moved head makes this slot's parent stale — the Sequencer's bail
             // covers it. An UNCHANGED head (reinsert / stale-verdict) still owes
-            // the slot a block, and returning None there would let the
-            // mempool-fed commit_one fallback mint a tx-bearing grid block.
+            // the slot a block, not left to the commit_one fallback.
             return match outcome {
                 RecoveryOutcome::HeadUnchanged => {
                     self.build_empty_slot_block(rollup, &parent_header, timestamp)

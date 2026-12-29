@@ -57,6 +57,8 @@ sequencer. The link adds or changes these:
 | `EEZ_COMPOSE_TIME_MS` | sequencer | 0 | least time between a Sync trigger and its proof-start cutoff, ms; less 200 ms, the least time to the compose deadline, in which the trigger makes the blocks before the Sync block and the rich Sync ticket gets the rest (see the limits) |
 | `EEZ_L1_CHAIN` | both | `testing` | `testing`, `devnet` or `chiado` |
 | `EEZ_L1_CHAIN_PATH` | both | reth's `dev` chain | L1 genesis JSON for `testing` and `devnet` |
+| `EEZ_SETTLEMENT_PROFILE` | both | `calldata` | `calldata` or `blob`: where a postBatch carries its data |
+| `EEZ_MAX_POSTBATCH_GAS` | both | 16777216 | postBatch gas ceiling, which bounds its calldata, as does the 128 KiB L1 pools take per tx |
 | `EEZ_L2_FEE_RECIPIENT` | both | genesis fee collector, or zero | beneficiary of its own blocks |
 | `EEZ_COMPOSE_TLS_CERT` | sequencer | unset | PEM: its certificate chain, its own first |
 | `EEZ_COMPOSE_TLS_KEY` | sequencer | unset | PEM: the key of that certificate |
@@ -74,6 +76,10 @@ sequencer. The link adds or changes these:
 - The sequencer runs no L1 node. It reads the L1 chain spec from `EEZ_L1_CHAIN` and
   `EEZ_L1_CHAIN_PATH` for the blob schedule and the chain id `EEZ_L1_RPC_URL` must serve. A
   composer launches its embedded L1 from the same two variables.
+- `EEZ_SETTLEMENT_PROFILE` and `EEZ_MAX_POSTBATCH_GAS` limit the data of each Sync interval's L2
+  txs to what one postBatch carries. Give a composer the sequencer's values: the subscription does
+  not compare them, and a composer's block over the sequencer's limit is not taken and gets a
+  strike.
 - A composer takes its heads from the link and refuses to start with `EEZ_P2P_LISTEN` or
   `EEZ_P2P_PEERS` set.
 - A composer refuses to start with `EEZ_SEQUENCER_KEY`, `EEZ_L1_POSTER_KEY` or
@@ -143,8 +149,8 @@ event waits, the next tick or a trigger, and the next tick builds on; it stops a
 depth, and on a Sync height where no empty block can be built. There is no
 live tick before the first trigger, whose Sync height gives the ticks the Sync grid. When a block
 sits on a Sync height no trigger has built, the sequencer builds the empty block there itself,
-without a ticket, so it can end a batch chunk; a trigger's catch-up and fallback blocks can still
-carry pool txs on a Sync height. A tick builds nothing while a rich Sync block's postBatch above
+without a ticket, so it can end a batch chunk; a trigger's catch-up and fallback blocks carry no
+pool txs on a Sync height either. A tick builds nothing while a rich Sync block's postBatch above
 the cursor awaits its verdict: L1's answer at its target block (for a partial settlement, the
 Deriver's rebuild) or a local failure to send it, never L2 progress. A trigger's own Live and
 Future blocks do not wait. When the verdict comes after a tick's instant, the ticks after it
@@ -264,8 +270,9 @@ one's, and both before a struck one's, whatever their gas. A lone composer, or c
 joined together, rank by gas alone. Being newly joined is not a strike: a new session has none,
 and no strike is logged for it.
 
-**Strikes.** A composer gets a strike when its block was at fault: the sequencer's reth refused it
-at import, the prover rejected it, the sequencer could not build the postBatch of its rich Sync
+**Strikes.** A composer gets a strike when its block was at fault: it was over the data its Sync
+interval has left, the sequencer's reth refused it at import, the prover rejected it, the
+sequencer could not build the postBatch of its rich Sync
 block (as when the block reached the prover after the proof-start cutoff), or its staged batch
 then failed on L1 or was not included. A prover that could not finish gives no strike; no answer
 from the prover because the transport failed during a proof counts as the prover unavailable. The
@@ -281,7 +288,8 @@ A restart clears it.
 **The import.** The sequencer imports the blocks into its reth in rank order with `newPayload` and
 no forkchoice update, so its head stays on the parent: the first always, each further one only
 before the ticket's deadline, the same instant that bounds the collection of its answers. A block
-reth refuses gets a strike and the next one is tried; the same block from several composers is
+reth refuses gets a strike and the next one is tried, as does, unimported, one over the data its
+Sync interval has left; the same block from several composers is
 imported once. The Live, Future or plain Sync blocks left when the deadline has passed are not
 imported and get no strike: each is refused for time, the sequencer logs the INFO
 `eez.sequencer.ticket.out_of_time` with how many were left, and builds the block itself (below). A
@@ -292,8 +300,9 @@ txs and the next signed head says what was committed.
 timestamp: the first composer's block reth accepts; else the sequencer's own block, built from
 its L2 pool by reth's payload service; else, when that build fails, the empty block, built from
 state alone. So with no composer connected, no answer in time, only "not ready", "failed" or
-refused answers, or only blocks reth refused or left unimported at the deadline, the sequencer
-builds the block itself, and logs the WARN `eez.sequencer.block.fallback` with the reason and the
+refused answers, or only blocks reth refused, over the data limit or left unimported at the
+deadline, the sequencer builds the block itself, and logs the WARN
+`eez.sequencer.block.fallback` with the reason and the
 number of fallbacks in a row. A late answer to that ticket is refused `LATE`; the composer follows
 the committed block like any other. That number counts the fallbacks in a row among the blocks
 the sequencer asks composers for (Live, Future and plain Sync): a composer's block of those kinds
@@ -425,7 +434,13 @@ sequencer's fallback blocks, empty Sync blocks and empty blocks pay the sequence
 in this repository writes empty extra data. The DA payload records each block's beneficiary and
 extra data, and the Deriver rebuilds every block with them. The blob budget sizes a Sync block as
 if its beneficiary differs from its parent's and it carries 32 bytes of extra data that differ
-from its parent's, so a composer's choices never push a batch over the budget.
+from its parent's, so a composer's choices never push a batch over the budget. The budget also
+counts the bytes of the postBatch call, whose limit is the 128 KiB L1 pools take per tx. A held tx
+that does not fit in the bytes left waits, uncharged, with its sender's later ones, while the others
+settle; one that does not fit even beside the interval's L2 txs alone goes behind the other held txs.
+An outbound tx whose raw bytes alone do not fit is not simulated. Once the outbound txs simulated and
+set aside declare a whole L2 block's gas, the other outbounds wait for the next slot; the inbounds are
+bounded the same way, on their own.
 
 ## Transactions: gossip, fronts and refusals
 

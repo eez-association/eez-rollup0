@@ -56,9 +56,9 @@ pub use attestation_quorum::{
 };
 #[doc(inline)]
 pub use composer::{
-    BatchBudget, Batcher, BlobBytes, BlobPostingConfig, CandidateOutcome, ComposeError, Composer,
-    ComposerConfigError, CrossChainExecCtx, L1Posting, LocalComposer, RichSyncBlock, SyncDrain,
-    SyncTicket,
+    BatchBudget, Batcher, BlobBytes, BlobPostingConfig, CallBytes, CandidateOutcome, ComposeError,
+    Composer, ComposerConfigError, CrossChainExecCtx, L1Posting, LocalComposer, RichSyncBlock,
+    SyncDrain, SyncTicket, interval_data_limit,
 };
 #[doc(inline)]
 pub use disposition::{BatchDisposition, BatchTx, TxDisposition};
