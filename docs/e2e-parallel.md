@@ -24,8 +24,9 @@ tests named `pair_*` run only there, and tests named `single_*` only in the defa
 
 - Every test of the package is in the test group `e2e-local`, which runs at most eight
   slots at once (`.config/nextest.toml`).
-- A test that runs two composer nodes, or one sequencer with several composer processes,
-  takes two slots: `native_system`, `several_composers`, and in `e2e` the `based_mode_`,
+- A test that runs two composer nodes, one sequencer with several composer processes, or a
+  group of sequencers, takes two slots: `native_system`, `several_composers`,
+  `sequencer_group`, and in `e2e` the `based_mode_`,
   `happy_case_two_composers_`, `multi_composer_`, `two_composers_` and `streaming::` tests.
   Any other test takes one.
 - nextest runs each test in its own process. A port the testkit leases stays claimed by a
