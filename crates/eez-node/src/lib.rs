@@ -316,6 +316,12 @@ async fn launch_stack(builder: L2NodeBuilder, role: Role) -> eyre::Result<()> {
     let rollup_config = RollupConfig::from_env(
         eez_evm::fee_collector(&builder.config().chain.genesis.config)?.unwrap_or_default(),
     )?;
+    let data_limit = eez_composer::interval_data_limit(
+        timing,
+        builder.config().chain.genesis().timestamp,
+        blob_da.then_some(&*l1_chain_spec),
+    )
+    .map_err(|e| eyre::eyre!("settlement data limit: {e}"))?;
     // Read before launch so a misconfiguration fails fast.
     let p2p_config = sequencer::p2p_config_from_env(
         l2_chain_id,
@@ -323,7 +329,7 @@ async fn launch_stack(builder: L2NodeBuilder, role: Role) -> eyre::Result<()> {
         sequencer_key.is_some(),
     )?;
     let handle = builder
-        .node(EezNode::new(refusals))
+        .node(EezNode::new(refusals).with_data_limit(data_limit.clone()))
         .extend_rpc_modules(move |ctx| match composer_info {
             Some(info) => composer_rpc::install_composer_rpc(ctx, info),
             None => Ok(()),
@@ -394,7 +400,8 @@ async fn launch_stack(builder: L2NodeBuilder, role: Role) -> eyre::Result<()> {
             (Side::Local(local), handles)
         }
         Side::Remote(listener) => {
-            let remote = listener.remote_composers(&shared, &block_committer, timing);
+            let remote =
+                listener.remote_composers(&shared, &block_committer, timing, data_limit.clone());
             let handles = ComposerHandles {
                 composer: Arc::new(remote.clone()),
                 block_builder: Arc::new(FallbackBuilder::new(
@@ -421,6 +428,7 @@ async fn launch_stack(builder: L2NodeBuilder, role: Role) -> eyre::Result<()> {
         handles,
         settings,
         l1_chain_spec,
+        data_limit,
         sync_mode,
     )
     .await?;

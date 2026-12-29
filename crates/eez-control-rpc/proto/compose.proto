@@ -165,9 +165,18 @@ message BatchBudget {
     Unit calldata = 4;
     // The blob bytes the post can carry.
     BlobBytes blob_bytes = 5;
-    // The blob bytes could not be sized, and why.
+    // The blob or call bytes could not be sized, and why.
     string blob_unsized = 6;
   }
+  // The bytes the postBatch call carries.
+  CallBytes call = 7;
+}
+
+message CallBytes {
+  // Call bytes reserved so far.
+  optional uint64 used = 1;
+  // Call bytes of a minimal batch over an empty interval.
+  optional uint64 floor = 2;
 }
 
 message BlobBytes {

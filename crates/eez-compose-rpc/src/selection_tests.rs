@@ -5,12 +5,12 @@
 
 use std::{task::Poll, time::Duration};
 
-use alloy_primitives::B128;
+use alloy_primitives::{B128, Signature};
 use eez_control_rpc::compose::v1::{
     Answer, Dispose, SubmitRefusal, answer, compose_client::ComposeClient, frame,
 };
 use eez_driver::SlotKind;
-use eez_primitives::Block;
+use eez_primitives::{Block, EezTxEnvelope};
 use reth_primitives_traits::SealedBlock;
 use tokio::time::Instant;
 use tonic::Code;
@@ -18,8 +18,8 @@ use tonic::Code;
 use crate::secret::Secret;
 use crate::sessions::MAX_COMPOSERS;
 use crate::support::{
-    EngineCall, Sequencer, WAIT, changed, config, ended, eventually, fuller, is_accepted,
-    next_ticket, refusal, secret, several, unavailable,
+    EngineCall, FEE_RECIPIENT, Sequencer, WAIT, block_with, changed, config, ended, eventually,
+    fuller, is_accepted, next_ticket, refusal, secret, several, unavailable,
 };
 
 /// Long enough to tell that no frame comes.
@@ -57,6 +57,38 @@ async fn a_refused_block_is_imported_once_and_strikes_every_composer_that_sent_i
             assert!(!sequencer.struck(0xc, &ticket));
         }
     }
+}
+
+/// A's block, the fullest, is over the data limit: it is not imported and
+/// strikes A, and B's, next in rank, is taken.
+#[tokio::test]
+async fn a_block_over_the_data_limit_strikes_its_composer_and_the_next_is_taken() {
+    let (sequencer, mut composers, blocks) = several(WAIT, &[0xa, 0xb]).await;
+    let parent = &blocks[1];
+    let tx = alloy_consensus::TxLegacy {
+        input: vec![1; 1_000].into(),
+        ..Default::default()
+    };
+    let tx = alloy_consensus::Signed::new_unhashed(tx, Signature::test_signature());
+    let over = block_with(
+        parent.hash(),
+        parent.number + 1,
+        parent.timestamp + 2,
+        FEE_RECIPIENT,
+        vec![EezTxEnvelope::Ethereum(tx.into())],
+    );
+    let over = changed(&over, fuller);
+    let build = sequencer.build(SlotKind::Live, parent);
+    let ticket = next_ticket(&mut composers).await;
+    for (composer, block) in composers.iter_mut().zip([&over, &blocks[2]]) {
+        assert!(is_accepted(&composer.submit_block(ticket.id, block).await));
+    }
+    assert_eq!(ended(build).await.unwrap().header.hash(), blocks[2].hash());
+    assert_eq!(
+        sequencer.engine.calls(),
+        [EngineCall::NewPayload(blocks[2].hash())]
+    );
+    assert!(sequencer.struck(0xa, &ticket) && !sequencer.struck(0xb, &ticket));
 }
 
 /// A ticket that runs to its deadline still imports its best block, and no

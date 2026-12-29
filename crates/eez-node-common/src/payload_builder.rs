@@ -9,7 +9,7 @@ use alloy_consensus::{Transaction, transaction::TxHashRef};
 use alloy_primitives::U256;
 use alloy_rlp::Encodable;
 use alloy_rpc_types_engine::PayloadAttributes as EthPayloadAttributes;
-use eez_driver::next_block_attributes;
+use eez_driver::{IntervalDataLimit, next_block_attributes};
 use eez_engine::EezBuiltPayload;
 use eez_evm::EezEvmConfig;
 use eez_primitives::{EezPrimitives, EezTxEnvelope};
@@ -32,7 +32,7 @@ use reth_execution_cache::{CachedStateMetrics, CachedStateMetricsSource, CachedS
 use reth_payload_builder_primitives::PayloadBuilderError;
 use reth_payload_primitives::PayloadAttributes;
 use reth_primitives_traits::transaction::error::InvalidTransactionError;
-use reth_storage_api::{EvmStateProvider, StateProvider, StateProviderFactory};
+use reth_storage_api::{BlockReader, EvmStateProvider, StateProvider, StateProviderFactory};
 use reth_transaction_pool::{
     BestTransactions, BestTransactionsAttributes, PoolTransaction, TransactionPool,
     ValidPoolTransaction, error::InvalidPoolTransactionError,
@@ -43,19 +43,26 @@ use tracing::{debug, trace, warn};
 type BestTransactionsIter<Tx> = Box<dyn BestTransactions<Item = Arc<ValidPoolTransaction<Tx>>>>;
 
 /// Live L2 payload builder.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct NativePayloadBuilder<Pool, Client, EvmConfig = EezEvmConfig> {
     client: Client,
     pool: Pool,
     evm_config: EvmConfig,
+    data_limit: Option<IntervalDataLimit>,
 }
 
 impl<Pool, Client, EvmConfig> NativePayloadBuilder<Pool, Client, EvmConfig> {
-    pub const fn new(client: Client, pool: Pool, evm_config: EvmConfig) -> Self {
+    pub const fn new(
+        client: Client,
+        pool: Pool,
+        evm_config: EvmConfig,
+        data_limit: Option<IntervalDataLimit>,
+    ) -> Self {
         Self {
             client,
             pool,
             evm_config,
+            data_limit,
         }
     }
 }
@@ -63,7 +70,10 @@ impl<Pool, Client, EvmConfig> NativePayloadBuilder<Pool, Client, EvmConfig> {
 impl<Pool, Client, EvmConfig> PayloadBuilder for NativePayloadBuilder<Pool, Client, EvmConfig>
 where
     EvmConfig: ConfigureEvm<Primitives = EezPrimitives, NextBlockEnvCtx = NextBlockEnvAttributes>,
-    Client: StateProviderFactory + ChainSpecProvider<ChainSpec: EthereumHardforks> + Clone,
+    Client: BlockReader
+        + StateProviderFactory
+        + ChainSpecProvider<ChainSpec: EthereumHardforks>
+        + Clone,
     Pool: TransactionPool<Transaction: PoolTransaction<Consensus = EezTxEnvelope>>,
 {
     type Attributes = EthPayloadAttributes;
@@ -77,6 +87,7 @@ where
             self.evm_config.clone(),
             self.client.clone(),
             args,
+            self.data_limit.as_ref(),
             |attributes| self.pool.best_transactions_with_attributes(attributes),
         )
     }
@@ -106,6 +117,7 @@ where
             self.evm_config.clone(),
             self.client.clone(),
             args,
+            None,
             |_| -> BestTransactionsIter<Pool::Transaction> { Box::new(std::iter::empty()) },
         )?
         .into_payload()
@@ -118,17 +130,19 @@ where
 /// EEZ types substituted, the header fields taken from
 /// [`next_block_attributes`], no builder config, and the blob-transaction,
 /// JIT and skip-state-root paths removed: every L2 block carries its own
-/// computed state root.
+/// computed state root. A tx over what `data_limit` leaves the block stays in
+/// the pool for a later Sync interval.
 #[inline]
 pub fn build_payload<EvmConfig, Client, Tx, F>(
     evm_config: EvmConfig,
     client: Client,
     args: BuildArguments<EthPayloadAttributes, EezBuiltPayload>,
+    data_limit: Option<&IntervalDataLimit>,
     best_txs: F,
 ) -> Result<BuildOutcome<EezBuiltPayload>, PayloadBuilderError>
 where
     EvmConfig: ConfigureEvm<Primitives = EezPrimitives, NextBlockEnvCtx = NextBlockEnvAttributes>,
-    Client: StateProviderFactory + ChainSpecProvider<ChainSpec: EthereumHardforks>,
+    Client: BlockReader + StateProviderFactory + ChainSpecProvider<ChainSpec: EthereumHardforks>,
     Tx: PoolTransaction<Consensus = EezTxEnvelope>,
     F: FnOnce(BestTransactionsAttributes) -> BestTransactionsIter<Tx>,
 {
@@ -146,6 +160,12 @@ where
         payload_id,
         ..
     } = config;
+
+    let mut remaining_data = data_limit
+        .map(|limit| limit.remaining(&client, parent_header.num_hash(), attributes.timestamp()))
+        .transpose()
+        .map_err(PayloadBuilderError::other)?
+        .unwrap_or(u64::MAX);
 
     let state_provider = client.state_by_block_hash(parent_header.hash())?;
     let evm_state_provider = (&state_provider).into_evm_state_provider();
@@ -300,6 +320,19 @@ where
             continue;
         }
 
+        let tx_data =
+            data_limit.map_or(0, |_| IntervalDataLimit::tx_cost(pool_tx.encoded_length()));
+        if tx_data > remaining_data {
+            best_txs.mark_invalid(
+                &pool_tx,
+                InvalidPoolTransactionError::OversizedData {
+                    size: tx_data as usize,
+                    limit: remaining_data as usize,
+                },
+            );
+            continue;
+        }
+
         let miner_fee = tx.effective_tip_per_gas(base_fee);
         let tx_hash = *tx.tx_hash();
         let gas_output = match builder.execute_transaction(tx) {
@@ -346,6 +379,7 @@ where
         };
 
         block_transactions_rlp_length += tx_rlp_len;
+        remaining_data -= tx_data;
 
         // update and add to total fees
         let gas_used = gas_output.tx_gas_used();
@@ -425,4 +459,159 @@ where
         payload,
         cached_reads,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_consensus::{Header, TxLegacy, transaction::Recovered};
+    use alloy_primitives::{Address, B256, Bytes, Signature, TxKind};
+    use eez_driver::{EthAttributesBuilder, RollupTiming};
+    use reth_chainspec::{ChainSpecBuilder, MAINNET};
+    use reth_ethereum_primitives::TransactionSigned;
+    use reth_primitives_traits::SealedHeader;
+    use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
+    use reth_transaction_pool::{
+        TransactionOrigin,
+        identifier::{SenderId, TransactionId},
+    };
+
+    use super::*;
+    use crate::pool_transaction::EezPooledTransaction;
+
+    type PoolTx = Arc<ValidPoolTransaction<EezPooledTransaction>>;
+
+    /// Yields its txs in order, less those of the senders marked invalid.
+    struct Best(std::collections::VecDeque<PoolTx>);
+
+    impl Iterator for Best {
+        type Item = PoolTx;
+
+        fn next(&mut self) -> Option<PoolTx> {
+            self.0.pop_front()
+        }
+    }
+
+    impl BestTransactions for Best {
+        fn mark_invalid(&mut self, tx: &PoolTx, _: InvalidPoolTransactionError) {
+            self.0.retain(|other| other.sender() != tx.sender());
+        }
+
+        fn no_updates(&mut self) {}
+
+        fn set_skip_blobs(&mut self, _: bool) {}
+    }
+
+    fn pool_tx(sender: u8, nonce: u64, bytes: usize) -> PoolTx {
+        let tx = TxLegacy {
+            chain_id: Some(1),
+            nonce,
+            gas_price: 1,
+            gas_limit: 1_000_000,
+            to: TxKind::Call(Address::repeat_byte(0xee)),
+            input: Bytes::from(vec![1; bytes]),
+            ..Default::default()
+        };
+        let tx = TransactionSigned::new_unhashed(tx.into(), Signature::test_signature());
+        let tx =
+            Recovered::new_unchecked(EezTxEnvelope::Ethereum(tx), Address::repeat_byte(sender));
+        Arc::new(ValidPoolTransaction {
+            transaction: EezPooledTransaction::try_from_consensus(tx).unwrap(),
+            transaction_id: TransactionId::new(SenderId::from(u64::from(sender)), nonce),
+            propagate: false,
+            timestamp: std::time::Instant::now(),
+            origin: TransactionOrigin::Local,
+            authority_ids: None,
+        })
+    }
+
+    /// A tx over what the interval has left is passed over with its sender's
+    /// later txs, and smaller ones still fill the block; the next interval's
+    /// first block takes it, and the Sync height's block takes none.
+    #[test]
+    fn a_block_stays_within_the_data_its_interval_has_left() {
+        let chain_spec = Arc::new(
+            ChainSpecBuilder::mainnet()
+                .genesis(MAINNET.genesis().clone().with_gas_limit(45_000_000))
+                .cancun_activated()
+                .build(),
+        );
+        let provider =
+            MockEthProvider::<EezPrimitives>::new().with_chain_spec(chain_spec.as_ref().clone());
+        for sender in 1..=3 {
+            provider.add_account(
+                Address::repeat_byte(sender),
+                ExtendedAccount::new(0, U256::from(u64::MAX)),
+            );
+        }
+        let limit = IntervalDataLimit::new(
+            RollupTiming::new(12_000, 2_000, 4_000, 1_500),
+            0,
+            vec![(0, 3_000)],
+        );
+        limit.set_sync_grid(0);
+        let build = |parent: &SealedHeader<Header>, limit: Option<&IntervalDataLimit>| {
+            let attributes = EthAttributesBuilder::new(Arc::clone(&chain_spec))
+                .build(parent, parent.timestamp + 2);
+            let config =
+                PayloadConfig::new(Arc::new(parent.clone()), attributes, Default::default());
+            let args = BuildArguments::new(
+                Default::default(),
+                None,
+                None,
+                config,
+                Default::default(),
+                None,
+            );
+            let best = Best(
+                [
+                    pool_tx(1, 0, 1_000),
+                    pool_tx(2, 0, 2_500),
+                    pool_tx(2, 1, 10),
+                    pool_tx(3, 0, 1_000),
+                ]
+                .into(),
+            );
+            let evm_config = EezEvmConfig::new(Arc::clone(&chain_spec)).unwrap();
+            build_payload(evm_config, provider.clone(), args, limit, |_| {
+                Box::new(best)
+            })
+            .unwrap()
+            .into_payload()
+            .unwrap()
+            .block()
+            .clone()
+        };
+        let parent = |number, parent_hash| {
+            SealedHeader::seal_slow(Header {
+                number,
+                parent_hash,
+                timestamp: 2 * number,
+                gas_limit: 45_000_000,
+                base_fee_per_gas: Some(0),
+                excess_blob_gas: Some(0),
+                blob_gas_used: Some(0),
+                ..Default::default()
+            })
+        };
+        let sizes = |block: &reth_primitives_traits::SealedBlock<eez_primitives::Block>| {
+            let txs = &block.body().transactions;
+            txs.iter().map(|tx| tx.input().len()).collect::<Vec<_>>()
+        };
+
+        // 6 and 12 are Sync heights.
+        let sync = parent(6, B256::ZERO);
+        let sync_block = eez_primitives::Block {
+            header: sync.header().clone(),
+            body: Default::default(),
+        };
+        provider.add_block(sync.hash(), sync_block);
+        assert_eq!(sizes(&build(&sync, None)), [1_000, 2_500, 10, 1_000]);
+        let first = build(&sync, Some(&limit));
+        assert_eq!(sizes(&first), [1_000, 1_000]);
+        provider.add_block(first.hash(), first.clone().into_block());
+        let second = build(&first.clone_sealed_header(), Some(&limit));
+        assert_eq!(sizes(&second), [0_usize; 0]);
+        let before_sync = parent(11, B256::ZERO);
+        assert_eq!(sizes(&build(&before_sync, Some(&limit))), [0_usize; 0]);
+    }
 }

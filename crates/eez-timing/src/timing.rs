@@ -57,8 +57,8 @@ pub const MAX_BLOCKS_PER_CATCHUP: u64 = 300;
 
 /// Cap on one postBatch's SETTLEMENT range, where [`MAX_BLOCKS_PER_CATCHUP`] caps
 /// production. `EEZ_MAX_BLOCKS_PER_BATCH` overrides it, rounded down to a multiple
-/// of K. A chunk shrinks no further than K blocks, so calldata heavier than
-/// `EEZ_MAX_POSTBATCH_GAS` allows over K blocks cannot settle at any cap.
+/// of K. A chunk shrinks no further than K blocks, so block building keeps the data
+/// of each K blocks within what one postBatch carries.
 pub const MAX_BLOCKS_PER_BATCH: u64 = MAX_BLOCKS_PER_CATCHUP;
 
 const ENV_L1_BLOCK_TIME_MS: &str = "EEZ_L1_BLOCK_TIME_MS";

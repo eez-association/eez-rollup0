@@ -351,6 +351,18 @@ impl Fixture {
             .await
     }
 
+    /// The call bytes a steady slot's drain charges against.
+    async fn call_budget(&self) -> CallBytes {
+        let slot = SlotTarget {
+            parent_header: &self.parent,
+            timestamp: SLOT_TIMESTAMP,
+            fee_recipient: Address::ZERO,
+            bundle_target: BundleTarget::NextBlock,
+        };
+        let rollup = &self.batcher.inner.rollups[&1];
+        self.batcher.batch_budget(1, rollup, slot).await.call
+    }
+
     fn outcomes(&self) -> Vec<CandidateOutcome> {
         self.composer.outcomes.lock().unwrap().clone()
     }
@@ -489,6 +501,7 @@ async fn an_unstaged_rich_block_tells_the_composer_whether_to_charge() {
             max_gas: emission.max_gas,
             attesters: 1,
             blob: Ok(None),
+            call: fixture.call_budget().await,
         };
         let expected = expected(budget);
         assert_eq!(fixture.outcomes(), vec![expected.clone()]);
@@ -658,6 +671,119 @@ async fn an_empty_slot_reads_its_committed_range_once() {
     );
 }
 
+#[tokio::test]
+async fn a_minimal_post_over_the_l1_pools_tx_size_is_not_staged() {
+    for (bytes, staged) in [(100_000, true), (128 * 1024, false)] {
+        let fixture = Fixture::new(None, 1);
+        let committed = SealedHeader::seal_slow(Header {
+            number: 1,
+            parent_hash: fixture.parent.hash(),
+            ..fixture.parent.header().clone()
+        });
+        let tx = alloy_consensus::TxLegacy {
+            input: vec![1; bytes].into(),
+            ..Default::default()
+        };
+        let signature = alloy_primitives::Signature::test_signature();
+        let body = reth_ethereum_primitives::BlockBody {
+            transactions: vec![reth_ethereum_primitives::TransactionSigned::new_unhashed(
+                tx.into(),
+                signature,
+            )],
+            ..Default::default()
+        };
+        fixture.l2.add_block(
+            committed.hash(),
+            reth_ethereum_primitives::Block::new(committed.header().clone(), body),
+        );
+        fixture.reply(Ok(SyncDrain {
+            drained: 0,
+            block: None,
+        }));
+        let parent = ParentContext { header: committed };
+        let block = fixture
+            .batcher
+            .prepare_sync_slot(1, parent, SLOT_TIMESTAMP, L1_PARENT, SyncSlotMode::Steady)
+            .await
+            .unwrap();
+        assert_eq!(block.release.is_some(), staged, "{bytes} bytes");
+    }
+}
+
+#[tokio::test]
+async fn a_rich_post_over_the_l1_pools_tx_size_gives_way_to_a_minimal_one() {
+    let fixture = Fixture::new(None, 1);
+    let mut rich = fixture.rich(&[HELD], 1);
+    let entry = &mut rich.compositions[0].0.source.batch.entries[0];
+    entry.returnData = vec![1; 128 * 1024].into();
+    fixture.reply(Ok(SyncDrain {
+        drained: 1,
+        block: Some(rich),
+    }));
+
+    let block = fixture.steady_slot().await.unwrap();
+    assert_eq!(fixture.outcomes(), vec![CandidateOutcome::NotPosted]);
+    assert!(block.release.is_some(), "the minimal postBatch is staged");
+    assert!(fixture.ledger().unwrap().1.is_empty());
+}
+
+/// When a committed block cannot be read for the batch, no composer is asked,
+/// and the slot still settles the chunk below that block.
+#[tokio::test]
+async fn an_unreadable_committed_block_leaves_the_chunk_below_it_settling() {
+    const UNREADABLE: u64 = 6;
+    let fixture = Fixture::new(None, 1);
+    let mut parent = fixture.parent.clone();
+    for number in 1..=8 {
+        // No signer recovers from a zero signature.
+        let tx = reth_ethereum_primitives::TransactionSigned::new_unhashed(
+            alloy_consensus::TxLegacy::default().into(),
+            alloy_primitives::Signature::new(U256::ZERO, U256::ZERO, false),
+        );
+        let transactions = if number == UNREADABLE {
+            vec![tx]
+        } else {
+            vec![]
+        };
+        let header = Header {
+            number,
+            parent_hash: parent.hash(),
+            transactions_root: alloy_consensus::proofs::calculate_transaction_root(&transactions),
+            ..parent.header().clone()
+        };
+        let body = reth_ethereum_primitives::BlockBody {
+            transactions,
+            ..Default::default()
+        };
+        parent = SealedHeader::seal_slow(header.clone());
+        fixture.l2.add_block(
+            parent.hash(),
+            reth_ethereum_primitives::Block::new(header, body),
+        );
+    }
+    fixture.reply(Err("the budget is unsized".to_owned()));
+
+    let block = fixture
+        .batcher
+        .prepare_sync_slot(
+            1,
+            ParentContext { header: parent },
+            SLOT_TIMESTAMP,
+            L1_PARENT,
+            SyncSlotMode::Steady,
+        )
+        .await
+        .expect("the slot has an empty block");
+    assert!(block.release.is_none(), "the whole range is not staged");
+    assert!(
+        fixture.composer.reply.lock().unwrap().is_some(),
+        "not asked"
+    );
+    let _ = fixture.optimistic.resolve_below_cursor(4);
+    let chunk = fixture.optimistic.partial_to_dispose(4);
+    assert!(chunk.is_some(), "blocks 1 to 4 are posted");
+}
+
 /// The composer chooses the Sync block's beneficiary and extra data: the blob
 /// budget covers the stream of a Sync block that pays another address than its
 /// parent and carries 32 bytes of extra data.
@@ -694,9 +820,10 @@ async fn the_blob_budget_covers_a_sync_block_with_its_builders_choices() {
     };
     let budget = fixture
         .batcher
-        .blob_budget(1, rollup, slot)
+        .byte_budget(1, rollup, slot)
         .await
         .unwrap()
+        .0
         .unwrap();
 
     let sync = SealedHeader::seal_slow(Header {

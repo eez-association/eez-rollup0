@@ -18,7 +18,8 @@
 //! always, each other one only before the ticket's deadline, and those left
 //! are refused for time, with no strike unless a rich Sync one carries a
 //! block already judged. The same block from several composers is imported
-//! once. A block reth refuses strikes the composer of each answer tried that
+//! once. One over the data its Sync interval has left is refused unimported.
+//! A block reth refuses strikes the composer of each answer tried that
 //! carries it: its blocks rank last for the [`STRIKE_TICKETS`] tickets after,
 //! but a strike never excludes them. The rich Sync block taken goes to the
 //! prover. A rejection strikes its composer, and the next answer held is
@@ -729,7 +730,7 @@ impl RemoteComposers {
     /// Imports the blocks of `answers` to `ticket`, asked at `asked`, best
     /// first, until this sequencer's reth accepts one; returns it with the
     /// answers behind it, or why each was refused. An answer with a
-    /// [`verdict_on`] it in `judged`, where each block reth refuses goes,
+    /// [`verdict_on`] it in `judged`, where each block refused goes,
     /// gets that [`Verdict`] without an import. No answer is tried once
     /// `until`, the ticket's deadline, has passed, but the first when
     /// `try_first`; the answers left then are released, each refused for
@@ -792,6 +793,28 @@ impl RemoteComposers {
                 continue;
             };
             let (block, payload) = (header.num_hash(), payload.clone());
+            if !rich && !judged.contains_key(&block.hash) {
+                let txs = payload.payload.transactions();
+                match (self.inner.over_data_limit)(ticket.parent, ticket.timestamp, txs) {
+                    Ok(None) => {}
+                    Ok(Some(excess)) => {
+                        let verdict = Verdict {
+                            outcome: CandidateOutcome::BlockRefused,
+                            reason: format!(
+                                "block {} is over the data limit: {excess}",
+                                block.hash
+                            ),
+                        };
+                        judged.insert(block.hash, verdict);
+                    }
+                    // This node's fault, not the composer's: no strike.
+                    Err(error) => {
+                        let reason = format!("the data left to its block is unknown: {error}");
+                        refusals.push((answer.name, reason));
+                        continue;
+                    }
+                }
+            }
             let verdict = match verdict_on(judged, block.hash, &answer.answer) {
                 Some(verdict) => verdict.clone(),
                 None => match self.import(ticket, payload, block).await {

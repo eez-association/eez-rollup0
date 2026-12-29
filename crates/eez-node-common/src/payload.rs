@@ -8,6 +8,7 @@
 //! Adapted from reth's `EthereumPayloadBuilder` at the pinned revision:
 //! <https://github.com/paradigmxyz/reth/blob/v2.11.0/crates/ethereum/node/src/payload.rs>.
 
+use eez_driver::IntervalDataLimit;
 use eez_engine::EezBuiltPayload;
 use eez_primitives::EezPrimitives;
 use reth_ethereum_engine_primitives::EthPayloadAttributes;
@@ -19,7 +20,10 @@ use reth_transaction_pool::{PoolTransaction, TransactionPool};
 /// Marker type — mirrors `EthereumPayloadBuilder` with the header rule.
 #[derive(Clone, Default, Debug)]
 #[non_exhaustive]
-pub struct EezPayloadBuilder;
+pub struct EezPayloadBuilder {
+    /// The data its blocks may add to their Sync interval, if limited.
+    pub data_limit: Option<IntervalDataLimit>,
+}
 
 impl<Types, Node, Pool, Evm> PayloadBuilderBuilder<Node, Pool, Evm> for EezPayloadBuilder
 where
@@ -45,6 +49,7 @@ where
             ctx.provider().clone(),
             pool,
             evm_config,
+            self.data_limit,
         )))
     }
 }

@@ -18,8 +18,8 @@ use tracing::{Level, event};
 
 use super::blob::{BlobCarrier, finish_blob_carrier, start_blob_sidecar, target_blob_limit};
 use super::budget::{
-    BatchBudget, BlobBytes, DEFAULT_MAX_POSTBATCH_GAS, blob_stream_len, calldata_floor_gas,
-    min_viable_postbatch_gas,
+    BatchBudget, BlobBytes, CallBytes, DEFAULT_MAX_POSTBATCH_GAS, MAX_POSTBATCH_CALL_BYTES,
+    blob_stream_len, calldata_floor_gas, min_viable_postbatch_gas, minimal_call,
 };
 use super::post_batch::{
     apply_attestations, attestation_error, batch_range, build_da_payload, build_settlement_batch,
@@ -183,13 +183,6 @@ pub(super) struct EmissionLimits {
 
 impl EmissionLimits {
     pub(super) fn from_env(timing: RollupTiming, attesters: u64) -> Self {
-        // Absent, malformed, and zero all mean "unset" — fall back to the default.
-        let read_var = |var: &str| {
-            std::env::var(var)
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .filter(|&n| n > 0)
-        };
         let k = u64::from(timing.k());
         let requested_blocks = read_var("EEZ_MAX_BLOCKS_PER_BATCH");
         let requested_gas = read_var("EEZ_MAX_POSTBATCH_GAS");
@@ -221,6 +214,14 @@ impl EmissionLimits {
             attesters,
         }
     }
+}
+
+/// Absent, malformed, and zero all mean "unset" — fall back to the default.
+pub(super) fn read_var(var: &str) -> Option<u64> {
+    std::env::var(var)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&n| n > 0)
 }
 
 /// Largest multiple of `k` not above `requested`, never below one `k`.
@@ -261,7 +262,7 @@ impl From<&str> for PreparePostBatchError {
 /// Both ends are unusable and clamp to the default: above it no tx is valid
 /// (EIP-7825), and below [`min_viable_postbatch_gas`] for `attesters` proofs
 /// every emission path refuses forever.
-fn clamp_max_postbatch_gas(requested: u64, attesters: u64) -> u64 {
+pub(super) fn clamp_max_postbatch_gas(requested: u64, attesters: u64) -> u64 {
     let min_viable = min_viable_postbatch_gas(attesters);
     if (min_viable..=DEFAULT_MAX_POSTBATCH_GAS).contains(&requested) {
         return requested;
@@ -313,13 +314,29 @@ where
         let ctx = &self.inner.posting;
         let parent_number = slot.parent_header.number();
         let timestamp = slot.timestamp;
+        let budget = self.batch_budget(rollup_id, rollup, slot).await;
+        if let Err(error) = &budget.blob {
+            // No composer can compose on it, but a chunk of the range may settle.
+            event!(
+                name: "eez.composer.sync_slot.budget_unsized",
+                Level::WARN,
+                rollup_id,
+                error = %error,
+                "the bytes left for held txs could not be sized; they stay held, and the slot degrades to a minimal postBatch",
+            );
+            return self
+                .dispatch_minimal_postbatch(ctx, rollup_id, rollup, slot)
+                .await
+                .ok()
+                .flatten();
+        }
         let ticket = SyncTicket {
             rollup_id,
             parent: slot.parent_header.clone(),
             timestamp,
             l1_parent,
             target: slot.bundle_target,
-            budget: self.batch_budget(rollup_id, rollup, slot).await,
+            budget,
             cursor,
         };
         let built = match self.inner.composer.compose_sync(ticket).await {
@@ -734,10 +751,10 @@ where
             .await
             .and_then(|raw| {
                 raw.ok_or_else(|| {
-                    PreparePostBatchError::Build(format!(
-                        "range exceeds the {} postBatch gas budget; bounded chunks cover it",
-                        self.inner.emission.max_gas
-                    ))
+                    PreparePostBatchError::Build(
+                        "range exceeds the postBatch gas, calldata or blob budget; bounded chunks cover it"
+                            .into(),
+                    )
                 })
             }) {
             Ok(raw) => raw,
@@ -853,7 +870,7 @@ where
         }
         // Candidates highest-first; each is priced exactly by
         // `prepare_post_batch_raw`, which returns `Ok(None)` when the range does
-        // not fit the gas or blob budget — then step back a whole K and re-prepare.
+        // not fit the budget — then step back a whole K and re-prepare.
         // The gate precedes witness assembly and proving, so a rejected
         // candidate costs one block walk plus one encode.
         let candidates = self.empty_chunk_boundaries(rollup, cursor, snapped)?;
@@ -939,7 +956,7 @@ where
             return Ok(());
         }
         Err(format!(
-            "every empty on-grid boundary in ({cursor}, {snapped}] exceeds the {} gas budget \
+            "every empty on-grid boundary in ({cursor}, {snapped}] exceeds the {} gas, calldata or blob budget \
              ({over_budget} candidates priced); retrying next slot",
             self.inner.emission.max_gas,
         ))
@@ -1070,89 +1087,107 @@ where
     }
 
     /// The limits a Sync block's drain charges against: the emission caps, and
-    /// the blob bytes left after the committed range the post must carry.
+    /// the call and blob bytes left after the committed range the post must carry.
     pub(super) async fn batch_budget(
         &self,
         rollup_id: u64,
         rollup: &RollupState<L2>,
         slot: SlotTarget<'_>,
     ) -> BatchBudget {
+        let (blob, call) = match self.byte_budget(rollup_id, rollup, slot).await {
+            Ok((blob, call)) => (Ok(blob), call),
+            Err(error) => (Err(error), CallBytes::default()),
+        };
         BatchBudget {
             max_user_txs: self.inner.emission.max_user_txs,
             max_gas: self.inner.emission.max_gas,
             attesters: self.inner.emission.attesters,
-            blob: self.blob_budget(rollup_id, rollup, slot).await,
+            blob,
+            call,
         }
     }
 
     /// Blob bytes for the drain, sized with the fork allowance the post
-    /// resolves, after reserving the committed range and terminal metadata.
-    async fn blob_budget(
+    /// resolves, and call bytes, both after reserving the committed range and
+    /// terminal metadata.
+    async fn byte_budget(
         &self,
         rollup_id: u64,
         rollup: &RollupState<L2>,
         slot: SlotTarget<'_>,
-    ) -> Result<Option<BlobBytes>, String> {
+    ) -> Result<(Option<BlobBytes>, CallBytes), String> {
         let SlotTarget {
             parent_header,
             bundle_target,
             ..
         } = slot;
         let ctx = &self.inner.posting;
-        Ok(match &ctx.blob_posting {
+        let max_blobs = match &ctx.blob_posting {
             None => None,
-            Some(config) => {
-                let max_blobs = target_blob_limit(
+            Some(config) => Some(
+                target_blob_limit(
                     &ctx.l1_provider,
                     config,
                     self.inner.emission.timing.l1_block_time(),
                     bundle_target,
                 )
                 .await?
-                .max_blobs;
-                let from = rollup
-                    .l1_head
-                    .cursor()
-                    .checked_add(1)
-                    .ok_or("DA cursor overflow")?;
-                let mut blocks: Vec<_> = self
-                    .committed_da_blocks(rollup, parent_header, from)?
-                    .into_iter()
-                    .map(|(_, block)| block)
-                    .collect();
-                // The composer chooses the Sync block's beneficiary and extra
-                // data. Values that differ from its parent's start a new run
-                // of each, and the longest extra data costs the most. The
-                // stream is not compressed, so any such values cost the same.
-                let first_extra_byte = parent_header.extra_data().first().copied();
-                blocks.push(eez_payload_codec::SpanBlock {
-                    beneficiary: parent_header.beneficiary().into_array().map(|byte| !byte),
-                    extra_data: vec![
-                        !first_extra_byte.unwrap_or_default();
-                        eez_payload_codec::MAX_EXTRA_DATA
-                    ],
-                    transactions: Vec::new(),
-                });
-                let used = blob_stream_len(rollup_id, &blocks, &[])?;
-                // Catch-up ranges may span several intervals. Only the trailing
-                // K blocks define the empty-interval eviction floor; preserve their
-                // beneficiary/extra-data runs, but discard committed transactions.
-                let k = usize::try_from(self.inner.emission.timing.k())
-                    .map_err(|error| format!("DA interval overflow: {error}"))?;
-                let empty_interval: Vec<_> = blocks[blocks.len().saturating_sub(k)..]
-                    .iter()
-                    .map(|block| eez_payload_codec::SpanBlock {
-                        transactions: Vec::new(),
-                        ..block.clone()
-                    })
-                    .collect();
-                Some(BlobBytes {
-                    limit: max_blobs.saturating_mul(eez_payload_codec::LOGICAL_BYTES_PER_BLOB),
-                    used,
-                    floor: blob_stream_len(rollup_id, &empty_interval, &[])?,
-                })
-            }
-        })
+                .max_blobs,
+            ),
+        };
+        let from = rollup
+            .l1_head
+            .cursor()
+            .checked_add(1)
+            .ok_or("DA cursor overflow")?;
+        let mut blocks: Vec<_> = self
+            .committed_da_blocks(rollup, parent_header, from)?
+            .into_iter()
+            .map(|(_, block)| block)
+            .collect();
+        // The composer chooses the Sync block's beneficiary and extra
+        // data. Values that differ from its parent's start a new run
+        // of each, and the longest extra data costs the most. The
+        // stream is not compressed, so any such values cost the same.
+        let first_extra_byte = parent_header.extra_data().first().copied();
+        blocks.push(eez_payload_codec::SpanBlock {
+            beneficiary: parent_header.beneficiary().into_array().map(|byte| !byte),
+            extra_data: vec![
+                !first_extra_byte.unwrap_or_default();
+                eez_payload_codec::MAX_EXTRA_DATA
+            ],
+            transactions: Vec::new(),
+        });
+        let used = blob_stream_len(rollup_id, &blocks, &[])?;
+        // Catch-up ranges may span several intervals. Only the trailing
+        // K blocks define the empty-interval eviction floor; preserve their
+        // beneficiary/extra-data runs, but discard committed transactions.
+        let k = usize::try_from(self.inner.emission.timing.k())
+            .map_err(|error| format!("DA interval overflow: {error}"))?;
+        let empty_interval: Vec<_> = blocks[blocks.len().saturating_sub(k)..]
+            .iter()
+            .map(|block| eez_payload_codec::SpanBlock {
+                transactions: Vec::new(),
+                ..block.clone()
+            })
+            .collect();
+        let floor = blob_stream_len(rollup_id, &empty_interval, &[])?;
+        // The call names the blobs, or carries the stream itself.
+        let attesters = self.inner.quorum.len();
+        let call_len = |stream| {
+            let (stream, blobs) = max_blobs.map_or((stream, 0), |blobs| (0, blobs));
+            minimal_call(stream, blobs, attesters).map(|call| call.len())
+        };
+        let call = CallBytes {
+            used: call_len(used)?,
+            floor: call_len(floor)?,
+        };
+        let blob = max_blobs.map(|max_blobs| BlobBytes {
+            limit: max_blobs.saturating_mul(eez_payload_codec::LOGICAL_BYTES_PER_BLOB),
+            used,
+            floor,
+        });
+        Ok((blob, call))
     }
 
     /// Read committed DA from the parent's ancestry, including pending blocks.
@@ -1428,7 +1463,8 @@ where
         let over_blobs = physical_blobs
             .as_ref()
             .is_some_and(|physical| physical.blobs.len() > physical.limit.max_blobs);
-        if projected_gas > ceiling || over_blobs {
+        let over_bytes = calldata_bytes > MAX_POSTBATCH_CALL_BYTES;
+        if projected_gas > ceiling || over_bytes || over_blobs {
             event!(
                 name: "eez.composer.emission.candidate_over_budget",
                 Level::DEBUG,
@@ -1439,7 +1475,7 @@ where
                 ceiling,
                 calldata_bytes,
                 blobs = batch.blobIndices.len(),
-                "candidate range exceeds the postBatch gas or blob budget",
+                "candidate range exceeds the postBatch gas, calldata or blob budget",
             );
             return Ok(None);
         }

@@ -45,7 +45,7 @@ pub use block_producer::{BlockProducer, HeldPoolComposer};
 pub use client::{EndpointError, Refused, Request, SequencerClient, SequencerEndpoint};
 pub use config::{ComposeConfig, Mismatch, chain_spec_digest};
 pub use newest_ticket::NewestTicket;
-pub use remote_composers::RemoteComposers;
+pub use remote_composers::{DataLimitCheck, RemoteComposers};
 pub use remote_sync::{check_sync_compose_time, sync_compose_time};
 pub use server::ComposeServer;
 pub use ticket::{Ticket, TicketKind};

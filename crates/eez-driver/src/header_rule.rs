@@ -21,11 +21,11 @@ use reth_chainspec::{EthChainSpec, EthereumHardforks};
 use reth_evm::NextBlockEnvAttributes;
 
 /// The version of the rules that decide on our side whether an L2 block is
-/// valid: this header rule and the block builders that follow it. Bumped
-/// whenever a change makes a block built by one release invalid for another,
-/// so that a composer and a sequencer of two such releases refuse to pair
-/// instead of refusing every block.
-pub const BLOCK_RULES_VERSION: u32 = 1;
+/// valid: this header rule, the data limit of a Sync interval and the block
+/// builders that follow them. Bumped whenever a change makes a block built by
+/// one release invalid for another, so that a composer and a sequencer of two
+/// such releases refuse to pair instead of refusing every block.
+pub const BLOCK_RULES_VERSION: u32 = 2;
 
 /// The extra data this node's builders write. The rule does not fix it: the
 /// builder chooses it, and the DA payload carries each block's.

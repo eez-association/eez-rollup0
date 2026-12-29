@@ -1,7 +1,7 @@
 //! Composer blob posting: capacity, fee limits, and sidecar preparation.
 
 use alloy_primitives::Bytes;
-use reth_chainspec::{ChainSpec, EthChainSpec as _, EthereumHardforks as _};
+use reth_chainspec::{ChainSpec, EthChainSpec as _, EthereumHardforks as _, Hardforks as _};
 
 /// Fork schedule and fee cap for blob posting.
 #[derive(Clone, Debug)]
@@ -130,6 +130,16 @@ fn blob_limit_at(spec: &ChainSpec, timestamp: u64) -> Option<ActiveBlobLimit> {
         max_blobs,
         sidecar_encoding,
     })
+}
+
+/// The blobs one settlement transaction may carry from each fork of `spec` on,
+/// as (activation timestamp, blobs); forks without blobs are left out.
+pub(super) fn blob_limits(spec: &ChainSpec) -> Vec<(u64, usize)> {
+    spec.forks_iter()
+        .filter_map(|(_, condition)| condition.as_timestamp())
+        .chain(spec.blob_params.scheduled.iter().map(|(from, _)| *from))
+        .filter_map(|from| Some((from, blob_limit_at(spec, from)?.max_blobs)))
+        .collect()
 }
 
 /// Fee headroom over the observed blob base fee, bounded by the operator's cap.
