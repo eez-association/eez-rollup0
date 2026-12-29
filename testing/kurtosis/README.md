@@ -621,6 +621,10 @@ Kurtosis assigns different host ports automatically. Remember that
 - `composers.star`, `composers-args.yaml`, `run-composers.sh` and
   `scripts/verify-composers.sh`: the sequencer-and-composers topology, its
   profile, its driver and its checks (below).
+- `sequencers-args.yaml`, `run-sequencers.sh`, `scripts/ha-status.sh`,
+  `scripts/ha-fault.sh` and `scripts/verify-sequencer-group.sh` (with
+  `scripts/ha-lib.sh`): a Raft group of sequencers, its profile, driver,
+  status, fault injection and checks (below).
 
 ### Reorging L1
 
@@ -722,3 +726,50 @@ and a `mixed-pure` wave with reverting calls through each other composer, then
 check and the L1-derived follower against the sequencer. `EEZ_KEEP_ENCLAVE=1`
 leaves the enclave running. `verify-fault-recovery.sh` restarts `eez-node` and
 runs only on the single process. No CI job runs this topology.
+
+### A group of sequencers
+
+`eez.sequencers` (default `1`, the one `eez-sequencer` above) of 3 to 5 starts
+that many members of one Raft group ([high availability](../../docs/conductor.md)),
+`eez-sequencer-1` to `eez-sequencer-<n>`, on the blob profile only. The members
+start together and share the sequencer key, the poster key and the proof
+signer. Each has its own L2 datadir, conductor database (`/data/conductor`),
+compose listener, TLS certificate naming its host and conductor config
+(`/identity/conductor.json`: member 1 bootstraps, every member gets the same
+peer map and a token made by the identity task). Its conductor listener is port
+`conductor` (9546) and its p2p overlay port 9600. Each composer lists every
+member in `EEZ_SEQUENCER_URL`. Beside the L1-only `eez-l2-follower`,
+`eez-l2-overlay-follower` takes the group's signed heads from the overlay and
+their blocks from its devp2p peers. `sequencers-args.yaml` is `composers-args.yaml` with
+three members and three composers:
+
+```bash
+export KURTOSIS_ENCLAVE=eez-sequencers
+EEZ_KEEP_ENCLAVE=1 bash testing/kurtosis/run-sequencers.sh
+bash testing/kurtosis/scripts/ha-status.sh
+bash testing/kurtosis/scripts/ha-fault.sh kill 1        # SIGKILL member 1; ha-fault.sh start 1 restarts it
+bash testing/kurtosis/scripts/ha-fault.sh transfer 2    # the leader hands leadership to member 2
+bash testing/kurtosis/scripts/ha-fault.sh delay 70      # 70 ms Raft round trip between all members
+bash testing/kurtosis/scripts/ha-fault.sh clear         # undo every fault
+bash testing/kurtosis/scripts/verify-sequencer-group.sh
+```
+
+`run-sequencers.sh` starts the enclave as `start.sh` does, waits for a ready
+leader that every composer has joined, runs a `mixed-pure` wave with reverting
+calls through each composer, then `verify-sequencer-group.sh` and the
+blob-carrier check. `ha-status.sh` prints one line per member from its
+`/status` (leader or standby, term, epoch, committed head, own head, ready,
+quarantined) and the heads of the composers and followers. `ha-fault.sh`
+without arguments lists its faults: kill, stop, start, pause, resume, transfer,
+cutting one member's Raft traffic, isolating it, cutting it from the L1 RPC and
+beacon nodes, a Raft delay between all members (half the round trip on each
+side, with jitter and loss) or from one member, and `clear`. The network
+faults run `iptables` and `tc netem` in the member's network namespace from a
+`nicolaka/netshoot:v0.13` container with `NET_ADMIN`, matching the members'
+addresses and the conductor port, so L1 and compose traffic keep their path; a
+restart of the member drops them. `verify-sequencer-group.sh` (its header lists
+its checks) compares the block hashes of every member, composer and follower,
+the L1-only follower's safe block with the rollup's commitment on L1, the
+standbys' heads with the committed head, and the members' logs. The scripts
+reach the containers at their enclave addresses, which a Linux Docker host
+routes to.

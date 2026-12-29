@@ -43,8 +43,13 @@ eez_devnet_ports_main() {
             return 1
         fi
     else
-        sequencer_rpc="$(eez_devnet_port eez-sequencer l2-rpc 2>/dev/null)" || {
-            echo "could not resolve eez-node/l2-rpc or eez-sequencer/l2-rpc in enclave '$enclave'" >&2
+        # The one eez-sequencer, else the first member of a group that runs.
+        local member
+        for member in eez-sequencer eez-sequencer-{1..5}; do
+            sequencer_rpc="$(eez_devnet_port "$member" l2-rpc 2>/dev/null)" && break
+        done
+        [[ -n "$sequencer_rpc" ]] || {
+            echo "could not resolve eez-node/l2-rpc or eez-sequencer[-<n>]/l2-rpc in enclave '$enclave'" >&2
             return 1
         }
         node="eez-composer-${EEZ_DEVNET_COMPOSER:-1}"

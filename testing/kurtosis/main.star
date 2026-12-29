@@ -1,5 +1,6 @@
 # Kurtosis local network: canonical L1, builder stack, and eez-node, or an
-# eez-sequencer with eez.composers composers (composers.star).
+# eez-sequencer (or a Raft group of eez.sequencers) with eez.composers
+# composers (composers.star).
 
 ethereum_package = import_module(
     "github.com/ethpandaops/ethereum-package/main.star@199620b24ac979c676010c5a68b2893c2bce4f1f"
@@ -55,6 +56,11 @@ def run(plan, args):
     ):
         fail("eez.compose_time_ms must be a positive integer of milliseconds")
     composers = composers_star.count_from_args(eez)
+    sequencers = composers_star.sequencers_from_args(eez, composers)
+    group = len(sequencers) > 1
+    if group and settlement_profile != "blob":
+        # Its checks compare the members with the blob profile's eez-l2-follower.
+        fail("eez.sequencers above 1 needs eez.settlement_profile: blob")
 
     # Pair B: canonical L1, validators, and MEV stack.
     eth = ethereum_package.run(plan, eth_args)
@@ -93,7 +99,9 @@ def run(plan, args):
 
     identity = {}
     if composers > 0:
-        identity = composers_star.identities(plan, eez, composers, L2_P2P_PORT)
+        identity = composers_star.identities(
+            plan, eez, sequencers, composers, L2_P2P_PORT
+        )
 
     # Deploy protocol contracts and emit /out/deployments.env + /out/l2-genesis.json.
     deploy = plan.run_sh(
@@ -290,45 +298,57 @@ def run(plan, args):
 
     node_image = eez.get("eez_node_image", "eez-node:dev")
     if composers > 0:
-        l2_service = composers_star.SEQUENCER
-        # The sequencer side alone, on the canonical L1: no embedded L1.
-        plan.add_service(
-            name=composers_star.SEQUENCER,
-            config=ServiceConfig(
-                image=node_image,
-                ports={
-                    "l2-rpc": PortSpec(
-                        number=L2_RPC_PORT,
-                        transport_protocol="TCP",
-                        application_protocol="http",
-                        wait=composers_star.PORT_WAIT,
-                    ),
-                    "compose": PortSpec(
-                        number=composers_star.COMPOSE_PORT,
-                        transport_protocol="TCP",
-                        wait=composers_star.PORT_WAIT,
-                    ),
-                },
-                files={
-                    "/out": deploy.files_artifacts[0],
-                    "/genesis": "el_cl_genesis_data",
-                    "/identity": identity[composers_star.SEQUENCER],
-                },
-                env_vars=merged(
-                    shared_env,
-                    sequencer_side_env,
-                    composers_star.sequencer_env(eez),
-                    {"EEZ_L1_RPC_URL": l1_el.rpc_http_url},
-                ),
-                entrypoint=["/bin/sh", "-c"],
-                cmd=[
-                    l2_node_cmd(
-                        "eez-sequencer",
-                        composers_star.PEER_SETUP,
-                        composers_star.PEER_FLAGS,
-                    )
-                ],
+        l2_service = sequencers[0]
+        # The sequencer side alone, on the canonical L1: no embedded L1. A
+        # group's members start together, since none leads before a majority
+        # has joined.
+        sequencer_ports = {
+            "l2-rpc": PortSpec(
+                number=L2_RPC_PORT,
+                transport_protocol="TCP",
+                application_protocol="http",
+                wait=composers_star.PORT_WAIT,
             ),
+            "compose": PortSpec(
+                number=composers_star.COMPOSE_PORT,
+                transport_protocol="TCP",
+                wait=composers_star.PORT_WAIT,
+            ),
+        }
+        if group:
+            sequencer_ports["conductor"] = PortSpec(
+                number=composers_star.CONDUCTOR_PORT,
+                transport_protocol="TCP",
+                application_protocol="http",
+                wait=None,
+            )
+        plan.add_services(
+            configs={
+                name: ServiceConfig(
+                    image=node_image,
+                    ports=sequencer_ports,
+                    files={
+                        "/out": deploy.files_artifacts[0],
+                        "/genesis": "el_cl_genesis_data",
+                        "/identity": identity[name],
+                    },
+                    env_vars=merged(
+                        shared_env,
+                        sequencer_side_env,
+                        composers_star.sequencer_env(eez, group),
+                        {"EEZ_L1_RPC_URL": l1_el.rpc_http_url},
+                    ),
+                    entrypoint=["/bin/sh", "-c"],
+                    cmd=[
+                        l2_node_cmd(
+                            "eez-sequencer",
+                            composers_star.sequencer_setup(group),
+                            composers_star.PEER_FLAGS,
+                        )
+                    ],
+                )
+                for name in sequencers
+            }
         )
         for n in range(1, composers + 1):
             name = composers_star.composer_service(n)
@@ -356,7 +376,9 @@ def run(plan, args):
                         "/identity": identity[name],
                     },
                     env_vars=merged(
-                        shared_env, composer_side_env, composers_star.composer_env(n)
+                        shared_env,
+                        composer_side_env,
+                        composers_star.composer_env(n, sequencers),
                     ),
                     entrypoint=["/bin/sh", "-c"],
                     cmd=[
@@ -372,6 +394,42 @@ def run(plan, args):
                 name=name + "-lighthouse",
                 config=lighthouse_config(
                     eez, jwt.files_artifacts[0], participants, name
+                ),
+            )
+        if group:
+            # Follows the group's signed heads from the overlay and fetches
+            # their blocks from its devp2p peers.
+            plan.add_service(
+                name=composers_star.OVERLAY_FOLLOWER,
+                config=ServiceConfig(
+                    image=node_image,
+                    ports={
+                        "l2-rpc": PortSpec(
+                            number=L2_RPC_PORT,
+                            transport_protocol="TCP",
+                            application_protocol="http",
+                        ),
+                    },
+                    files={
+                        "/out": deploy.files_artifacts[0],
+                        "/identity": identity[composers_star.OVERLAY_FOLLOWER],
+                    },
+                    env_vars=merged(
+                        follower_env,
+                        {
+                            "EEZ_P2P_LISTEN": "/ip4/0.0.0.0/tcp/{}".format(
+                                composers_star.OVERLAY_PORT
+                            )
+                        },
+                    ),
+                    entrypoint=["/bin/sh", "-c"],
+                    cmd=[
+                        l2_node_cmd(
+                            "eez-follower",
+                            composers_star.overlay_follower_setup(),
+                            composers_star.PEER_FLAGS,
+                        )
+                    ],
                 ),
             )
     else:
