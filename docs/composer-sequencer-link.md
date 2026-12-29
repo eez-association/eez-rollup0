@@ -110,6 +110,13 @@ counts as a lost link, and the composer tries again (250 ms, doubling to 5 s bet
 `testing/kurtosis/composers-args.yaml` runs one sequencer and two composers over mutual TLS on a
 local Kurtosis devnet.
 
+For [replicated sequencers](conductor.md), direct this link to the ready
+leader. Each subscription retry dials a new connection. Demotion ends the
+session, and reactivation starts a new session even on the same process.
+A provisional parent on this link uses the `EEZ Composer Head` signing
+domain. Only the committed head can carry a public overlay signature.
+Upgrade the composers to support this domain before enabling replication.
+
 ## Sessions and identity
 
 A composer process chooses a **secret** of 32 random bytes when it starts and never logs it;

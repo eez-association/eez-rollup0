@@ -1,6 +1,6 @@
 //! The txs a node keeps out of its L2 pool after it drops their blocks.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
 
@@ -69,9 +69,23 @@ pub fn cross_chain_user_txs<P: BlockReader>(
 /// them. The exception is a head more than [`REFUSED_BLOCKS`] above that
 /// block, which the node retreated from and its pool has not heard of yet:
 /// that notification ends the refusal early.
-/// Held in memory: a restart forgets them. Clones share one set.
+/// Clones share one set. A replicated sequencer restores it before replay.
 #[derive(Debug, Clone, Default)]
-pub struct RefusedTxs(Arc<Mutex<HashMap<TxHash, u64>>>);
+pub struct RefusedTxs(Arc<Mutex<Refusals>>);
+
+#[derive(Debug, Default)]
+struct Refusals {
+    tip: u64,
+    // Stable order for comparing replicated checkpoints. Expiry is a local
+    // notification, not a mutation to the last replicated production step.
+    entries: BTreeMap<TxHash, Window>,
+}
+
+#[derive(Debug)]
+struct Window {
+    until: u64,
+    active: bool,
+}
 
 impl RefusedTxs {
     /// Refuses `hashes`, txs of blocks dropped up to `last_dropped`, until the
@@ -80,9 +94,13 @@ impl RefusedTxs {
     pub fn refuse(&self, hashes: impl IntoIterator<Item = TxHash>, last_dropped: u64) {
         let until = last_dropped.saturating_add(REFUSED_BLOCKS);
         let mut refused = self.0.lock().expect("refused txs mutex poisoned");
+        refused.entries.retain(|_, w| w.active);
         for hash in hashes {
-            let window = refused.entry(hash).or_insert(until);
-            *window = (*window).max(until);
+            let window = refused.entries.entry(hash).or_insert(Window {
+                until,
+                active: true,
+            });
+            window.until = window.until.max(until);
         }
     }
 
@@ -92,15 +110,51 @@ impl RefusedTxs {
         self.0
             .lock()
             .expect("refused txs mutex poisoned")
-            .contains_key(hash)
+            .entries
+            .get(hash)
+            .is_some_and(|w| w.active)
     }
 
     /// Ends the refusals whose window the node's new head `head` closes.
     pub fn expire(&self, head: u64) {
+        let mut refused = self.0.lock().expect("refused txs mutex poisoned");
+        refused.tip = head;
+        for w in refused.entries.values_mut() {
+            w.active &= w.until > head;
+        }
+    }
+
+    /// Ordered windows, including any that expired since the last drop.
+    #[must_use]
+    pub fn checkpoint(&self) -> Vec<(TxHash, u64)> {
         self.0
             .lock()
             .expect("refused txs mutex poisoned")
-            .retain(|_, until| *until > head);
+            .entries
+            .iter()
+            .map(|(&hash, w)| (hash, w.until))
+            .collect()
+    }
+
+    /// Recover before replay. Preserve local drops, and never reactivate the
+    /// same window just because a reorg lowered the local pool's tip.
+    pub fn merge(&self, saved: Vec<(TxHash, u64)>) {
+        let mut refused = self.0.lock().expect("refused txs mutex poisoned");
+        let tip = refused.tip;
+        let mut entries = std::mem::take(&mut refused.entries);
+        for (hash, until) in saved {
+            let window = match entries.remove(&hash) {
+                Some(local) if local.until >= until => local,
+                _ => Window {
+                    until,
+                    active: until > tip,
+                },
+            };
+            refused.entries.insert(hash, window);
+        }
+        refused
+            .entries
+            .extend(entries.into_iter().filter(|(_, w)| w.active));
     }
 
     /// The hook that refuses into this set.
@@ -264,5 +318,28 @@ mod tests {
         refused.refuse([hash], 200);
         refused.expire(300 + REFUSED_BLOCKS - 1);
         assert!(refused.refuses(&hash));
+    }
+
+    #[test]
+    fn restore_keeps_local_drops_and_expiry_across_retreats() {
+        let old = TxHash::repeat_byte(1);
+        let local = TxHash::repeat_byte(2);
+        let refused = RefusedTxs::default();
+        refused.refuse([local], 30);
+        let saved = vec![(old, 10 + REFUSED_BLOCKS), (local, 20 + REFUSED_BLOCKS)];
+        refused.merge(saved.clone());
+        assert!(refused.refuses(&old));
+        let captured = refused.checkpoint();
+        refused.expire(10 + REFUSED_BLOCKS);
+        refused.merge(saved.clone());
+        refused.expire(9);
+        refused.merge(saved);
+        assert!(!refused.refuses(&old));
+        assert!(refused.refuses(&local));
+        assert_eq!(refused.checkpoint(), captured);
+        refused.refuse([old], 9);
+        assert!(refused.refuses(&old));
+        refused.expire(25 + REFUSED_BLOCKS);
+        assert!(refused.refuses(&local));
     }
 }

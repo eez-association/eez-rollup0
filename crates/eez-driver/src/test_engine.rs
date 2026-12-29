@@ -41,6 +41,8 @@ pub(crate) enum MockStatus {
     Valid,
     Syncing,
     Invalid,
+    /// `newPayload` only: reth accepted the block without validating it.
+    Accepted,
 }
 
 #[derive(Debug, Default)]
@@ -198,6 +200,7 @@ impl MockEngine {
         });
         match state.fcu_statuses.pop_front().unwrap_or(MockStatus::Valid) {
             MockStatus::Syncing => OnForkChoiceUpdated::syncing(),
+            MockStatus::Accepted => panic!("forkchoiceUpdated never answers ACCEPTED"),
             MockStatus::Invalid => OnForkChoiceUpdated::with_invalid(invalid()),
             MockStatus::Valid => {
                 let status = PayloadStatus::new(PayloadStatusEnum::Valid, Some(head));
@@ -225,6 +228,7 @@ impl MockEngine {
             MockStatus::Valid => PayloadStatus::new(PayloadStatusEnum::Valid, Some(hash)),
             MockStatus::Syncing => PayloadStatus::from_status(PayloadStatusEnum::Syncing),
             MockStatus::Invalid => invalid(),
+            MockStatus::Accepted => PayloadStatus::from_status(PayloadStatusEnum::Accepted),
         }
     }
 

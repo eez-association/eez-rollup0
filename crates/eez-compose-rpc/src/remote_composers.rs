@@ -146,6 +146,7 @@ pub(crate) struct Inner {
 
 #[derive(Default)]
 pub(crate) struct State {
+    standby: bool,
     pub(crate) sessions: Sessions,
     /// The id of the last ticket issued; the first is 1.
     pub(crate) last_ticket: u64,
@@ -179,6 +180,22 @@ impl std::fmt::Debug for RemoteComposers {
 }
 
 impl RemoteComposers {
+    /// End current subscriptions and discard answers from this leadership.
+    pub fn stand_by(&self) {
+        let mut state = self.lock();
+        state.standby = true;
+        state.sessions.stand_by();
+        state.open = None;
+        state.closed.clear();
+        state.sync_answers = None;
+        state.batch_builder.clear();
+    }
+
+    /// Reopen subscriptions only after promotion and recovery.
+    pub fn resume(&self) {
+        self.lock().standby = false;
+    }
+
     /// Asks for `rollup_id`'s blocks under the header rule of `chain_spec`:
     /// each Live, Future and plain Sync block within `timeout`, or less when
     /// the Sync trigger says so, each rich Sync block by the Sync block's
@@ -240,6 +257,9 @@ impl RemoteComposers {
     /// The table of sessions is full.
     pub(crate) fn subscribe(&self, instance: B128, name: &str) -> Result<Joined, Status> {
         let mut state = self.lock();
+        if state.standby {
+            return Err(Status::unavailable("sequencer on standby"));
+        }
         let next_ticket = state.last_ticket + 1;
         let mut joined = state.sessions.subscribe(instance, name, next_ticket)?;
         self.inner

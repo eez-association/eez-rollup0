@@ -28,7 +28,10 @@
 //! (reth's persisted safe/finalized, or genesis on a fresh chain).
 
 use core::fmt;
-use std::sync::Arc;
+#[cfg(test)]
+use eez_conductor::Conductor;
+pub use eez_coordination::{Authority, Session};
+use std::sync::{Arc, OnceLock};
 
 use alloy_primitives::B256;
 use alloy_rpc_types_engine::{
@@ -50,6 +53,31 @@ use crate::error::{DriverError, DriverResult};
 /// more than a couple at a time would indicate the engine is wedged
 /// anyway.
 const COMMAND_BUFFER: usize = 16;
+
+/// Application adapter for commit-before-publication. Installed once at boot;
+/// all handle clones and the actor share the same adapter.
+#[async_trait::async_trait]
+pub trait PayloadJournal<T: PayloadTypes>: Send + Sync {
+    fn authority(&self) -> Arc<dyn Authority>;
+    async fn commit(
+        &self,
+        session: Session,
+        payload: &T::ExecutionData,
+        header: &SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>,
+    ) -> DriverResult<()>;
+    async fn checkpoint(&self, session: Session) -> DriverResult<()>;
+    async fn delivery(
+        &self,
+        session: Session,
+        id: String,
+        data: Vec<u8>,
+        block: Option<(
+            &T::ExecutionData,
+            &SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>,
+        )>,
+    ) -> DriverResult<()>;
+}
+type Journal<T> = Arc<OnceLock<Arc<dyn PayloadJournal<T>>>>;
 
 /// A block the engine built on the committer's head, not yet imported or adopted.
 pub struct BuiltBlock<T: PayloadTypes> {
@@ -109,7 +137,15 @@ enum CommitCommand<T: PayloadTypes> {
         header: SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>,
         response: oneshot::Sender<DriverResult<()>>,
     },
+    Validate {
+        payload: T::ExecutionData,
+        response: oneshot::Sender<DriverResult<()>>,
+    },
     Derive {
+        session: Option<Session>,
+        /// Journal this block now. False defers it to the next journaled
+        /// descendant, whose branch carries it atomically (a Sync-slot burst).
+        journal: bool,
         payload: <T as PayloadTypes>::ExecutionData,
         header: SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>,
         /// Emit this block to the prover witness feed. TRUE only for a PRODUCED
@@ -144,6 +180,7 @@ pub struct DeriveOutcome {
 /// lag).
 pub struct BlockCommitterHandle<T: PayloadTypes> {
     sender: mpsc::Sender<CommitCommand<T>>,
+    journal: Journal<T>,
     last_header: watch::Receiver<SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>>,
     /// Held by the Deriver across a whole batch reconcile and by the
     /// Sequencer across each commit, so their head moves never interleave.
@@ -155,6 +192,7 @@ impl<T: PayloadTypes> Clone for BlockCommitterHandle<T> {
     fn clone(&self) -> Self {
         Self {
             sender: self.sender.clone(),
+            journal: self.journal.clone(),
             last_header: self.last_header.clone(),
             reconcile_lock: Arc::clone(&self.reconcile_lock),
         }
@@ -190,7 +228,9 @@ where
         let (sender, receiver) = mpsc::channel(COMMAND_BUFFER);
         let initial_hash = initial_header.hash();
         let (head_tx, last_header) = watch::channel(initial_header);
+        let journal = Arc::new(OnceLock::new());
         let actor = Actor {
+            journal: journal.clone(),
             receiver,
             to_engine,
             payload_builder,
@@ -202,10 +242,20 @@ where
         };
         tokio::spawn(actor.run());
         Self {
+            journal,
             sender,
             last_header,
             reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+
+    pub fn install_journal(&self, journal: Arc<dyn PayloadJournal<T>>) -> DriverResult<()> {
+        self.journal
+            .set(journal)
+            .map_err(|_| DriverError::Coordination("journal already installed".into()))
+    }
+    pub fn journal(&self) -> Option<Arc<dyn PayloadJournal<T>>> {
+        self.journal.get().cloned()
     }
 
     /// [`Self::spawn`] with anchors read from `provider`: head from the best
@@ -520,6 +570,30 @@ where
             .map_err(|_| DriverError::CommitterClosed)?
     }
 
+    fn production_session(&self) -> DriverResult<Option<Session>> {
+        match self.journal.get() {
+            // The journal write before adoption fences this session.
+            Some(journal) => journal
+                .authority()
+                .local_session()
+                .map(Some)
+                .map_err(|e| DriverError::Coordination(e.to_string())),
+            None => Ok(None),
+        }
+    }
+    /// Execute/validate a payload without changing forkchoice or authorizing
+    /// publication. Used before durably authorizing a bundle containing it.
+    pub async fn validate_payload(
+        &self,
+        payload: <T as PayloadTypes>::ExecutionData,
+    ) -> DriverResult<()> {
+        let (response, reply) = oneshot::channel();
+        self.sender
+            .send(CommitCommand::Validate { payload, response })
+            .await
+            .map_err(|_| DriverError::CommitterClosed)?;
+        reply.await.map_err(|_| DriverError::CommitterClosed)?
+    }
     /// Commit a Deriver-built [`ExecutionData`] via `newPayloadV3` +
     /// head-FCU. `safe` / `finalized` are unchanged; move them via
     /// [`Self::advance_safe_finalized`].
@@ -535,9 +609,49 @@ where
         header: SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>,
         feed_witness: bool,
     ) -> DriverResult<DeriveOutcome> {
+        // L1 reconciliation and replica replay are authoritative independently
+        // of production leadership. Witness capture must not imply journaling.
+        self.send_derived(payload, header, feed_witness, None, true)
+            .await
+    }
+
+    /// Commit locally produced work under the caller's production authority.
+    pub async fn commit_produced(
+        &self,
+        payload: <T as PayloadTypes>::ExecutionData,
+        header: SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>,
+    ) -> DriverResult<DeriveOutcome> {
+        self.send_derived(payload, header, true, self.production_session()?, true)
+            .await
+    }
+
+    /// Like [`Self::commit_produced`], but leaves journaling to the next
+    /// journaled descendant: its Raft write carries this block in its branch.
+    /// Saves one quorum write per block in a burst. The block is adopted
+    /// locally. It can be a provisional parent on compose.v1, but no public
+    /// signature can be issued for it before that write commits.
+    pub async fn commit_produced_deferred(
+        &self,
+        payload: <T as PayloadTypes>::ExecutionData,
+        header: SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>,
+    ) -> DriverResult<DeriveOutcome> {
+        self.send_derived(payload, header, true, self.production_session()?, false)
+            .await
+    }
+
+    async fn send_derived(
+        &self,
+        payload: <T as PayloadTypes>::ExecutionData,
+        header: SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>,
+        feed_witness: bool,
+        session: Option<Session>,
+        journal: bool,
+    ) -> DriverResult<DeriveOutcome> {
         let (response_tx, response_rx) = oneshot::channel();
         self.sender
             .send(CommitCommand::Derive {
+                session,
+                journal,
                 payload,
                 header,
                 feed_witness,
@@ -552,6 +666,7 @@ where
 }
 
 struct Actor<T: PayloadTypes> {
+    journal: Journal<T>,
     receiver: mpsc::Receiver<CommitCommand<T>>,
     to_engine: ConsensusEngineHandle<T>,
     payload_builder: PayloadBuilderHandle<T>,
@@ -600,6 +715,9 @@ where
     async fn run(mut self) {
         while let Some(cmd) = self.receiver.recv().await {
             match cmd {
+                CommitCommand::Validate { payload, response } => {
+                    let _ = response.send(self.import(payload).await);
+                }
                 CommitCommand::Build {
                     parent_hash,
                     attrs,
@@ -639,12 +757,16 @@ where
                     let _ = response.send(Ok(()));
                 }
                 CommitCommand::Derive {
+                    session,
+                    journal,
                     payload,
                     header,
                     feed_witness,
                     response,
                 } => {
-                    let result = self.process_derive(payload, header, feed_witness).await;
+                    let result = self
+                        .process_derive(payload, header, feed_witness, session, journal)
+                        .await;
                     let _ = response.send(result);
                 }
                 CommitCommand::ReorgTo {
@@ -809,11 +931,43 @@ where
         payload: <T as PayloadTypes>::ExecutionData,
         header: SealedHeaderFor<<T::BuiltPayload as BuiltPayload>::Primitives>,
         feed_witness: bool,
+        session: Option<Session>,
+        journal: bool,
     ) -> DriverResult<DeriveOutcome> {
+        // Fail fast without a quorum read: `Journal::commit` below is the fence.
+        if let Some(session) = session
+            && !self
+                .journal
+                .get()
+                .expect("journal required for session")
+                .authority()
+                .is_current(session)
+        {
+            return Err(DriverError::Coordination(
+                "production session is no longer current".into(),
+            ));
+        }
         let block_hash = payload.block_hash();
         let block_number = payload.block_number();
-        self.import(payload).await?;
+        self.import(payload.clone()).await?;
+        if let Some(session) = session
+            && journal
+        {
+            self.journal
+                .get()
+                .expect("journal required for session")
+                .commit(session, &payload, &header)
+                .await?;
+        }
         self.adopt(header, feed_witness).await?;
+        if session.is_some() {
+            self.journal
+                .get()
+                .expect("journal required for session")
+                .authority()
+                .progress()
+                .await;
+        }
         Ok(DeriveOutcome {
             block_hash,
             block_number,
@@ -944,8 +1098,193 @@ mod tests {
     use reth_ethereum_engine_primitives::EthEngineTypes;
     use reth_ethereum_primitives::BlockBody;
     use reth_primitives_traits::SealedBlock;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
 
     use crate::test_engine::{self, EngineCall, MockEngine, MockStatus};
+
+    #[tokio::test]
+    async fn production_is_fenced_but_derived_witness_replay_is_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let conductor = eez_conductor::testing::standby("gate-test", dir.path()).await;
+        let genesis = test_engine::genesis();
+        let (engine, handle, mut witness) = fed_committer(&genesis);
+        handle
+            .install_journal(TestJournal::new(conductor.clone(), engine.clone(), true))
+            .unwrap();
+        let (header, payload) = child(&genesis);
+        assert!(matches!(
+            handle
+                .commit_produced(payload.clone(), header.clone())
+                .await,
+            Err(DriverError::Coordination(_))
+        ));
+        // Work already queued before demotion must also fail at the actor's
+        // commit-before-engine boundary, before the engine sees any call.
+        let (response, reply) = oneshot::channel();
+        handle
+            .sender
+            .send(CommitCommand::Derive {
+                payload: payload.clone(),
+                header: header.clone(),
+                feed_witness: true,
+                session: Some(Session { term: 1, node: 1 }),
+                journal: true,
+                response,
+            })
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), reply)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result, Err(DriverError::Coordination(_))));
+        assert_eq!(engine.calls(), vec![]);
+        assert_eq!(handle.last_header().hash(), genesis.hash());
+        // Model composition holding mutable pool/ledger state. A Deriver
+        // replacement must neither wait for this lock nor snapshot that state.
+        let _operation = conductor.operations().lock().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            handle.commit_derived(payload, header.clone(), true),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(fed(&mut witness), vec![header.hash()]);
+        assert_eq!(handle.last_header().hash(), header.hash());
+        assert_eq!(
+            conductor.state().revision,
+            0,
+            "derived replacement must not journal a checkpoint"
+        );
+        conductor.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_or_unvalidated_payloads_never_enter_the_journal() {
+        let cluster = eez_conductor::testing::leader_cluster("validation-order").await;
+        let genesis = test_engine::genesis();
+        let (engine, handle) = MockEngine::committer(&genesis);
+        let journal = TestJournal::new(cluster.leader.clone(), engine.clone(), false);
+        handle.install_journal(journal.clone()).unwrap();
+        let (header, payload) = child(&genesis);
+        let published = |engine: &MockEngine| {
+            engine
+                .calls()
+                .iter()
+                .any(|c| matches!(c, EngineCall::Fcu { .. }))
+        };
+        for verdict in [
+            MockStatus::Invalid,
+            MockStatus::Syncing,
+            MockStatus::Accepted,
+        ] {
+            engine.queue_new_payload(verdict);
+            let error = handle
+                .commit_produced(payload.clone(), header.clone())
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                DriverError::InvalidPayload(_) | DriverError::EngineNotReady(_)
+            ));
+            // The bundle prevalidation entry point rejects the same payload too.
+            engine.queue_new_payload(verdict);
+            assert!(handle.validate_payload(payload.clone()).await.is_err());
+            assert!(journal.attempts().is_empty());
+            assert!(!published(&engine));
+            assert_eq!(handle.last_header().hash(), genesis.hash());
+        }
+        journal.reject.store(true, Ordering::Relaxed);
+        assert!(
+            handle
+                .commit_produced(payload.clone(), header.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(journal.attempts(), vec![header.hash()]);
+        assert!(!published(&engine));
+        journal.reject.store(false, Ordering::Relaxed);
+        handle
+            .commit_produced(payload, header.clone())
+            .await
+            .unwrap();
+        assert_eq!(journal.attempts(), vec![header.hash(); 2]);
+        assert_eq!(
+            engine.calls().last(),
+            Some(&EngineCall::Fcu {
+                head: header.hash(),
+                with_attrs: false
+            })
+        );
+        assert_eq!(handle.last_header().hash(), header.hash());
+        cluster.shutdown().await;
+    }
+
+    /// Records every commit attempt, failing it while `reject` is set. Each
+    /// attempt asserts the engine has validated the block and not yet
+    /// published it: validate, then journal, then publish.
+    struct TestJournal {
+        conductor: Conductor,
+        engine: MockEngine,
+        attempts: Mutex<Vec<B256>>,
+        reject: AtomicBool,
+    }
+
+    impl TestJournal {
+        fn new(conductor: Conductor, engine: MockEngine, reject: bool) -> Arc<Self> {
+            Arc::new(Self {
+                conductor,
+                engine,
+                attempts: Mutex::default(),
+                reject: AtomicBool::new(reject),
+            })
+        }
+
+        fn attempts(&self) -> Vec<B256> {
+            self.attempts.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl PayloadJournal<EthEngineTypes> for TestJournal {
+        fn authority(&self) -> Arc<dyn Authority> {
+            Arc::new(self.conductor.clone())
+        }
+        async fn commit(
+            &self,
+            _: Session,
+            _: &alloy_rpc_types_engine::ExecutionData,
+            header: &SealedHeader,
+        ) -> DriverResult<()> {
+            assert_eq!(
+                self.engine.calls().last(),
+                Some(&EngineCall::NewPayload {
+                    hash: header.hash()
+                })
+            );
+            self.attempts.lock().unwrap().push(header.hash());
+            if self.reject.load(Ordering::Relaxed) {
+                return Err(DriverError::Coordination("injected write failure".into()));
+            }
+            Ok(())
+        }
+        async fn checkpoint(&self, _: Session) -> DriverResult<()> {
+            unreachable!()
+        }
+        async fn delivery(
+            &self,
+            _: Session,
+            _: String,
+            _: Vec<u8>,
+            _: Option<(&alloy_rpc_types_engine::ExecutionData, &SealedHeader)>,
+        ) -> DriverResult<()> {
+            unreachable!()
+        }
+    }
 
     fn sealed(number: u64) -> SealedHeader {
         SealedHeader::seal_slow(Header {

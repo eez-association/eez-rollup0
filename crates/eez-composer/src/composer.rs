@@ -363,6 +363,7 @@ pub enum ComposerConfigError {
 }
 
 struct Inner<L2: BlockReader> {
+    observers: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     /// Per-rollup state keyed by rollup ID.
     rollups: HashMap<u64, RollupState<L2>>,
     /// Shared across rollups: one attester set, one submitter.
@@ -431,6 +432,7 @@ where
         let emission = EmissionLimits::from_env(timing, quorum.len() as u64);
         Ok(Self {
             inner: Arc::new(Inner {
+                observers: Arc::default(),
                 rollups,
                 quorum,
                 submitter,
@@ -443,6 +445,87 @@ where
                 clock,
             }),
         })
+    }
+
+    /// Resume exact, already-authorized submissions after application replay.
+    pub fn resume_deliveries(&self) -> Result<(), String> {
+        let Some(journal) = self.inner.committer.journal() else {
+            return Ok(());
+        };
+        let authority = journal.authority();
+        // Read before readiness: a pause landing in between must fence these
+        // observers even after a same-term reactivation.
+        let generation = authority.generation();
+        if !authority.is_ready() {
+            return Ok(());
+        }
+        let session = authority.local_session().map_err(|e| e.to_string())?;
+        for (id, bytes) in authority.deliveries() {
+            let delivery: crate::composer::recovery::Delivery =
+                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            let rollup = self
+                .inner
+                .rollups
+                .get(&delivery.rollup_id)
+                .ok_or("unknown delivery rollup")?;
+            self.start_observer(
+                id.clone(),
+                delivery,
+                rollup.optimistic.clone(),
+                None,
+                Some(recovery::DeliveryAuthority {
+                    authority: authority.clone(),
+                    session,
+                    generation,
+                    id,
+                }),
+            );
+        }
+        Ok(())
+    }
+
+    /// Remove restored settlements L1 no longer holds, before activation.
+    ///
+    /// A successor restores the last committed checkpoint, which can predate an
+    /// L1 reorg this node already consumed. Nothing else revisits a settled
+    /// entry above the cursor, so it would block emission forever. A post that
+    /// still has a successful receipt stays: this node's L1 index may just lag.
+    /// A removed batch leaves uncharged, as an L1 reorg's rolled-out ones do.
+    ///
+    /// `true` when anything was removed: the restored L2 branch then carries a
+    /// block L1 no longer backs, so the caller must retreat to the cursor.
+    pub async fn reconcile_restored_settlements(
+        &self,
+        budget: std::time::Duration,
+    ) -> Result<bool, String> {
+        let mut rolled_out = false;
+        for (rollup_id, rollup) in &self.inner.rollups {
+            for (height, post) in rollup.optimistic.settled_above(rollup.l1_head.cursor()) {
+                let receipt =
+                    tokio::time::timeout(budget, self.inner.submitter.receipt_status(post))
+                        .await
+                        .map_err(|_| format!("receipt lookup for restored batch {post} timed out"))?
+                        .map_err(|e| e.to_string())?;
+                if receipt == Some(true) {
+                    continue;
+                }
+                let Some(removed) = rollup.optimistic.take_settled(height, post) else {
+                    continue;
+                };
+                rolled_out = true;
+                event!(
+                    name: "eez.composer.optimistic.restored_rollout",
+                    Level::WARN,
+                    rollup_id,
+                    sync_height = height,
+                    post_batch_hash = %post,
+                    tx_count = removed.txs,
+                    "restored settlement is no longer on L1; it leaves the ledger, uncharged",
+                );
+                self.inner.removed(*rollup_id, vec![removed]);
+            }
+        }
+        Ok(rolled_out)
     }
 
     /// Run loop. Drains `l1_events` (subscribed by the caller before
@@ -470,6 +553,12 @@ where
         loop {
             let event = l1_events.recv().await;
             let closed = matches!(event, Err(broadcast::error::RecvError::Closed));
+            let authority = self.inner.committer.journal().map(|j| j.authority());
+            let _operation = if let Some(c) = &authority {
+                Some(c.operations().lock().await)
+            } else {
+                None
+            };
             self.inner.on_l1_event(&event, our_address);
             if closed {
                 break;
@@ -540,9 +629,10 @@ where
         let cursor = rollup.l1_head.cursor();
         if let Some(outcome) = self.reconcile_slot_batches(rollup_id, rollup, cursor).await {
             // A moved head makes this slot's parent stale — the Sequencer's bail
-            // covers it. An UNCHANGED head (reinsert / stale-verdict) still owes
-            // the slot a block, and returning None there would let the
-            // mempool-fed commit_one fallback mint a tx-bearing grid block.
+            // covers it. An UNCHANGED head (retained Failed entry / stale
+            // verdict) still owes the slot a block, and returning None there
+            // would let the mempool-fed commit_one fallback mint a tx-bearing
+            // grid block.
             return match outcome {
                 RecoveryOutcome::HeadUnchanged => {
                     self.build_empty_slot_block(rollup, &parent_header, timestamp)

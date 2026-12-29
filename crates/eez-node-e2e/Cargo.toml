@@ -10,6 +10,7 @@ publish                = false
 [dependencies]
 eez-primitives.workspace = true
 eez-follower.workspace = true
+eez-sequencer.workspace = true
 eez-node.workspace     = true
 eyre.workspace         = true
 
