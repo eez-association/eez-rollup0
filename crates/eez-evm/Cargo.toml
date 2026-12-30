@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+eez-gnosis-fork.workspace = true
 eez-primitives.workspace = true
 alloy-consensus.workspace = true
 alloy-eips.workspace = true
@@ -24,6 +25,7 @@ serde_json.workspace = true
 
 [dev-dependencies]
 eez-engine.workspace = true
+eez-gnosis-fork = { workspace = true, features = ["test-utils"] }
 # Golden fixture replay (tests/golden.rs).
 alloy-rlp.workspace = true
 alloy-trie = { workspace = true, features = ["ethereum"] }

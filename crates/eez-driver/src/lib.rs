@@ -41,6 +41,8 @@ pub use block_builder::{BlockBuilder, EthAttributesBuilder, LocalBlockBuilder, M
 #[doc(inline)]
 pub use block_committer::{BlockCommitterHandle, BuiltBlock, DeriveOutcome, ForkchoiceOutcome};
 #[doc(inline)]
+pub use eez_gnosis_fork::{GnosisFork, child_timestamp};
+#[doc(inline)]
 pub use eez_timing::{
     Clock, L1BlockRef, MAX_BLOCKS_PER_BATCH, MAX_BLOCKS_PER_CATCHUP, RollupTiming, SharedClock,
     SlotComposition, SlotEvent, SlotKind, SystemClock, TokioClock, millis,
@@ -49,8 +51,8 @@ pub use eez_timing::{
 pub use error::{DriverError, DriverResult};
 #[doc(inline)]
 pub use header_rule::{
-    BLOCK_RULES_VERSION, BUILDER_EXTRA_DATA, HeaderField, HeaderMismatch, check_next_header,
-    next_block_attributes,
+    BLOCK_RULES_VERSION, BUILDER_EXTRA_DATA, HeaderField, HeaderMismatch, Parent,
+    check_next_header, next_block_attributes,
 };
 #[doc(inline)]
 pub use refused::{REFUSED_BLOCKS, RefuseTxs, RefusedTxs, cross_chain_user_txs};

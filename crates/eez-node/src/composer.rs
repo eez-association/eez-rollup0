@@ -365,8 +365,11 @@ impl ComposerSide {
             shared.evm_config.clone(),
             cross_chain,
         ));
-        let attributes = EthAttributesBuilder::new(shared.chain_spec.clone())
-            .with_fee_recipient(shared.rollup_config.fee_recipient);
+        let attributes = EthAttributesBuilder::new(
+            shared.chain_spec.clone(),
+            shared.evm_config.gnosis_fork().copied(),
+        )
+        .with_fee_recipient(shared.rollup_config.fee_recipient);
         let block_builder: Arc<dyn BlockBuilder<EezEngineTypes>> =
             Arc::new(LocalBlockBuilder::new(attributes, block_committer.clone()));
 

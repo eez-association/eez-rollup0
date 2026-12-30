@@ -16,6 +16,7 @@ use reth_chainspec::ChainSpecBuilder;
 use reth_evm::{ConvertTx, ExecutableTxTuple, execute::Executor};
 
 mod fees;
+mod gnosis;
 mod system_calls;
 
 fn config() -> EezEvmConfig {

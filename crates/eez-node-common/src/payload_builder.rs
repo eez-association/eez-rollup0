@@ -9,7 +9,7 @@ use alloy_consensus::{Transaction, transaction::TxHashRef};
 use alloy_primitives::U256;
 use alloy_rlp::Encodable;
 use alloy_rpc_types_engine::PayloadAttributes as EthPayloadAttributes;
-use eez_driver::next_block_attributes;
+use eez_driver::{GnosisFork, Parent, next_block_attributes};
 use eez_engine::EezBuiltPayload;
 use eez_evm::EezEvmConfig;
 use eez_primitives::{EezPrimitives, EezTxEnvelope};
@@ -17,7 +17,7 @@ use reth_basic_payload_builder::{
     BuildArguments, BuildOutcome, MissingPayloadBehaviour, PayloadBuilder, PayloadConfig,
     is_better_payload,
 };
-use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
+use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
 use reth_consensus_common::validation::MAX_RLP_BLOCK_SIZE;
 use reth_errors::ConsensusError;
 use reth_evm::{
@@ -170,8 +170,12 @@ where
     let is_amsterdam = chain_spec.is_amsterdam_active_at_timestamp(attributes.timestamp());
     // The attributes choose the timestamp and the fee recipient; the header
     // rule fixes every other field, and the attributes set them to its values.
+    let gnosis_fork =
+        GnosisFork::from_genesis(chain_spec.genesis()).map_err(PayloadBuilderError::other)?;
     let next_block_env_attributes = next_block_attributes(
         chain_spec.as_ref(),
+        gnosis_fork.as_ref(),
+        &Parent::of(&parent_header),
         attributes.timestamp(),
         attributes.suggested_fee_recipient,
     );

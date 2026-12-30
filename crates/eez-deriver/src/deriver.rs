@@ -16,7 +16,8 @@ use alloy_eips::{Decodable2718, Encodable2718};
 use alloy_primitives::{Address, B256, Bytes};
 use alloy_rpc_types_engine::ExecutionData;
 use eez_driver::{
-    BlockCommitterHandle, DeriveOutcome, RefuseTxs, cross_chain_user_txs, next_block_attributes,
+    BlockCommitterHandle, DeriveOutcome, Parent, RefuseTxs, child_timestamp, cross_chain_user_txs,
+    next_block_attributes,
 };
 use eez_engine::EezEngineTypes;
 use eez_evm::EezEvmConfig;
@@ -1060,9 +1061,13 @@ where
             })?;
 
         let parent_hash = parent_header.hash();
-        let timestamp = parent_header
-            .timestamp()
-            .saturating_add(self.inner.l2_block_time_secs);
+        let gnosis_fork = self.inner.evm_config.gnosis_fork();
+        let timestamp = child_timestamp(
+            gnosis_fork,
+            parent_header.number(),
+            parent_header.timestamp(),
+            self.inner.l2_block_time_secs,
+        );
 
         let state_provider = self
             .inner
@@ -1086,12 +1091,16 @@ where
             })?;
         let db = StateProviderDatabase::new(state_provider.as_ref().into_evm_state_provider());
 
-        // The timestamp follows the parent's; the DA carries the beneficiary
-        // and the extra data; the header rule fixes the rest.
+        // The timestamp follows the parent's, or is the fork timestamp for
+        // the first EEZ-era block of a chain with a Gnosis fork; the DA
+        // carries the beneficiary and the extra data; the header rule fixes
+        // the rest.
         let attributes = NextBlockEnvAttributes {
             extra_data: header.extra_data.clone(),
             ..next_block_attributes(
                 self.inner.chain_spec.as_ref(),
+                gnosis_fork,
+                &Parent::of(&parent_header),
                 timestamp,
                 header.beneficiary,
             )

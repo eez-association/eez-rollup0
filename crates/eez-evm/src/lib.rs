@@ -16,6 +16,7 @@ use alloy_consensus::{Header, Typed2718};
 use alloy_eips::Decodable2718;
 use alloy_primitives::{Address, Bytes};
 use alloy_rpc_types_engine::ExecutionData;
+use eez_gnosis_fork::{GnosisFork, Transition};
 use eez_primitives::{Block, EezPrimitives, EezTxEnvelope, EezTxType, Receipt};
 use reth_chainspec::{ChainSpec, EthChainSpec, EthereumHardforks, Hardforks};
 use reth_evm::{
@@ -29,7 +30,7 @@ use reth_primitives_traits::{
     SealedBlock, SealedHeader, SignedTransaction, transaction::error::InvalidTransactionError,
 };
 use reth_storage_errors::any::AnyError;
-use std::{borrow::Cow, fmt, sync::Arc};
+use std::{borrow::Cow, fmt, path::Path, sync::Arc};
 
 mod block;
 mod evm;
@@ -44,6 +45,45 @@ pub fn fee_collector(config: &alloy_genesis::ChainConfig) -> Result<Option<Addre
         .get("feeCollector")
         .map(|value| serde_json::from_value(value.clone()).map_err(AnyError::new))
         .transpose()
+}
+
+/// Names the file holding the frozen beacon state of a chain with a Gnosis
+/// fork: the serialized post-state of the beacon block that carries the fork
+/// block.
+pub const GNOSIS_BEACON_STATE_ENV: &str = "EEZ_GNOSIS_BEACON_STATE";
+
+/// The Gnosis fork a genesis configures with the wind-down of its frozen
+/// beacon state, read from the file [`GNOSIS_BEACON_STATE_ENV`] names. `None`
+/// for a genesis that configures no fork.
+pub fn gnosis_transition(
+    genesis: &alloy_genesis::Genesis,
+) -> Result<Option<Arc<Transition>>, AnyError> {
+    let path = std::env::var_os(GNOSIS_BEACON_STATE_ENV);
+    gnosis_transition_from(genesis, path.as_deref().map(Path::new))
+}
+
+/// [`gnosis_transition`] with the frozen beacon state in the file at
+/// `frozen_state`. A genesis that configures the fork needs one.
+pub fn gnosis_transition_from(
+    genesis: &alloy_genesis::Genesis,
+    frozen_state: Option<&Path>,
+) -> Result<Option<Arc<Transition>>, AnyError> {
+    let Some(fork) = GnosisFork::from_genesis(genesis).map_err(AnyError::new)? else {
+        return Ok(None);
+    };
+    let path = frozen_state.ok_or_else(|| {
+        AnyError::new(std::io::Error::other(format!(
+            "the chain configures the Gnosis fork: {GNOSIS_BEACON_STATE_ENV} must name its frozen beacon state"
+        )))
+    })?;
+    let frozen_state = std::fs::read(path).map_err(|error| {
+        AnyError::new(std::io::Error::new(
+            error.kind(),
+            format!("the frozen beacon state {}: {error}", path.display()),
+        ))
+    })?;
+    let transition = Transition::new(fork, &frozen_state).map_err(AnyError::new)?;
+    Ok(Some(Arc::new(transition)))
 }
 
 /// Maximum declared `tx.gas` accepted by the current EVM rules, `None` when uncapped.
@@ -138,7 +178,21 @@ pub struct EezEvmConfig<C = ChainSpec> {
 
 impl<C: EthChainSpec> EezEvmConfig<C> {
     /// Construct the shared Rollup0 execution configuration.
+    ///
+    /// A chain that configures the Gnosis fork also needs its frozen beacon
+    /// state: see [`gnosis_transition`].
     pub fn new(chain_spec: Arc<C>) -> Result<Self, AnyError> {
+        let gnosis = gnosis_transition(chain_spec.genesis())?;
+        Self::with_gnosis_transition(chain_spec, gnosis)
+    }
+
+    /// Construct the execution configuration of a chain whose Gnosis fork, if
+    /// it has one, is `gnosis`. The chain spec's own fork configuration is
+    /// not read.
+    pub fn with_gnosis_transition(
+        chain_spec: Arc<C>,
+        gnosis: Option<Arc<Transition>>,
+    ) -> Result<Self, AnyError> {
         let factory = EezEvmFactory::new(fee_collector(&chain_spec.genesis().config)?);
         Ok(Self {
             ethereum: EthEvmConfig::new(chain_spec.clone()),
@@ -148,6 +202,7 @@ impl<C: EthChainSpec> EezEvmConfig<C> {
                     chain_spec,
                     factory,
                 ),
+                gnosis,
             },
         })
     }
@@ -161,6 +216,11 @@ impl<C: EthChainSpec> EezEvmConfig<C> {
 
     pub fn chain_spec(&self) -> &Arc<C> {
         self.ethereum.chain_spec()
+    }
+
+    /// The chain's Gnosis fork, if it has one.
+    pub fn gnosis_fork(&self) -> Option<&GnosisFork> {
+        self.executor.gnosis.as_deref().map(Transition::fork)
     }
 }
 

@@ -470,7 +470,8 @@ mod tests {
                     let header = built.header.header();
                     let rule = eez_driver::check_next_header(
                         chain_spec.as_ref(),
-                        parent().num_hash(),
+                        None,
+                        &eez_driver::Parent::of(&parent()),
                         TIMESTAMP,
                         header,
                     );

@@ -19,7 +19,7 @@ use eez_composer::{
     SyncTicket, TxDisposition,
 };
 use eez_control_rpc::compose::v1::frame;
-use eez_driver::{MIN_TICKET_TIME, RollupTiming, check_next_header};
+use eez_driver::{GnosisFork, MIN_TICKET_TIME, Parent, RollupTiming, check_next_header};
 use eez_primitives::{EezTxEnvelope, SYSTEM_TX_TYPE, execution_group_end_positions};
 use eez_timing::{
     TimingError,
@@ -568,19 +568,22 @@ fn failure_on_l1(disposition: &BatchDisposition) -> Option<(&'static str, String
     }
 }
 
-/// A rich Sync block's header against the header rule, its L1 context
-/// against the ticket's, and what it says of its txs against their bytes and
-/// `l1_chain_id`, the L1's chain id.
+/// A rich Sync block's header against the header rule for the child of
+/// `parent`, its L1 context against the ticket's, and what it says of its txs
+/// against their bytes and `l1_chain_id`, the L1's chain id.
 pub(crate) fn check_rich(
     rich: &RichSyncBlock,
     ticket: &Ticket,
     terms: &RichSyncTerms,
     chain_spec: &ChainSpec,
+    gnosis_fork: Option<&GnosisFork>,
+    parent: &Parent,
     l1_chain_id: u64,
 ) -> Result<(), String> {
     check_next_header(
         chain_spec,
-        ticket.parent,
+        gnosis_fork,
+        parent,
         ticket.timestamp,
         rich.header.header(),
     )

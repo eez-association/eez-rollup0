@@ -3,14 +3,20 @@
 //! The executor is reth's `EthBlockExecutor` with its block-level hooks pinned
 //! to the Merge: L2 has no beacon chain, so no withdrawals, beacon roots or
 //! consensus-layer requests. EIP-2935 block-hash history runs by hand.
+//!
+//! A chain with a Gnosis fork also winds its beacon chain down here: each
+//! EEZ-era block starts by writing the beacon state root the wind-down has
+//! reached to the EIP-4788 contract, and ends by paying its exits.
 
 use alloy_consensus::Transaction;
 use alloy_eip7928::{BlockAccessIndex, BlockAccessList};
+use alloy_primitives::{Address, Bytes};
+use eez_gnosis_fork::Transition;
 use eez_primitives::ExecutionGroupState;
 use evm2::block::BlockTransactionResult;
 use evm2::{
     SpecId,
-    evm::{Bal, HISTORY_STORAGE_ADDRESS, SystemTx},
+    evm::{BEACON_ROOTS_ADDRESS, Bal, HISTORY_STORAGE_ADDRESS, SystemTx},
 };
 use reth_evm::{
     BlockExecutionError, BlockExecutionOutput, BlockExecutor, BlockExecutorFactory,
@@ -28,6 +34,8 @@ use eez_primitives::{EezTxEnvelope, Receipt};
 #[derive(Debug, Clone)]
 pub struct EezBlockExecutorFactory<C> {
     pub(crate) ethereum: EthBlockExecutorFactory<EezReceiptBuilder, C, EezEvmFactory>,
+    /// The Gnosis fork's wind-down, on a chain that has one.
+    pub(crate) gnosis: Option<Arc<Transition>>,
 }
 
 impl<C> BlockExecutorFactory for EezBlockExecutorFactory<C>
@@ -64,6 +72,7 @@ where
         EezBlockExecutor {
             ethereum,
             group_state: ExecutionGroupState::default(),
+            gnosis: self.gnosis.as_deref(),
         }
     }
 
@@ -82,6 +91,7 @@ where
 pub struct EezBlockExecutor<'a> {
     ethereum: EthBlockExecutor<'a, EezEvmTypes, &'a EezReceiptBuilder>,
     group_state: ExecutionGroupState,
+    gnosis: Option<&'a Transition>,
 }
 
 /// Detached execution and its group cursor are committed together.
@@ -110,6 +120,53 @@ impl EezBlockExecutor<'_> {
     /// The block's state changes so far. Clone it to finalize a mid-block snapshot.
     pub const fn block_state(&self) -> &BlockState {
         self.ethereum.block_state()
+    }
+
+    /// Runs a system call to `contract` and keeps its writes. Returns whether
+    /// the call succeeded.
+    fn system_call(&mut self, contract: Address, data: Bytes) -> Result<bool, BlockExecutionError> {
+        let outcome = self
+            .ethereum
+            .evm_mut()
+            .system_call(SystemTx::new(contract, data))
+            .map_err(BlockExecutionError::other)?
+            .detach();
+        self.ethereum.commit_pending_state(&outcome.pending_state);
+        Ok(outcome.result.status)
+    }
+
+    /// The fork's wind-down and this block's number, on a chain with a Gnosis
+    /// fork.
+    fn gnosis(&self) -> Option<(&Transition, u64)> {
+        let number = self.ethereum.evm().block().number.saturating_to();
+        self.gnosis.map(|transition| (transition, number))
+    }
+
+    /// Pays the validators the wind-down exits in this block: the deposit
+    /// contract credits every payee, and the claim contract records the
+    /// validators it was credited for.
+    fn pay_exits(&mut self) -> Result<(), BlockExecutionError> {
+        let Some((transition, number)) = self.gnosis() else {
+            return Ok(());
+        };
+        let Some(payout) = transition.payout(number) else {
+            return Ok(());
+        };
+        let config = *transition.fork().config();
+        let calls = [
+            (config.deposit_contract, Some(payout.deposit_contract)),
+            (config.bls_claim_contract, payout.claim_contract),
+        ];
+        for (contract, data) in calls {
+            let Some(data) = data else { continue };
+            if !self.system_call(contract, data)? {
+                return Err(BlockValidationError::msg(format!(
+                    "the wind-down call to {contract} in block {number} failed"
+                ))
+                .into());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -178,6 +235,15 @@ impl<'a> BlockExecutor for EezBlockExecutor<'a> {
                 .detach();
             self.ethereum.commit_pending_state(&outcome.pending_state);
         }
+        // The header carries no beacon root on L2: the wind-down's state root
+        // takes its place in the EIP-4788 contract. As under EIP-4788, a
+        // contract that is missing or fails does not fail the block.
+        if let Some(root) = self
+            .gnosis()
+            .and_then(|(transition, number)| transition.beacon_state_root(number))
+        {
+            self.system_call(BEACON_ROOTS_ADDRESS, root.0.into())?;
+        }
         Ok(())
     }
 
@@ -233,20 +299,22 @@ impl<'a> BlockExecutor for EezBlockExecutor<'a> {
     }
 
     fn finish_with_block_access_list(
-        self,
+        mut self,
     ) -> Result<(BlockExecutionOutput<Receipt>, Option<BlockAccessList>), BlockExecutionError> {
         self.group_state
             .ensure_complete()
             .map_err(BlockValidationError::msg)?;
+        self.pay_exits()?;
         self.ethereum.finish_with_block_access_list()
     }
 
     fn finish_with_prepared_block_access_list(
-        self,
+        mut self,
     ) -> Result<(BlockExecutionOutput<Receipt>, Option<Bal>), BlockExecutionError> {
         self.group_state
             .ensure_complete()
             .map_err(BlockValidationError::msg)?;
+        self.pay_exits()?;
         self.ethereum.finish_with_prepared_block_access_list()
     }
 }

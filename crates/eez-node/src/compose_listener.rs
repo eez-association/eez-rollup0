@@ -136,6 +136,7 @@ impl ComposeListener {
         RemoteComposers::new(
             shared.rollup_config.rollup_id,
             Arc::clone(&shared.chain_spec),
+            shared.evm_config.gnosis_fork().copied(),
             shared.l1_source_chain_id,
             block_committer.clone(),
             self.ticket_timeout,

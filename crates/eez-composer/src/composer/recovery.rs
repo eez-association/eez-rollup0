@@ -557,10 +557,12 @@ where
     ) -> RecoveryOutcome {
         let sync_height = failed.sync_height;
         let committer = &self.inner.committer;
-        let timestamp = failed
-            .parent
-            .timestamp()
-            .saturating_add(self.inner.emission.timing.l2_block_time().as_secs());
+        let timestamp = eez_driver::child_timestamp(
+            self.inner.evm_config.gnosis_fork(),
+            failed.parent.number(),
+            failed.parent.timestamp(),
+            self.inner.emission.timing.l2_block_time().as_secs(),
+        );
         match build_sync_block(
             rollup.l2_provider.as_ref(),
             &self.inner.evm_config,

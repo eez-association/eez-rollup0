@@ -532,6 +532,7 @@ impl Sequencer {
         let composer = RemoteComposers::new(
             config().rollup_id,
             chain_spec(),
+            None,
             L1_CHAIN_ID,
             committer.clone(),
             timeout,

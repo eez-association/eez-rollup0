@@ -3479,6 +3479,7 @@ dependencies = [
  "eez-driver",
  "eez-engine",
  "eez-evm",
+ "eez-gnosis-fork",
  "eez-l1",
  "eez-payload-codec",
  "eez-primitives",
@@ -3566,6 +3567,7 @@ dependencies = [
  "alloy-rpc-types-debug",
  "alloy-rpc-types-engine",
  "async-trait",
+ "eez-gnosis-fork",
  "eez-l1",
  "eez-primitives",
  "eez-prover",
@@ -3617,6 +3619,7 @@ dependencies = [
  "alloy-rpc-types-engine",
  "alloy-trie",
  "eez-engine",
+ "eez-gnosis-fork",
  "eez-primitives",
  "evm2",
  "reth-chainspec",
@@ -3664,6 +3667,19 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "eez-gnosis-fork"
+version = "0.1.0"
+dependencies = [
+ "alloy-genesis",
+ "alloy-primitives",
+ "alloy-sol-types",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.20",
 ]
 
 [[package]]
